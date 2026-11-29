@@ -997,7 +997,18 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
   const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
 
   const cat = isRanobeHint ? 'Ранобэ' : isMangaHint ? 'Манга' : isAnimeHint ? 'Аниме' : isSeriesHint ? 'Сериал' : defaultCat;
-  const epsVal = parseInt(rec.eps || rec.episodes || rec.watchedEpisodes || '') || 0;
+  const rawEpsStr = String(rec.eps ?? rec.episodes ?? '').trim();
+  const rawWatchedStr = String(rec.watchedEpisodes ?? rec.watchedEps ?? '').trim();
+  const fracMatch = (rawWatchedStr || rawEpsStr).match(/^(\d+)\s*(?:\/|из)\s*(\d+)/i);
+  let epsVal = 0;
+  let watchedVal = 0;
+  if (fracMatch) {
+    watchedVal = parseInt(fracMatch[1], 10) || 0;
+    epsVal = parseInt(fracMatch[2], 10) || 0;
+  } else {
+    watchedVal = parseInt(rawWatchedStr, 10) || 0;
+    epsVal = parseInt(rawEpsStr, 10) || 0;
+  }
   const altClean = String(rec.alt || rec.altTitles || '').trim();
   return fix({
     title: titleRu,
@@ -1016,6 +1027,7 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
     extSrc: extRating ? (cat === 'Аниме' ? 'Anixart' : 'Кинопоиск') : '',
     imdbId,
     eps: epsVal,
+    watchedEps: Math.max(0, watchedVal),
     completedAt: isDone && dateTs > 0 ? dateTs : 0,
     dur: (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseDurationToMinutes === 'function')
       ? KirokuEngine.parseDurationToMinutes(rec.dur || rec.runtime)
@@ -1217,13 +1229,14 @@ function parseKinopoiskContent(text) {
     const cType = findCol(/^тип$|^вид$|категор|формат|type|kind|category|media_type/i);
     const cStatus = findCol(/статус|список|закладк|папка|status|list|bookmark|folder/i);
     const cFav = findCol(/избранн|любим|favorite|is_fav|^fav$/i);
-    const cEps = findCol(/серий|серии|эпизод|глав|просмотрено|episodes|watched|eps|chapters|progress/i);
+    const cWatched = findCol(/просмотрено|прочитано|watched|progress/i);
+    const cEps = findCol(/всего серий|всего глав|серий|серии|эпизод|глав|episodes|eps|chapters/i, /просмотрено|прочитано|watched/i);
     const cNote = findCol(/заметк|комментар|отзыв|note|comment/i);
     const cGenre = findCol(/жанр|тег|genre|tag/i);
 
     // Определяем, является ли CSV выгрузкой Anixart / аниме-списка
     const sampleText = lines.slice(0, Math.min(25, lines.length)).join(' ');
-    const isAnixartOrAnimeCsv = (cEps >= 0 || cFav >= 0 || cAlt >= 0 || /anixart|аниме|anime|просмотрено серий|в планах|брошено|отложено|в избранном|добавлено|онгоинг|ova|ona|тв-1|тв-2|манга|ранобэ/i.test(sampleText)) && !/tt\d{6,}/i.test(sampleText);
+    const isAnixartOrAnimeCsv = (cEps >= 0 || cWatched >= 0 || cFav >= 0 || cAlt >= 0 || /anixart|аниме|anime|просмотрено серий|в планах|брошено|отложено|в избранном|добавлено|онгоинг|ova|ona|тв-1|тв-2|манга|ранобэ/i.test(sampleText)) && !/tt\d{6,}/i.test(sampleText);
     const defaultCsvCat = isAnixartOrAnimeCsv ? 'Аниме' : 'Фильм';
 
     const out = [];
@@ -1242,6 +1255,7 @@ function parseKinopoiskContent(text) {
         status: cStatus >= 0 ? (cols[cStatus] || '') : '',
         fav: cFav >= 0 ? (cols[cFav] || '') : '',
         eps: cEps >= 0 ? (cols[cEps] || '') : '',
+        watchedEpisodes: cWatched >= 0 ? (cols[cWatched] || '') : '',
         note: cNote >= 0 ? (cols[cNote] || '') : '',
         genre: cGenre >= 0 ? (cols[cGenre] || '') : ''
       } : {
@@ -1388,7 +1402,8 @@ window.handleUniversalFileImport = e => {
               type: x.type || x.category?.name || x.category || '',
               status: x.profile_list_status || x.status_name || x.list || x.bookmark || x.status || '',
               fav: x.is_favorite || x.favorite || x.fav || '',
-              eps: x.watched_episodes || x.episodes_released || x.episodes || x.eps || '',
+              eps: x.episodes_total || x.episodes_released || x.episodes || x.eps || '',
+              watchedEpisodes: x.watched_episodes || x.watchedEps || '',
               date: x.date || x.votedAt || x.completedAt || '',
               dur: x.duration || x.filmLength || x.dur || '',
               genre: Array.isArray(x.genres) ? x.genres.map(g => g.genre || g.name || g).join(', ') : (x.genres || x.genre || ''),

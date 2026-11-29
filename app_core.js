@@ -5912,10 +5912,10 @@ function render(appendMore = false) {
     $('colMoreBtn').classList.toggle('has-filter', _moreFilterCount > 0);
     $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Дополнительно (${_moreFilterCount}) ▾` : 'Дополнительно ▾';
   }
-  const syncColSearchClearBtn = () => {
+  function syncColSearchClearBtn() {
   const clr = $('colSearchClear');
   if (clr) clr.style.display = ($('searchInput')?.value || '').trim() ? 'grid' : 'none';
-};
+}
 if ($('searchInput')) {
   $('searchInput').addEventListener('input', syncColSearchClearBtn);
   $('searchInput').addEventListener('keydown', e => {
@@ -6300,10 +6300,10 @@ if ($('finBtn')) {
     render();
   };
 }
-const syncProgFilterBtns = () => {
+function syncProgFilterBtns() {
   if ($('progInProgressBtn')) $('progInProgressBtn').classList.toggle('on', progFilter === 'in_progress');
   if ($('progUnfinishedBtn')) $('progUnfinishedBtn').classList.toggle('on', progFilter === 'unfinished');
-};
+}
 if ($('progInProgressBtn')) {
   $('progInProgressBtn').onclick = () => {
     progFilter = progFilter === 'in_progress' ? 'all' : 'in_progress';

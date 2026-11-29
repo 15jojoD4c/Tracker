@@ -3030,6 +3030,7 @@ html[data-theme=white] .data-backup-reminder.is-info {
 }
 .col-search-wrap #searchInput {
   width: 100%;
+  max-width: none !important;
   min-width: 0;
   padding-right: 34px;
 }

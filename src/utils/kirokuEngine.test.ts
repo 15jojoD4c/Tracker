@@ -4538,3 +4538,233 @@ test('FavChars Source Link: resolveFavCharacterSourceTarget matches by ID, legac
   assert.equal(empty, null);
 });
 
+test('Import Match Guard: short Russian title with stopword ("Так говорил" 2017) never auto-links to unrelated anime ("Озорная Такаги")', () => {
+  const kpItem = {
+    title: 'Так говорил',
+    year: '2017',
+    category: 'Аниме'
+  };
+  const candidates = [
+    {
+      title: 'Озорная Такаги',
+      en: 'Teasing Master Takagi-san',
+      romaji: 'Karakai Jouzu no Takagi-san',
+      year: '2018',
+      category: 'Аниме',
+      format: 'TV',
+      aniId: 99468,
+      mal: 35860
+    },
+    {
+      title: 'Так говорил',
+      en: 'Some Other Short Title',
+      year: '2017',
+      category: 'Аниме',
+      format: 'TV',
+      aniId: 12345
+    }
+  ];
+  // Even an exact Russian match on a 1-meaningful-word stopword title without orig should not auto-link blindly
+  const res = KirokuEngine.scoreAndClassifyImportCatalogMatch(
+    { title: 'Так говорил', category: 'Фильм' },
+    [candidates[0]],
+    { allowCrossFilmToTv: true }
+  );
+  assert.equal(res.confident, false);
+  assert.equal(res.match, null);
+
+  const resStopword = KirokuEngine.scoreAndClassifyImportCatalogMatch(
+    { title: 'Так говорил', category: 'Аниме' },
+    [candidates[1]],
+    { allowCrossFilmToTv: false }
+  );
+  assert.equal(resStopword.confident, false);
+});
+
+test('Sorting & Duplicates: compareCollectionItems uses natural numeric order, ignores quotes/ё, and groups duplicates together', () => {
+  const list = [
+    { id: 1, title: '«Берсерк» 10', year: '2017', category: 'Аниме', rating: '9', updatedAt: 100 },
+    { id: 2, title: 'Берсерк 2', year: '2016', category: 'Аниме', rating: '9', updatedAt: 200 },
+    { id: 3, title: 'Берсерк 2', year: '2016', category: 'Манга', rating: '9', updatedAt: 50 },
+    { id: 4, title: 'Ёж в тумане', year: '1975', category: 'Фильм', rating: '8', updatedAt: 300 },
+    { id: 5, title: 'Еж в тумане', year: '1975', category: 'Фильм', rating: '8', updatedAt: 10 }
+  ];
+  const byTitle = [...list].sort((a, b) => KirokuEngine.compareCollectionItems(a, b, 'titleAsc'));
+  assert.equal(byTitle[0].title, 'Берсерк 2');
+  assert.equal(byTitle[1].title, 'Берсерк 2');
+  assert.equal(byTitle[2].title, '«Берсерк» 10');
+  assert.equal(byTitle[3].id, 4);
+  assert.equal(byTitle[4].id, 5);
+});
+
+test('Duplicate Groups Sorting: clusterDuplicateItemGroups orders larger groups first and then alphabetically', () => {
+  const items = [
+    { id: 1, title: 'Наруто', category: 'Аниме', mal: 20 },
+    { id: 2, title: 'Наруто', category: 'Аниме', mal: 20 },
+    { id: 3, title: 'Атака титанов', category: 'Аниме', mal: 16498 },
+    { id: 4, title: 'Атака титанов', category: 'Аниме', mal: 16498 },
+    { id: 5, title: 'Атака титанов', category: 'Аниме', mal: 16498 }
+  ];
+  const groups = KirokuEngine.clusterDuplicateItemGroups(items, (a: any, b: any) => a.title === b.title);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].length, 3);
+  assert.equal(groups[0][0].title, 'Атака титанов');
+  assert.equal(groups[1].length, 2);
+  assert.equal(groups[1][0].title, 'Наруто');
+});
+
+test('B1 VPN-free: createHostCircuitBreaker opens after threshold failures, backs off, and recovers on success or cooldown expiry', () => {
+  const cb = KirokuEngine.createHostCircuitBreaker({
+    failureThreshold: 2,
+    baseCooldownMs: 60_000,
+    maxCooldownMs: 240_000
+  });
+  const t0 = 1_000_000;
+  assert.equal(cb.canTry('wsrv.nl', t0), true);
+
+  const f1 = cb.recordFailure('wsrv.nl', { nowMs: t0 });
+  assert.equal(f1.blocked, false);
+  assert.equal(cb.canTry('wsrv.nl', t0 + 100), true);
+
+  const f2 = cb.recordFailure('wsrv.nl', { nowMs: t0 + 500 });
+  assert.equal(f2.blocked, true);
+  assert.equal(cb.canTry('wsrv.nl', t0 + 1000), false);
+  assert.equal(cb.canTry('wsrv.nl', t0 + 61_000), true);
+
+  cb.recordSuccess('wsrv.nl');
+  assert.equal(cb.getState('wsrv.nl', t0 + 61_000).failures, 0);
+});
+
+test('B1 VPN-free: buildProxyFallbackPosterUrl switches TMDB, Shikimori, and MangaDex posters away from wsrv.nl when blocked', () => {
+  const tmdbRaw = 'https://image.tmdb.org/t/p/w342/abc.jpg';
+  const shikiRaw = 'https://shikimori.one/system/animes/original/1.jpg';
+  const mdRaw = 'https://uploads.mangadex.org/covers/id1/file.512.jpg';
+
+  assert.ok(KirokuEngine.buildProxyFallbackPosterUrl(tmdbRaw, { wsrvBlocked: false }).startsWith('https://wsrv.nl/?url='));
+  assert.equal(
+    KirokuEngine.buildProxyFallbackPosterUrl(tmdbRaw, { wsrvBlocked: true }),
+    'https://imagetmdb.com/t/p/w342/abc.jpg'
+  );
+  assert.equal(
+    KirokuEngine.buildProxyFallbackPosterUrl(tmdbRaw, { preferredTmdbHost: 'imagetmdb.cub.red', wsrvBlocked: false }),
+    'https://imagetmdb.cub.red/t/p/w342/abc.jpg'
+  );
+  assert.equal(
+    KirokuEngine.buildProxyFallbackPosterUrl(shikiRaw, { wsrvBlocked: true }),
+    'https://i0.wp.com/shikimori.one/system/animes/original/1.jpg'
+  );
+  assert.equal(
+    KirokuEngine.buildProxyFallbackPosterUrl(mdRaw, { wsrvBlocked: true }),
+    'https://i0.wp.com/uploads.mangadex.org/covers/id1/file.512.jpg'
+  );
+});
+
+test('B1 VPN-free: createHostCircuitBreaker supports immediate block for blocked proxy pools', () => {
+  const cb = KirokuEngine.createHostCircuitBreaker({ failureThreshold: 3, baseCooldownMs: 30_000 });
+  const t0 = 5_000_000;
+  const res = cb.recordFailure('animethemes_proxies', { nowMs: t0, immediate: true, cooldownMs: 120_000 });
+  assert.equal(res.blocked, true);
+  assert.equal(cb.canTry('animethemes_proxies', t0 + 60_000), false);
+  assert.equal(cb.canTry('animethemes_proxies', t0 + 121_000), true);
+});
+
+test('C2 Cache Optimization: pruneRuCacheEntries drops description keys, oversized values, and caps entries & byte budget', () => {
+  const raw: Record<string, any> = {
+    d123: 'Длинное описание, которое не должно попадать в localStorage',
+    '1': 'Короткое название 1',
+    '2': 'Очень длинная строка '.repeat(30),
+    '3': 'Короткое название 3',
+    '4': 'Короткое название 4'
+  };
+  const pruned = KirokuEngine.pruneRuCacheEntries(raw, { maxEntries: 2, maxBytes: 200, maxValueLen: 150 });
+  assert.equal(pruned.d123, undefined);
+  assert.equal(pruned['2'], undefined);
+  assert.equal(pruned['4'], 'Короткое название 4');
+  assert.equal(pruned['3'], 'Короткое название 3');
+  assert.equal(pruned['1'], undefined);
+});
+
+test('C2 Storage Quota Guard: compactLocalStorageQuotaGuard trims bloated ruCache and drops oversized safety backups', () => {
+  const store = new Map<string, string>();
+  const bigRu: Record<string, string> = {};
+  for (let i = 0; i < 1200; i++) {
+    bigRu['k' + i] = 'Аниме длинное название номер ' + i + ' ' + 'x'.repeat(80);
+  }
+  store.set('ruCache', JSON.stringify(bigRu));
+  store.set('safety_uid1', 'x'.repeat(500 * 1024));
+  store.set('uncertain_matches_uid1', '[]');
+
+  const fakeStorage = {
+    get length() { return store.size; },
+    key(idx: number) { return [...store.keys()][idx] || null; },
+    getItem(k: string) { return store.has(k) ? store.get(k) ?? null : null; },
+    setItem(k: string, v: string) { store.set(k, String(v)); },
+    removeItem(k: string) { store.delete(k); }
+  };
+
+  const res = KirokuEngine.compactLocalStorageQuotaGuard(fakeStorage);
+  assert.equal(res.trimmedRuCache, true);
+  assert.ok(res.freedKeys.includes('safety_uid1'));
+  assert.ok(res.freedKeys.includes('uncertain_matches_uid1'));
+  assert.ok((store.get('ruCache') || '').length <= 102 * 1024);
+});
+
+test('D1 Backup Reminder: evaluateBackupReminderState flags missing backup (>=10 items) and stale/grown collections', () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = 1_700_000_000_000;
+
+  assert.equal(KirokuEngine.evaluateBackupReminderState({ itemCount: 4, lastBackupTs: 0, nowMs: now }).due, false);
+  const noBk = KirokuEngine.evaluateBackupReminderState({ itemCount: 14, lastBackupTs: 0, nowMs: now });
+  assert.equal(noBk.due, true);
+  assert.equal(noBk.reason, 'no_backup_yet');
+
+  const fresh = KirokuEngine.evaluateBackupReminderState({
+    itemCount: 45,
+    lastBackupTs: now - 5 * day,
+    lastBackupCount: 40,
+    nowMs: now
+  });
+  assert.equal(fresh.due, false);
+
+  const stale = KirokuEngine.evaluateBackupReminderState({
+    itemCount: 45,
+    lastBackupTs: now - 32 * day,
+    lastBackupCount: 40,
+    nowMs: now
+  });
+  assert.equal(stale.due, true);
+  assert.equal(stale.reason, 'stale_time');
+
+  const grown = KirokuEngine.evaluateBackupReminderState({
+    itemCount: 70,
+    lastBackupTs: now - 3 * day,
+    lastBackupCount: 40,
+    nowMs: now
+  });
+  assert.equal(grown.due, true);
+  assert.equal(grown.reason, 'many_new_items');
+  assert.equal(grown.addedSinceBackup, 30);
+});
+
+test('D2 Progress Filters: matchesCollectionProgressFilter distinguishes in_progress and unfinished items accurately', () => {
+  const watching = { id: 1, status: 'Смотрю/Читаю', eps: 24, watchedEps: 5 };
+  const onHoldPartial = { id: 2, status: 'Отложено', eps: 12, watchedEps: 4 };
+  const onHoldZero = { id: 3, status: 'Отложено', eps: 12, watchedEps: 0 };
+  const completed = { id: 4, status: 'Просмотрено/Прочитано', eps: 12, watchedEps: 12 };
+  const droppedPartial = { id: 5, status: 'Брошено', eps: 24, watchedEps: 3 };
+  const planned = { id: 6, status: 'В планах', eps: 12, watchedEps: 0 };
+
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(watching, 'in_progress'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(onHoldPartial, 'in_progress'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(onHoldZero, 'in_progress'), false);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(completed, 'in_progress'), false);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(droppedPartial, 'in_progress'), false);
+
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(watching, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(onHoldPartial, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(onHoldZero, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(droppedPartial, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(completed, 'unfinished'), false);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(planned, 'unfinished'), false);
+});
+

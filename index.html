@@ -13,7 +13,8 @@
 <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
 <link rel="preconnect" href="https://graphql.anilist.co" crossorigin>
 <link rel="preconnect" href="https://shikimori.one" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet"></noscript>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Kirokucho</title>
 <meta name="description" content="Kirokucho — трекер фильмов, сериалов, аниме, манги и ранобэ с каталогом и облачной синхронизацией">
@@ -23,12 +24,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261243" as="script">
-<link rel="preload" href="./app_core.js?v=20261243" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261243" as="script">
-<link rel="preload" href="./app.js?v=20261243" as="script">
-<link rel="stylesheet" href="./style.css?v=20261243">
-<link rel="stylesheet" href="./mobile.css?v=20261243" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261248" as="script">
+<link rel="preload" href="./app_core.js?v=20261248" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261248" as="script">
+<link rel="preload" href="./app.js?v=20261248" as="script">
+<link rel="stylesheet" href="./style.css?v=20261248">
+<link rel="stylesheet" href="./mobile.css?v=20261248" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -371,6 +372,12 @@
                 <div class="row col-release-toggles" style="gap:6px">
                   <button class="tb" id="ongBtn" type="button" style="flex:1;justify-content:center">Онгоинг</button>
                   <button class="tb" id="finBtn" type="button" style="flex:1;justify-content:center">Завершено</button>
+                </div>
+              </div>
+              <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Прогресс</label>
+                <div class="row col-progress-toggles" style="gap:6px">
+                  <button class="tb" id="progInProgressBtn" type="button" style="flex:1;justify-content:center" title="Смотрю/читаю сейчас или начато">▶ В процессе</button>
+                  <button class="tb" id="progUnfinishedBtn" type="button" style="flex:1;justify-content:center" title="Начатые и отложенные тайтлы с непросмотренными сериями/главами">⏳ Недосмотрено</button>
                 </div>
               </div>
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Фильтр по жанру</label><select id="tagFilter" style="width:100%"><option value="Все">Жанры: Все</option></select></div>
@@ -732,7 +739,11 @@
   </div>
 
   <div class="fs">Резервная копия и порядок в коллекции</div>
-  <button class="btn btn-s" id="exportDataBtn" type="button" style="width:100%">⬇ Скачать бэкап (.json)</button>
+  <div id="dataBackupReminderBanner" class="data-backup-reminder" style="display:none" role="status"></div>
+  <div class="row data-backup-btns-row" style="gap:8px">
+    <button class="btn btn-s" id="exportDataBtn" type="button" style="flex:1">⬇ Скачать бэкап (.json)</button>
+    <button class="btn" id="quickSnapshotBtn" type="button" title="Мгновенно скачать свежий .json снимок коллекции без лишних подтверждений">📸 Быстрый снимок</button>
+  </div>
   <div id="dataLastBackupMeta" class="data-btn-meta">Последний бэкап: ещё не скачивался</div>
   <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">🛟 Восстановить из локального кэша / страховочной копии</button>
   <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">🧹 Навести порядок (дубликаты и обложки)</button>
@@ -915,7 +926,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261243";
+const APP_VER = "20261248";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1209,11 +1220,25 @@ try {
   });
 }
 
+const loadScriptOrdered = src => new Promise((resolve, reject) => {
+  const s = document.createElement("script");
+  s.src = src;
+  s.async = false;
+  s.onload = resolve;
+  s.onerror = () => {
+    document.body.classList.remove("auth-checking");
+    reject(new Error("Не удалось загрузить " + src));
+  };
+  document.body.appendChild(s);
+});
+
 try {
   await engineLoadPromise;
-  await loadScript("./app_core.js?v=" + APP_VER);
-  await loadScript("./app_catalog.js?v=" + APP_VER);
-  await loadScript("./app.js?v=" + APP_VER);
+  await Promise.all([
+    loadScriptOrdered("./app_core.js?v=" + APP_VER),
+    loadScriptOrdered("./app_catalog.js?v=" + APP_VER),
+    loadScriptOrdered("./app.js?v=" + APP_VER)
+  ]);
   if (typeof window.startApp === "function") window.startApp();
   if (window.__FIREBASE_OFFLINE_FALLBACK) startFirebaseFallbackAutoRecovery();
 } catch (err) {

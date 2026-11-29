@@ -40,12 +40,32 @@ function refreshDataModalTimestamps() {
     }
     return ts ? new Date(ts).toLocaleString('ru-RU') : fallback;
   };
+  let backupTs = 0;
+  let backupCountRaw = null;
+  try {
+    backupTs = Number(localStorage.getItem('lastBackup') || 0) || 0;
+    backupCountRaw = localStorage.getItem('lastBackupCount');
+  } catch (e) {}
   const backupEl = $('dataLastBackupMeta');
   if (backupEl) {
-    let backupTs = 0;
-    try { backupTs = Number(localStorage.getItem('lastBackup') || 0) || 0; } catch (e) {}
     backupEl.textContent = 'Последний бэкап: ' + fmt(backupTs, 'ещё не скачивался');
   }
+  const remState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateBackupReminderState === 'function')
+    ? KirokuEngine.evaluateBackupReminderState({
+        itemCount: Array.isArray(items) ? items.filter(x => x && !x.deleted).length : 0,
+        lastBackupTs: backupTs,
+        lastBackupCount: backupCountRaw
+      })
+    : { due: false, level: 'none', message: '' };
+  const remBox = $('dataBackupReminderBanner');
+  if (remBox) {
+    remBox.style.display = remState.due && remState.message ? 'block' : 'none';
+    remBox.textContent = remState.message || '';
+    remBox.classList.toggle('is-info', remState.level === 'info');
+  }
+  [$('accDataBtn'), $('profDataModalBtn')].forEach(btn => {
+    if (btn) btn.classList.toggle('has-backup-dot', Boolean(remState.due));
+  });
   const syncEl = $('dataLastCloudSyncMeta');
   if (syncEl) {
     if (!user || user.isLocal) {
@@ -73,6 +93,11 @@ if ($('exportDataBtn')) {
     uiActionConfirm(cfg, () => {
       if (typeof window.exportData === 'function') window.exportData();
     });
+  };
+}
+if ($('quickSnapshotBtn')) {
+  $('quickSnapshotBtn').onclick = () => {
+    if (typeof window.exportData === 'function') window.exportData();
   };
 }
 
@@ -327,7 +352,10 @@ window.exportData = () => {
   };
   const a = document.createElement('a'), u = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], {type: 'application/json'}));
   a.href = u; a.download = `Kirokucho_FullBackup_${new Date().toISOString().slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(u);
-  try { localStorage.setItem('lastBackup', String(Date.now())); } catch (e) {}
+  try {
+    localStorage.setItem('lastBackup', String(Date.now()));
+    localStorage.setItem('lastBackupCount', String(myOwnItems.length));
+  } catch (e) {}
   refreshDataModalTimestamps();
   toast('Резервная копия (.json) скачана ✓');
 };
@@ -1940,6 +1968,48 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   // Защита: если привязка не по точному совпадающему ID и не ручной выбор, а форматы/серии несовместимы — не привязываем!
   if (!forceManual && !sameExternalId && !formatsCompatible) return;
 
+  const isRebindToDifferentEntity = Boolean(forceManual && !sameExternalId);
+  if (isRebindToDifferentEntity) {
+    // Полная очистка старых ошибочных ID и метаданных каталога при перепривязке (личные поля status/fav/rating/myNote/lists/progress сохраняются)
+    delete it.aniId;
+    delete it.mal;
+    delete it.shikiId;
+    delete it.mdId;
+    delete it.tmdb;
+    delete it.imdbId;
+    delete it.poster;
+    delete it.posterFallbacks;
+    delete it.banner;
+    delete it.description;
+    delete it.tags;
+    delete it.eps;
+    delete it.dur;
+    delete it.vols;
+    delete it.seasons;
+    delete it.seasonsMeta;
+    delete it.author;
+    delete it.studio;
+    delete it.cast;
+    delete it.source;
+    delete it.trailerId;
+    delete it.format;
+    delete it.ongoing;
+    delete it.upcoming;
+    delete it.releaseStatus;
+    delete it.endYear;
+    delete it.endDate;
+    delete it.extRating;
+    delete it.extSrc;
+    delete it.romaji;
+    delete it.titleOrig;
+    delete it.alt;
+    delete it.tmdbGenreIds;
+    delete it.origLang;
+    delete it.originCountry;
+    delete it.isTmdbAnime;
+    delete it.isAnimatedSeries;
+  }
+
   if (allowFillMissingIds) {
     if (forceManual) {
       if (match.aniId) it.aniId = Number(match.aniId);
@@ -1948,7 +2018,6 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
       if (match.mdId) it.mdId = String(match.mdId);
       if (match.tmdb) it.tmdb = String(match.tmdb);
       if (match.imdbId) it.imdbId = String(match.imdbId);
-      // Если пользователь вручную перепривязал тайтл на другой источник (напр., с чужого TMDB на аниме) — убираем старый несовместимый ID
       if (match.category === 'Аниме' && !match.tmdb && it.tmdb) delete it.tmdb;
       if ((match.category === 'Фильм' || match.category === 'Сериал') && match.tmdb && !match.mal && !match.aniId) {
         delete it.aniId;
@@ -3111,14 +3180,19 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
   if (!cands) {
     toast(`Ищу варианты для «${it.title}»…`);
     try {
-      const res = await findCatalogMatchForItem(it);
+      const searchProbe = hasExternalCatalogId(it)
+        ? { ...it, aniId: 0, mal: 0, shikiId: '', tmdb: '', imdbId: '', mdId: '' }
+        : it;
+      const res = await findCatalogMatchForItem(searchProbe);
       cands = res.candidates || [];
     } catch (e) {
       cands = [];
     }
   }
   dlgOpen(() => {
-    $('dlgTitle').textContent = `🔗 Привязать к базе: ${it.title}`;
+    $('dlgTitle').textContent = hasExternalCatalogId(it)
+      ? `🔄 Перепривязать тайтл: ${it.title}`
+      : `🔗 Привязать к базе: ${it.title}`;
     $('dlgText').textContent = 'Выбери официальный тайтл (нажми на постер или название для предпросмотра). Если такой тайтл уже есть в коллекции, записи объединятся без дубля; если нет — карточка обновится и выйдет из «Добавлено вручную».';
     const body = $('dlgBody');
     body.replaceChildren();
@@ -4047,7 +4121,7 @@ class CharacterSeiyuuManager {
         if (!targetMalId || (outAuthor && outStudio)) return { author: outAuthor, studio: outStudio };
         try {
           const ep = animeFlag ? 'animes' : 'mangas';
-          const roles = await ruJson(`https://shikimori.one/api/${ep}/${targetMalId}/roles`, 3500);
+          const roles = await shiki(`/api/${ep}/${targetMalId}/roles`);
           if (Array.isArray(roles)) {
             const staffEntries = [];
             roles.forEach(r => {
@@ -5002,11 +5076,15 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     };
     actRow.append(stB);
 
-    // Кнопки «🔗 Привязать к базе» и «✏ Редактировать» для карточек без привязки к внешнему API
-    if (curMatch && (isManualItemEditable(curMatch) || !hasExternalCatalogId(curMatch))) {
-      const bindB = el('button', 'btn', '🔗 Привязать к базе');
+    // Кнопка «🔗 Привязать к базе» (для ручных) или «🔄 Перепривязать» (для исправления ошибочной привязки)
+    if (curMatch) {
+      const isUnlinked = isManualItemEditable(curMatch) || !hasExternalCatalogId(curMatch);
+      const bindB = el('button', isUnlinked ? 'btn' : 'btn btn-s', isUnlinked ? '🔗 Привязать к базе' : '🔄 Перепривязать');
       bindB.type = 'button';
       bindB.id = 'tpBindToBaseBtn';
+      bindB.title = isUnlinked
+        ? 'Найти официальный тайтл в базе и подгрузить постер и описание'
+        : 'Выбрать другой тайтл из базы, если подтянулись неверные обложка или описание';
       bindB.onclick = () => {
         openSingleItemMatchPickerModal(curMatch, null, bindRes => {
           const nextTarget = bindRes && bindRes.targetItem ? bindRes.targetItem : items.find(x => String(x.id) === String(curMatch.id));
@@ -5492,11 +5570,24 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     extYt.href = 'https://www.youtube.com/watch?v=' + encodeURIComponent(ytId);
     extYt.target = '_blank'; extYt.rel = 'noopener'; extYt.style.fontSize = '12px'; extYt.style.padding = '6px 10px';
     th.append(extYt);
-    const ifr = el('iframe');
-    ifr.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId);
-    ifr.style.cssText = 'width:100%;aspect-ratio:16/9;border:0;border-radius:12px;background:#000';
-    ifr.allowFullscreen = true;
-    trailerBox.append(th, ifr);
+    // Ленивый фасад YouTube (B1): не вешает загрузку страницы без VPN и не тратит сокеты до клика пользователя
+    const facade = el('div', 'yt-facade');
+    if (bestArtUrl && bestArtUrl !== FALL) {
+      facade.style.backgroundImage = `url("${bestArtUrl.replace(/["\\()\r\n]/g, '')}")`;
+    }
+    const playBtn = el('button', 'btn yt-facade-btn', '▶ Загрузить плеер YouTube');
+    playBtn.type = 'button';
+    const note = el('div', 'yt-facade-note', 'Плеер загружается только по нажатию (если YouTube недоступен без VPN — открой ссылку выше)');
+    playBtn.onclick = () => {
+      const ifr = el('iframe');
+      ifr.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId) + '?autoplay=1';
+      ifr.style.cssText = 'width:100%;aspect-ratio:16/9;border:0;border-radius:12px;background:#000';
+      ifr.allow = 'autoplay; fullscreen; picture-in-picture';
+      ifr.allowFullscreen = true;
+      facade.replaceWith(ifr);
+    };
+    facade.append(playBtn, note);
+    trailerBox.append(th, facade);
   } else {
     mediaPanel.dataset.hasContent = mediaPanel.dataset.hasContent || '0';
     const ytSuffix = ['Аниме', 'Манга', 'Ранобэ'].includes(activeItem.category) ? ' anime trailer' : ' официальный трейлер';
@@ -5511,17 +5602,31 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   if (activeItem.category === 'Аниме' && malId) {
     const atUrl = `https://api.animethemes.moe/anime?filter[has]=resources&filter[site]=MyAnimeList&filter[external_id]=${encodeURIComponent(malId)}&include=animethemes.animethemeentries.videos.audio,animethemes.song.artists`;
     const fetchAnimeThemes = async () => {
-      if (!window._animeThemesCorsBlocked) {
+      const cb = window._hostCircuitBreaker;
+      if (!window._animeThemesCorsBlocked && (!cb || cb.canTry('api.animethemes.moe'))) {
         try {
-          return await ruJson(atUrl, 4500);
+          const d = await ruJson(atUrl, 3800);
+          if (cb) cb.recordSuccess('api.animethemes.moe');
+          return d;
         } catch (e) {
           window._animeThemesCorsBlocked = true;
+          if (cb) cb.recordFailure('api.animethemes.moe', { immediate: true, cooldownMs: 5 * 60 * 1000 });
         }
       }
-      return await Promise.any([
-        ruJson('https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(atUrl), 5500),
-        ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(atUrl), 5500)
-      ]);
+      if (cb && !cb.canTry('animethemes_proxies')) {
+        throw new Error('AnimeThemes proxies paused');
+      }
+      try {
+        const d = await Promise.any([
+          ruJson('https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(atUrl), 4500),
+          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(atUrl), 4500)
+        ]);
+        if (cb) cb.recordSuccess('animethemes_proxies');
+        return d;
+      } catch (e) {
+        if (cb) cb.recordFailure('animethemes_proxies', { immediate: true, cooldownMs: 4 * 60 * 1000 });
+        throw e;
+      }
     };
     fetchAnimeThemes()
       .then(j => {

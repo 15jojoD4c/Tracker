@@ -119,6 +119,10 @@ let _preferredTmdbImgHost = (() => {
   }
 })();
 let _wsrvTmdbFailCount = 0;
+const _hostCircuitBreaker = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.createHostCircuitBreaker === 'function')
+  ? KirokuEngine.createHostCircuitBreaker({ failureThreshold: 3, baseCooldownMs: 90 * 1000, maxCooldownMs: 5 * 60 * 1000 })
+  : { canTry: () => true, recordFailure: () => ({ blocked: false }), recordSuccess: () => {}, getState: () => ({ blocked: false }) };
+window._hostCircuitBreaker = _hostCircuitBreaker;
 
 function _rememberWorkingTmdbImgHost(loadedSrc) {
   try {
@@ -157,19 +161,17 @@ function _getTmdbMirrorChain(rawUrl) {
 // Проксирование постеров Shikimori, TMDB и MangaDex через wsrv.nl и зеркала TMDB для стабильной загрузки в РФ без VPN
 function safePosterUrl(u) {
   if (!isValidPosterUrl(u)) return FALL;
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildProxyFallbackPosterUrl === 'function') {
+    const built = KirokuEngine.buildProxyFallbackPosterUrl(u, {
+      preferredTmdbHost: _preferredTmdbImgHost,
+      wsrvBlocked: !_hostCircuitBreaker.canTry('wsrv.nl')
+    });
+    return built || FALL;
+  }
   let s = u.trim();
   if (s.startsWith('data:image/')) return s;
   if (s.startsWith('//')) s = 'https:' + s;
   if (!/^https?:\/\//i.test(s)) return FALL;
-  if (/^https?:\/\/image\.tmdb\.org\/t\/p\//i.test(s)) {
-    if (_preferredTmdbImgHost) {
-      return s.replace(/^https?:\/\/image\.tmdb\.org/i, 'https://' + _preferredTmdbImgHost);
-    }
-    return 'https://wsrv.nl/?url=' + encodeURIComponent(s);
-  }
-  if (/^https?:\/\/((?:desu\.)?shikimori\.(?:one|io|me|org)|uploads\.mangadex\.org)\//i.test(s)) {
-    return 'https://wsrv.nl/?url=' + encodeURIComponent(s);
-  }
   return s;
 }
 
@@ -191,8 +193,13 @@ function _finalizePosterFailure(imgEl) {
 function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
   if (!imgEl || imgEl.dataset.posterFailed === '1') return;
   const reqTok = imgEl.dataset.posterReqTok || '';
-  if (imgEl.src && imgEl.src.includes('wsrv.nl') && imgEl.src.includes('image.tmdb.org')) {
-    _wsrvTmdbFailCount++;
+  if (imgEl._posterStallTimer) {
+    clearTimeout(imgEl._posterStallTimer);
+    imgEl._posterStallTimer = 0;
+  }
+  if (imgEl.src && imgEl.src.includes('wsrv.nl')) {
+    _hostCircuitBreaker.recordFailure('wsrv.nl');
+    if (imgEl.src.includes('image.tmdb.org')) _wsrvTmdbFailCount++;
   }
   let candidates = [];
   try {
@@ -326,8 +333,19 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
   delete imgEl.dataset.posterFailed;
   imgEl.referrerPolicy = 'no-referrer';
   imgEl.decoding = 'async';
+  if (imgEl._posterStallTimer) {
+    clearTimeout(imgEl._posterStallTimer);
+    imgEl._posterStallTimer = 0;
+  }
   imgEl.onload = () => {
+    if (imgEl._posterStallTimer) {
+      clearTimeout(imgEl._posterStallTimer);
+      imgEl._posterStallTimer = 0;
+    }
     imgEl.classList.add('ld');
+    if (imgEl.src && imgEl.src.includes('wsrv.nl')) {
+      _hostCircuitBreaker.recordSuccess('wsrv.nl');
+    }
     if (Number(imgEl.dataset.posterStep || 0) > 0 && imgEl.src) {
       _rememberWorkingTmdbImgHost(imgEl.src);
     }
@@ -349,6 +367,21 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
   imgEl.src = targetSrc;
   if (targetSrc === FALL || (imgEl.complete && imgEl.naturalWidth > 0)) {
     imgEl.classList.add('ld');
+  } else if (!targetSrc.startsWith('data:')) {
+    imgEl._posterStallTimer = setTimeout(() => {
+      imgEl._posterStallTimer = 0;
+      if ((imgEl.dataset.posterReqTok || '') !== reqTok || imgEl.dataset.posterFailed === '1') return;
+      if (!imgEl.isConnected || (imgEl.complete && imgEl.naturalWidth > 0)) return;
+      const isVisibleOrEager = imgEl.loading !== 'lazy' || (() => {
+        try {
+          const r = imgEl.getBoundingClientRect();
+          return r.width > 0 && r.top < (window.innerHeight || 900) + 600;
+        } catch (e) { return false; }
+      })();
+      if (isVisibleOrEager) {
+        handlePosterImgError(imgEl, raw, itemRef);
+      }
+    }, 7500);
   }
   if (!raw && Number(itemRef?.mal) > 0 && ['Аниме', 'Манга', 'Ранобэ'].includes(itemRef?.category)) {
     _fetchJikanPoster(itemRef.mal, itemRef.category).then(jUrl => {
@@ -868,7 +901,7 @@ function formatAddedDateRu(it) {
 }
 const FALL = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="280" viewBox="0 0 200 280"><rect width="200" height="280" fill="%23222534"/><text x="50%" y="50%" fill="%23777" font-family="Arial, sans-serif" font-size="16" text-anchor="middle" dominant-baseline="middle">Нет постера</text></svg>';
 
-let user = null, items = [], loaded = false, cat = 'Всё', kind = 'Все', curId = null, unsub = null, posterValue = '', view = (localStorage.getItem('view') === 'list' ? 'list' : 'grid'), ongOnly = false, finOnly = false, xf = null, lastList = [], afTok = 0;
+let user = null, items = [], loaded = false, cat = 'Всё', kind = 'Все', curId = null, unsub = null, posterValue = '', view = (localStorage.getItem('view') === 'list' ? 'list' : 'grid'), ongOnly = false, finOnly = false, progFilter = 'all', xf = null, lastList = [], afTok = 0;
 let isInitialCloudLoading = false;
 let _manualCloudSyncActive = false;
 let _initialCloudRetryTimer = 0;
@@ -1008,7 +1041,7 @@ const prepareProfForLocal = pObj => {
 let _saveLocalItemsTimer = 0;
 let _localItemsDirty = false;
 const hasPendingLocalItemsSave = () => Boolean(_localItemsDirty || _saveLocalItemsTimer);
-const LOCAL_STORAGE_FULL_POSTERS_MAX_CHARS = 2400000;
+const LOCAL_STORAGE_FULL_POSTERS_MAX_CHARS = 1200000;
 const flushLocalItemsNow = (forceEmpty = false) => {
   clearTimeout(_saveLocalItemsTimer);
   _saveLocalItemsTimer = 0;
@@ -1085,7 +1118,7 @@ const flushLocalItemsNow = (forceEmpty = false) => {
     idbVault.get(safetyKey).then(prevSafety => {
       if (allowSafetyShrink || !Array.isArray(prevSafety) || slimItems.length >= prevSafety.length) {
         idbVault.set(safetyKey, idbItems);
-        if (slimItems.length <= 800) {
+        if (slimItems.length <= 400) {
           try { localStorage.setItem(safetyKey, JSON.stringify(slimItems)); } catch (e) {}
         } else {
           try { localStorage.removeItem(safetyKey); } catch (e) {}
@@ -1177,16 +1210,21 @@ const loadLocalItemsAsync = async (forUid) => {
 
 let _profLocalTimer = 0;
 let _lastSavedProfJson = '';
+let _lastLocalSavedProfJson = '';
 const profSaveLocal = (immediate = false) => {
   const run = () => {
     _profLocalTimer = 0;
     const uid = (user && user.uid) || 'local_user';
+    const lsData = prepareProfForLocal(prof);
+    const json = JSON.stringify(lsData);
+    const cacheSig = uid + '|' + json + '|' + (prof.avatar || '').length + '|' + (prof.coverImg || '').length;
+    if (!immediate && cacheSig === _lastLocalSavedProfJson) return;
+    _lastLocalSavedProfJson = cacheSig;
+
     const idbData = prepareProfForIDB(prof);
     idbVault.set('prof_' + uid, idbData);
     if (uid === 'local_user') idbVault.set('prof', idbData);
     try {
-      const lsData = prepareProfForLocal(prof);
-      const json = JSON.stringify(lsData);
       localStorage.setItem('prof_' + uid, json);
       if (uid === 'local_user') localStorage.setItem('prof', json);
     } catch (e) {
@@ -4800,7 +4838,6 @@ function syncHybridStatusTabsUI() {
   const revOpen = $('reviewItemsBox')?.style.display !== 'none';
   const favCharsOpen = $('favCharsViewBox')?.style.display !== 'none';
   const inFavSection = !revOpen && (curSt === 'Любимое' || favCharsOpen);
-  const specialOpen = revOpen || favCharsOpen;
   const favCharsCount = Array.isArray(prof.favChars) ? prof.favChars.length : 0;
   const favTitlesCount = counts['Любимое'] || 0;
   document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
@@ -5466,7 +5503,11 @@ function itemMatchesCurrentCollectionFilter(i) {
     || (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.itemMatchesSearchText === 'function'
       ? KirokuEngine.itemMatchesSearchText(i, q)
       : (names(i).includes(q) || (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.itemMatchesIdQuery === 'function' && KirokuEngine.itemMatchesIdQuery(i, q))));
-  return qMatch && matchesSelectedCategory(i) && matchesReleaseFilter(i) && (!xf || xmatch(i)) &&
+  const progMatch = (progFilter === 'all')
+    || (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.matchesCollectionProgressFilter === 'function'
+      ? KirokuEngine.matchesCollectionProgressFilter(i, progFilter)
+      : true);
+  return qMatch && matchesSelectedCategory(i) && matchesReleaseFilter(i) && progMatch && (!xf || xmatch(i)) &&
     stMatch &&
     (tg === 'Все' || (i.tags || []).some(t => t.toLowerCase() === tg)) &&
     itemMatchesCollectionListFilter(i, lf);
@@ -5845,7 +5886,7 @@ function render(appendMore = false) {
   if ($('viewBtn')) {
     $('viewBtn').textContent = view === 'list' ? 'Вид: Список' : 'Вид: Сетка';
   }
-  const _moreFilterCount = (ongOnly || finOnly ? 1 : 0) + ($('tagFilter')?.value && $('tagFilter').value !== 'Все' ? 1 : 0) + ($('listFilter')?.value && $('listFilter').value !== 'Все' ? 1 : 0);
+  const _moreFilterCount = (ongOnly || finOnly ? 1 : 0) + (progFilter !== 'all' ? 1 : 0) + ($('tagFilter')?.value && $('tagFilter').value !== 'Все' ? 1 : 0) + ($('listFilter')?.value && $('listFilter').value !== 'Все' ? 1 : 0);
   if ($('colMoreBtn')) {
     $('colMoreBtn').classList.toggle('has-filter', _moreFilterCount > 0);
     $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Дополнительно (${_moreFilterCount}) ▾` : 'Дополнительно ▾';
@@ -6008,7 +6049,7 @@ function render(appendMore = false) {
     emptyBox.append(el('div', null, 'Ничего не найдено по выбранным фильтрам.'));
     const hasActiveFilters = Boolean(
       q || st !== 'Все' || cat !== 'Всё' || kind !== 'Все' || animeSubKind !== 'Все' || videoSubKind !== 'Все'
-      || ongOnly || finOnly || tg !== 'Все' || lf !== 'Все' || xf
+      || ongOnly || finOnly || progFilter !== 'all' || tg !== 'Все' || lf !== 'Все' || xf
     );
     if (hasActiveFilters) {
       const rBtn = el('button', 'btn btn-s col-empty-reset-btn', '✕ Сбросить все фильтры');
@@ -6212,6 +6253,24 @@ if ($('finBtn')) {
     render();
   };
 }
+const syncProgFilterBtns = () => {
+  if ($('progInProgressBtn')) $('progInProgressBtn').classList.toggle('on', progFilter === 'in_progress');
+  if ($('progUnfinishedBtn')) $('progUnfinishedBtn').classList.toggle('on', progFilter === 'unfinished');
+};
+if ($('progInProgressBtn')) {
+  $('progInProgressBtn').onclick = () => {
+    progFilter = progFilter === 'in_progress' ? 'all' : 'in_progress';
+    syncProgFilterBtns();
+    render();
+  };
+}
+if ($('progUnfinishedBtn')) {
+  $('progUnfinishedBtn').onclick = () => {
+    progFilter = progFilter === 'unfinished' ? 'all' : 'unfinished';
+    syncProgFilterBtns();
+    render();
+  };
+}
 
 function resetCollectionCategoryToAll(shouldRender = true) {
   cat = 'Всё';
@@ -6239,9 +6298,12 @@ function resetAllCollectionFilters(silent = false) {
   if ($('listFilter')) $('listFilter').value = 'Все';
   ongOnly = false;
   finOnly = false;
+  progFilter = 'all';
   xf = null;
   $('ongBtn')?.classList.remove('on');
   $('finBtn')?.classList.remove('on');
+  $('progInProgressBtn')?.classList.remove('on');
+  $('progUnfinishedBtn')?.classList.remove('on');
   $('colMorePop')?.classList.remove('open');
   resetCollectionCategoryToAll(false);
   if (typeof syncListFilterActionButtons === 'function') syncListFilterActionButtons();
@@ -6635,15 +6697,19 @@ function _enqueueJikan(fn) {
     _drainJikanQueue();
   });
 }
-async function _jikanJson(url, ms = 6500) {
+async function _jikanJson(url, ms = 5500) {
   const cached = _jikanRespCache.get(url);
   if (cached && (Date.now() - cached.t) < 300000) return cached.data;
+  if (!_hostCircuitBreaker.canTry('api.jikan.moe')) {
+    throw new Error('Jikan temporarily paused (cooldown)');
+  }
   if (_jikanInflight.has(url)) return _jikanInflight.get(url);
   const prom = _enqueueJikan(async () => {
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const data = await ruJson(url, ms);
+        _hostCircuitBreaker.recordSuccess('api.jikan.moe');
         _jikanRespCache.set(url, { t: Date.now(), data });
         if (_jikanRespCache.size > 150) _jikanRespCache.delete(_jikanRespCache.keys().next().value);
         return data;
@@ -6652,6 +6718,9 @@ async function _jikanJson(url, ms = 6500) {
         if (attempt === 0 && (e?.status === 429 || /429/.test(e?.message || ''))) {
           await ruWait(1250);
           continue;
+        }
+        if (!e?.status || e.status >= 500 || e.name === 'AbortError') {
+          _hostCircuitBreaker.recordFailure('api.jikan.moe');
         }
         break;
       }
@@ -6864,14 +6933,43 @@ function pickShikiGraphQLPoster(p) {
   const cand = [p?.originalUrl, p?.mainUrl].find(isValidPosterUrl);
   return cand || '';
 }
-const RUC = (() => { try { return JSON.parse(localStorage.getItem('ruCache') || '{}'); } catch (e) { return {}; } })();
-function saveRuCacheLocal() {
+const RUC = (() => {
   try {
-    // Храним переводы названий только локально (localStorage + IndexedDB), чтобы листание каталога не тратило лимиты записей Firebase
-    const entries = Object.entries(RUC).filter(([k, v]) => v && !k.startsWith('d') && typeof v === 'string');
-    const trimmed = Object.fromEntries(entries.slice(-500));
-    localStorage.setItem('ruCache', JSON.stringify(trimmed));
-  } catch (e) {}
+    const parsed = JSON.parse(localStorage.getItem('ruCache') || '{}');
+    return (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pruneRuCacheEntries === 'function')
+      ? KirokuEngine.pruneRuCacheEntries(parsed, { maxEntries: 300, maxBytes: 100 * 1024 })
+      : parsed;
+  } catch (e) { return {}; }
+})();
+let _ruCacheSaveTimer = 0;
+function saveRuCacheLocal(immediate = false) {
+  const flush = () => {
+    _ruCacheSaveTimer = 0;
+    try {
+      const trimmed = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pruneRuCacheEntries === 'function')
+        ? KirokuEngine.pruneRuCacheEntries(RUC, { maxEntries: 300, maxBytes: 100 * 1024 })
+        : Object.fromEntries(Object.entries(RUC).filter(([k, v]) => v && !k.startsWith('d') && typeof v === 'string').slice(-300));
+      localStorage.setItem('ruCache', JSON.stringify(trimmed));
+    } catch (e) {}
+  };
+  if (immediate) {
+    clearTimeout(_ruCacheSaveTimer);
+    flush();
+    return;
+  }
+  clearTimeout(_ruCacheSaveTimer);
+  _ruCacheSaveTimer = setTimeout(flush, 600);
+}
+if (typeof window !== 'undefined') {
+  const runIdleQuotaGuard = () => {
+    try {
+      if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.compactLocalStorageQuotaGuard === 'function') {
+        KirokuEngine.compactLocalStorageQuotaGuard(localStorage);
+      }
+    } catch (e) {}
+  };
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(runIdleQuotaGuard, { timeout: 2500 });
+  else setTimeout(runIdleQuotaGuard, 1800);
 }
 let ruWarned = false, ruBusy = false;
 const ruWarn = () => { if (!ruWarned) { ruWarned = true; toast('Не удалось получить русский текст — оставил как есть.', true); } };
@@ -9025,13 +9123,21 @@ function openDetail(id) {
 
   $('deleteItemBtn').style.display = '';
   const isManualItem = isManualItemEditable(i);
-  const canBindToBase = Boolean(
+  const isUnlinkedItem = Boolean(
     isManualItem
     || (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.hasExternalCatalogIdPure === 'function'
       ? !KirokuEngine.hasExternalCatalogIdPure(i)
       : (typeof hasExternalCatalogId === 'function' ? !hasExternalCatalogId(i) : false))
   );
-  if ($('bindToBaseBtn')) $('bindToBaseBtn').style.display = canBindToBase ? '' : 'none';
+  const bindBtn = $('bindToBaseBtn');
+  if (bindBtn) {
+    bindBtn.style.display = '';
+    bindBtn.textContent = isUnlinkedItem ? '🔗 Привязать к базе' : '🔄 Перепривязать';
+    bindBtn.className = isUnlinkedItem ? 'btn' : 'btn btn-s';
+    bindBtn.title = isUnlinkedItem
+      ? 'Найти официальный тайтл в базе и подгрузить постер и описание'
+      : 'Выбрать другой тайтл из базы, если подтянулись неверные обложка или описание';
+  }
   $('editItemBtn').style.display = isManualItem ? '' : 'none';
 
   detailExtra(id);

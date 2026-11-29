@@ -315,6 +315,7 @@ body[data-pview="collection"] .hyb-subtabs-bar {
 }
 
 .fav-subtabs-bar {
+  display: flex !important;
   flex-wrap: wrap !important;
   gap: 5px !important;
   margin: -2px 0 8px !important;
@@ -2342,5 +2343,37 @@ html[data-grid-size="sm"] .fr-count-badge {
   font-size: 12px;
 }
 
-
-
+/* C1: Полировка мобильного экрана 390x844 (модалки, длинные названия, кнопки страницы тайтла) */
+.modal .mc {
+  overflow-x: hidden !important;
+}
+#detailModal .mc > .mb:last-child:has(#editItemBtn[style*="display: none"]) #bindToBaseBtn,
+#detailModal .mc > .mb:last-child:has(#editItemBtn[style*="display:none"]) #bindToBaseBtn {
+  grid-column: auto !important;
+}
+.tp-acts {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 7px !important;
+  width: 100%;
+}
+.tp-acts .btn {
+  flex: 1 1 calc(50% - 4px) !important;
+  min-width: 0 !important;
+  min-height: 38px !important;
+  justify-content: center !important;
+  text-align: center !important;
+  padding: 7px 10px !important;
+  font-size: 12.5px !important;
+}
+.tp-acts .btn:first-child {
+  flex: 1 1 100% !important;
+}
+.tp-rel-grid {
+  grid-template-columns: 1fr !important;
+}
+.fav-char-card .fav-char-name,
+.fav-char-card .fav-char-en {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

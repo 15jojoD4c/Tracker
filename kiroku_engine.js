@@ -4656,8 +4656,15 @@
     const itemPrimaryNames = _extractPrimaryRuOrAllNames(it);
     const itemOrigNames = _extractLatinOrOrigNames(it);
     const itemCjk = extractCjkCore(it.titleOrig || it.orig || it.title || '');
-    const itemWordCount = itemTitleRuNorm ? itemTitleRuNorm.split(' ').filter(Boolean).length : 0;
-    const isAmbiguousSingleWordRu = itemWordCount <= 1 && /[а-яё]/i.test(String(it.title || ''));
+    const IMPORT_TITLE_STOPWORDS = new Set([
+      'и', 'в', 'во', 'на', 'не', 'но', 'а', 'о', 'об', 'от', 'до', 'из', 'за', 'по', 'со', 'с', 'к', 'у', 'же', 'ли',
+      'так', 'как', 'что', 'это', 'для', 'про', 'над', 'под', 'при', 'без', 'или', 'его', 'её', 'ее', 'она', 'они', 'мой', 'моя', 'моё', 'мое', 'наш', 'ваш',
+      'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'no', 'wa', 'ga', 'ni', 'wo', 'de'
+    ]);
+    const itemWords = itemTitleRuNorm ? itemTitleRuNorm.split(' ').filter(Boolean) : [];
+    const itemWordCount = itemWords.length;
+    const meaningfulWordCount = itemWords.filter(w => w.length >= 3 && !IMPORT_TITLE_STOPWORDS.has(w)).length;
+    const isAmbiguousSingleWordRu = (itemWordCount <= 1 || meaningfulWordCount <= 1) && /[а-яё]/i.test(String(it.title || ''));
 
     const scored = list.map(cand => {
       const cCat = String(cand.category || '');
@@ -4746,7 +4753,7 @@
         && allowCrossFilmToTv
         && (itemCat === 'Фильм' || itemCat === 'Сериал')
         && cCat === 'Аниме'
-        && Boolean(origExact || (primaryExact && yearExact))
+        && Boolean(origExact || (primaryExact && yearExact && !isAmbiguousSingleWordRu))
       );
       const categoryCompatible = exactCatMatch || crossFilmToTvAllowed || crossFilmToAnimeAllowed;
 
@@ -5689,6 +5696,13 @@
       }
     }
 
+    groups.sort((ga, gb) => {
+      if (gb.length !== ga.length) return gb.length - ga.length;
+      const ta = String(ga[0]?.title || '').replace(/^["«»„“'()\[\]\s]+/, '').replace(/ё/gi, 'е');
+      const tb = String(gb[0]?.title || '').replace(/^["«»„“'()\[\]\s]+/, '').replace(/ё/gi, 'е');
+      return ta.localeCompare(tb, 'ru', { numeric: true, sensitivity: 'base' });
+    });
+
     return groups;
   }
 
@@ -6230,6 +6244,14 @@
     );
   }
 
+  function _normalizeTitleForSort(raw) {
+    return String(raw || '')
+      .trim()
+      .replace(/^["«»„“'()\[\]\s]+/, '')
+      .replace(/ё/gi, 'е')
+      .replace(/\s+/g, ' ');
+  }
+
   function compareCollectionItems(a, b, sortMode = 'dateDesc') {
     const pinDiff = (b && b.pin ? 1 : 0) - (a && a.pin ? 1 : 0);
     if (pinDiff !== 0) return pinDiff;
@@ -6243,13 +6265,26 @@
       const n = Number(v);
       return Number.isFinite(n) ? n : 0;
     };
+    const cmpTitle = () => _normalizeTitleForSort(a?.title).localeCompare(
+      _normalizeTitleForSort(b?.title),
+      'ru',
+      { numeric: true, sensitivity: 'base' }
+    );
 
     if (mode === 'dateAsc') {
       if (tsA !== tsB) return tsA - tsB;
+      const tDiff = cmpTitle();
+      if (tDiff !== 0) return tDiff;
       return idA - idB;
     }
     if (mode === 'titleAsc') {
-      return String(a?.title || '').localeCompare(String(b?.title || ''), 'ru');
+      const tDiff = cmpTitle();
+      if (tDiff !== 0) return tDiff;
+      const yDiff = (numVal(a?.year) || 9999) - (numVal(b?.year) || 9999);
+      if (yDiff !== 0) return yDiff;
+      const catDiff = String(a?.category || '').localeCompare(String(b?.category || ''), 'ru');
+      if (catDiff !== 0) return catDiff;
+      return idA - idB;
     }
     if (mode === 'ratingDesc') {
       const diff = numVal(b?.rating) - numVal(a?.rating);
@@ -6266,8 +6301,9 @@
     }
 
     if (tsB !== tsA) return tsB - tsA;
-    if (idB !== idA) return idB - idA;
-    return String(a?.title || '').localeCompare(String(b?.title || ''), 'ru');
+    const tDiff = cmpTitle();
+    if (tDiff !== 0) return tDiff;
+    return idB - idA;
   }
 
   function getFavCharacterKey(ch) {
@@ -6981,6 +7017,267 @@
     return cleanFallback;
   }
 
+
+  // --- B1: Отказоустойчивость сетевых запросов и постеров без VPN ---
+  function createHostCircuitBreaker(opts = {}) {
+    const baseCooldownMs = Math.max(5000, Number(opts.baseCooldownMs) || 60 * 1000);
+    const maxCooldownMs = Math.max(baseCooldownMs, Number(opts.maxCooldownMs) || 5 * 60 * 1000);
+    const failureThreshold = Math.max(1, Number(opts.failureThreshold) || 2);
+    const state = new Map();
+
+    const normHost = h => String(h || '').trim().toLowerCase();
+
+    return {
+      canTry(host, nowMs = Date.now()) {
+        const key = normHost(host);
+        if (!key) return true;
+        const rec = state.get(key);
+        if (!rec) return true;
+        return nowMs >= (rec.blockedUntil || 0);
+      },
+      recordFailure(host, failOpts = {}) {
+        const key = normHost(host);
+        if (!key) return { blocked: false, blockedUntil: 0, failures: 0 };
+        const nowMs = Number(failOpts.nowMs) || Date.now();
+        const immediate = Boolean(failOpts.immediate);
+        const rec = state.get(key) || { failures: 0, blockedUntil: 0 };
+        rec.failures += 1;
+        if (immediate || rec.failures >= failureThreshold) {
+          const exp = Math.max(0, rec.failures - failureThreshold);
+          const customMs = Number(failOpts.cooldownMs);
+          const cooldown = Number.isFinite(customMs) && customMs > 0
+            ? customMs
+            : Math.min(maxCooldownMs, baseCooldownMs * Math.pow(2, Math.min(exp, 4)));
+          rec.blockedUntil = nowMs + cooldown;
+        }
+        state.set(key, rec);
+        return {
+          blocked: nowMs < (rec.blockedUntil || 0),
+          blockedUntil: rec.blockedUntil || 0,
+          failures: rec.failures
+        };
+      },
+      recordSuccess(host) {
+        const key = normHost(host);
+        if (!key) return;
+        state.delete(key);
+      },
+      getState(host, nowMs = Date.now()) {
+        const key = normHost(host);
+        const rec = state.get(key);
+        if (!rec) return { blocked: false, failures: 0, remainingMs: 0 };
+        const remainingMs = Math.max(0, (rec.blockedUntil || 0) - nowMs);
+        return { blocked: remainingMs > 0, failures: rec.failures, remainingMs };
+      },
+      reset(host = '') {
+        if (host) state.delete(normHost(host));
+        else state.clear();
+      }
+    };
+  }
+
+  function buildProxyFallbackPosterUrl(rawUrl, opts = {}) {
+    const s = String(rawUrl || '').trim();
+    if (!s || s.startsWith('data:image/')) return s;
+    const url = s.startsWith('//') ? ('https:' + s) : s;
+    if (!/^https?:\/\//i.test(url)) return '';
+    const wsrvBlocked = Boolean(opts.wsrvBlocked);
+    const preferredTmdbHost = String(opts.preferredTmdbHost || '').trim().toLowerCase();
+
+    if (/^https?:\/\/image\.tmdb\.org\/t\/p\//i.test(url)) {
+      if (preferredTmdbHost) {
+        return url.replace(/^https?:\/\/image\.tmdb\.org/i, 'https://' + preferredTmdbHost);
+      }
+      if (wsrvBlocked) {
+        return url.replace(/^https?:\/\/image\.tmdb\.org/i, 'https://imagetmdb.com');
+      }
+      return 'https://wsrv.nl/?url=' + encodeURIComponent(url);
+    }
+
+    if (/^https?:\/\/((?:desu\.)?shikimori\.(?:one|io|me|org)|uploads\.mangadex\.org)\//i.test(url)) {
+      if (wsrvBlocked) {
+        return 'https://i0.wp.com/' + url.replace(/^https?:\/\//i, '');
+      }
+      return 'https://wsrv.nl/?url=' + encodeURIComponent(url);
+    }
+
+    return url;
+  }
+
+
+  // --- C2: Оптимизация памяти, IndexedDB и защита localStorage от переполнения ---
+  function pruneRuCacheEntries(rawObj, opts = {}) {
+    if (!rawObj || typeof rawObj !== 'object') return {};
+    const maxEntries = Math.max(1, Number(opts.maxEntries) || 300);
+    const maxBytes = Math.max(64, Number(opts.maxBytes) || 100 * 1024);
+    const maxValueLen = Math.max(80, Number(opts.maxValueLen) || 300);
+
+    const rawEntries = Object.entries(rawObj);
+    const valid = [];
+    for (let i = 0; i < rawEntries.length; i++) {
+      const [k, v] = rawEntries[i];
+      if (!k || k.startsWith('d') || typeof v !== 'string') continue;
+      const trimmed = v.trim();
+      if (!trimmed || trimmed.length > maxValueLen) continue;
+      valid.push([k, trimmed]);
+    }
+
+    // Берём самые свежие записи с конца, укладываясь в лимит maxEntries и maxBytes
+    const picked = valid.slice(-maxEntries);
+    const result = {};
+    let approxBytes = 2;
+    for (let i = picked.length - 1; i >= 0; i--) {
+      const [k, v] = picked[i];
+      const entryBytes = utf8ByteLength(JSON.stringify(k)) + utf8ByteLength(JSON.stringify(v)) + 2;
+      if (approxBytes + entryBytes > maxBytes) break;
+      approxBytes += entryBytes;
+      result[k] = v;
+    }
+    return result;
+  }
+
+  function compactLocalStorageQuotaGuard(storage, opts = {}) {
+    if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') {
+      return { freedKeys: [], trimmedRuCache: false };
+    }
+    const freedKeys = [];
+    let trimmedRuCache = false;
+    const maxSafetyBytes = Math.max(100 * 1024, Number(opts.maxSafetyBytes) || 450 * 1024);
+
+    try {
+      const ruRaw = storage.getItem('ruCache');
+      if (ruRaw && ruRaw.length > 105 * 1024) {
+        const parsed = JSON.parse(ruRaw);
+        const pruned = pruneRuCacheEntries(parsed, { maxEntries: 300, maxBytes: 100 * 1024 });
+        storage.setItem('ruCache', JSON.stringify(pruned));
+        trimmedRuCache = true;
+      }
+    } catch (e) {
+      try { storage.removeItem('ruCache'); freedKeys.push('ruCache'); } catch (e2) {}
+    }
+
+    try {
+      const keys = [];
+      for (let i = 0; i < (storage.length || 0); i++) {
+        const k = storage.key(i);
+        if (k) keys.push(k);
+      }
+      for (const k of keys) {
+        if (k.startsWith('safety_') || k === 'localSafetyBackup') {
+          const val = storage.getItem(k);
+          if (val && val.length > maxSafetyBytes) {
+            storage.removeItem(k);
+            freedKeys.push(k);
+          }
+        } else if (k.startsWith('uncertain_matches_')) {
+          const val = storage.getItem(k);
+          if (val === '[]' || val === '{}') {
+            storage.removeItem(k);
+            freedKeys.push(k);
+          }
+        }
+      }
+    } catch (e) {}
+
+    return { freedKeys, trimmedRuCache };
+  }
+
+
+  // --- D1: Напоминание о резервной копии и быстрый «снимок» коллекции ---
+  function evaluateBackupReminderState(params = {}) {
+    const itemCount = Math.max(0, Number(params.itemCount) || 0);
+    const lastBackupTs = Number(params.lastBackupTs) || 0;
+    const rawLastCount = params.lastBackupCount;
+    const lastBackupCount = (rawLastCount !== null && rawLastCount !== undefined && rawLastCount !== '' && Number.isFinite(Number(rawLastCount)))
+      ? Math.max(0, Number(rawLastCount))
+      : -1;
+    const nowMs = Number(params.nowMs) || Date.now();
+    const minItemsForFirstReminder = Math.max(1, Number(params.minItemsForFirstReminder) || 10);
+    const staleDaysThreshold = Math.max(1, Number(params.staleDaysThreshold) || 30);
+    const newItemsThreshold = Math.max(1, Number(params.newItemsThreshold) || 25);
+
+    if (itemCount < 5) {
+      return { due: false, level: 'none', reason: 'too_few_items', addedSinceBackup: 0, daysSinceBackup: 0, message: '' };
+    }
+
+    if (lastBackupTs <= 0) {
+      if (itemCount >= minItemsForFirstReminder) {
+        return {
+          due: true,
+          level: 'warn',
+          reason: 'no_backup_yet',
+          addedSinceBackup: itemCount,
+          daysSinceBackup: 0,
+          message: `Резервная копия ещё ни разу не скачивалась (в коллекции ${itemCount} записей). Рекомендуем сохранить снимок.`
+        };
+      }
+      return { due: false, level: 'none', reason: 'below_first_threshold', addedSinceBackup: itemCount, daysSinceBackup: 0, message: '' };
+    }
+
+    const daysSinceBackup = Math.max(0, Math.floor((nowMs - lastBackupTs) / (24 * 60 * 60 * 1000)));
+    const addedSinceBackup = lastBackupCount >= 0 ? Math.max(0, itemCount - lastBackupCount) : 0;
+
+    if (daysSinceBackup >= staleDaysThreshold) {
+      return {
+        due: true,
+        level: 'info',
+        reason: 'stale_time',
+        addedSinceBackup,
+        daysSinceBackup,
+        message: `С последнего бэкапа прошло ${daysSinceBackup} дн.${addedSinceBackup > 0 ? ` (+${addedSinceBackup} новых записей)` : ''}. Можно скачать свежий снимок.`
+      };
+    }
+
+    if (addedSinceBackup >= newItemsThreshold) {
+      return {
+        due: true,
+        level: 'info',
+        reason: 'many_new_items',
+        addedSinceBackup,
+        daysSinceBackup,
+        message: `После последнего бэкапа добавлено +${addedSinceBackup} записей — стоит обновить резервную копию.`
+      };
+    }
+
+    return {
+      due: false,
+      level: 'none',
+      reason: 'fresh',
+      addedSinceBackup,
+      daysSinceBackup,
+      message: ''
+    };
+  }
+
+
+  // --- D2: Фильтры прогресса «В процессе» / «Недосмотрено» ---
+  function matchesCollectionProgressFilter(item, mode) {
+    const m = String(mode || '').trim();
+    if (!m || m === 'all') return true;
+    if (!item || typeof item !== 'object') return false;
+    const st = String(item.status || '').trim();
+    const watched = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    const isCompleted = st === 'Просмотрено/Прочитано';
+    const isActiveWatch = st === 'Смотрю/Читаю' || st === 'Пересматриваю';
+
+    if (m === 'in_progress') {
+      if (isActiveWatch) return true;
+      if (!isCompleted && st !== 'Брошено' && watched > 0 && (total === 0 || watched < total)) return true;
+      return false;
+    }
+
+    if (m === 'unfinished') {
+      if (isCompleted) return false;
+      if (isActiveWatch) return true;
+      if (watched > 0 && (total === 0 || watched < total)) return true;
+      if (st === 'Отложено' && total > 0 && watched < total) return true;
+      return false;
+    }
+
+    return true;
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -7148,6 +7445,12 @@
     normalizeFavCharacterEntry,
     toggleFavoriteCharacter,
     resolveFavCharacterSourceTarget,
+    createHostCircuitBreaker,
+    buildProxyFallbackPosterUrl,
+    pruneRuCacheEntries,
+    compactLocalStorageQuotaGuard,
+    evaluateBackupReminderState,
+    matchesCollectionProgressFilter,
     computePosterZoomScale,
     clampPosterPanOffset,
     extractFranchiseRootInfo,

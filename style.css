@@ -2892,8 +2892,130 @@ html[data-theme=white] .site-footer-link {
   color: #4f46e5;
 }
 
+/* B1: Ленивый фасад YouTube (не вешает загрузку страницы тайтла без VPN) */
+.yt-facade {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  background-color: #0b0d14;
+  background-size: cover;
+  background-position: center;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  border: 1px solid var(--bd);
+}
+.yt-facade::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(10, 12, 20, 0.55), rgba(10, 12, 20, 0.82));
+  backdrop-filter: blur(2px);
+}
+.yt-facade-btn,
+.yt-facade-note {
+  position: relative;
+  z-index: 1;
+}
+.yt-facade-btn {
+  padding: 10px 18px;
+  font-size: 13.5px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.yt-facade-note {
+  max-width: 420px;
+  font-size: 11.5px;
+  color: rgba(241, 243, 249, 0.78);
+  line-height: 1.35;
+}
 
+/* C1: Полировка ПК (1440x900) и общих отступов / длинных названий */
+.mc {
+  overflow-x: hidden;
+}
+#detailTitle,
+#rndTitle,
+#titlePageView h1 {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+#colToolbar {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+#colToolbar #searchInput {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+.tp-rel-card {
+  min-width: 0;
+}
+.tp-rel-card > div {
+  min-width: 0;
+}
+.tp-rel-card b,
+.tp-rel-card .meta {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.tp-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.tp-acts .btn {
+  min-height: 38px;
+}
 
-
-
-
+/* D1: Ненавязчивое напоминание о бэкапе и кнопка быстрого снимка */
+.data-backup-reminder {
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.data-backup-reminder.is-info {
+  border-color: rgba(139, 92, 246, 0.42);
+  background: rgba(139, 92, 246, 0.12);
+  color: #ddd6fe;
+}
+html[data-theme=white] .data-backup-reminder {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.12);
+}
+html[data-theme=white] .data-backup-reminder.is-info {
+  color: #5b21b6;
+  background: rgba(139, 92, 246, 0.1);
+}
+.data-backup-btns-row {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.has-backup-dot {
+  position: relative;
+}
+.has-backup-dot::after {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  margin-left: 6px;
+  vertical-align: middle;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+}

@@ -4547,9 +4547,38 @@
     return { changed, patch };
   }
 
+  function stripEditionSuffixesForSearch(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    // Убираем суффиксы изданий/версий (расширенная, режиссёрская, полная, IMAX, 4K, Director's Cut, Extended Edition и т.д.)
+    s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:расширенная|режисс[её]рская|полная|театральная|специальная|обновл[её]нная|альтернативная|нецензурная)\s+(?:версия|редакция|издание)(?:\s*\))?\s*$/i, '');
+    s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:extended|director'?s|theatrical|special|ultimate|collector'?s|unrated|uncut|remastered|imax|final)(?:\s+(?:edition|cut|version|release))?(?:\s*\))?\s*$/i, '');
+    s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:4k|uhd|3d|hd|hdr|remaster)(?:\s*\))?\s*$/i, '');
+    return s.replace(/[\s.,:;—–\-]+$/, '').trim();
+  }
+
+  function extractNumberedMovieQueryInfo(item) {
+    if (!item || typeof item !== 'object') return null;
+    const year = parseInt(item.year, 10) || 0;
+    if (year < 1920 || year > 2100) return null;
+    const fmt = inferNormalizedFormat(item);
+    const cat = String(item.category || '');
+    const isMovieLike = fmt === 'MOVIE' || cat === 'Фильм' || /полнометраж|фильм|movie/i.test(String(item.format || '') + ' ' + String(item.title || ''));
+    if (!isMovieLike) return null;
+    const cleaned = stripEditionSuffixesForSearch(item.title || '');
+    const m = cleaned.match(/^(.{3,}?)\s+(?:фильм\s+|movie\s+|#)?(\d{1,2})\s*$/i);
+    if (!m) return null;
+    const baseTitle = m[1].replace(/[\s.,:;—–\-]+$/, '').trim();
+    const movieNum = parseInt(m[2], 10);
+    if (!baseTitle || baseTitle.length < 3 || !Number.isFinite(movieNum) || movieNum < 1 || movieNum > 35) return null;
+    const baseNorm = _normImportTitle(baseTitle);
+    if (!baseNorm || baseNorm.length < 3) return null;
+    return { baseTitle, baseNorm, movieNum, year };
+  }
+
   function _normImportTitle(s) {
     if (!s) return '';
-    return String(s)
+    return stripEditionSuffixesForSearch(s)
       .toLowerCase()
       .replace(/ё/g, 'е')
       .replace(/[\(\[](?:(?:мини-)?сериал|тв-?1|tv-?1|1\s*сезон|season\s*1|тв|tv|\d{4})[\)\]]/gi, ' ')
@@ -4668,6 +4697,7 @@
     const itemWordCount = itemWords.length;
     const meaningfulWordCount = itemWords.filter(w => w.length >= 3 && !IMPORT_TITLE_STOPWORDS.has(w)).length;
     const isAmbiguousSingleWordRu = (itemWordCount <= 1 || meaningfulWordCount <= 1) && /[а-яё]/i.test(String(it.title || ''));
+    const numberedMovieInfo = extractNumberedMovieQueryInfo(it);
 
     const scored = list.map(cand => {
       const cCat = String(cand.category || '');
@@ -4813,9 +4843,27 @@
         }
       }
 
+      const candFmtNorm = inferNormalizedFormat(cand);
+      const isNumberedMovieYearHit = Boolean(
+        numberedMovieInfo
+        && yearExact
+        && !origContradiction
+        && categoryCompatible
+        && (candFmtNorm === 'MOVIE' || cCat === 'Фильм')
+        && candPrimaryNames.some(cn => {
+          if (!cn) return false;
+          const baseTokens = numberedMovieInfo.baseNorm.split(' ').filter(w => w.length >= 3);
+          return baseTokens.length > 0 && baseTokens.every(bt => cn.includes(bt));
+        })
+      );
+      if (isNumberedMovieYearHit) {
+        score += 48;
+      }
+
       const reasonParts = [];
       if (origExact) reasonParts.push('оригинал');
       else if (primaryExact) reasonParts.push('точное название');
+      else if (isNumberedMovieYearHit) reasonParts.push('франшиза + фильм + год');
       if (yearExact) reasonParts.push('год');
       if (origContradiction) reasonParts.push('другой оригинал');
       if (yearMismatch) reasonParts.push('другой год');
@@ -4832,6 +4880,7 @@
         yearExact,
         yearMismatch,
         origContradiction,
+        isNumberedMovieYearHit,
         reason: reasonParts.join(', ')
       };
     });
@@ -4874,6 +4923,20 @@
         filteredCandidates,
         reason: top.reason || 'exact_match'
       };
+    }
+
+    // Уникальное совпадение для нумерованных фильмов франшизы по точному году + формату MOVIE (напр. «Наруто 6» 2009 -> единственный фильм Наруто 2009 года)
+    if (numberedMovieInfo) {
+      const uniqueMovieHits = scored.filter(s => s.isNumberedMovieYearHit);
+      if (uniqueMovieHits.length === 1) {
+        return {
+          confident: true,
+          match: uniqueMovieHits[0].cand,
+          candidates: rankedCandidates,
+          filteredCandidates,
+          reason: uniqueMovieHits[0].reason || 'franchise_movie_year'
+        };
+      }
     }
 
     return {
@@ -7494,6 +7557,8 @@
     matchesCollectionProgressFilter,
     collectReplacedItemDeleteIds,
     pickHigherPriorityMergedStatus,
+    stripEditionSuffixesForSearch,
+    extractNumberedMovieQueryInfo,
     computePosterZoomScale,
     clampPosterPanOffset,
     extractFranchiseRootInfo,

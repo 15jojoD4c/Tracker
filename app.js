@@ -2350,6 +2350,26 @@ async function findCatalogMatchForItem(it) {
       extraLists.forEach(l => { if (Array.isArray(l) && l.length) collected.push(l); });
     }
 
+    // Если это нумерованный полнометражный фильм франшизы (напр. «Наруто 6» 2009) и точного совпадения ещё нет — ищем все фильмы франшизы по базовому названию
+    const numMovieInfoAni = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractNumberedMovieQueryInfo === 'function')
+      ? KirokuEngine.extractNumberedMovieQueryInfo(it)
+      : null;
+    if (numMovieInfoAni && mType === 'ANIME') {
+      const preRes = evalAniCandidates(dedupImportCandidatesList(collected));
+      if (!preRes.confident) {
+        try {
+          const shMovies = await _shikiCatalogFallback(numMovieInfoAni.baseTitle, 'ANIME', { per: 12, format: 'MOVIE' }).catch(() => []);
+          if (Array.isArray(shMovies) && shMovies.length) collected.push(shMovies);
+        } catch (e) {}
+        if (!isAniListBlockedNow()) {
+          try {
+            const aniMovies = await anilist(numMovieInfoAni.baseTitle, 'ANIME', { per: 12, format: 'MOVIE' }).catch(() => []);
+            if (Array.isArray(aniMovies) && aniMovies.length) collected.push(aniMovies);
+          } catch (e) {}
+        }
+      }
+    }
+
     const finalMerged = dedupImportCandidatesList(collected);
     const finalRes = evalAniCandidates(finalMerged);
     const cleanFinalCands = Array.isArray(finalRes.filteredCandidates) ? finalRes.filteredCandidates : finalRes.candidates;
@@ -2451,9 +2471,13 @@ async function findCatalogMatchForItem(it) {
     const qOrig = cleanSearchQuery(it.titleOrig || it.titleEn || it.romaji || '');
     if (!qMain && !qOrig) return { confident: false, match: null, candidates: [] };
 
+    const qMainClean = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.stripEditionSuffixesForSearch === 'function')
+      ? KirokuEngine.stripEditionSuffixesForSearch(qMain)
+      : qMain;
+    const yearInt = parseInt(it.year, 10) || 0;
     const tmdbLists = [];
-    if (qMain) tmdbLists.push(await tmdb(qMain).catch(() => []));
-    if (qOrig && normTitleStr(qOrig) !== normTitleStr(qMain)) {
+    if (qMainClean) tmdbLists.push(await tmdb(qMainClean).catch(() => []));
+    if (qOrig && normTitleStr(qOrig) !== normTitleStr(qMainClean)) {
       tmdbLists.push(await tmdb(qOrig).catch(() => []));
     }
     let mergedCands = dedupImportCandidatesList(tmdbLists);
@@ -2463,6 +2487,33 @@ async function findCatalogMatchForItem(it) {
       : { confident: false, match: null, candidates: list };
 
     let res = evalKino(mergedCands);
+
+    // Если /search/multi не дал уверенного совпадения, но известен год — делаем точечный запрос TMDB с фильтром по году (и при двоеточии/номере фильма — по базовой части названия)
+    if (!res.confident && yearInt >= 1920 && yearInt <= 2100 && qMainClean) {
+      const yearQueries = [qMainClean];
+      if (qMainClean.includes(':')) {
+        const beforeColon = qMainClean.split(':')[0].trim();
+        if (beforeColon.length >= 4 && !yearQueries.includes(beforeColon)) yearQueries.push(beforeColon);
+      }
+      const numMovieKino = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractNumberedMovieQueryInfo === 'function')
+        ? KirokuEngine.extractNumberedMovieQueryInfo(it)
+        : null;
+      if (numMovieKino && !yearQueries.includes(numMovieKino.baseTitle)) {
+        yearQueries.push(numMovieKino.baseTitle);
+      }
+      const isTvOnly = it.category === 'Сериал';
+      for (const yq of yearQueries) {
+        if (res.confident) break;
+        const yPath = isTvOnly
+          ? `/search/tv?query=${encodeURIComponent(yq)}&first_air_date_year=${yearInt}`
+          : `/search/movie?query=${encodeURIComponent(yq)}&year=${yearInt}`;
+        const yHits = await tmdb('', yPath, isTvOnly ? 'tv' : 'movie').catch(() => []);
+        if (Array.isArray(yHits) && yHits.length) {
+          mergedCands = dedupImportCandidatesList([mergedCands, yHits]);
+          res = evalKino(mergedCands);
+        }
+      }
+    }
 
     // Если это потенциально аниме из файла Кинопоиска (ромадзи/CJK в оригинале, или в выдаче TMDB есть японская анимация, или нет уверенного TMDB-совпадения) — дотягиваем кандидатов из Shikimori
     const looksLikeAnimeImport = Boolean(

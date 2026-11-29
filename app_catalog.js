@@ -3329,16 +3329,30 @@ async function cgFetchSingleVideo(m, page, q, mode) {
 function getCatalogItemDedupKeys(r) {
   if (!r) return [];
   const keys = [];
-  if (Number(r.mal) > 0) keys.push(`mal_${r.category}_${Number(r.mal)}`);
-  if (Number(r.aniId) > 0) keys.push(`ani_${r.category}_${Number(r.aniId)}`);
-  if (Number(r.shikiId) > 0) keys.push(`shiki_${r.category}_${Number(r.shikiId)}`);
-  if (r.mdId) keys.push(`md_${r.category}_${String(r.mdId)}`);
-  if (r.tmdb) keys.push(`tmdb_${r.tmdb}`);
-  if (r.imdbId) keys.push(`imdb_${r.imdbId}`);
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractItemExternalIdSet === 'function') {
+    const ids = KirokuEngine.extractItemExternalIdSet(r);
+    ids.mals.forEach(m => keys.push(`mal_${ids.ns}_${m}`));
+    if (ids.ani > 0) keys.push(`ani_${ids.ns}_${ids.ani}`);
+    if (ids.md) keys.push(`md_${ids.ns}_${ids.md}`);
+    if (ids.tmdb) keys.push(`tmdb_${ids.tmdb}`);
+    if (ids.imdb) keys.push(`imdb_${ids.imdb}`);
+  } else {
+    if (Number(r.mal) > 0) keys.push(`mal_${r.category}_${Number(r.mal)}`);
+    if (Number(r.aniId) > 0) keys.push(`ani_${r.category}_${Number(r.aniId)}`);
+    if (Number(r.shikiId) > 0) keys.push(`mal_${r.category}_${Number(r.shikiId)}`);
+    if (r.mdId) keys.push(`md_${r.category}_${String(r.mdId)}`);
+    if (r.tmdb) keys.push(`tmdb_${r.tmdb}`);
+    if (r.imdbId) keys.push(`imdb_${r.imdbId}`);
+  }
   const marker = getItemMarkers(r);
   const meta = getCachedItemNormMeta(r);
+  const yr = parseInt(r.year, 10) || 0;
+  const bucket = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeContentTypeBucket === 'function')
+    ? KirokuEngine.normalizeContentTypeBucket(r)
+    : '';
   for (const nt of (meta.primary.length ? meta.primary : [normTitleStr(r.title)]).filter(Boolean)) {
     keys.push(`title_${r.category}_${nt}_${marker}`);
+    if (yr >= 1900 && bucket) keys.push(`tyt_${nt}_${yr}_${bucket}`);
   }
   return keys;
 }
@@ -3352,18 +3366,24 @@ function enrichCatalogCardInPlace(target, src) {
   if (!target.tmdb && src.tmdb) target.tmdb = src.tmdb;
   if (!target.imdbId && src.imdbId) target.imdbId = src.imdbId;
 
-  // Сбор и объединение запасных постеров со всех баз (AniList, MAL/Jikan, MangaDex, Shikimori, TMDB)
-  const allPosters = [];
-  const pushPoster = u => {
-    if (isValidPosterUrl(u) && !allPosters.includes(u.trim())) allPosters.push(u.trim());
-  };
-  pushPoster(target.poster);
-  (target.posterFallbacks || []).forEach(pushPoster);
-  pushPoster(src.poster);
-  (src.posterFallbacks || []).forEach(pushPoster);
-  if (allPosters.length) {
-    if (!isValidPosterUrl(target.poster)) target.poster = allPosters[0];
-    target.posterFallbacks = allPosters.slice(0, 6);
+  // Сбор и объединение запасных постеров со всех баз (AniList, MAL/Jikan, MangaDex, Shikimori, TMDB) с выбором лучшего постера
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickBestPosterForMergedItem === 'function') {
+    const bp = KirokuEngine.pickBestPosterForMergedItem(target, src);
+    if (bp.poster) target.poster = bp.poster;
+    if (bp.posterFallbacks.length) target.posterFallbacks = bp.posterFallbacks;
+  } else {
+    const allPosters = [];
+    const pushPoster = u => {
+      if (isValidPosterUrl(u) && !allPosters.includes(u.trim())) allPosters.push(u.trim());
+    };
+    pushPoster(target.poster);
+    (target.posterFallbacks || []).forEach(pushPoster);
+    pushPoster(src.poster);
+    (src.posterFallbacks || []).forEach(pushPoster);
+    if (allPosters.length) {
+      if (!isValidPosterUrl(target.poster)) target.poster = allPosters[0];
+      target.posterFallbacks = allPosters.slice(0, 6);
+    }
   }
 
   if (!target.banner && src.banner) target.banner = src.banner;
@@ -3427,7 +3447,13 @@ function enrichCatalogCardInPlace(target, src) {
   if (!num(target.eps) && num(src.eps)) target.eps = src.eps;
   if (!num(target.vols) && num(src.vols)) target.vols = src.vols;
   if (!num(target.dur) && num(src.dur)) target.dur = src.dur;
-  if (!target.ext && src.ext) target.ext = src.ext;
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickBestExtRatingForMergedItem === 'function') {
+    const br = KirokuEngine.pickBestExtRatingForMergedItem(target, src);
+    if (br.ext) target.ext = br.ext;
+    if (br.extSrc && !target.src) target.src = br.extSrc;
+  } else if (!target.ext && src.ext) {
+    target.ext = src.ext;
+  }
 
   const srcs = new Set(Array.isArray(target.mergedSources) ? target.mergedSources : (target.src ? [target.src] : []));
   if (Array.isArray(src.mergedSources)) src.mergedSources.forEach(s => srcs.add(s));

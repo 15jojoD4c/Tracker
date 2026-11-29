@@ -4402,11 +4402,11 @@ const splitAltNames = altStr => String(altStr || '').split(/[,;/|]+/).map(s => s
 const _itemNormMetaCache = new WeakMap();
 function getCachedItemNormMeta(o) {
   if (!o || typeof o !== 'object') return { strictPrimary: [], primary: [], all: [], marker: '' };
-  const sig = `${o.title || ''}\x00${o.titleEn || o.en || ''}\x00${o.romaji || ''}\x00${o.titleOrig || o.orig || ''}\x00${o.alt || ''}\x00${o.format || ''}`;
+  const sig = `${o.title || ''}\x00${o.titleEn || o.en || ''}\x00${o.romaji || ''}\x00${o.titleOrig || o.orig || o.origTitle || ''}\x00${o.alt || ''}\x00${o.format || ''}`;
   let cached = _itemNormMetaCache.get(o);
   if (cached && cached.sig === sig) return cached;
 
-  const rawPrimary = [o.title, o.titleEn || o.en, o.romaji, o.titleOrig || o.orig].filter(Boolean);
+  const rawPrimary = [o.title, o.titleEn || o.en, o.romaji, o.titleOrig || o.orig || o.origTitle].filter(Boolean);
   const altParts = splitAltNames(o.alt);
   const rawAll = [...rawPrimary, ...altParts].filter(Boolean);
   let marker = '';
@@ -4477,6 +4477,12 @@ const areItemsFormatAndEpsCompatible = (a, b) => {
 // Единая функция поиска повторов для ВСЕХ мест
 const same = (a, b) => {
   if (!a || !b) return false;
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.haveSharedExternalCatalogId === 'function') {
+    if (KirokuEngine.haveSharedExternalCatalogId(a, b)) return true;
+  }
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isExactCrossSourceDuplicate === 'function') {
+    if (KirokuEngine.isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
+  }
   if (a.tmdb && b.tmdb && String(a.tmdb) === String(b.tmdb)) return true;
   if (a.imdbId && b.imdbId && String(a.imdbId) === String(b.imdbId)) return true;
   const malA = Number(a.mal) || Number(a.shikiId) || 0;
@@ -4552,21 +4558,30 @@ const same = (a, b) => {
 };
 
 function createFastDuplicateIndex(pool = []) {
-  const byTmdb = new Map(), byImdb = new Map(), byAni = new Map(), byMal = new Map(), byShiki = new Map(), byMd = new Map(), byTitle = new Map(), byCjk = new Map();
+  const byTmdb = new Map(), byImdb = new Map(), byAni = new Map(), byMal = new Map(), byMd = new Map(), byTitle = new Map(), byCjk = new Map();
   const getCjkKey = it => {
     if (typeof KirokuEngine === 'undefined' || typeof KirokuEngine.extractCjkCore !== 'function') return '';
-    const k = KirokuEngine.extractCjkCore(it.titleOrig || it.orig || it.title || '');
+    const k = KirokuEngine.extractCjkCore(it.titleOrig || it.orig || it.origTitle || it.title || '');
     return k && k.length >= 2 ? k : '';
   };
+  const getIdSet = it => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractItemExternalIdSet === 'function')
+    ? KirokuEngine.extractItemExternalIdSet(it)
+    : {
+        ns: ['Манга', 'Ранобэ'].includes(it.category) ? 'reading' : 'watch',
+        tmdb: it.tmdb ? String(it.tmdb).toLowerCase() : '',
+        imdb: it.imdbId ? String(it.imdbId).toLowerCase() : '',
+        ani: Number(it.aniId) || 0,
+        mals: new Set([Number(it.mal) || 0, Number(it.shikiId) || 0].filter(n => n > 0)),
+        md: it.mdId ? String(it.mdId) : ''
+      };
   const add = it => {
     if (!it) return;
-    if (it.tmdb) byTmdb.set(String(it.tmdb), it);
-    if (it.imdbId) byImdb.set(String(it.imdbId), it);
-    if (Number(it.aniId) > 0) byAni.set(Number(it.aniId), it);
-    const malKey = Number(it.mal) || Number(it.shikiId) || 0;
-    if (malKey > 0) byMal.set(malKey, it);
-    if (Number(it.shikiId) > 0) byShiki.set(Number(it.shikiId), it);
-    if (it.mdId) byMd.set(String(it.mdId), it);
+    const ids = getIdSet(it);
+    if (ids.tmdb) byTmdb.set(ids.tmdb, it);
+    if (ids.imdb) byImdb.set(ids.imdb, it);
+    if (ids.ani > 0) byAni.set(`${ids.ns}:${ids.ani}`, it);
+    ids.mals.forEach(m => byMal.set(`${ids.ns}:${m}`, it));
+    if (ids.md) byMd.set(`${ids.ns}:${ids.md}`, it);
     const meta = getCachedItemNormMeta(it);
     const allNames = [...new Set([...(meta.primary || []), ...(meta.all || [])])];
     for (const nt of allNames) {
@@ -4586,25 +4601,15 @@ function createFastDuplicateIndex(pool = []) {
     add,
     find(cand) {
       if (!cand) return null;
-      if (cand.tmdb && byTmdb.has(String(cand.tmdb))) return byTmdb.get(String(cand.tmdb));
-      if (cand.imdbId && byImdb.has(String(cand.imdbId))) return byImdb.get(String(cand.imdbId));
-      if (Number(cand.aniId) > 0 && byAni.has(Number(cand.aniId))) {
-        const h = byAni.get(Number(cand.aniId));
-        if (sameCatForId(h.category, cand.category)) return h;
+      const ids = getIdSet(cand);
+      if (ids.tmdb && byTmdb.has(ids.tmdb)) return byTmdb.get(ids.tmdb);
+      if (ids.imdb && byImdb.has(ids.imdb)) return byImdb.get(ids.imdb);
+      if (ids.ani > 0 && byAni.has(`${ids.ns}:${ids.ani}`)) return byAni.get(`${ids.ns}:${ids.ani}`);
+      for (const m of ids.mals) {
+        const k = `${ids.ns}:${m}`;
+        if (byMal.has(k)) return byMal.get(k);
       }
-      const candMalKey = Number(cand.mal) || Number(cand.shikiId) || 0;
-      if (candMalKey > 0 && byMal.has(candMalKey)) {
-        const h = byMal.get(candMalKey);
-        if (sameCatForId(h.category, cand.category)) return h;
-      }
-      if (Number(cand.shikiId) > 0 && byShiki.has(Number(cand.shikiId))) {
-        const h = byShiki.get(Number(cand.shikiId));
-        if (sameCatForId(h.category, cand.category)) return h;
-      }
-      if (cand.mdId && byMd.has(String(cand.mdId))) {
-        const h = byMd.get(String(cand.mdId));
-        if (sameCatForId(h.category, cand.category)) return h;
-      }
+      if (ids.md && byMd.has(`${ids.ns}:${ids.md}`)) return byMd.get(`${ids.ns}:${ids.md}`);
       const checked = new Set();
       const metaCand = getCachedItemNormMeta(cand);
       const candNames = [...new Set([...(metaCand.primary || []), ...(metaCand.all || [])])];
@@ -5601,36 +5606,62 @@ function renderFranchiseModalContent(group, mode = 'collection') {
   const listEl = $('franchiseModalList');
   if (!titleEl || !sumEl || !listEl || !group) return;
 
+  const rawGroupItems = Array.isArray(group.items) ? group.items : [];
+  const dedupParts = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.deduplicateFranchiseParts === 'function')
+    ? KirokuEngine.deduplicateFranchiseParts(rawGroupItems)
+    : rawGroupItems;
+
   titleEl.textContent = group.title || 'Франшиза';
   sumEl.replaceChildren();
   const addChip = txt => sumEl.append(el('span', 'fr-sum-chip', txt));
-  addChip(`📚 ${formatFranchisePartsCountRu(group.items.length)}`);
+  addChip(`📚 ${formatFranchisePartsCountRu(dedupParts.length)}`);
   if (group.yearMin && group.yearMax && group.yearMin !== group.yearMax) {
     addChip(`📅 ${group.yearMin}–${group.yearMax}`);
   } else if (group.yearMin) {
     addChip(`📅 ${group.yearMin}`);
   }
   if (mode === 'collection') {
-    const sc = group.statusCounts || {};
-    if (sc.completed > 0) addChip(`✓ Просмотрено: ${sc.completed}`);
-    if (sc.watching > 0) addChip(`▶ В процессе: ${sc.watching}`);
-    if (sc.planned > 0) addChip(`📌 В планах: ${sc.planned}`);
-    if (group.avgMyRating > 0) addChip(`★ Моя ср.: ${group.avgMyRating}`);
+    let cCompleted = 0, cWatching = 0, cPlanned = 0, myRSum = 0, myRCnt = 0;
+    dedupParts.forEach(p => {
+      if (p.status === 'Просмотрено/Прочитано') cCompleted++;
+      else if (p.status === 'Смотрю/Читаю' || p.status === 'Пересматриваю') cWatching++;
+      else if (p.status === 'В планах') cPlanned++;
+      const mr = num(p.rating);
+      if (mr > 0) { myRSum += mr; myRCnt++; }
+    });
+    const avgMy = myRCnt > 0 ? Math.round((myRSum / myRCnt) * 10) / 10 : 0;
+    if (cCompleted > 0) addChip(`✓ Просмотрено: ${cCompleted}`);
+    if (cWatching > 0) addChip(`▶ В процессе: ${cWatching}`);
+    if (cPlanned > 0) addChip(`📌 В планах: ${cPlanned}`);
+    if (avgMy > 0) addChip(`★ Моя ср.: ${avgMy}`);
   } else {
     const idx = typeof getCatalogLookupIndex === 'function' ? getCatalogLookupIndex(true) : null;
     const inColCount = idx && typeof findInCollectionWithIndex === 'function'
-      ? group.items.filter(p => Boolean(findInCollectionWithIndex(p, idx))).length
+      ? dedupParts.filter(p => Boolean(findInCollectionWithIndex(p, idx))).length
       : 0;
-    if (inColCount > 0) addChip(`✓ В коллекции: ${inColCount} из ${group.items.length}`);
-    if (group.maxExtRating > 0) addChip(`★ До ${group.maxExtRating}`);
+    if (inColCount > 0) addChip(`✓ В коллекции: ${inColCount} из ${dedupParts.length}`);
+    const maxExt = dedupParts.reduce((mx, p) => Math.max(mx, num(p.extRating || p.ext)), 0);
+    if (maxExt > 0) addChip(`★ До ${maxExt}`);
   }
 
   listEl.replaceChildren();
   const catIdx = mode === 'catalog' && typeof getCatalogLookupIndex === 'function' ? getCatalogLookupIndex(true) : null;
 
-  group.items.forEach((rawPart, partIdx) => {
-    const livePart = mode === 'collection'
-      ? (getVisibleItems().find(x => String(x.id) === String(rawPart.id)) || rawPart)
+  dedupParts.forEach((rawPart, partIdx) => {
+    const liveMatch = mode === 'collection'
+      ? (getVisibleItems().find(x => String(x.id) === String(rawPart.id)) || null)
+      : null;
+    // Если часть была склеена из дублей разных баз внутри окна франшизы, сохраняем её лучший постер и рейтинг поверх живой записи
+    const livePart = (mode === 'collection' && liveMatch)
+      ? (Array.isArray(rawPart._mergedPartIds) && rawPart._mergedPartIds.length > 1
+          ? {
+              ...liveMatch,
+              poster: rawPart.poster || liveMatch.poster,
+              posterFallbacks: rawPart.posterFallbacks || liveMatch.posterFallbacks,
+              extRating: Math.max(num(liveMatch.extRating), num(rawPart.extRating)) || liveMatch.extRating || rawPart.extRating,
+              extSrc: num(rawPart.extRating) > num(liveMatch.extRating) ? (rawPart.extSrc || liveMatch.extSrc) : (liveMatch.extSrc || rawPart.extSrc)
+            }
+          : liveMatch)
       : rawPart;
     const colMatch = mode === 'catalog' && catIdx && typeof findInCollectionWithIndex === 'function'
       ? findInCollectionWithIndex(livePart, catIdx)
@@ -5707,12 +5738,19 @@ function renderFranchiseModalContent(group, mode = 'collection') {
 
 function openFranchiseModal(group, mode = 'collection') {
   if (!group || !Array.isArray(group.items) || !group.items.length) return;
+  const trackedIds = [];
+  group.items.forEach(x => {
+    if (x && x.id != null) trackedIds.push(String(x.id));
+    if (Array.isArray(x?._mergedPartIds)) {
+      x._mergedPartIds.forEach(mid => trackedIds.push(String(mid)));
+    }
+  });
   _activeFranchiseModalState = {
     mode,
     key: group.key,
     title: group.title,
     group,
-    itemIds: group.items.map(x => String(x.id || ''))
+    itemIds: [...new Set(trackedIds)]
   };
   renderFranchiseModalContent(group, mode);
   if ($('franchiseModal')) $('franchiseModal').style.display = 'flex';

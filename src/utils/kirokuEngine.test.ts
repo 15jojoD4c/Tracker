@@ -4259,6 +4259,206 @@ test('Manual Binding: buildExternalSourceUrlForCandidate synthesizes source link
   );
 });
 
+test('Cross-Source Dedup: shared mal_id/shikiId merges Shikimori RU and AniList EN across format differences while isolating anime vs manga IDs', () => {
+  const shikiDeathNote = {
+    id: 'dn_shiki',
+    title: 'Тетрадь смерти: Переписывание',
+    titleEn: 'Death Note: Rewrite',
+    category: 'Аниме',
+    format: 'SPECIAL',
+    year: '2007',
+    shikiId: 2994,
+    mal: 2994,
+    extRating: 7.7
+  };
+  const aniDeathNote = {
+    id: 'dn_ani',
+    title: 'Death Note: Relight',
+    category: 'Аниме',
+    format: 'MOVIE',
+    year: '2007',
+    aniId: 2994,
+    mal: 2994,
+    extRating: 7.5
+  };
+  assert.equal(KirokuEngine.haveSharedExternalCatalogId(shikiDeathNote, aniDeathNote), true);
+  const res = KirokuEngine.isExactCrossSourceDuplicate(shikiDeathNote, aniDeathNote);
+  assert.equal(res.isDuplicate, true);
+  assert.equal(res.reason, 'shared_id');
+
+  // Anime MAL #1 (Cowboy Bebop) vs Manga MAL #1 (Monster) must NEVER collide
+  const animeMal1 = { id: 'a1', title: 'Ковбой Бибоп', category: 'Аниме', format: 'TV', year: '1998', mal: 1 };
+  const mangaMal1 = { id: 'm1', title: 'Монстр', category: 'Манга', format: 'MANGA', year: '1994', mal: 1 };
+  assert.equal(KirokuEngine.haveSharedExternalCatalogId(animeMal1, mangaMal1), false);
+  assert.equal(KirokuEngine.isExactCrossSourceDuplicate(animeMal1, mangaMal1).isDuplicate, false);
+});
+
+test('Cross-Source Dedup: exact original title + year + content type matches without shared ID and rejects year/type mismatches', () => {
+  const shikiNozoki = {
+    id: 'nz_1',
+    title: 'Дыра',
+    romaji: 'Nozoki Ana',
+    category: 'Аниме',
+    format: 'OVA',
+    year: '2013',
+    eps: 1,
+    shikiId: 17157,
+    extRating: 6.4
+  };
+  const aniNozokiNoMal = {
+    id: 'nz_2',
+    title: 'Nozoki Ana OVA',
+    romaji: 'Nozoki Ana',
+    category: 'Аниме',
+    format: 'OVA',
+    year: '2013',
+    eps: 1,
+    aniId: 17157,
+    extRating: 6.0
+  };
+  const exactRes = KirokuEngine.isExactCrossSourceDuplicate(shikiNozoki, aniNozokiNoMal);
+  assert.equal(exactRes.isDuplicate, true);
+  assert.equal(exactRes.reason, 'orig_year_type');
+
+  // Different content type (TV vs OVA) or different year must NOT match
+  const differentType = { ...aniNozokiNoMal, id: 'nz_tv', format: 'TV', eps: 12 };
+  const differentYear = { ...aniNozokiNoMal, id: 'nz_2014', year: '2014' };
+  assert.equal(KirokuEngine.isExactCrossSourceDuplicate(shikiNozoki, differentType).isDuplicate, false);
+  assert.equal(KirokuEngine.isExactCrossSourceDuplicate(shikiNozoki, differentYear).isDuplicate, false);
+});
+
+test('Cross-Source Dedup: clusterDuplicateItemGroups & splitDuplicateGroupsByAutoEligibility separate exact auto-merge groups from fuzzy manual groups', () => {
+  const list = [
+    { id: '1', title: 'Тетрадь смерти: Переписывание — Фильм 1', category: 'Аниме', format: 'SPECIAL', year: '2007', shikiId: 2994, mal: 2994 },
+    { id: '2', title: 'Death Note: Relight', category: 'Аниме', format: 'MOVIE', year: '2007', aniId: 2994, mal: 2994 },
+    { id: '3', title: 'Загадочная история', category: 'Фильм', format: 'MOVIE', year: '2020' },
+    { id: '4', title: 'Загадочная история', category: 'Фильм', format: 'MOVIE', year: '2021' },
+    { id: '5', title: 'Наруто', category: 'Аниме', format: 'TV', year: '2002', mal: 20 },
+    { id: '6', title: 'Наруто: Ураганные хроники', category: 'Аниме', format: 'TV', year: '2007', mal: 1735 }
+  ];
+  // Broad fuzzy matcher that also pairs items 3 & 4 (±1 year)
+  const broadSame = (a: any, b: any) => {
+    if (KirokuEngine.isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
+    return a.title === b.title && Math.abs((Number(a.year) || 0) - (Number(b.year) || 0)) <= 1;
+  };
+  const groups = KirokuEngine.clusterDuplicateItemGroups(list, broadSame);
+  assert.equal(groups.length, 2);
+
+  const { autoGroups, manualGroups } = KirokuEngine.splitDuplicateGroupsByAutoEligibility(groups);
+  assert.equal(autoGroups.length, 1);
+  assert.deepEqual(autoGroups[0].map((x: any) => x.id).sort(), ['1', '2']);
+  assert.equal(manualGroups.length, 1);
+  assert.deepEqual(manualGroups[0].map((x: any) => x.id).sort(), ['3', '4']);
+});
+
+test('Franchise Dedup: groupItemsByFranchise and deduplicateFranchiseParts collapse duplicate OVA/special parts keeping best poster and rating', () => {
+  const items = [
+    // Duplicate «Дыра» from two sources (exact scenario from screenshot)
+    {
+      id: 'hole_1',
+      title: 'Дыра',
+      romaji: 'Nozoki Ana',
+      category: 'Аниме',
+      format: 'OVA',
+      year: '2013',
+      eps: 1,
+      status: 'Просмотрено/Прочитано',
+      extRating: 6.0,
+      extSrc: 'AniList',
+      poster: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/preview/17157.jpg'
+    },
+    {
+      id: 'hole_2',
+      title: 'Дыра',
+      romaji: 'Nozoki Ana',
+      category: 'Аниме',
+      format: 'OVA',
+      year: '2013',
+      eps: 1,
+      status: 'Просмотрено/Прочитано',
+      extRating: 6.4,
+      extSrc: 'Shikimori',
+      poster: 'https://shikimori.one/system/animes/original/17157.jpg'
+    },
+    // Multi-part Death Note franchise with a cross-source duplicate for Relight
+    {
+      id: 'dn_tv',
+      title: 'Тетрадь смерти',
+      romaji: 'Death Note',
+      category: 'Аниме',
+      format: 'TV',
+      year: '2006',
+      eps: 37,
+      mal: 1535,
+      status: 'Просмотрено/Прочитано',
+      extRating: 8.6
+    },
+    {
+      id: 'dn_sp_shiki',
+      title: 'Тетрадь смерти: Переписывание',
+      romaji: 'Death Note: Rewrite',
+      category: 'Аниме',
+      format: 'SPECIAL',
+      year: '2007',
+      eps: 1,
+      shikiId: 2994,
+      mal: 2994,
+      status: 'Просмотрено/Прочитано',
+      extRating: 7.7,
+      poster: 'https://shikimori.one/system/animes/original/2994.jpg'
+    },
+    {
+      id: 'dn_sp_ani',
+      title: 'Death Note: Relight',
+      category: 'Аниме',
+      format: 'MOVIE',
+      year: '2007',
+      eps: 1,
+      aniId: 2994,
+      mal: 2994,
+      status: 'В планах',
+      extRating: 7.5,
+      poster: ''
+    }
+  ];
+
+  const grouped = KirokuEngine.groupItemsByFranchise(items);
+  const holeGroup = grouped.groups.find((g: any) => g.title === 'Дыра');
+  assert.ok(holeGroup);
+  assert.equal(holeGroup.count, 1);
+  assert.equal(holeGroup.isFranchise, false);
+  assert.equal(holeGroup.items[0].extRating, 6.4);
+  assert.equal(holeGroup.items[0].poster, 'https://shikimori.one/system/animes/original/17157.jpg');
+  assert.equal(holeGroup.items[0]._mergedPartIds.length, 2);
+
+  const dnGroup = grouped.groups.find((g: any) => g.title === 'Тетрадь смерти');
+  assert.ok(dnGroup);
+  assert.equal(dnGroup.count, 2);
+  assert.equal(dnGroup.isFranchise, true);
+  assert.equal(dnGroup.completedCount, 2);
+  const relightPart = dnGroup.items.find((p: any) => Number(p.mal) === 2994);
+  assert.ok(relightPart);
+  assert.equal(relightPart.title, 'Тетрадь смерти: Переписывание');
+  assert.equal(relightPart.aniId, 2994);
+  assert.equal(relightPart.extRating, 7.7);
+});
+
+test('Cross-Source Dedup: pickBestPosterForMergedItem & pickBestExtRatingForMergedItem choose highest quality poster and rating', () => {
+  const bestP = KirokuEngine.pickBestPosterForMergedItem(
+    { poster: 'https://shikimori.one/system/animes/preview/1.jpg' },
+    { poster: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/1.jpg' }
+  );
+  assert.equal(bestP.poster, 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/1.jpg');
+  assert.equal(bestP.posterFallbacks.length, 2);
+
+  const bestR = KirokuEngine.pickBestExtRatingForMergedItem(
+    { extRating: 6.0, extSrc: 'AniList' },
+    { extRating: 6.4, extSrc: 'Shikimori' }
+  );
+  assert.equal(bestR.extRating, 6.4);
+  assert.equal(bestR.extSrc, 'Shikimori');
+});
+
 
 
 

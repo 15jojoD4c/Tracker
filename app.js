@@ -1366,10 +1366,10 @@ window.handleUniversalFileImport = e => {
   })();
 };
 
-// ---------- КНОПКА «🧹 Найти и объединить повторы» (с откатом при ошибке облака — Этап 1 п.1 и п.3) ----------
+// ---------- КНОПКА «🧹 Найти и объединить повторы» (авто-склейка точных кросс-базовых дублей + откат при ошибке облака) ----------
 function itemCompletenessScore(it) {
   let s = 0;
-  if (it.aniId || it.mal || it.shikiId || it.tmdb) s += 50;
+  if (it.aniId || it.mal || it.shikiId || it.tmdb || it.imdbId || it.mdId) s += 50;
   if (num(it.rating) > 0) s += 30;
   if (it.status && it.status !== 'В планах') s += 20;
   if (it.completedAt) s += 15;
@@ -1379,6 +1379,8 @@ function itemCompletenessScore(it) {
   if ((it.tags || []).length) s += 5;
   if ((it.lists || []).length) s += 5;
   if (num(it.eps) > 0 || num(it.dur) > 0) s += 5;
+  if (hasRu(it.title)) s += 4;
+  if (num(it.extRating) > 0) s += Math.min(5, num(it.extRating) / 2);
   return s;
 }
 
@@ -1405,24 +1407,48 @@ function mergeTwoDuplicateItems(best, other) {
   merged.lists = [...new Set([...(merged.lists || []), ...(other.lists || [])])];
   merged.tags = [...new Set([...(merged.tags || []), ...(other.tags || [])])];
 
-  const allFallbacks = [];
-  const pushFb = u => {
-    if (isValidPosterUrl(u) && !allFallbacks.includes(String(u).trim())) allFallbacks.push(String(u).trim());
-  };
-  pushFb(merged.poster);
-  (merged.posterFallbacks || []).forEach(pushFb);
-  pushFb(other.poster);
-  (other.posterFallbacks || []).forEach(pushFb);
-  if (allFallbacks.length) {
-    if (!isValidPosterUrl(merged.poster)) merged.poster = allFallbacks[0];
-    merged.posterFallbacks = allFallbacks.slice(0, 6);
+  // Сохраняем лучший постер и полный список запасных постеров со всех баз
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickBestPosterForMergedItem === 'function') {
+    const bp = KirokuEngine.pickBestPosterForMergedItem(merged, other);
+    if (bp.poster) merged.poster = bp.poster;
+    if (bp.posterFallbacks.length) merged.posterFallbacks = bp.posterFallbacks;
+  } else {
+    const allFallbacks = [];
+    const pushFb = u => {
+      if (isValidPosterUrl(u) && !allFallbacks.includes(String(u).trim())) allFallbacks.push(String(u).trim());
+    };
+    pushFb(merged.poster);
+    (merged.posterFallbacks || []).forEach(pushFb);
+    pushFb(other.poster);
+    (other.posterFallbacks || []).forEach(pushFb);
+    if (allFallbacks.length) {
+      if (!isValidPosterUrl(merged.poster)) merged.poster = allFallbacks[0];
+      merged.posterFallbacks = allFallbacks.slice(0, 6);
+    }
   }
+
+  // Сохраняем лучший внешний рейтинг (и соответствующий источник)
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickBestExtRatingForMergedItem === 'function') {
+    const br = KirokuEngine.pickBestExtRatingForMergedItem(merged, other);
+    if (br.extRating) merged.extRating = br.extRating;
+    if (br.extSrc) merged.extSrc = br.extSrc;
+  }
+
+  // Внешние идентификаторы (Shikimori / AniList / MAL / TMDB / IMDb / MangaDex) склеиваем всегда,
+  // даже если базы расходятся в метке формата (например, SPECIAL на Shikimori vs MOVIE на AniList)
+  ['aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId'].forEach(k => {
+    if (!merged[k] && other[k]) merged[k] = other[k];
+  });
+  if (!Number(merged.mal) && Number(merged.shikiId) > 0) merged.mal = Number(merged.shikiId);
 
   const mergedHasId = hasExternalCatalogId(merged);
   const otherHasId = hasExternalCatalogId(other);
-  const formatsCompatible = typeof areItemsFormatAndEpsCompatible === 'function'
+  const exactCrossDup = typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isExactCrossSourceDuplicate === 'function'
+    ? KirokuEngine.isExactCrossSourceDuplicate(best, other).isDuplicate
+    : false;
+  const formatsCompatible = exactCrossDup || (typeof areItemsFormatAndEpsCompatible === 'function'
     ? areItemsFormatAndEpsCompatible(merged, other)
-    : true;
+    : true);
   const mergedProtectedMeta = mergedHasId && num(merged.eps) > 0;
 
   if (formatsCompatible) {
@@ -1464,14 +1490,22 @@ function mergeTwoDuplicateItems(best, other) {
       merged.format = other.format;
     }
   }
+  // Если после объединения у записи есть внешний ID, снимаем метку «Добавлено вручную»
+  if (hasExternalCatalogId(merged)) {
+    merged.isManual = false;
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.stripSystemManualListFromUserLists === 'function') {
+      merged.lists = KirokuEngine.stripSystemManualListFromUserLists(merged.lists || []);
+    } else if (Array.isArray(merged.lists)) {
+      merged.lists = merged.lists.filter(l => l !== SYSTEM_MANUAL_LIST_KEY && l !== 'Добавлено вручную');
+    }
+    delete merged.skipAutoMatch;
+  }
   merged.needsReview = Boolean(!hasExternalCatalogId(merged) && merged.needsReview && other.needsReview);
   delete merged._knownStatusFromImport;
   return fix(merged);
 }
 
-async function findAndMergeDuplicatesModal() {
-  hideModalElement('dataModal');
-
+function detectCollectionDuplicateGroups() {
   const indexBuckets = new Map();
   const pushIdx = (key, idx) => {
     if (!key) return;
@@ -1481,19 +1515,31 @@ async function findAndMergeDuplicatesModal() {
   };
   const getCjkBucketKey = it => {
     if (typeof KirokuEngine === 'undefined' || typeof KirokuEngine.extractCjkCore !== 'function') return '';
-    const c = KirokuEngine.extractCjkCore(it.titleOrig || it.orig || it.title || '');
+    const c = KirokuEngine.extractCjkCore(it.titleOrig || it.orig || it.origTitle || it.title || '');
     return c && c.length >= 2 ? ('cjk:' + c) : '';
   };
   const collectKeysForItem = it => {
     const keys = [];
     if (!it) return keys;
-    if (it.tmdb) keys.push('tmdb:' + it.tmdb);
-    if (it.imdbId) keys.push('imdb:' + it.imdbId);
-    if (Number(it.aniId) > 0) keys.push('ani:' + it.aniId);
-    const malKey = Number(it.mal) || Number(it.shikiId) || 0;
-    if (malKey > 0) keys.push('mal:' + malKey);
-    if (Number(it.shikiId) > 0 && Number(it.shikiId) !== malKey) keys.push('mal:' + it.shikiId);
-    if (it.mdId) keys.push('md:' + it.mdId);
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractItemExternalIdSet === 'function') {
+      const ids = KirokuEngine.extractItemExternalIdSet(it);
+      if (ids.tmdb) keys.push('tmdb:' + ids.tmdb);
+      if (ids.imdb) keys.push('imdb:' + ids.imdb);
+      if (ids.ani > 0) keys.push(`ani:${ids.ns}:${ids.ani}`);
+      ids.mals.forEach(m => keys.push(`mal:${ids.ns}:${m}`));
+      if (ids.md) keys.push(`md:${ids.ns}:${ids.md}`);
+      const yr = parseInt(it.year, 10) || 0;
+      const bucket = typeof KirokuEngine.normalizeContentTypeBucket === 'function' ? KirokuEngine.normalizeContentTypeBucket(it) : '';
+      if (yr >= 1900 && bucket) keys.push(`yt:${ids.ns}:${yr}:${bucket}`);
+    } else {
+      if (it.tmdb) keys.push('tmdb:' + it.tmdb);
+      if (it.imdbId) keys.push('imdb:' + it.imdbId);
+      if (Number(it.aniId) > 0) keys.push('ani:' + it.aniId);
+      const malKey = Number(it.mal) || Number(it.shikiId) || 0;
+      if (malKey > 0) keys.push('mal:' + malKey);
+      if (Number(it.shikiId) > 0 && Number(it.shikiId) !== malKey) keys.push('mal:' + it.shikiId);
+      if (it.mdId) keys.push('md:' + it.mdId);
+    }
     const meta = getCachedItemNormMeta(it);
     [...new Set([...(meta.primary || []), ...(meta.all || [])])].forEach(nt => keys.push('t:' + nt));
     const cjkK = getCjkBucketKey(it);
@@ -1518,54 +1564,33 @@ async function findAndMergeDuplicatesModal() {
     return out;
   };
 
-  let groups = [];
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.clusterDuplicateItemGroups === 'function') {
-    groups = KirokuEngine.clusterDuplicateItemGroups(items, same, getPeerIndices);
-  } else {
-    const visitedIdx = new Set();
-    for (let i = 0; i < items.length; i++) {
-      const a = items[i];
-      if (!a || visitedIdx.has(i)) continue;
-      const grp = [a];
-      visitedIdx.add(i);
-      for (const j of getPeerIndices(i)) {
-        if (visitedIdx.has(j) || !items[j]) continue;
-        if (same(a, items[j])) {
-          grp.push(items[j]);
-          visitedIdx.add(j);
-        }
+    return KirokuEngine.clusterDuplicateItemGroups(items, same, getPeerIndices);
+  }
+  const visitedIdx = new Set();
+  const groups = [];
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i];
+    if (!a || visitedIdx.has(i)) continue;
+    const grp = [a];
+    visitedIdx.add(i);
+    for (const j of getPeerIndices(i)) {
+      if (visitedIdx.has(j) || !items[j]) continue;
+      if (same(a, items[j])) {
+        grp.push(items[j]);
+        visitedIdx.add(j);
       }
-      if (grp.length > 1) groups.push(grp);
     }
+    if (grp.length > 1) groups.push(grp);
   }
+  return groups;
+}
 
-  if (!groups.length) {
-    return toast('Повторов не найдено — все записи в твоей коллекции уникальны! ✨');
+async function commitDuplicateGroupsMerge(groups, opts = {}) {
+  if (!Array.isArray(groups) || !groups.length) return { mergedGroups: 0, deletedCount: 0, ok: true };
+  if (opts.exportBackup) {
+    try { window.exportData(); } catch (e) {}
   }
-
-  const totalExtra = groups.reduce((s, g) => s + g.length - 1, 0);
-  const confirmed = await dlgOpen(() => {
-    $('dlgTitle').textContent = `🧹 Найдено групп повторов: ${groups.length} (лишних дублей: ${totalExtra})`;
-    $('dlgText').textContent = 'Для каждой группы автоматически выбрана самая полная запись, в которую объединятся оценки, заметки, избранное, подборки и пересмотры. Перед запуском автоматически скачается резервная копия.';
-    const body = $('dlgBody'); body.replaceChildren();
-    const wrap = el('div');
-    wrap.style.cssText = 'max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
-    groups.forEach(grp => {
-      const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
-      const best = sorted[0];
-      const r = el('div', 'row'); r.style.justifyContent = 'space-between';
-      r.append(
-        el('b', null, `${best.title} (${best.year || '—'}, ${catLabel(best)})`),
-        el('span', 'chip', `×${grp.length} → 1 (${best.status}${best.rating ? ', ★' + best.rating : ''})`)
-      );
-      wrap.append(r);
-    });
-    body.append(wrap);
-  }, `Объединить и удалить ${totalExtra} дублей`, false, () => true);
-
-  if (!confirmed) return;
-
-  window.exportData();
   const snapshotBeforeMerge = items.map(x => ({ ...x }));
   const mergePlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planDuplicateMerge === 'function')
     ? KirokuEngine.planDuplicateMerge(items, groups, itemCompletenessScore, mergeTwoDuplicateItems, {
@@ -1612,6 +1637,8 @@ async function findAndMergeDuplicatesModal() {
   const toDelete = mergePlan.removedItems;
   const removedDocIds = mergePlan.removedDocIds;
   const removedRawIds = mergePlan.removedRawIds;
+  if (!toDelete.length) return { mergedGroups: 0, deletedCount: 0, ok: true };
+
   const nextMergedItems = deduplicateListByIdAndCleanupCloud(mergePlan.nextItems, false);
 
   // Критический порядок фиксации (предотвращает гонку с saveCollectionChunksToCloud -> hasUncommittedCollectionMutations):
@@ -1659,7 +1686,6 @@ async function findAndMergeDuplicatesModal() {
               removePendingDeletes(removedDocIds, user.uid);
             }
           } else if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-            // Отложено (например, до завершения первичной синхронизации)
             toUpdate.forEach(w => { w.dirty = true; });
             try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
             flushLocalItemsNow(false);
@@ -1701,7 +1727,7 @@ async function findAndMergeDuplicatesModal() {
         window._userInitiatedDelete = false;
         refresh();
         toast('Объединение повторов отменено — ошибка облака: ' + (cloudErr.code || cloudErr.message), true);
-        return;
+        return { mergedGroups: 0, deletedCount: 0, ok: false };
       }
     }
   }
@@ -1709,26 +1735,117 @@ async function findAndMergeDuplicatesModal() {
   setTimeout(() => { window._userInitiatedDelete = false; }, 1500);
   refresh();
 
-  toast(`Объединено групп: ${groups.length}, удалено лишних дублей: ${toDelete.length}!`, false, {
-    label: '↩ Отменить объединение',
-    fn: async () => {
-      try {
-        removedRawIds.forEach(id => window._recentlyDeletedIds?.delete(String(id)));
-        removedDocIds.forEach(dId => window._recentlyDeletedIds?.delete(String(dId)));
-        if (user && !user.isLocal && removedDocIds.length && typeof removePendingDeletes === 'function') {
-          removePendingDeletes(removedDocIds, user.uid);
+  if (!opts.suppressToast) {
+    const msg = opts.autoMode
+      ? `Автоматически склеено точных дублей из разных баз: ${toDelete.length} (групп: ${groups.length}) ✓`
+      : `Объединено групп: ${groups.length}, удалено лишних дублей: ${toDelete.length}!`;
+    toast(msg, false, {
+      label: '↩ Отменить объединение',
+      fn: async () => {
+        try {
+          removedRawIds.forEach(id => window._recentlyDeletedIds?.delete(String(id)));
+          removedDocIds.forEach(dId => window._recentlyDeletedIds?.delete(String(dId)));
+          if (user && !user.isLocal && removedDocIds.length && typeof removePendingDeletes === 'function') {
+            removePendingDeletes(removedDocIds, user.uid);
+          }
+          items = snapshotBeforeMerge.map(fix);
+          flushLocalItemsNow(false);
+          await batchSaveItems(items);
+          refresh();
+          toast('Объединение повторов отменено — все записи возвращены.');
+        } catch (e) {
+          toast('Не удалось отменить в облаке: ' + (e.code || e.message), true);
         }
-        items = snapshotBeforeMerge.map(fix);
-        flushLocalItemsNow(false);
-        await batchSaveItems(items);
-        refresh();
-        toast('Объединение повторов отменено — все записи возвращены.');
-      } catch (e) {
-        toast('Не удалось отменить в облаке: ' + (e.code || e.message), true);
       }
-    }
+    });
+  }
+  return { mergedGroups: groups.length, deletedCount: toDelete.length, ok: true };
+}
+
+async function autoMergeExactDuplicatesInCollection(opts = {}) {
+  const groups = detectCollectionDuplicateGroups();
+  if (!groups.length) return { mergedGroups: 0, deletedCount: 0, ok: true };
+  const split = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.splitDuplicateGroupsByAutoEligibility === 'function')
+    ? KirokuEngine.splitDuplicateGroupsByAutoEligibility(groups)
+    : { autoGroups: [], manualGroups: groups };
+  if (!split.autoGroups.length) return { mergedGroups: 0, deletedCount: 0, ok: true };
+  return await commitDuplicateGroupsMerge(split.autoGroups, {
+    exportBackup: false,
+    autoMode: true,
+    suppressToast: Boolean(opts.suppressToast)
   });
 }
+window.autoMergeExactDuplicatesInCollection = autoMergeExactDuplicatesInCollection;
+
+async function findAndMergeDuplicatesModal() {
+  hideModalElement('dataModal');
+
+  const groups = detectCollectionDuplicateGroups();
+  if (!groups.length) {
+    return toast('Повторов не найдено — все записи в твоей коллекции уникальны! ✨');
+  }
+
+  const split = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.splitDuplicateGroupsByAutoEligibility === 'function')
+    ? KirokuEngine.splitDuplicateGroupsByAutoEligibility(groups)
+    : { autoGroups: [], manualGroups: groups };
+
+  let autoMergedCount = 0;
+  if (split.autoGroups.length) {
+    const autoRes = await commitDuplicateGroupsMerge(split.autoGroups, {
+      exportBackup: false,
+      autoMode: true,
+      suppressToast: split.manualGroups.length > 0
+    });
+    autoMergedCount = autoRes.deletedCount || 0;
+    if (!autoRes.ok) return;
+  }
+
+  // Если остались только нечёткие / спорные группы — просим подтвердить их вручную
+  const remainingGroups = split.manualGroups.length ? detectCollectionDuplicateGroups().filter(grp => {
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.splitDuplicateGroupsByAutoEligibility === 'function') {
+      return KirokuEngine.splitDuplicateGroupsByAutoEligibility([grp]).manualGroups.length > 0;
+    }
+    return true;
+  }) : [];
+
+  if (!remainingGroups.length) {
+    if (!autoMergedCount) {
+      toast('Повторов не найдено — все записи в твоей коллекции уникальны! ✨');
+    }
+    return;
+  }
+
+  const totalExtra = remainingGroups.reduce((s, g) => s + g.length - 1, 0);
+  const autoNote = autoMergedCount > 0 ? `Точные дубли из разных баз (${autoMergedCount} шт.) уже склеены автоматически. ` : '';
+  const confirmed = await dlgOpen(() => {
+    $('dlgTitle').textContent = `🧹 Найдено спорных повторов: ${remainingGroups.length} (лишних записей: ${totalExtra})`;
+    $('dlgText').textContent = `${autoNote}Для каждой оставшейся группы автоматически выбрана самая полная запись, в которую объединятся оценки, заметки, избранное, подборки и пересмотры. Перед запуском скачается резервная копия.`;
+    const body = $('dlgBody'); body.replaceChildren();
+    const wrap = el('div');
+    wrap.style.cssText = 'max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
+    remainingGroups.forEach(grp => {
+      const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
+      const best = sorted[0];
+      const r = el('div', 'row'); r.style.justifyContent = 'space-between';
+      r.append(
+        el('b', null, `${best.title} (${best.year || '—'}, ${catLabel(best)})`),
+        el('span', 'chip', `×${grp.length} → 1 (${best.status}${best.rating ? ', ★' + best.rating : ''})`)
+      );
+      wrap.append(r);
+    });
+    body.append(wrap);
+  }, `Объединить и удалить ${totalExtra} дублей`, false, () => true);
+
+  if (!confirmed) {
+    if (autoMergedCount > 0) {
+      toast(`Автоматически склеено точных дублей: ${autoMergedCount} ✓`);
+    }
+    return;
+  }
+
+  await commitDuplicateGroupsMerge(remainingGroups, { exportBackup: true, autoMode: false });
+}
+window.findAndMergeDuplicatesModal = findAndMergeDuplicatesModal;
 
 // ---------- КНОПКА «🔗 Связать коллекцию с каталогом» (Исправлен Этап 1 п.11) ----------
 function hasExternalCatalogId(it) {
@@ -2680,6 +2797,13 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
   }
 
   await flushCloudPendingBatch();
+  // После связывания/обогащения автоматически склеиваем точные кросс-базовые дубли (например, если запись получила общий mal_id)
+  if (linkedCount > 0 && typeof autoMergeExactDuplicatesInCollection === 'function') {
+    const autoDedupRes = await autoMergeExactDuplicatesInCollection({ suppressToast: true });
+    if (autoDedupRes && autoDedupRes.deletedCount > 0) {
+      mergedCount += autoDedupRes.deletedCount;
+    }
+  }
   catalogLinkingActive = false;
   try { localStorage.removeItem(getUidStorageKey('catalogLinkPending')); } catch (e) {}
   saveUncertainMatchesCache();
@@ -5358,8 +5482,68 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       }).catch(() => {});
   }
 
-  // Дерево просмотра франшизы с пронумерованным маршрутом, отметками «✓ В коллекции» и поддержкой TMDB коллекций / сезонов
-  const relEdges = mediaMeta?.relations?.edges || [];
+  // Дерево просмотра франшизы с пронумерованным маршрутом, отметками «✓ В коллекции» и защитой от дублирования одинаковых частей
+  const rawRelEdges = mediaMeta?.relations?.edges || [];
+  const relEdges = (() => {
+    const out = [];
+    const seenKeys = new Map();
+    const edgeTitleKey = node => {
+      const t = node?.title?.russian || node?.title?.english || node?.title?.romaji || node?.title?.native || '';
+      const norm = normTitleStr(t);
+      const yr = Number(node?.startDate?.year) || 0;
+      const fmt = String(node?.format || node?.type || '').toUpperCase();
+      return (norm && yr) ? `${norm}|${yr}|${fmt}` : '';
+    };
+    const edgeScore = node => (Number(node?.averageScore) || 0) + (node?.coverImage?.large ? 100 : 0) + (hasRu(node?.title?.russian || node?.title?.english || '') ? 20 : 0);
+    for (const edge of rawRelEdges) {
+      const node = edge?.node;
+      if (!node) continue;
+      if (node.type === 'TMDB_SEASON') {
+        out.push(edge);
+        continue;
+      }
+      const keys = [];
+      if (node.tmdb) keys.push('tmdb:' + String(node.tmdb).toLowerCase());
+      if (Number(node.idMal) > 0) keys.push('mal:' + String(node.type || 'ANIME') + ':' + Number(node.idMal));
+      if (Number(node.id) > 0 && node.type !== 'TMDB_MOVIE') keys.push('ani:' + String(node.type || 'ANIME') + ':' + Number(node.id));
+      const tk = edgeTitleKey(node);
+      if (tk) keys.push('tk:' + tk);
+
+      let existingIdx = -1;
+      for (const k of keys) {
+        if (seenKeys.has(k)) { existingIdx = seenKeys.get(k); break; }
+      }
+      if (existingIdx >= 0) {
+        const prev = out[existingIdx];
+        if (edgeScore(node) > edgeScore(prev.node)) {
+          out[existingIdx] = {
+            ...edge,
+            node: {
+              ...prev.node,
+              ...node,
+              coverImage: node.coverImage?.large ? node.coverImage : prev.node.coverImage,
+              averageScore: Math.max(Number(prev.node?.averageScore) || 0, Number(node.averageScore) || 0) || node.averageScore || prev.node?.averageScore
+            }
+          };
+        } else {
+          out[existingIdx] = {
+            ...prev,
+            node: {
+              ...prev.node,
+              coverImage: prev.node.coverImage?.large ? prev.node.coverImage : node.coverImage,
+              averageScore: Math.max(Number(prev.node?.averageScore) || 0, Number(node.averageScore) || 0) || prev.node?.averageScore || node.averageScore
+            }
+          };
+        }
+        keys.forEach(k => seenKeys.set(k, existingIdx));
+      } else {
+        const idx = out.length;
+        out.push(edge);
+        keys.forEach(k => seenKeys.set(k, idx));
+      }
+    }
+    return out;
+  })();
   relGrid.replaceChildren();
   franchisePanel.dataset.hasContent = relEdges.length > 0 ? '1' : '0';
   if (!relEdges.length) {

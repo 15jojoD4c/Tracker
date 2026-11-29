@@ -5338,16 +5338,297 @@
     };
   }
 
+  function getItemMediaNamespace(item) {
+    if (!item || typeof item !== 'object') return 'watch';
+    const cat = String(item.category || '').trim();
+    const fmt = String(item.format || '').trim().toUpperCase();
+    const sk = String(item.subKind || item.kind || '').trim();
+    if (
+      cat === 'Манга' || cat === 'Ранобэ' ||
+      cat === 'Манхва' || cat === 'Маньхуа' || cat === 'Додзинси' ||
+      sk === 'Манхва' || sk === 'Маньхуа' || sk === 'Додзинси' || sk === 'Комикс' ||
+      fmt === 'MANGA' || fmt === 'NOVEL' || fmt === 'ONE_SHOT' || fmt === 'DOUJIN' || fmt === 'LIGHT_NOVEL'
+    ) {
+      return 'reading';
+    }
+    return 'watch';
+  }
+
+  function _normalizeTmdbIdValue(item) {
+    if (!item || typeof item !== 'object') return '';
+    const raw = String(item.tmdb || '').trim().toLowerCase();
+    if (raw) {
+      if (raw.includes('/')) return raw.replace(/^\/+/, '');
+      const mt = String(item.tmdbMediaType || '').trim().toLowerCase();
+      if (mt === 'movie' || mt === 'tv') return `${mt}/${raw}`;
+      const cat = String(item.category || '').trim();
+      if (cat === 'Сериал') return `tv/${raw}`;
+      if (cat === 'Фильм') return `movie/${raw}`;
+      return raw;
+    }
+    const tid = Number(item.tmdbId) || 0;
+    if (tid > 0) {
+      const mt = String(item.tmdbMediaType || '').trim().toLowerCase();
+      if (mt === 'movie' || mt === 'tv') return `${mt}/${tid}`;
+      const cat = String(item.category || '').trim();
+      return (cat === 'Сериал' ? 'tv/' : 'movie/') + tid;
+    }
+    return '';
+  }
+
+  function extractItemExternalIdSet(item) {
+    const mals = new Set();
+    if (item && typeof item === 'object') {
+      [item.mal, item.malId, item.mal_id, item.idMal, item.shikiId, item.shiki_id].forEach(v => {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) mals.add(Math.floor(n));
+      });
+    }
+    const aniRaw = Number(item?.aniId || item?.anilistId || 0);
+    const ani = (Number.isFinite(aniRaw) && aniRaw > 0) ? Math.floor(aniRaw) : 0;
+    const tmdb = _normalizeTmdbIdValue(item);
+    const imdbRaw = String(item?.imdbId || item?.imdb_id || '').trim().toLowerCase();
+    const imdb = /^tt\d{4,}$/.test(imdbRaw) ? imdbRaw : '';
+    const md = String(item?.mdId || item?.mangadexId || '').trim();
+    const ns = getItemMediaNamespace(item);
+    return { ns, tmdb, imdb, ani, mals, md };
+  }
+
+  function _setsIntersect(setA, setB) {
+    if (!setA || !setB || !setA.size || !setB.size) return false;
+    for (const v of setA) {
+      if (setB.has(v)) return true;
+    }
+    return false;
+  }
+
+  function haveSharedExternalCatalogId(a, b) {
+    if (!a || !b) return false;
+    const idA = extractItemExternalIdSet(a);
+    const idB = extractItemExternalIdSet(b);
+    if (idA.tmdb && idB.tmdb && idA.tmdb === idB.tmdb) return true;
+    if (idA.imdb && idB.imdb && idA.imdb === idB.imdb) return true;
+    if (idA.ns === idB.ns) {
+      if (_setsIntersect(idA.mals, idB.mals)) return true;
+      if (idA.ani > 0 && idB.ani > 0 && idA.ani === idB.ani) return true;
+      if (idA.md && idB.md && idA.md === idB.md) return true;
+    }
+    return false;
+  }
+
   function _itemsHaveConflictingExternalIds(a, b) {
     if (!a || !b) return false;
-    if (a.tmdb && b.tmdb && String(a.tmdb) !== String(b.tmdb)) return true;
-    if (a.imdbId && b.imdbId && String(a.imdbId) !== String(b.imdbId)) return true;
-    if (Number(a.aniId) > 0 && Number(b.aniId) > 0 && Number(a.aniId) !== Number(b.aniId)) return true;
-    const malA = Number(a.mal) || Number(a.shikiId) || 0;
-    const malB = Number(b.mal) || Number(b.shikiId) || 0;
-    if (malA > 0 && malB > 0 && malA !== malB) return true;
-    if (a.mdId && b.mdId && String(a.mdId) !== String(b.mdId)) return true;
+    const idA = extractItemExternalIdSet(a);
+    const idB = extractItemExternalIdSet(b);
+    if (idA.tmdb && idB.tmdb && idA.tmdb !== idB.tmdb) return true;
+    if (idA.imdb && idB.imdb && idA.imdb !== idB.imdb) return true;
+    if (idA.ns === idB.ns) {
+      if (idA.ani > 0 && idB.ani > 0 && idA.ani !== idB.ani) return true;
+      if (idA.mals.size > 0 && idB.mals.size > 0 && !_setsIntersect(idA.mals, idB.mals)) return true;
+      if (idA.md && idB.md && idA.md !== idB.md) return true;
+    }
     return false;
+  }
+
+  function normalizeContentTypeBucket(item) {
+    if (!item || typeof item !== 'object') return '';
+    const ns = getItemMediaNamespace(item);
+    const rawFmt = String(item.format || '').trim().toUpperCase();
+    const cat = String(item.category || '').trim();
+    if (ns === 'reading') {
+      if (rawFmt === 'ONE_SHOT') return 'ONE_SHOT';
+      if (cat === 'Ранобэ' || rawFmt === 'NOVEL' || rawFmt === 'LIGHT_NOVEL') return 'NOVEL';
+      return 'MANGA';
+    }
+    if (rawFmt === 'OVA' || rawFmt === 'OAD') return 'OVA';
+    if (rawFmt === 'SPECIAL' || rawFmt === 'TV_SPECIAL') return 'SPECIAL';
+    if (rawFmt === 'MOVIE' || rawFmt === 'FILM') return 'MOVIE';
+    if (rawFmt === 'MUSIC') return 'MUSIC';
+    if (rawFmt === 'TV' || rawFmt === 'TV_SHORT' || rawFmt === 'ONA') return 'SERIES';
+    const inferred = String(inferNormalizedFormat(item) || '').toUpperCase();
+    if (inferred === 'OVA' || inferred === 'OAD') return 'OVA';
+    if (inferred === 'SPECIAL') return 'SPECIAL';
+    if (inferred === 'MOVIE') return 'MOVIE';
+    if (inferred === 'TV' || inferred === 'TV_SHORT' || inferred === 'ONA') return 'SERIES';
+    if (cat === 'Фильм') return 'MOVIE';
+    if (cat === 'Сериал') return 'SERIES';
+    if (cat === 'Мультфильм') {
+      return (Number(item.eps) > 1 || Number(item.seasons) > 0 || String(item.tmdb || '').startsWith('tv/')) ? 'SERIES' : 'MOVIE';
+    }
+    if (cat === 'Аниме' && Number(item.eps) >= 2) return 'SERIES';
+    return '';
+  }
+
+  function _normExactDupTitle(str, stripBucketSuffix = '') {
+    let s = String(str || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[\(\[](?:(?:мини-)?сериал|тв-?1|tv-?1|1\s*сезон|season\s*1|тв|tv|\d{4})[\)\]]/gi, ' ')
+      .replace(/[«»"'„“”‘’`´:;.,!?~—–\-_/\\|()[\]{}]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (stripBucketSuffix === 'OVA') {
+      s = s.replace(/\s+(?:ova|oad)$/i, '').trim();
+    } else if (stripBucketSuffix === 'MOVIE') {
+      s = s.replace(/\s+(?:movie|film|фильм|полнометражный\s+фильм|the\s+movie)$/i, '').trim();
+    } else if (stripBucketSuffix === 'SPECIAL') {
+      s = s.replace(/\s+(?:special|спешл|спецвыпуск)$/i, '').trim();
+    }
+    return s;
+  }
+
+  function _collectCanonicalTitleVariants(item, bucket = '') {
+    const out = new Set();
+    if (!item || typeof item !== 'object') return out;
+    const raw = [
+      item.titleOrig,
+      item.orig,
+      item.origTitle,
+      item.romaji,
+      item.titleEn,
+      item.en,
+      item.title
+    ];
+    for (const r of raw) {
+      if (!r) continue;
+      const base = _normExactDupTitle(r, '');
+      if (base && base.length >= 2) out.add(base);
+      if (bucket) {
+        const stripped = _normExactDupTitle(r, bucket);
+        if (stripped && stripped.length >= 2) out.add(stripped);
+      }
+      const cjk = extractCjkCore(r);
+      if (cjk && cjk.length >= 2) out.add('cjk:' + cjk);
+    }
+    return out;
+  }
+
+  function _areDupMarkersCompatibleForBucket(a, b, bucket) {
+    const pickMarker = it => {
+      const fields = [it.title, it.titleEn || it.en, it.romaji, it.titleOrig || it.orig || it.origTitle];
+      for (const f of fields) {
+        const m = _extractImportMarker(f || '');
+        if (m) return m;
+      }
+      return '';
+    };
+    const mA = pickMarker(a);
+    const mB = pickMarker(b);
+    if (areSeasonMarkersCompatible(mA, mB)) return true;
+    // Если тип контента у обоих явно OVA/MOVIE/SPECIAL, допускаем отличие лишь в наличии слова «OVA»/«Фильм»/«Спешл» в заголовке одного из них
+    const stripFmtOnly = m => {
+      if (bucket === 'OVA' && m === 'ova') return '';
+      if (bucket === 'MOVIE' && m === 'фильм') return '';
+      if (bucket === 'SPECIAL' && m === 'спешл') return '';
+      return m;
+    };
+    return areSeasonMarkersCompatible(stripFmtOnly(mA), stripFmtOnly(mB));
+  }
+
+  // Точное определение кросс-базового дубликата (Shikimori / AniList / MAL / TMDB):
+  // 1) Общий внешний ID (mal_id/shikiId, aniId, tmdb, imdbId, mdId в одном пространстве имён), ИЛИ
+  // 2) Полное совпадение оригинального/канонического названия, года выхода и типа контента (фильм/сериал/OVA/спешл/манга/ранобэ).
+  function isExactCrossSourceDuplicate(a, b) {
+    if (!a || !b || a === b) return { isDuplicate: false, reason: '' };
+    if (_itemsHaveConflictingExternalIds(a, b)) return { isDuplicate: false, reason: '' };
+    if (haveSharedExternalCatalogId(a, b)) return { isDuplicate: true, reason: 'shared_id' };
+
+    const nsA = getItemMediaNamespace(a);
+    const nsB = getItemMediaNamespace(b);
+    if (nsA !== nsB) return { isDuplicate: false, reason: '' };
+
+    const ya = parseInt(a.year, 10) || 0;
+    const yb = parseInt(b.year, 10) || 0;
+    if (ya < 1900 || yb < 1900 || ya !== yb) return { isDuplicate: false, reason: '' };
+
+    const typeA = normalizeContentTypeBucket(a);
+    const typeB = normalizeContentTypeBucket(b);
+    if (!typeA || !typeB || typeA !== typeB) return { isDuplicate: false, reason: '' };
+
+    if (nsA === 'watch') {
+      const epsA = parseInt(a.eps, 10) || 0;
+      const epsB = parseInt(b.eps, 10) || 0;
+      if (epsA > 0 && epsB > 0 && ((epsA <= 2 && epsB >= 6) || (epsB <= 2 && epsA >= 6))) {
+        return { isDuplicate: false, reason: '' };
+      }
+    }
+
+    if (!_areDupMarkersCompatibleForBucket(a, b, typeA)) {
+      return { isDuplicate: false, reason: '' };
+    }
+
+    const titlesA = _collectCanonicalTitleVariants(a, typeA);
+    const titlesB = _collectCanonicalTitleVariants(b, typeB);
+    if (_setsIntersect(titlesA, titlesB)) {
+      return { isDuplicate: true, reason: 'orig_year_type' };
+    }
+    return { isDuplicate: false, reason: '' };
+  }
+
+  function _scorePosterCandidate(url) {
+    const u = String(url || '').trim();
+    if (!u) return 0;
+    if (/(?:missing|no[_-]?poster|placeholder|default\.png|blank\.)/i.test(u)) return 0;
+    if (/^data:image\//i.test(u)) return 25;
+    if (!/^https?:\/\//i.test(u)) return 0;
+    let s = 100;
+    if (/\/(?:extraLarge|large|original|w500|w780|w600|main_2x)\b/i.test(u)) s += 15;
+    if (/\/(?:preview|x48|x96|w92|w154|w185|thumb)\b/i.test(u)) s -= 15;
+    if (/anilist\.co|tmdb\.org|cub\.|shikimori|shiki|myanimelist|mangadex/i.test(u)) s += 5;
+    return s;
+  }
+
+  function pickBestPosterForMergedItem(a, b) {
+    const pool = [];
+    const seen = new Set();
+    const push = u => {
+      const s = String(u || '').trim();
+      if (!s || seen.has(s) || _scorePosterCandidate(s) <= 0) return;
+      seen.add(s);
+      pool.push(s);
+    };
+    push(a?.poster);
+    (Array.isArray(a?.posterFallbacks) ? a.posterFallbacks : []).forEach(push);
+    push(b?.poster);
+    (Array.isArray(b?.posterFallbacks) ? b.posterFallbacks : []).forEach(push);
+    if (!pool.length) {
+      return { poster: String(a?.poster || b?.poster || '').trim(), posterFallbacks: [] };
+    }
+    const ranked = pool
+      .map((u, idx) => ({ u, idx, score: _scorePosterCandidate(u) }))
+      .sort((x, y) => (y.score - x.score) || (x.idx - y.idx));
+    return {
+      poster: ranked[0].u,
+      posterFallbacks: ranked.map(x => x.u).slice(0, 6)
+    };
+  }
+
+  function pickBestExtRatingForMergedItem(a, b) {
+    const parseR = it => {
+      const v = Number(String(it?.extRating ?? it?.ext ?? '').replace(',', '.'));
+      return (Number.isFinite(v) && v > 0 && v <= 10) ? Math.round(v * 100) / 100 : 0;
+    };
+    const rA = parseR(a);
+    const rB = parseR(b);
+    if (rB > rA) {
+      return {
+        extRating: b?.extRating ?? b?.ext ?? rB,
+        ext: b?.ext ?? b?.extRating ?? rB,
+        extSrc: String(b?.extSrc || b?.src || a?.extSrc || a?.src || '')
+      };
+    }
+    if (rA > 0) {
+      return {
+        extRating: a?.extRating ?? a?.ext ?? rA,
+        ext: a?.ext ?? a?.extRating ?? rA,
+        extSrc: String(a?.extSrc || a?.src || b?.extSrc || b?.src || '')
+      };
+    }
+    return {
+      extRating: a?.extRating || b?.extRating || '',
+      ext: a?.ext || b?.ext || '',
+      extSrc: String(a?.extSrc || a?.src || b?.extSrc || b?.src || '')
+    };
   }
 
   // Транзитивное объединение дубликатов в связные группы (BFS) с защитой от склейки разных сезонов/ID
@@ -5376,11 +5657,16 @@
           if (j === curIdx || j < 0 || j >= n || visited[j]) return;
           const cand = list[j];
           if (!cand) return;
-          if (!areSameFn(curItem, cand)) return;
+          const exactCur = isExactCrossSourceDuplicate(curItem, cand);
+          if (!exactCur.isDuplicate && !areSameFn(curItem, cand)) return;
           // Проверяем совместимость со ВСЕМИ уже вошедшими в группу элементами (защита от транзитивного моста между разными сезонами)
           for (const gIdx of groupIndices) {
             const member = list[gIdx];
             if (_itemsHaveConflictingExternalIds(member, cand)) return;
+            // Общий внешний ID (mal_id / shikiId / aniId / tmdb / imdbId / mdId) или точное совпадение (оригинал + год + тип)
+            // считаются авторитетным совпадением и не должны отбрасываться из-за различий SPECIAL vs MOVIE между базами
+            const exactMem = isExactCrossSourceDuplicate(member, cand);
+            if (exactMem.isDuplicate) continue;
             if (!areFormatsAndEpisodesCompatible(member, cand)) return;
             const mA = _extractImportMarker(member.title || member.titleEn || member.romaji || '');
             const mB = _extractImportMarker(cand.title || cand.titleEn || cand.romaji || '');
@@ -5404,6 +5690,181 @@
     }
 
     return groups;
+  }
+
+  // Делит найденные группы дубликатов на:
+  // - autoGroups: точные дубликаты (общий ID либо точное совпадение оригинала/названия + года + типа) — склеиваются автоматически без участия пользователя
+  // - manualGroups: нечёткие / спорные совпадения — требуют подтверждения пользователем
+  function splitDuplicateGroupsByAutoEligibility(groups) {
+    const autoGroups = [];
+    const manualGroups = [];
+    for (const grp of (Array.isArray(groups) ? groups : [])) {
+      if (!Array.isArray(grp) || grp.length < 2) continue;
+      // Проверяем, что группа связна по точным кросс-базовым правилам и не имеет конфликтов ID
+      let hasConflict = false;
+      for (let i = 0; i < grp.length && !hasConflict; i++) {
+        for (let j = i + 1; j < grp.length; j++) {
+          if (_itemsHaveConflictingExternalIds(grp[i], grp[j])) {
+            hasConflict = true;
+            break;
+          }
+        }
+      }
+      if (hasConflict) {
+        manualGroups.push(grp);
+        continue;
+      }
+      const seen = new Uint8Array(grp.length);
+      seen[0] = 1;
+      const q = [0];
+      let reached = 1;
+      while (q.length) {
+        const u = q.shift();
+        for (let v = 0; v < grp.length; v++) {
+          if (seen[v]) continue;
+          if (isExactCrossSourceDuplicate(grp[u], grp[v]).isDuplicate) {
+            seen[v] = 1;
+            reached++;
+            q.push(v);
+          }
+        }
+      }
+      if (reached === grp.length) autoGroups.push(grp);
+      else manualGroups.push(grp);
+    }
+    return { autoGroups, manualGroups };
+  }
+
+  // Дедупликация одинаковых частей внутри одной франшизы (сохраняет лучший постер, рейтинг и пользовательский прогресс)
+  function deduplicateFranchiseParts(partsList) {
+    const list = (Array.isArray(partsList) ? partsList : []).filter(x => x && typeof x === 'object');
+    if (list.length < 2) return list.slice();
+
+    const statusPriority = st => {
+      if (st === 'Просмотрено/Прочитано') return 5;
+      if (st === 'Пересматриваю') return 4;
+      if (st === 'Смотрю/Читаю') return 3;
+      if (st === 'Отложено') return 2;
+      if (st === 'Брошено') return 1;
+      return 0;
+    };
+    const hasRuStr = s => /[а-яё]/i.test(String(s || ''));
+    const partQualityScore = it => {
+      let s = 0;
+      const ids = extractItemExternalIdSet(it);
+      if (ids.ani || ids.mals.size || ids.tmdb || ids.imdb || ids.md) s += 40;
+      s += statusPriority(it.status) * 6;
+      if (Number(it.rating) > 0) s += 20;
+      if (hasRuStr(it.title)) s += 8;
+      s += Math.round(_scorePosterCandidate(it.poster) / 10);
+      const er = Number(String(it.extRating ?? it.ext ?? '').replace(',', '.')) || 0;
+      if (er > 0) s += Math.min(10, er);
+      if (it.description || it.desc) s += 4;
+      return s;
+    };
+
+    const areFranchisePartsDuplicate = (a, b) => {
+      if (_itemsHaveConflictingExternalIds(a, b)) return false;
+      if (isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
+      // Дополнительно внутри одной франшизы: одинаковые название + год + тип (даже если один из элементов без внешнего ID)
+      const nsA = getItemMediaNamespace(a);
+      const nsB = getItemMediaNamespace(b);
+      if (nsA !== nsB) return false;
+      const ya = parseInt(a.year, 10) || 0;
+      const yb = parseInt(b.year, 10) || 0;
+      if (ya > 0 && yb > 0 && ya !== yb) return false;
+      if (ya <= 0 && yb <= 0) return false;
+      const typeA = normalizeContentTypeBucket(a);
+      const typeB = normalizeContentTypeBucket(b);
+      if (typeA && typeB && typeA !== typeB) return false;
+      if (!typeA && !typeB) return false;
+      if (!_areDupMarkersCompatibleForBucket(a, b, typeA || typeB)) return false;
+      const epsA = parseInt(a.eps, 10) || 0;
+      const epsB = parseInt(b.eps, 10) || 0;
+      if (nsA === 'watch' && epsA > 0 && epsB > 0 && ((epsA <= 2 && epsB >= 6) || (epsB <= 2 && epsA >= 6))) return false;
+      const tA = _collectCanonicalTitleVariants(a, typeA || typeB);
+      const tB = _collectCanonicalTitleVariants(b, typeA || typeB);
+      return _setsIntersect(tA, tB);
+    };
+
+    const clusters = [];
+    const visited = new Uint8Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      if (visited[i]) continue;
+      visited[i] = 1;
+      const grp = [list[i]];
+      for (let j = i + 1; j < list.length; j++) {
+        if (visited[j]) continue;
+        if (grp.some(member => areFranchisePartsDuplicate(member, list[j])) && !grp.some(member => _itemsHaveConflictingExternalIds(member, list[j]))) {
+          visited[j] = 1;
+          grp.push(list[j]);
+        }
+      }
+      clusters.push(grp);
+    }
+
+    return clusters.map(grp => {
+      if (grp.length === 1) return grp[0];
+      const ranked = grp.slice().sort((x, y) => partQualityScore(y) - partQualityScore(x));
+      let merged = { ...ranked[0] };
+      const mergedIds = [];
+      const pushId = x => {
+        if (x && x.id != null && !mergedIds.includes(String(x.id))) mergedIds.push(String(x.id));
+      };
+      pushId(merged);
+
+      for (let k = 1; k < ranked.length; k++) {
+        const other = ranked[k];
+        pushId(other);
+
+        // Лучший постер и запасные постеры
+        const bestPoster = pickBestPosterForMergedItem(merged, other);
+        if (bestPoster.poster) merged.poster = bestPoster.poster;
+        if (bestPoster.posterFallbacks.length) merged.posterFallbacks = bestPoster.posterFallbacks;
+
+        // Лучший внешний рейтинг
+        const bestRating = pickBestExtRatingForMergedItem(merged, other);
+        if (bestRating.extRating) merged.extRating = bestRating.extRating;
+        if (bestRating.ext) merged.ext = bestRating.ext;
+        if (bestRating.extSrc) merged.extSrc = bestRating.extSrc;
+
+        // Пользовательский статус, оценка и прогресс
+        if (statusPriority(other.status) > statusPriority(merged.status)) merged.status = other.status;
+        const mrA = Number(merged.rating) || 0;
+        const mrB = Number(other.rating) || 0;
+        if (mrB > mrA) merged.rating = other.rating;
+        merged.fav = Boolean(merged.fav || other.fav);
+        merged.pin = Boolean(merged.pin || other.pin);
+        merged.watchedEps = Math.max(Number(merged.watchedEps) || 0, Number(other.watchedEps) || 0);
+        merged.eps = Math.max(Number(merged.eps) || 0, Number(other.eps) || 0);
+        if (!merged.dur && other.dur) merged.dur = other.dur;
+        if (!merged.year && other.year) merged.year = other.year;
+        if (!merged.format && other.format) merged.format = other.format;
+
+        // Внешние ID со всех баз
+        if (!Number(merged.aniId) && Number(other.aniId) > 0) merged.aniId = Number(other.aniId);
+        if (!Number(merged.mal) && Number(other.mal) > 0) merged.mal = Number(other.mal);
+        if (!Number(merged.shikiId) && Number(other.shikiId) > 0) merged.shikiId = Number(other.shikiId);
+        if (!merged.mal && merged.shikiId) merged.mal = merged.shikiId;
+        if (!merged.tmdb && other.tmdb) merged.tmdb = other.tmdb;
+        if (!merged.imdbId && other.imdbId) merged.imdbId = other.imdbId;
+        if (!merged.mdId && other.mdId) merged.mdId = other.mdId;
+
+        // Русское название в приоритете с сохранением оригинала
+        if (hasRuStr(other.title) && !hasRuStr(merged.title)) {
+          if (!merged.titleEn && merged.title) merged.titleEn = merged.title;
+          merged.title = other.title;
+        }
+        ['titleEn', 'en', 'romaji', 'titleOrig', 'orig', 'description', 'desc', 'studio', 'author', 'trailerId'].forEach(f => {
+          if (!merged[f] && other[f]) merged[f] = other[f];
+        });
+        if (Array.isArray(other.tags) && other.tags.length) {
+          merged.tags = [...new Set([...(Array.isArray(merged.tags) ? merged.tags : []), ...other.tags])];
+        }
+      }
+      if (mergedIds.length > 1) merged._mergedPartIds = mergedIds;
+      return merged;
+    });
   }
 
   // Идемпотентный планировщик слияния дубликатов: удаляет дубликаты по ссылке на объект (не теряя победителя даже при совпадении id)
@@ -6257,9 +6718,12 @@
 
     buckets.forEach(indices => {
       const rawParts = indices.map(i => list[i]);
-      const partInfos = indices.map(i => infos[i]);
+      const dedupedParts = opts?.deduplicateParts === false
+        ? rawParts
+        : deduplicateFranchiseParts(rawParts);
+      const partInfos = dedupedParts.map(extractFranchiseRootInfo);
       // Сортируем части внутри франшизы хронологически: по году, затем основной сериал/фильм раньше OVA/спешлов
-      const parts = rawParts.slice().sort((a, b) => {
+      const parts = dedupedParts.slice().sort((a, b) => {
         const ya = Number(a.year) || 9999;
         const yb = Number(b.year) || 9999;
         if (ya !== yb) return ya - yb;
@@ -6597,7 +7061,16 @@
     markItemSkipAutoMatch,
     buildExternalSourceUrlForCandidate,
     filterAmbiguousCatalogCandidates,
-    planManualItemBindToCatalog
+    planManualItemBindToCatalog,
+    getItemMediaNamespace,
+    extractItemExternalIdSet,
+    haveSharedExternalCatalogId,
+    normalizeContentTypeBucket,
+    isExactCrossSourceDuplicate,
+    pickBestPosterForMergedItem,
+    pickBestExtRatingForMergedItem,
+    splitDuplicateGroupsByAutoEligibility,
+    deduplicateFranchiseParts
   };
 
   if (typeof module !== 'undefined' && module.exports) {

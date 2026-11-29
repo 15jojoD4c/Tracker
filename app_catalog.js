@@ -2060,6 +2060,7 @@ function renderChips() {
     status: $('statusFilter')?.value || 'Все',
     ongOnly: Boolean(ongOnly),
     finOnly: Boolean(finOnly),
+    progFilter: typeof progFilter !== 'undefined' ? progFilter : 'all',
     tagValue: $('tagFilter')?.value || 'Все',
     tagLabel: $('tagFilter')?.selectedOptions?.[0]?.textContent || '',
     listValue: $('listFilter')?.value || 'Все',
@@ -2075,6 +2076,8 @@ function renderChips() {
         if (state.status !== 'Все') filters.push({ key: 'status', label: getStatusLabelForCategory(state.status, state.cat) });
         if (state.ongOnly) filters.push({ key: 'ongOnly', label: 'Онгоинг' });
         if (state.finOnly) filters.push({ key: 'finOnly', label: 'Завершено' });
+        if (state.progFilter === 'in_progress') filters.push({ key: 'progFilter', label: '▶ В процессе' });
+        else if (state.progFilter === 'unfinished') filters.push({ key: 'progFilter', label: '⏳ Недосмотрено' });
         if (state.tagValue !== 'Все') filters.push({ key: 'tag', label: 'Жанр: ' + state.tagLabel });
         if (state.listValue !== 'Все') filters.push({ key: 'list', label: state.listLabel });
         if (state.xf && state.xf.v) filters.push({ key: 'xf', label: `${{author: 'Автор', studio: 'Студия', source: 'Источник'}[state.xf.k] || 'Фильтр'}: ${state.xf.v}` });
@@ -2095,6 +2098,12 @@ function renderChips() {
   }
 
   const removeHandlers = {
+    progFilter: () => {
+      if (typeof progFilter !== 'undefined') progFilter = 'all';
+      $('progInProgressBtn')?.classList.remove('on');
+      $('progUnfinishedBtn')?.classList.remove('on');
+      render(false);
+    },
     search: () => { if ($('searchInput')) $('searchInput').value = ''; render(false); },
     cat: () => { if (typeof resetCollectionCategoryToAll === 'function') resetCollectionCategoryToAll(true); },
     kind: () => {

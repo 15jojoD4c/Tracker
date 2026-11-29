@@ -175,8 +175,36 @@ function safePosterUrl(u) {
   return s;
 }
 
+function _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, timeoutMs = 7500) {
+  if (!imgEl) return;
+  if (imgEl._posterStallTimer) {
+    clearTimeout(imgEl._posterStallTimer);
+    imgEl._posterStallTimer = 0;
+  }
+  const src = String(imgEl.src || '');
+  if (!src || src === FALL || src.startsWith('data:')) return;
+  imgEl._posterStallTimer = setTimeout(() => {
+    imgEl._posterStallTimer = 0;
+    if ((imgEl.dataset.posterReqTok || '') !== reqTok || imgEl.dataset.posterFailed === '1') return;
+    if (!imgEl.isConnected || (imgEl.complete && imgEl.naturalWidth > 0)) return;
+    const isVisibleOrEager = imgEl.loading !== 'lazy' || (() => {
+      try {
+        const r = imgEl.getBoundingClientRect();
+        return r.width > 0 && r.top < (window.innerHeight || 900) + 600;
+      } catch (e) { return false; }
+    })();
+    if (isVisibleOrEager) {
+      handlePosterImgError(imgEl, raw, itemRef);
+    }
+  }, timeoutMs);
+}
+
 function _finalizePosterFailure(imgEl) {
   if (!imgEl) return;
+  if (imgEl._posterStallTimer) {
+    clearTimeout(imgEl._posterStallTimer);
+    imgEl._posterStallTimer = 0;
+  }
   imgEl.dataset.posterFailed = '1';
   imgEl.onerror = null;
   imgEl.src = FALL;
@@ -239,12 +267,14 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
         const curPos = tmdbChain.indexOf(currentSrc);
         nextIdx = curPos >= 0 ? curPos + 1 : 0;
       }
-      while (nextIdx < tmdbChain.length && tmdbChain[nextIdx] === currentSrc) {
+      const wsrvBlocked = !_hostCircuitBreaker.canTry('wsrv.nl');
+      while (nextIdx < tmdbChain.length && (tmdbChain[nextIdx] === currentSrc || (wsrvBlocked && tmdbChain[nextIdx].includes('wsrv.nl')))) {
         nextIdx++;
       }
       if (nextIdx < tmdbChain.length) {
         imgEl.dataset.posterStep = String(nextIdx + 1);
         imgEl.src = tmdbChain[nextIdx];
+        _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 6500);
         return;
       }
       candIdx++;
@@ -255,19 +285,22 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
     if (step === 0 && currentSrc.includes('wsrv.nl')) step = 1;
     else if (step === 0 && currentSrc.includes('i0.wp.com/')) step = 2;
 
-    if (step < 1 && /^https?:\/\//i.test(raw) && !currentSrc.includes('wsrv.nl')) {
+    if (step < 1 && /^https?:\/\//i.test(raw) && !currentSrc.includes('wsrv.nl') && _hostCircuitBreaker.canTry('wsrv.nl')) {
       imgEl.dataset.posterStep = '1';
       imgEl.src = 'https://wsrv.nl/?url=' + encodeURIComponent(raw);
+      _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 6500);
       return;
     }
     if (step < 2 && /^https?:\/\//i.test(raw)) {
       imgEl.dataset.posterStep = '2';
       imgEl.src = 'https://i0.wp.com/' + raw.replace(/^https?:\/\//i, '');
+      _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 6500);
       return;
     }
     if (step < 3 && /^https?:\/\//i.test(raw) && currentSrc !== raw) {
       imgEl.dataset.posterStep = '3';
       imgEl.src = raw;
+      _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 6500);
       return;
     }
     candIdx++;
@@ -367,21 +400,8 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
   imgEl.src = targetSrc;
   if (targetSrc === FALL || (imgEl.complete && imgEl.naturalWidth > 0)) {
     imgEl.classList.add('ld');
-  } else if (!targetSrc.startsWith('data:')) {
-    imgEl._posterStallTimer = setTimeout(() => {
-      imgEl._posterStallTimer = 0;
-      if ((imgEl.dataset.posterReqTok || '') !== reqTok || imgEl.dataset.posterFailed === '1') return;
-      if (!imgEl.isConnected || (imgEl.complete && imgEl.naturalWidth > 0)) return;
-      const isVisibleOrEager = imgEl.loading !== 'lazy' || (() => {
-        try {
-          const r = imgEl.getBoundingClientRect();
-          return r.width > 0 && r.top < (window.innerHeight || 900) + 600;
-        } catch (e) { return false; }
-      })();
-      if (isVisibleOrEager) {
-        handlePosterImgError(imgEl, raw, itemRef);
-      }
-    }, 7500);
+  } else {
+    _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 7500);
   }
   if (!raw && Number(itemRef?.mal) > 0 && ['Аниме', 'Манга', 'Ранобэ'].includes(itemRef?.category)) {
     _fetchJikanPoster(itemRef.mal, itemRef.category).then(jUrl => {
@@ -5883,6 +5903,7 @@ function render(appendMore = false) {
     grid.replaceChildren();
   }
   grid.className = 'grid' + (view === 'list' ? ' list' : '');
+  if (typeof syncColSearchClearBtn === 'function') syncColSearchClearBtn();
   if ($('viewBtn')) {
     $('viewBtn').textContent = view === 'list' ? 'Вид: Список' : 'Вид: Сетка';
   }
@@ -5891,7 +5912,33 @@ function render(appendMore = false) {
     $('colMoreBtn').classList.toggle('has-filter', _moreFilterCount > 0);
     $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Дополнительно (${_moreFilterCount}) ▾` : 'Дополнительно ▾';
   }
-  if ($('colMoreResetBtn')) {
+  const syncColSearchClearBtn = () => {
+  const clr = $('colSearchClear');
+  if (clr) clr.style.display = ($('searchInput')?.value || '').trim() ? 'grid' : 'none';
+};
+if ($('searchInput')) {
+  $('searchInput').addEventListener('input', syncColSearchClearBtn);
+  $('searchInput').addEventListener('keydown', e => {
+    if (e.key === 'Escape' && $('searchInput').value) {
+      e.preventDefault();
+      e.stopPropagation();
+      $('searchInput').value = '';
+      syncColSearchClearBtn();
+      render(false);
+    }
+  });
+}
+if ($('colSearchClear')) {
+  $('colSearchClear').onclick = () => {
+    if ($('searchInput')) {
+      $('searchInput').value = '';
+      $('searchInput').focus();
+    }
+    syncColSearchClearBtn();
+    render(false);
+  };
+}
+if ($('colMoreResetBtn')) {
     $('colMoreResetBtn').style.display = _moreFilterCount > 0 ? '' : 'none';
   }
   const visItems = getVisibleItems();
@@ -7277,6 +7324,7 @@ const flushPendingUiProfileSync = () => {
   return profCloud(false);
 };
 const uiSync = () => {
+  if (typeof window.refreshDataModalTimestamps === 'function') { try { window.refreshDataModalTimestamps(); } catch (e) {} }
   if (user && !user.isLocal) {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}
   }
@@ -8444,12 +8492,15 @@ $('saveItemBtn').onclick = async () => {
     if (!completedAtTs && isDoneSt) completedAtTs = Date.now();
     if (!isDoneSt && !dateInputVal) completedAtTs = 0;
 
-    const oldRec = editId ? items.find(x => x.id === Number(editId)) : null;
+    const oldRec = editId ? items.find(x => String(x.id) === String(editId)) : null;
     let finalPoster = posterValue || ($('inputPoster')?.value || '').trim();
     if (finalPoster.startsWith('//')) finalPoster = 'https:' + finalPoster;
     const nowActionTs = Date.now();
+    const resolvedId = editId
+      ? (oldRec ? oldRec.id : (Number.isFinite(Number(editId)) ? Number(editId) : String(editId)))
+      : newId();
     const it = {
-      id: editId ? Number(editId) : newId(),
+      id: resolvedId,
       addedAt: oldRec?.addedAt || (editId ? born(oldRec || {}) : nowActionTs) || nowActionTs,
       updatedAt: nowActionTs,
       lastActionAt: nowActionTs,
@@ -8503,9 +8554,9 @@ $('saveItemBtn').onclick = async () => {
     }
 
     if (picked.trailerId) it.trailerId = picked.trailerId;
-    const old = items.find(x => x.id === it.id);
+    const old = oldRec || items.find(x => String(x.id) === String(it.id));
     if (old) {
-      ['pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'vols', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
+      ['myNote', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'vols', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
         if (old[k] && !it[k]) it[k] = old[k];
       });
       if (it.aniId || it.mal || it.shikiId || it.mdId || (it.tmdb && String(it.tmdb).includes('/')) || it.imdbId) {

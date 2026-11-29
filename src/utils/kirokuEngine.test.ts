@@ -4768,3 +4768,43 @@ test('D2 Progress Filters: matchesCollectionProgressFilter distinguishes in_prog
   assert.equal(KirokuEngine.matchesCollectionProgressFilter(planned, 'unfinished'), false);
 });
 
+test('Active Filter Chips: collectCollectionActiveFilters includes progFilter (in_progress / unfinished)', () => {
+  const resInProg = KirokuEngine.collectCollectionActiveFilters({ progFilter: 'in_progress' });
+  assert.equal(resInProg.totalCount, 1);
+  assert.equal(resInProg.filters[0].key, 'progFilter');
+  assert.equal(resInProg.filters[0].label, '▶ В процессе');
+
+  const resUnfin = KirokuEngine.collectCollectionActiveFilters({ progFilter: 'unfinished', ongOnly: true });
+  assert.equal(resUnfin.totalCount, 2);
+  assert.equal(resUnfin.showResetAll, true);
+  assert.ok(resUnfin.filters.some((f: any) => f.key === 'progFilter' && f.label === '⏳ Недосмотрено'));
+});
+
+test('Deferred replaceAll import: collectReplacedItemDeleteIds queues removed old items and keeps retained IDs', () => {
+  const prev = [
+    { id: 101, _docId: 'uid1_101', title: 'Старый тайтл 1' },
+    { id: 102, title: 'Сохранённый в бэкапе' },
+    { id: 103, title: 'Старый тайтл 2' }
+  ];
+  const next = [
+    { id: 102, title: 'Сохранённый в бэкапе' },
+    { id: 200, title: 'Новый тайтл' }
+  ];
+  const delIds = KirokuEngine.collectReplacedItemDeleteIds(prev, next, 'uid1');
+  assert.ok(delIds.includes('uid1_101'));
+  assert.ok(delIds.includes('101'));
+  assert.ok(delIds.includes('uid1_103'));
+  assert.ok(delIds.includes('103'));
+  assert.ok(!delIds.includes('102'));
+  assert.ok(!delIds.includes('uid1_102'));
+});
+
+test('Duplicate Merge Status: pickHigherPriorityMergedStatus preserves completed/active progress over lower-priority statuses', () => {
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Отложено', 'Просмотрено/Прочитано'), 'Просмотрено/Прочитано');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Брошено', 'Просмотрено/Прочитано'), 'Просмотрено/Прочитано');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Смотрю/Читаю', 'Просмотрено/Прочитано'), 'Просмотрено/Прочитано');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Отложено', 'Смотрю/Читаю'), 'Смотрю/Читаю');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('В планах', 'Брошено'), 'Брошено');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Просмотрено/Прочитано', 'В планах'), 'Просмотрено/Прочитано');
+});
+

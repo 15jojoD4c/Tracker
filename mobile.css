@@ -315,7 +315,6 @@ body[data-pview="collection"] .hyb-subtabs-bar {
 }
 
 .fav-subtabs-bar {
-  display: flex !important;
   flex-wrap: wrap !important;
   gap: 5px !important;
   margin: -2px 0 8px !important;
@@ -772,6 +771,12 @@ html[data-theme=white] #catFilters #chips .cg-chip-reset-all {
   width: 100%;
   padding: 8px !important;
   margin-bottom: 6px !important;
+}
+
+#colToolbar .col-search-wrap {
+  grid-column: 1 / -1 !important;
+  width: 100%;
+  min-width: 0;
 }
 
 #colToolbar #searchInput {

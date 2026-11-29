@@ -1298,6 +1298,7 @@
     const listLabel = String(s.listLabel || listValue).trim();
     const ongOnly = Boolean(s.ongOnly);
     const finOnly = Boolean(s.finOnly);
+    const progFilter = String(s.progFilter || 'all').trim();
     const xf = s.xf && typeof s.xf === 'object' && s.xf.v ? s.xf : null;
 
     if (q) filters.push({ key: 'search', label: `🔍 «${q}»` });
@@ -1320,6 +1321,8 @@
     }
     if (ongOnly) filters.push({ key: 'ongOnly', label: 'Онгоинг' });
     if (finOnly) filters.push({ key: 'finOnly', label: 'Завершено' });
+    if (progFilter === 'in_progress') filters.push({ key: 'progFilter', label: '▶ В процессе' });
+    else if (progFilter === 'unfinished') filters.push({ key: 'progFilter', label: '⏳ Недосмотрено' });
     if (tagValue !== 'Все') {
       filters.push({ key: 'tag', label: `Жанр: ${tagLabel}` });
     }
@@ -7278,6 +7281,44 @@
     return true;
   }
 
+
+  function collectReplacedItemDeleteIds(prevItems, nextItems, uid) {
+    const prev = Array.isArray(prevItems) ? prevItems.filter(Boolean) : [];
+    const next = Array.isArray(nextItems) ? nextItems.filter(Boolean) : [];
+    const nextIdSet = new Set(next.map(it => it.id != null ? String(it.id) : '').filter(Boolean));
+    const uidPrefix = uid ? (String(uid) + '_') : '';
+    const delIds = new Set();
+    for (const old of prev) {
+      const oldIdStr = old.id != null ? String(old.id) : '';
+      if (oldIdStr && nextIdSet.has(oldIdStr)) continue;
+      if (old._docId) delIds.add(String(old._docId));
+      if (oldIdStr) {
+        delIds.add(oldIdStr);
+        if (uidPrefix) delIds.add(uidPrefix + oldIdStr);
+      }
+    }
+    return [...delIds];
+  }
+
+
+  function pickHigherPriorityMergedStatus(statusA, statusB) {
+    const rank = st => {
+      const s = String(st || '').trim();
+      if (s === 'Просмотрено/Прочитано') return 6;
+      if (s === 'Пересматриваю') return 5;
+      if (s === 'Смотрю/Читаю') return 4;
+      if (s === 'Отложено') return 3;
+      if (s === 'Брошено') return 2;
+      if (s === 'В планах') return 1;
+      return 0;
+    };
+    const a = String(statusA || '').trim();
+    const b = String(statusB || '').trim();
+    if (!a) return b;
+    if (!b) return a;
+    return rank(b) > rank(a) ? b : a;
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -7451,6 +7492,8 @@
     compactLocalStorageQuotaGuard,
     evaluateBackupReminderState,
     matchesCollectionProgressFilter,
+    collectReplacedItemDeleteIds,
+    pickHigherPriorityMergedStatus,
     computePosterZoomScale,
     clampPosterPanOffset,
     extractFranchiseRootInfo,

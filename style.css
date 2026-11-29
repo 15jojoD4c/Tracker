@@ -1574,7 +1574,7 @@ html[data-theme=white] .cloud-empty-notice p{color:#475569}
 
   /* Панель инструментов коллекции */
   #colToolbar{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:center}
-  #colToolbar #searchInput{grid-column:1 / -1;width:100%;min-width:0}
+  #colToolbar .col-search-wrap,#colToolbar #searchInput{grid-column:1 / -1;width:100%;min-width:0}
   #colToolbar #viewBtn,#colToolbar #colMobSizeBtn,#colToolbar #selBtn,#colToolbar #colMoreWrap,#colToolbar #colMoreBtn,#colToolbar #colFranchiseBtn{width:100%;min-width:0;min-height:40px;height:40px;justify-content:center;font-size:13px;padding:8px 8px}
   #catFilters{display:flex!important;flex-wrap:wrap!important;overflow-x:visible;gap:6px;padding-bottom:2px}
   #catFilters #countInfo{width:100%;margin-left:0!important;margin-top:2px}
@@ -3018,4 +3018,48 @@ html[data-theme=white] .data-backup-reminder.is-info {
   margin-left: 6px;
   vertical-align: middle;
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+}
+
+/* Кнопка быстрой очистки поиска в «Моей коллекции» */
+.col-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+.col-search-wrap #searchInput {
+  width: 100%;
+  min-width: 0;
+  padding-right: 34px;
+}
+#colSearchClear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: rgba(255, 255, 255, 0.1);
+  border: 0;
+  color: var(--tx, #fff);
+  width: 22px;
+  height: 22px;
+  border-radius: var(--rad-sm);
+  cursor: pointer;
+  display: none;
+  place-items: center;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+#colSearchClear:hover {
+  background: var(--ac);
+  color: #fff;
+}
+html[data-theme=white] #colSearchClear {
+  background: rgba(0, 0, 0, 0.08);
+  color: #14161f;
+}
+html[data-theme=white] #colSearchClear:hover {
+  background: var(--ac);
+  color: #fff;
 }

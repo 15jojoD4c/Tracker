@@ -4806,11 +4806,6 @@ function syncHybridStatusTabsUI() {
   document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
     const st = btn.dataset.st;
     if (st === '__review__') return;
-    if (st === '__fav_chars__') {
-      btn.textContent = `Любимые персонажи (${favCharsCount})`;
-      btn.classList.toggle('on', favCharsOpen);
-      return;
-    }
     btn.textContent = `${labels[st] || st} (${counts[st] || 0})`;
     if (st === 'Любимое') {
       btn.classList.toggle('on', inFavSection);
@@ -6093,16 +6088,6 @@ document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
         renderReviewItemsTab();
       }
       $('profColWrap').style.display = 'none';
-      return;
-    }
-    if (st === '__fav_chars__') {
-      if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
-      $('profColWrap').style.display = 'none';
-      if ($('favCharsViewBox')) {
-        $('favCharsViewBox').style.display = 'block';
-        if (typeof renderFavCharsTab === 'function') renderFavCharsTab();
-      }
-      syncHybridStatusTabsUI();
       return;
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';

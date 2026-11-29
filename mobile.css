@@ -1,0 +1,2346 @@
+/* === Kirokucho: Выделенная мобильная таблица стилей (media="(max-width: 768px)") ===
+   Подключается только на экранах <= 768px и никак не затрагивает десктопную вёрстку. */
+
+html,
+body {
+  overflow-x: hidden;
+  max-width: 100%;
+  -webkit-text-size-adjust: 100%;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+input,
+select,
+textarea {
+  font-size: 16px !important;
+  max-width: 100%;
+}
+
+/* Отключаем тяжёлый backdrop-filter на мобильных GPU для плавной прокрутки */
+.pb,
+.menu,
+.toast,
+.mc,
+header,
+.cat-dd-menu,
+.pick-menu-pop,
+.hyb-more-pop,
+.toolbar-more-pop,
+.qa-float-menu,
+.cat-dd-btn,
+.btn-s,
+.fb,
+.kb,
+.tb,
+.tabs {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* === 1. Верхняя шапка и навигация === */
+header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  width: 100%;
+}
+
+.hdr-inner {
+  padding: 6px 10px !important;
+  min-height: 46px;
+  gap: 6px !important;
+  flex-wrap: nowrap !important;
+  align-items: center;
+  justify-content: space-between;
+  max-width: 100%;
+  overflow: visible;
+}
+
+.hdr-inner > .row {
+  min-width: 0;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.hdr-actions {
+  flex-shrink: 0;
+  flex-wrap: nowrap !important;
+  gap: 5px !important;
+}
+
+.brand {
+  width: 26px;
+  height: 26px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.logo {
+  font-size: 16px !important;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.hdr-info-btn {
+  width: 25px !important;
+  height: 25px !important;
+  min-width: 25px !important;
+  min-height: 25px !important;
+}
+
+.sync-lbl {
+  display: none !important;
+}
+
+.sync.clickable {
+  padding: 0 !important;
+  width: 30px !important;
+  height: 30px !important;
+  min-width: 30px !important;
+  min-height: 30px !important;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.sync.clickable.has-cnt {
+  width: auto !important;
+  min-width: 34px !important;
+  padding: 0 7px !important;
+  gap: 3px;
+}
+
+.sync.has-cnt .sync-cnt {
+  display: inline-flex !important;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+#openModalBtn {
+  min-height: 30px !important;
+  height: 30px !important;
+  padding: 0 9px !important;
+  font-size: 12px !important;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+header #sizeSel {
+  display: none !important;
+}
+
+.hdr-mob-size-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px !important;
+  height: 30px !important;
+  padding: 0 8px !important;
+  font-size: 12px !important;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.av {
+  width: 30px !important;
+  height: 30px !important;
+  flex-shrink: 0;
+}
+
+.app-container {
+  width: 100%;
+  max-width: 100%;
+  padding: 10px 10px calc(76px + env(safe-area-inset-bottom)) !important;
+  overflow-x: clip;
+}
+
+/* Баннер статуса облака — компактная вертикальная компоновка */
+.cloud-status-banner {
+  padding: 10px 12px !important;
+  gap: 8px !important;
+  margin-bottom: 10px !important;
+}
+
+.cloud-banner-body {
+  min-width: 0 !important;
+  width: 100%;
+}
+
+.cloud-banner-actions {
+  width: 100%;
+  gap: 6px !important;
+}
+
+.cloud-banner-actions .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  min-height: 33px;
+}
+
+/* Верхние вкладки на планшете/широком телефоне и нижняя панель навигации */
+.nav-bar-wrap {
+  display: none !important;
+}
+
+#botnav {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 55;
+  background: #12141b;
+  border-top: 1px solid var(--bd);
+  padding: 4px 6px calc(5px + env(safe-area-inset-bottom));
+  gap: 4px;
+}
+
+#botnav button {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  background: none;
+  border: 0;
+  color: var(--mu);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 4px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+#botnav button.on {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+#botnav span {
+  font-size: 11px;
+  color: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Жёсткое разграничение «Профиля» и «Моей коллекции» на мобильных */
+body[data-pview="profile"] #myListsBlock,
+body[data-pview="profile"] .hyb-subtabs-bar,
+body[data-pview="profile"] #profColWrap,
+body[data-pview="profile"] #reviewItemsBox,
+body[data-pview="profile"] #favSectionTabs,
+body[data-pview="profile"] #favCharsViewBox,
+body[data-pview="profile"] #catalogLinkProgressBar {
+  display: none !important;
+}
+
+.fav-chars-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 10px !important;
+}
+.fav-chars-hdr {
+  gap: 8px !important;
+}
+.fav-chars-search {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  width: 100% !important;
+  flex: 1 1 100% !important;
+}
+.fav-char-info {
+  padding: 8px 9px 10px !important;
+}
+.fav-char-name {
+  font-size: 12.5px !important;
+}
+#posterLightboxModal {
+  padding: 10px 10px calc(12px + env(safe-area-inset-bottom, 0px)) !important;
+  gap: 8px !important;
+}
+#posterLightboxImg {
+  max-width: 96vw !important;
+  max-height: calc(100vh - 140px) !important;
+}
+.poster-lb-bar {
+  border-radius: 16px !important;
+  padding: 8px 10px !important;
+  gap: 6px !important;
+  width: 100%;
+  max-width: 96vw !important;
+}
+.poster-lb-title {
+  flex: 1 1 100%;
+  max-width: 100% !important;
+  text-align: center;
+  font-size: 12.5px !important;
+}
+
+/* Вкладки статусов коллекции + иконка статистики в одну строку на мобильных (Идея №2) */
+body[data-pview="collection"] .hyb-subtabs-bar {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: flex-start !important;
+  gap: 6px !important;
+  padding: 5px 6px !important;
+  margin-bottom: 8px !important;
+  border-radius: 12px;
+}
+
+.hyb-status-tabs {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  width: auto !important;
+  flex-wrap: wrap !important;
+  overflow-x: visible !important;
+  gap: 5px !important;
+  padding-bottom: 1px;
+}
+
+.fav-subtabs-bar {
+  flex-wrap: wrap !important;
+  gap: 5px !important;
+  margin: -2px 0 8px !important;
+  padding: 5px 6px !important;
+  border-radius: 12px;
+}
+
+.hyb-status-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.hyb-st-tab {
+  flex: 0 0 auto !important;
+  scroll-snap-align: start;
+  min-height: 27px !important;
+  height: 27px !important;
+  padding: 3px 8px !important;
+  font-size: 11px !important;
+  white-space: nowrap !important;
+}
+
+.hyb-subtabs-bar > .row,
+.hyb-subtabs-bar > .col-stats-wrap {
+  width: auto !important;
+  flex: 0 0 auto !important;
+}
+
+#colStatsBtn {
+  width: 30px !important;
+  min-width: 30px !important;
+  min-height: 27px !important;
+  height: 27px !important;
+  padding: 0 !important;
+  font-size: 13px !important;
+  justify-content: center !important;
+  flex-shrink: 0 !important;
+  border-radius: 8px !important;
+}
+
+#colStatsBtn .col-stats-lbl {
+  display: none !important;
+}
+
+/* === 2. Фильтры и поиск (Каталог и Моя коллекция) === */
+.btn,
+.fb,
+.tb,
+.tab,
+.cat-dd-btn {
+  min-height: 34px;
+}
+
+select,
+input {
+  min-height: 36px;
+}
+
+.mob-size-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 8px;
+  min-height: 34px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Шапка каталога: поиск -> категории -> сортировка -> фильтры/размер/подобрать */
+.cg-feed-meta-bar {
+  margin-bottom: 8px;
+}
+
+.cg-source-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.cg-top-controls {
+  display: grid !important;
+  grid-template-columns: 1fr auto 1fr !important;
+  gap: 8px !important;
+  align-items: stretch;
+  width: 100%;
+}
+
+.cg-search-row {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+}
+
+.cg-search-row input {
+  width: 100%;
+}
+
+#cgSubKindBar {
+  grid-column: 1 / -1;
+  width: 100%;
+  display: flex !important;
+  flex-wrap: nowrap;
+  gap: 7px;
+  align-items: stretch;
+}
+
+#cgSubKindBar .cat-dd-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+#cgSubKindBar .cat-dd-btn {
+  width: 100%;
+  justify-content: space-between;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 8px;
+  font-size: 12px;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#cgFilters #cgMode {
+  display: none !important;
+}
+
+#cgFltBtn,
+#cgMobSizeBtn,
+#cgPickMenuWrap {
+  min-width: 0;
+}
+
+#cgFltBtn,
+#cgMobSizeBtn,
+#cgPickMenuBtn {
+  width: 100%;
+  justify-content: center;
+  min-height: 34px;
+  padding: 5px 7px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+#cgMobSizeBtn {
+  min-width: 58px;
+}
+
+/* Блокировка фонового скролла, пока открыта шторка фильтров каталога */
+body.cg-sheet-open {
+  overflow: hidden !important;
+  touch-action: none;
+}
+
+/* Сама панель каталога остаётся статичной — никаких прыжков сетки при открытии фильтров */
+#cgFilters.fopen {
+  display: block;
+  padding: 7px 8px;
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 13px;
+  margin-bottom: 10px;
+}
+
+/* Затемнение фона под выезжающей шторкой фильтров */
+.cg-filter-backdrop {
+  display: block !important;
+  position: fixed;
+  inset: 0;
+  z-index: 2450;
+  background: rgba(6, 8, 14, 0.64);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease;
+}
+
+#cgFilters.fopen .cg-filter-backdrop {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Плавная выезжающая снизу шторка фильтров каталога */
+.cg-filter-sheet {
+  display: flex !important;
+  flex-direction: column;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2460;
+  max-height: 82vh;
+  max-height: 82dvh;
+  background: #141720;
+  color: var(--tx);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 -12px 42px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  transform: translate3d(0, 100%, 0);
+  visibility: hidden;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 250ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 250ms;
+}
+
+#cgFilters.fopen .cg-filter-sheet {
+  transform: translate3d(0, 0, 0);
+  visibility: visible;
+  pointer-events: auto;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+}
+
+html[data-theme=white] .cg-filter-sheet {
+  background: #ffffff;
+  border-top-color: rgba(0, 0, 0, 0.12);
+  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.18);
+}
+
+.cg-filter-sheet-hdr {
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px 9px;
+  border-bottom: 1px solid var(--bd);
+  flex-shrink: 0;
+  touch-action: none;
+  user-select: none;
+}
+
+.cg-filter-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+
+html[data-theme=white] .cg-filter-sheet-handle {
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.cg-filter-sheet-title-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.cg-filter-sheet-close {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--bd);
+  background: var(--inp);
+  color: var(--tx);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 0;
+}
+
+.cg-filter-sheet-body {
+  display: flex !important;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 12px 12px;
+}
+
+.cg-filter-sheet #cgModeMobBtn {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 10px !important;
+  min-height: 32px !important;
+  font-size: 12px !important;
+  font-weight: 600;
+  border-radius: 9px;
+  flex-shrink: 0;
+}
+
+/* Внутри мобильной шторки содержимое не исчезает мгновенно, чтобы анимация закрытия была плавной */
+#cgFilters:not(.fopen) .cg-extra-row {
+  display: grid !important;
+}
+
+.cg-extra-row {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 6px !important;
+  width: 100%;
+  margin-top: 0 !important;
+  padding-top: 0 !important;
+  border-top: 0 !important;
+}
+
+.cg-extra-row > * {
+  width: 100%;
+  min-width: 0;
+  margin: 0 !important;
+}
+
+.cg-filter-sheet .cg-extra-row > button,
+.cg-filter-sheet .cg-extra-row > select {
+  min-height: 31px !important;
+  height: 31px !important;
+  padding: 3px 9px !important;
+  font-size: 12px !important;
+  border-radius: 8px !important;
+}
+
+#cgTagsToggleBtn,
+#cgHide,
+#cgMin,
+.cg-year-pair,
+#cgReset {
+  grid-column: 1 / -1;
+}
+
+#cgOngBtn,
+#cgFinBtn {
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+
+#cgTagsToggleBtn,
+#cgHide,
+#cgReset {
+  justify-content: center;
+}
+
+.cg-year-pair {
+  display: grid !important;
+  grid-template-columns: 1fr auto 1fr !important;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px !important;
+  min-height: 31px !important;
+}
+
+.cg-year-pair input {
+  width: 100% !important;
+  min-width: 0;
+  text-align: center;
+  padding: 2px 4px !important;
+  font-size: 12px !important;
+  min-height: 25px !important;
+}
+
+.cg-filter-sheet .cg-tags-panel {
+  margin-top: 2px !important;
+  max-height: none !important;
+  overflow-y: visible !important;
+  padding: 9px !important;
+}
+
+.cg-filter-sheet .cg-tchip {
+  padding: 3px 7px !important;
+  font-size: 11px !important;
+  min-height: 25px !important;
+}
+
+.cg-filter-sheet .cg-mob-filter-footer {
+  display: flex !important;
+  flex-shrink: 0;
+  padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--bd);
+  background: inherit;
+}
+
+#cgMobApplyBtn {
+  width: 100%;
+  min-height: 34px !important;
+  padding: 6px 12px !important;
+  font-weight: 700;
+  font-size: 12.5px !important;
+  justify-content: center;
+  border-radius: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cg-filter-backdrop,
+  .cg-filter-sheet {
+    transition: none !important;
+  }
+}
+
+.cg-active-chips {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+
+.cg-active-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.cg-active-chips .chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.cg-active-chips .cg-chip-reset-all,
+#catFilters #chips .cg-chip-reset-all {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: #2f161e !important;
+  box-shadow: 6px 0 12px rgba(10, 11, 18, 0.92);
+}
+
+html[data-theme=white] .cg-active-chips .cg-chip-reset-all,
+html[data-theme=white] #catFilters #chips .cg-chip-reset-all {
+  background: #fee2e2 !important;
+  box-shadow: 6px 0 12px rgba(244, 246, 251, 0.96);
+}
+
+.cg-tag-chips {
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+}
+
+/* Компактная шапка фильтров и поиска в «Моей коллекции» */
+#colToolbar {
+  display: grid !important;
+  grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+  gap: 5px !important;
+  align-items: center;
+  width: 100%;
+  padding: 8px !important;
+  margin-bottom: 6px !important;
+}
+
+#colToolbar #searchInput {
+  grid-column: 1 / -1 !important;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px !important;
+  height: 36px !important;
+  padding-top: 6px !important;
+  padding-bottom: 6px !important;
+}
+
+#colToolbar #viewBtn,
+#colToolbar #colMobSizeBtn,
+#colToolbar #selBtn,
+#colToolbar #colMoreWrap,
+#colToolbar #colMoreBtn,
+#colToolbar #colFranchiseBtn {
+  width: 100%;
+  min-width: 0;
+  min-height: 30px !important;
+  height: 30px !important;
+  margin: 0 !important;
+  justify-content: center;
+  align-items: center;
+  font-size: 11px !important;
+  line-height: 1 !important;
+  padding: 0 6px !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+#colToolbar #viewBtn {
+  grid-column: span 2 !important;
+}
+
+#colToolbar #colMobSizeBtn {
+  grid-column: span 2 !important;
+  padding: 0 7px !important;
+}
+
+#colToolbar #selBtn {
+  grid-column: span 2 !important;
+}
+
+#colToolbar #colMoreWrap {
+  grid-column: span 3 !important;
+  padding: 0 !important;
+  overflow: visible !important;
+}
+
+#colToolbar #colFranchiseBtn {
+  grid-column: span 3 !important;
+}
+
+#catFilters {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: stretch;
+  gap: 5px !important;
+  width: 100%;
+  margin: 6px 0 8px !important;
+}
+
+#catFilters .cat-dd-wrap {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+#catFilters .cat-dd-btn {
+  width: 100%;
+  justify-content: space-between;
+  min-height: 30px !important;
+  height: 30px !important;
+  padding: 3px 9px !important;
+  font-size: 11.5px !important;
+}
+
+.col-release-toggles #ongBtn,
+.col-release-toggles #finBtn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 31px !important;
+  height: 31px !important;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  padding: 0 7px !important;
+  font-size: 11.5px !important;
+  white-space: nowrap;
+}
+
+#catFilters #chips {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 5px;
+  width: 100%;
+  padding-bottom: 2px;
+}
+
+#catFilters #chips:empty {
+  display: none;
+}
+
+#catFilters #chips::-webkit-scrollbar {
+  display: none;
+}
+
+#catFilters #chips .chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+#catFilters #countInfo {
+  width: 100%;
+  margin-left: 0 !important;
+  margin-top: 0 !important;
+  font-size: 11px !important;
+}
+
+.status-summary-banner {
+  padding: 6px 10px !important;
+  margin: 6px 0 !important;
+  gap: 6px !important;
+  font-size: 11.5px !important;
+  border-radius: 10px !important;
+}
+
+/* Компактный сворачиваемый блок «Мои подборки» (Идея №2) */
+.my-lists-sec {
+  padding: 7px 10px !important;
+  margin-bottom: 7px !important;
+}
+
+.my-lists-sec.is-collapsed {
+  padding: 6px 10px !important;
+}
+
+.my-lists-toggle-btn b {
+  font-size: 13px !important;
+}
+
+.my-lists-toggle-btn .meta {
+  font-size: 11px !important;
+}
+
+.my-lists-sec .btn {
+  min-height: 25px !important;
+  height: 25px !important;
+  padding: 0 8px !important;
+  font-size: 11px !important;
+}
+
+.my-lists-grid {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 6px !important;
+  margin-top: 6px !important;
+  padding-bottom: 1px;
+}
+
+.my-lists-grid::-webkit-scrollbar {
+  display: none;
+}
+
+.my-lists-grid > * {
+  flex: 0 0 auto;
+}
+
+.my-lists-grid .folder-pill {
+  padding: 4px 8px !important;
+  font-size: 11.5px !important;
+}
+
+.my-lists-grid > .meta {
+  flex: 1 1 100%;
+  white-space: normal;
+  line-height: 1.35;
+  font-size: 11.5px !important;
+}
+
+/* Выпадающие меню — удобные нижние шторки без обрезки по краям экрана */
+.cat-dd-menu,
+.pick-menu-pop,
+.toolbar-more-pop,
+.hyb-more-pop {
+  position: fixed !important;
+  left: 10px !important;
+  right: 10px !important;
+  bottom: calc(66px + env(safe-area-inset-bottom)) !important;
+  top: auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  max-height: 62vh !important;
+  overflow-y: auto !important;
+  border-radius: 16px !important;
+  padding: 10px !important;
+  z-index: 2500 !important;
+  background: #171a23 !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  box-shadow: 0 -8px 34px rgba(0, 0, 0, 0.78) !important;
+}
+
+html[data-theme=white] :is(.cat-dd-menu, .pick-menu-pop, .toolbar-more-pop, .hyb-more-pop, .qa-float-menu) {
+  background: #ffffff !important;
+  border-color: rgba(0, 0, 0, 0.16) !important;
+}
+
+.cat-dd-menu::before,
+.pick-menu-pop::before,
+.hyb-more-pop::before,
+.toolbar-more-pop::before {
+  display: none !important;
+}
+
+.cat-dd-menu button,
+.pick-menu-pop button,
+.hyb-more-pop button {
+  min-height: 36px !important;
+  padding: 7px 11px !important;
+  font-size: 13px !important;
+}
+
+/* Горизонтальная лента «Рекомендуем сегодня» в каталоге */
+.cg-hero-card {
+  flex: 0 0 260px;
+  min-height: 138px;
+  height: auto;
+  grid-template-columns: 82px 1fr;
+  padding: 9px;
+  gap: 10px;
+}
+
+.cg-hero-poster {
+  width: 82px;
+}
+
+/* === 3. Сетка карточек (2 колонки по умолчанию на мобильных) === */
+.grid:not(.list) {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 14px 10px !important;
+}
+
+html[data-grid-size="md"] .grid:not(.list) {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 14px 10px !important;
+}
+
+.grid:not(.list) .card {
+  min-width: 0;
+  width: 100%;
+}
+
+.grid:not(.list) .card .title {
+  font-size: 13px !important;
+  line-height: 1.3 !important;
+  margin: 6px 0 3px !important;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.grid:not(.list) .card .cm {
+  font-size: 11px !important;
+  gap: 4px;
+}
+
+.grid:not(.list) .card .tg {
+  font-size: 10.5px !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Компактные неперекрывающиеся бейджи на постере */
+.card .ov {
+  display: none !important;
+}
+
+.pc::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(10, 12, 18, 0.48) 0%,
+    transparent 28%,
+    transparent 66%,
+    rgba(10, 12, 18, 0.64) 100%
+  );
+  z-index: 1;
+}
+
+/* Статус перенесён вниз слева постера, чтобы никогда не накладываться на «ОНГОИНГ» сверху справа */
+.pc .status {
+  top: auto !important;
+  bottom: 6px !important;
+  left: 6px !important;
+  right: auto !important;
+  z-index: 3;
+  max-width: calc(100% - 44px) !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px !important;
+  padding: 2px 6px !important;
+  line-height: 1.35;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.52);
+}
+
+.pc-badges-right {
+  top: 6px !important;
+  right: 6px !important;
+  z-index: 3;
+  gap: 3px;
+  align-items: flex-end;
+}
+
+.pc .ong,
+.pc .anon-badge {
+  font-size: 8.5px !important;
+  padding: 2px 5px !important;
+  letter-spacing: 0.02em;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.fav-heart-badge,
+.pin-badge {
+  width: 22px !important;
+  height: 22px !important;
+  font-size: 11px !important;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.card .qa .qa-lbl,
+.qa .qa-lbl {
+  display: none !important;
+}
+
+.card .qa,
+.qa {
+  right: 6px !important;
+  bottom: 6px !important;
+  z-index: 3;
+  width: 28px !important;
+  height: 28px !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  font-size: 13px !important;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+}
+
+.card .card-dots-btn {
+  right: 6px !important;
+  bottom: 6px !important;
+  top: auto !important;
+  z-index: 3;
+  width: 28px !important;
+  height: 28px !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  font-size: 13.5px !important;
+  opacity: 1 !important;
+  background: rgba(16, 19, 26, 0.88) !important;
+  color: #fff !important;
+  border: 1px solid rgba(255, 255, 255, 0.2) !important;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+}
+
+/* Личная оценка (★ 9) — компактно сверху слева, не мешает ни статусу снизу, ни «ОНГОИНГ» справа */
+.card .mine {
+  top: 6px !important;
+  bottom: auto !important;
+  left: 6px !important;
+  right: auto !important;
+  z-index: 3;
+  font-size: 10px !important;
+  padding: 2px 6px !important;
+  max-width: calc(100% - 74px) !important;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.card:hover .mine {
+  opacity: 1;
+}
+
+/* Поддержка пользовательского переключателя 3 колонки / 1 колонка */
+html[data-grid-size="sm"] .grid:not(.list) {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 10px 7px !important;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .pc .status {
+  top: auto !important;
+  bottom: 4px !important;
+  left: 4px !important;
+  max-width: calc(100% - 34px) !important;
+  font-size: 8.5px !important;
+  padding: 1px 5px !important;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card .mine {
+  top: 4px !important;
+  bottom: auto !important;
+  left: 4px !important;
+  font-size: 8.5px !important;
+  padding: 1px 5px !important;
+  max-width: calc(100% - 58px) !important;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .title {
+  font-size: 11.5px !important;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .tg {
+  display: none;
+}
+
+html[data-grid-size="lg"] .grid:not(.list) {
+  grid-template-columns: 1fr !important;
+  gap: 10px !important;
+}
+
+html[data-grid-size="lg"] .grid:not(.list) .card {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 12px;
+  padding: 8px;
+}
+
+html[data-grid-size="lg"] .grid:not(.list) .card .pc {
+  width: 100px;
+  min-width: 100px;
+}
+
+/* Режим «Список» в коллекции на мобильном */
+.grid.list .card {
+  padding: 8px;
+  gap: 10px;
+}
+
+/* === 4. Модальные окна (адаптивные на всю ширину без прокрутки фона) === */
+.modal {
+  align-items: flex-end !important;
+  justify-content: center !important;
+  padding: 0 !important;
+  overscroll-behavior: contain !important;
+  touch-action: none;
+}
+
+.modal .mc {
+  width: 100% !important;
+  max-width: 100% !important;
+  max-height: 90dvh !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  overscroll-behavior: contain !important;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 14px calc(18px + env(safe-area-inset-bottom)) !important;
+  border-radius: 18px 18px 0 0 !important;
+  margin: 0 !important;
+  will-change: transform;
+  transition: transform 0.22s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.modal .mc::before {
+  content: "";
+  display: block;
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.26);
+  margin: 0 auto 6px;
+  flex-shrink: 0;
+  grid-column: 1 / -1;
+}
+
+html[data-theme=white] .modal .mc::before {
+  background: rgba(0, 0, 0, 0.18);
+}
+
+#cropModal .mc::before {
+  display: none;
+}
+
+.modal .mc.is-dragging {
+  transition: none !important;
+}
+
+.modal .mc .mb {
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}
+
+.modal .mc .mb > .row,
+.modal .mc .row {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.modal .mc .mb .btn,
+.modal .mc .mb > .row .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  min-height: 35px;
+}
+
+.row2 {
+  flex-direction: column !important;
+  gap: 8px !important;
+}
+
+.row3 {
+  grid-template-columns: 1fr !important;
+  gap: 8px !important;
+}
+
+#detailModal .mc {
+  grid-template-columns: 1fr !important;
+}
+
+#detailModal .mc > *,
+#detailModal #detailPoster {
+  grid-column: 1 !important;
+  grid-row: auto !important;
+}
+
+#detailModal #detailPoster,
+#rndModal #rndPoster {
+  width: 136px !important;
+  max-width: 136px !important;
+  margin: 0 auto 6px !important;
+}
+
+#detailModal #detailStatusSel {
+  max-width: 100% !important;
+  width: 100%;
+}
+
+#detailModal .mc > .mb:last-child {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 8px !important;
+  width: 100% !important;
+  margin-top: 6px !important;
+}
+
+#detailModal .mc > .mb:last-child > .row {
+  display: contents !important;
+}
+
+#detailModal .mc > .mb:last-child .btn {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 8px !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  justify-content: center !important;
+  align-items: center !important;
+  flex: none !important;
+}
+
+#openFullPageFromDetailBtn {
+  grid-column: 1 / -1 !important;
+  order: 1 !important;
+}
+
+#bindToBaseBtn {
+  order: 2 !important;
+  grid-column: 1 / -1 !important;
+}
+
+#editItemBtn {
+  order: 3 !important;
+}
+
+#deleteItemBtn {
+  order: 4 !important;
+}
+
+#closeDetailBtn {
+  display: none !important;
+}
+
+/* Нижние кнопки маленькой карточки (#rndModal): ровная сетка, единая высота, без дубля «Закрыть» */
+#rndModal .mc .row {
+  width: 100%;
+  gap: 6px;
+}
+
+#rndModal .mc > .row:last-child {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 7px !important;
+  width: 100% !important;
+  margin-top: 6px !important;
+  align-items: stretch !important;
+}
+
+#rndModal .mc > .row:last-child > .btn {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 8px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  justify-content: center !important;
+  align-items: center !important;
+  flex: none !important;
+  border-radius: 9px !important;
+}
+
+#rndAdd {
+  grid-column: 1 / -1 !important;
+  height: 38px !important;
+  min-height: 38px !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+}
+
+#rndMore {
+  grid-column: 1 / -1 !important;
+}
+
+#rndClose {
+  display: none !important;
+}
+
+#rndModal.over-dlg #rndClose {
+  display: flex !important;
+  grid-column: 1 / -1 !important;
+}
+
+.cand-row-actions {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+#modalX.show {
+  display: block !important;
+  top: 10px !important;
+  bottom: auto !important;
+  right: 12px !important;
+  left: auto !important;
+  transform: none !important;
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+}
+
+/* Нижняя шторка выбора статуса (#qaFloatMenu) */
+.qa-menu-backdrop.open {
+  background: rgba(0, 0, 0, 0.58) !important;
+}
+
+.qa-float-menu {
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  top: auto !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  border-radius: 18px 18px 0 0 !important;
+  padding: 10px 12px calc(18px + env(safe-area-inset-bottom)) !important;
+  max-height: 82vh !important;
+  overflow-y: auto !important;
+  background: #171a23 !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  border-bottom: 0 !important;
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.85) !important;
+}
+
+.qa-float-menu button {
+  padding: 8px 11px !important;
+  font-size: 13px !important;
+  min-height: 36px !important;
+}
+
+/* Попап персонажа и просмотр постера */
+.char-pop-layout {
+  grid-template-columns: 100px minmax(0, 1fr) !important;
+  gap: 12px !important;
+}
+
+.poster-lb-bar {
+  max-width: calc(100vw - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
+  border-radius: 16px !important;
+  padding: 10px 12px !important;
+}
+
+#posterLightboxTitle {
+  max-width: 100% !important;
+  width: 100%;
+  text-align: center;
+}
+
+/* === 5. Полная страница тайтла (#titlePageView) — компактный мобильный стиль Anixart === */
+#titlePageView {
+  width: 100%;
+  max-width: 100%;
+}
+
+#titlePageView > .row:first-child {
+  margin-bottom: 8px !important;
+}
+
+#titlePageView > .row:first-child .btn {
+  padding: 5px 10px !important;
+  font-size: 12px !important;
+  min-height: 31px !important;
+}
+
+.tp-wrap {
+  padding: 14px 12px 16px !important;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.tp-hero {
+  display: grid !important;
+  grid-template-columns: 1fr !important;
+  gap: 10px !important;
+  align-items: start;
+}
+
+.tp-hero > div {
+  min-width: 0;
+  width: 100%;
+}
+
+.tp-hero-art-bg {
+  width: 100% !important;
+  height: 220px !important;
+  top: -14px !important;
+  right: 0 !important;
+  opacity: 0.22 !important;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.9), transparent) !important;
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.9), transparent) !important;
+}
+
+.tp-poster {
+  width: 156px !important;
+  max-width: 48vw !important;
+  margin: 0 auto 2px !important;
+  display: block;
+  border-radius: 12px !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48) !important;
+}
+
+.tp-badges-row {
+  justify-content: center !important;
+  gap: 5px !important;
+  margin-bottom: 6px !important;
+}
+
+.tp-badges-row .status,
+.tp-badges-row .chip,
+.tp-badges-row .ong {
+  font-size: 11px !important;
+  padding: 3px 8px !important;
+}
+
+#titlePageView h1 {
+  font-size: 20px !important;
+  line-height: 1.24 !important;
+  text-align: center !important;
+  margin: 0 0 4px !important;
+  word-break: break-word;
+}
+
+.tp-subnames {
+  text-align: center !important;
+  font-size: 12px !important;
+  line-height: 1.35 !important;
+  margin: 0 0 10px !important;
+  word-break: break-word;
+}
+
+.tp-subnames:empty {
+  display: none !important;
+}
+
+/* Характеристики в компактной 2-колоночной сетке с мини-иконками слева, без тяжёлых карточек-рамок */
+.tp-desktop-ic {
+  display: none !important;
+}
+
+.tp-specs-grid {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  column-gap: 10px !important;
+  row-gap: 0 !important;
+  width: 100% !important;
+  margin: 8px 0 0 !important;
+  padding: 0 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.tp-spec-box {
+  display: grid !important;
+  grid-template-columns: 18px minmax(0, 1fr) !important;
+  column-gap: 6px !important;
+  row-gap: 1px !important;
+  align-items: start !important;
+  min-width: 0;
+  width: 100%;
+  padding: 6px 2px !important;
+  margin: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  word-break: break-word;
+}
+
+.tp-spec-box[data-spec="cast"],
+.tp-spec-box[data-spec="schedule"],
+.tp-spec-box[data-spec="added"] {
+  grid-column: 1 / -1 !important;
+}
+
+.tp-spec-box::before {
+  content: "•";
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.86;
+  margin-top: 1px;
+}
+
+.tp-spec-box[data-spec="release"]::before { content: "📅"; }
+.tp-spec-box[data-spec="status"]::before { content: "📡"; }
+.tp-spec-box[data-spec="format"]::before { content: "🎞"; }
+.tp-spec-box[data-spec="source"]::before { content: "📚"; }
+.tp-spec-box[data-spec="author"]::before { content: "✍"; }
+.tp-spec-box[data-spec="studio"]::before { content: "🎬"; }
+.tp-spec-box[data-spec="cast"]::before { content: "🎭"; }
+.tp-spec-box[data-spec="volume"]::before { content: "📖"; }
+.tp-spec-box[data-spec="episodes"]::before { content: "📺"; }
+.tp-spec-box[data-spec="duration"]::before { content: "⏱"; }
+.tp-spec-box[data-spec="extRating"]::before { content: "⭐"; }
+.tp-spec-box[data-spec="myRating"]::before { content: "💚"; }
+.tp-spec-box[data-spec="added"]::before { content: "🕒"; }
+.tp-spec-box[data-spec="schedule"]::before { content: "🔔"; }
+
+.tp-spec-box > span {
+  grid-column: 2;
+  font-size: 10.5px !important;
+  line-height: 1.2 !important;
+  color: var(--mut) !important;
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+  opacity: 0.9;
+}
+
+.tp-spec-box > b {
+  grid-column: 2;
+  font-size: 12.5px !important;
+  line-height: 1.3 !important;
+  font-weight: 600 !important;
+  color: var(--txt) !important;
+}
+
+.tp-spec-box > .chips {
+  grid-column: 2;
+  margin: 2px 0 0 !important;
+  gap: 3px 8px !important;
+  display: flex !important;
+  flex-wrap: wrap !important;
+}
+
+.tp-spec-box > .chips .chip {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  min-height: auto !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  line-height: 1.3 !important;
+  text-align: left !important;
+  white-space: normal !important;
+  color: var(--ac, #a78bfa) !important;
+  text-decoration: underline;
+  text-decoration-color: rgba(167, 139, 250, 0.35);
+  text-underline-offset: 2px;
+}
+
+/* Жанры и теги аккуратной строкой с иконкой слева без громоздких бабблов */
+.tp-tags-row {
+  position: relative;
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 5px 6px !important;
+  margin: 0 !important;
+  padding: 7px 2px 7px 31px !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.tp-tags-row:empty {
+  display: none !important;
+}
+
+.tp-tags-row::before {
+  content: "🏷";
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  opacity: 0.85;
+}
+
+.tp-tags-row .chip {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  padding: 2px 7px !important;
+  font-size: 11.5px !important;
+  line-height: 1.35 !important;
+  color: var(--txt) !important;
+}
+
+/* Компактные ровные ряды всех кнопок действий */
+.tp-act-row {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 7px !important;
+  width: 100% !important;
+  margin: 12px 0 4px !important;
+  align-items: stretch !important;
+}
+
+.tp-act-row > .btn {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 33px !important;
+  min-height: 33px !important;
+  padding: 0 8px !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  justify-content: center !important;
+  align-items: center !important;
+  flex: none !important;
+  border-radius: 9px !important;
+}
+
+.tp-act-row > .qa-trigger {
+  grid-column: 1 / -1 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  font-size: 12.5px !important;
+  font-weight: 700 !important;
+}
+
+.tp-act-row > a.btn {
+  grid-column: 1 / -1 !important;
+}
+
+/* Мобильные вкладки полной страницы (О тайтле / Персонажи / Франшиза / Медиа) */
+.tp-mob-tabs {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 0 !important;
+  margin: 12px -12px 2px !important;
+  padding: 0 6px !important;
+  border-bottom: 1px solid var(--bd) !important;
+}
+
+.tp-mob-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tp-mob-tab {
+  flex: 1 0 auto !important;
+  padding: 9px 5px 8px !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 2px solid transparent !important;
+  border-radius: 0 !important;
+  color: var(--mut) !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  white-space: nowrap !important;
+  text-align: center !important;
+  cursor: pointer !important;
+  margin-bottom: -1px !important;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.tp-mob-tab.on {
+  color: var(--txt) !important;
+  border-bottom-color: var(--ac, #8b5cf6) !important;
+}
+
+.tp-wrap[data-mob-tab] .tp-tab-panel {
+  display: none !important;
+}
+
+.tp-wrap[data-mob-tab="about"] .tp-about-panel,
+.tp-wrap[data-mob-tab="chars"] .tp-chars-panel,
+.tp-wrap[data-mob-tab="franchise"] .tp-franchise-panel,
+.tp-wrap[data-mob-tab="media"] .tp-media-panel {
+  display: block !important;
+}
+
+.tp-tab-panel[data-has-content="0"] .tp-mob-empty {
+  display: block !important;
+  margin-top: 12px;
+  padding: 14px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--bd);
+  color: var(--mut);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+/* Сворачиваемое длинное описание с плавным градиентом */
+.tp-desc-sec > h3 {
+  font-size: 14.5px !important;
+  margin: 12px 0 8px !important;
+}
+
+.tp-desc-body {
+  position: relative !important;
+  background: transparent !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  font-size: 13.5px !important;
+  line-height: 1.55 !important;
+  color: var(--txt) !important;
+}
+
+.tp-desc-sec[data-collapsible="1"]:not([data-expanded="1"]) .tp-desc-body {
+  max-height: 7.75em !important;
+  overflow: hidden !important;
+}
+
+.tp-desc-sec[data-collapsible="1"]:not([data-expanded="1"]) .tp-desc-body::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.9em;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--card, #12151f) 92%);
+}
+
+.tp-desc-sec[data-collapsible="1"] .tp-desc-toggle-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--bd);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ac, #a78bfa);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Светлая тема для обновлённой страницы тайтла */
+html[data-theme="white"] .tp-specs-grid {
+  border-top-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="white"] .tp-spec-box,
+html[data-theme="white"] .tp-tags-row {
+  border-bottom-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+html[data-theme="white"] .tp-tags-row .chip {
+  background: rgba(15, 23, 42, 0.06) !important;
+}
+
+html[data-theme="white"] .tp-desc-sec[data-collapsible="1"] .tp-desc-toggle-btn {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+/* Трейлер и OP/ED в одну колонку внутри вкладки «Медиа» */
+#titlePageView .dash {
+  display: grid !important;
+  grid-template-columns: 1fr !important;
+  gap: 12px !important;
+  margin-top: 12px !important;
+}
+
+/* Персонажи и связанные части франшизы */
+.jutsu-chars-sec {
+  width: 100%;
+  min-width: 0;
+  margin-top: 12px !important;
+}
+
+.tp-franchise-panel > div:first-child {
+  margin-top: 12px !important;
+}
+
+.tp-rel-grid {
+  display: grid !important;
+  grid-template-columns: 1fr !important;
+  gap: 9px !important;
+}
+
+.tp-rel-card {
+  width: 100%;
+  min-width: 0;
+}
+
+/* === 6. Профиль, статистика и панель массового выбора === */
+.hyb-banner {
+  height: auto !important;
+  min-height: 112px !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  justify-content: flex-start !important;
+  gap: 10px !important;
+  padding: 10px 12px 44px !important;
+}
+
+.hyb-banner > div:last-child {
+  align-self: flex-end;
+  order: -1;
+}
+
+.hyb-now-watching {
+  max-width: 100% !important;
+  width: 100% !important;
+  padding: 6px 32px 6px 6px !important;
+  gap: 9px !important;
+}
+
+.hyb-now-watching img {
+  width: 34px !important;
+  height: 46px !important;
+}
+
+.hyb-main-body {
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 10px !important;
+  padding: 0 12px 14px !important;
+}
+
+.hyb-left-col {
+  margin-top: -38px !important;
+  gap: 8px !important;
+}
+
+.av-wrap {
+  width: 74px !important;
+  height: 74px !important;
+}
+
+.hyb-clean-actions {
+  width: 100%;
+  gap: 6px;
+}
+
+.hyb-clean-actions > .btn {
+  flex: 1;
+  padding: 6px 8px;
+  min-height: 33px;
+  font-size: 12px;
+  justify-content: center;
+}
+
+.hyb-list-cards-row {
+  display: flex !important;
+  grid-template-columns: none !important;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  gap: 8px;
+  padding-bottom: 4px;
+  scrollbar-width: none;
+}
+
+.hyb-list-cards-row::-webkit-scrollbar {
+  display: none;
+}
+
+.hyb-lcard {
+  flex: 0 0 112px;
+  padding: 6px;
+}
+
+.anix-sec-grid {
+  grid-template-columns: minmax(0, 1fr) !important;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.anix-sec-grid > * {
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+.anix-sec-card {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.anix-type-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 8px !important;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.anix-type-card {
+  min-width: 0;
+  max-width: 100%;
+  padding: 9px 10px !important;
+  overflow: hidden;
+}
+
+.anix-type-card b {
+  font-size: 12.5px !important;
+  align-items: flex-start;
+  gap: 5px;
+  line-height: 1.25;
+}
+
+.anix-type-card .chip {
+  flex-shrink: 0;
+}
+
+.anix-type-card .meta {
+  font-size: 11.5px !important;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.progress-chart-box {
+  grid-template-columns: 1fr !important;
+}
+
+#selbar {
+  bottom: calc(62px + env(safe-area-inset-bottom)) !important;
+  left: 8px !important;
+  right: 8px !important;
+  transform: none !important;
+  width: auto !important;
+  max-width: calc(100vw - 16px) !important;
+  padding: 8px 10px !important;
+  gap: 6px !important;
+}
+
+#selMoreMobBtn {
+  display: inline-flex;
+}
+
+.sel-sec-group {
+  display: none;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+  padding-top: 6px;
+  border-top: 1px solid var(--bd);
+}
+
+.sel-sec-group.open {
+  display: flex;
+}
+
+#authScreen {
+  margin: 2vh 12px !important;
+  padding: 22px 16px !important;
+  max-width: calc(100vw - 24px) !important;
+}
+
+#toasts {
+  bottom: calc(66px + env(safe-area-inset-bottom)) !important;
+  max-width: calc(100vw - 20px) !important;
+}
+
+/* Плавающая кнопка «Наверх ↑» над нижней навигацией */
+.scroll-top-btn {
+  right: 14px !important;
+  bottom: calc(64px + env(safe-area-inset-bottom)) !important;
+  width: 35px !important;
+  height: 35px !important;
+  font-size: 15px !important;
+}
+
+/* Компактный трекер прогресса на мобильных карточках и в модалках */
+.card-ep-row {
+  margin-top: 4px;
+}
+
+.card-ep-stepper {
+  gap: 3px;
+  padding: 2px;
+}
+
+.card-ep-minus-btn {
+  width: 21px;
+  height: 21px;
+  font-size: 12.5px;
+}
+
+.card-ep-count {
+  font-size: 10px;
+}
+
+.card-ep-stepper.is-done .card-ep-unit {
+  display: none;
+}
+
+.card-ep-plus-btn {
+  min-width: 30px;
+  height: 21px;
+  font-size: 10.5px;
+  padding: 0 7px;
+}
+
+.card-ep-finish-btn {
+  height: 21px;
+  font-size: 10px;
+  padding: 0 7px;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-stepper {
+  gap: 2px;
+  padding: 1.5px;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-minus-btn {
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-count {
+  font-size: 9px;
+  padding: 0 1px;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-unit,
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-stepper.is-done .card-ep-count {
+  display: none;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-plus-btn {
+  min-width: 24px;
+  height: 18px;
+  font-size: 9.5px;
+  padding: 0 5px;
+}
+
+html[data-grid-size="sm"] .grid:not(.list) .card-ep-finish-btn {
+  flex: 1 1 auto;
+  height: 18px;
+  font-size: 9px;
+  padding: 0 4px;
+}
+
+.ep-tracker-bar {
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+.ep-tracker-ctrl {
+  flex-wrap: nowrap;
+  gap: 5px;
+}
+
+.ep-season-sel {
+  min-width: 52px;
+  min-height: 29px !important;
+  height: 29px !important;
+  padding: 0 6px !important;
+  font-size: 13px !important;
+}
+
+.tp-ep-tracker-wrap {
+  width: 100%;
+  margin: 8px 0 4px;
+}
+
+@media (max-width: 420px) {
+  .add-btn-lbl {
+    display: none;
+  }
+
+  #openModalBtn {
+    width: 30px !important;
+    padding: 0 !important;
+    justify-content: center;
+    font-size: 17px !important;
+    line-height: 1;
+  }
+
+  .char-pop-layout {
+    grid-template-columns: 1fr !important;
+    text-align: center;
+  }
+
+  .char-pop-poster {
+    margin: 0 auto;
+    max-width: 140px;
+  }
+
+  .char-pop-va-row {
+    justify-content: center;
+  }
+}
+
+/* Плавный выезд мобильных выпадающих меню (bottom sheet) снизу вверх (Идея №5) */
+@keyframes kirokuSheetPopIn {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: none; }
+}
+
+.cat-dd-wrap.open .cat-dd-menu,
+.toolbar-more-pop.open,
+.pick-menu-pop.open,
+.hyb-more-pop.open {
+  transform-origin: bottom center;
+  animation: kirokuSheetPopIn 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cat-dd-wrap.open .cat-dd-menu,
+  .toolbar-more-pop.open,
+  .pick-menu-pop.open,
+  .hyb-more-pop.open {
+    animation: none !important;
+  }
+}
+
+/* Точные размеры off-screen карточек на телефоне для плавной прокрутки 500+ тайтлов без скачков скроллбара */
+.grid:not(.list) > .card:not(.sk-card) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 340px;
+}
+html[data-grid-size="sm"] .grid:not(.list) > .card:not(.sk-card) {
+  contain-intrinsic-block-size: auto 245px;
+}
+html[data-grid-size="lg"] .grid:not(.list) > .card:not(.sk-card) {
+  contain-intrinsic-block-size: auto 164px;
+}
+.grid.list > .card:not(.sk-card) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 112px;
+}
+
+/* Шаг 3: Адаптивный вид раскрывающихся альтернативных названий на телефоне */
+#titlePageView h1 .title-alt-wrap {
+  justify-content: center;
+  text-align: center;
+}
+.alt-names-panel.tp-subnames {
+  text-align: left !important;
+  margin: 6px 0 10px !important;
+  padding: 9px 11px !important;
+}
+.alt-name-row {
+  grid-template-columns: 78px minmax(0, 1fr) auto;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.alt-name-copy {
+  padding: 5px 7px;
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Шаг 5: Адаптив карточек франшиз, модалки состава франшизы и футера */
+.fr-count-badge {
+  top: 6px !important;
+  left: 6px !important;
+  font-size: 9.5px !important;
+  padding: 2px 6px !important;
+  max-width: calc(100% - 54px) !important;
+}
+html[data-grid-size="sm"] .fr-count-badge {
+  top: 4px !important;
+  left: 4px !important;
+  font-size: 8.5px !important;
+  padding: 1px 5px !important;
+}
+.fr-part-row {
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 8px 10px;
+  padding: 8px;
+}
+.fr-part-poster {
+  width: 44px;
+  height: 64px;
+  grid-row: span 2;
+}
+.fr-part-right {
+  grid-column: 2;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+.fr-parts-list {
+  max-height: 52vh;
+}
+.site-footer {
+  margin: 24px 0 82px;
+  padding: 12px 8px 8px;
+  font-size: 12px;
+}
+
+
+

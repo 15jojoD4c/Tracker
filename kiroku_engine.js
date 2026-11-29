@@ -1,0 +1,7181 @@
+// === Kiroku Pure Logic Engine (chunked cloud packing, primary-first catalog waterfall, cache, grid sizes) ===
+(function initKirokuEngine(root) {
+  'use strict';
+
+  const DEFAULT_CHUNK_MAX_BYTES = 680000; // Безопасный запас ниже лимита 1 МБ на документ Firestore
+  const DEFAULT_CATALOG_CACHE_TTL_MS = 10 * 60 * 1000;
+  const DEFAULT_CATALOG_CACHE_MAX = 60;
+
+  function utf8ByteLength(str) {
+    const s = String(str || '');
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(s).length;
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.byteLength(s, 'utf8');
+    }
+    return s.length * 2;
+  }
+
+  function sanitizeItemForChunk(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const out = {};
+    const skipKeys = new Set([
+      '_normCache',
+      '_knownStatusFromImport',
+      'lastLinkAttempt',
+      'dirty',
+      'userId',
+      '_docId',
+      'kind',
+      'archived',
+      '_posterInIdb',
+      '_badgeInIdb'
+    ]);
+    for (const [k, v] of Object.entries(raw)) {
+      if (skipKeys.has(k) || v === undefined) continue;
+      if (v === '' || v === null) continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+      if (v === false && (k === 'fav' || k === 'pin' || k === 'ongoing' || k === 'needsReview' || k === 'isAdult' || k === 'isManual' || k === 'skipAutoMatch')) continue;
+      if (v === 0 && (k === 'rewatchCount' || k === 'watchedEps' || k === 'completedAt' || k === 'aniId' || k === 'mal' || k === 'eps' || k === 'vols' || k === 'dur')) continue;
+      out[k] = v;
+    }
+    // Если постер — огромный base64 (>120 КБ), не раздуваем облачный чанк
+    if (typeof out.poster === 'string' && out.poster.startsWith('data:') && out.poster.length > 120000) {
+      delete out.poster;
+    }
+    if (out.id === undefined || out.id === null) return null;
+    return out;
+  }
+
+  function packCollectionChunks(itemsList, maxBytes = DEFAULT_CHUNK_MAX_BYTES) {
+    const cleanItems = (Array.isArray(itemsList) ? itemsList : [])
+      .map(sanitizeItemForChunk)
+      .filter(Boolean);
+    if (!cleanItems.length) return [];
+
+    const chunks = [];
+    let currentBatch = [];
+    let currentBytes = 2; // "[]"
+
+    for (const item of cleanItems) {
+      const itemJson = JSON.stringify(item);
+      const itemBytes = utf8ByteLength(itemJson) + (currentBatch.length ? 1 : 0);
+      if (currentBatch.length > 0 && currentBytes + itemBytes > maxBytes) {
+        chunks.push({
+          chunkIdx: chunks.length,
+          count: currentBatch.length,
+          payloadJson: JSON.stringify(currentBatch)
+        });
+        currentBatch = [item];
+        currentBytes = 2 + utf8ByteLength(itemJson);
+      } else {
+        currentBatch.push(item);
+        currentBytes += itemBytes;
+      }
+    }
+    if (currentBatch.length > 0) {
+      chunks.push({
+        chunkIdx: chunks.length,
+        count: currentBatch.length,
+        payloadJson: JSON.stringify(currentBatch)
+      });
+    }
+    const total = chunks.length;
+    return chunks.map(c => ({ ...c, chunkTotal: total }));
+  }
+
+  function unpackCollectionChunks(chunkDocs) {
+    const byId = new Map();
+    const sorted = (Array.isArray(chunkDocs) ? chunkDocs : [])
+      .filter(Boolean)
+      .sort((a, b) => (Number(a.chunkIdx) || 0) - (Number(b.chunkIdx) || 0));
+
+    for (const ch of sorted) {
+      let arr = null;
+      if (typeof ch.payloadJson === 'string') {
+        try {
+          arr = JSON.parse(ch.payloadJson);
+        } catch (e) {
+          arr = null;
+        }
+      } else if (Array.isArray(ch.items)) {
+        arr = ch.items;
+      }
+      if (!Array.isArray(arr)) continue;
+      for (const it of arr) {
+        if (!it || it.id === undefined || it.id === null) continue;
+        if (it.archived) it.archived = false;
+        byId.set(String(it.id), it);
+      }
+    }
+    return [...byId.values()];
+  }
+
+  function shouldPullCollectionFromCloud(opts) {
+    const {
+      hasPendingWrites = false,
+      remoteWriter = '',
+      sessionWriter = '',
+      remoteColRev = 0,
+      localRev = 0,
+      itemsCount = 0,
+      remoteColCount = null,
+      lastFullSyncAt = 0,
+      initialProfileHandled = false,
+      now = Date.now(),
+      reconcileMs = 7 * 24 * 3600 * 1000
+    } = opts || {};
+
+    // Никогда не запускаем перечитку из-за собственного локального эха записи
+    if (hasPendingWrites) return false;
+    if (remoteWriter && sessionWriter && remoteWriter === sessionWriter && itemsCount > 0) {
+      return false;
+    }
+
+    const revChanged = Boolean(remoteColRev && Number(remoteColRev) > Number(localRev || 0));
+    const emptyNeedPull = itemsCount === 0 && (remoteColCount === null || Number(remoteColCount) > 0 || !lastFullSyncAt);
+
+    if (emptyNeedPull) return true;
+    if (revChanged) return true;
+    if (!initialProfileHandled) {
+      const cacheStale = !lastFullSyncAt || (now - Number(lastFullSyncAt)) > reconcileMs;
+      return cacheStale;
+    }
+    return false;
+  }
+
+  function raceWithTimeout(promise, timeoutMs, fallbackVal = []) {
+    if (!timeoutMs || timeoutMs <= 0) return Promise.resolve(promise).catch(() => fallbackVal);
+    return new Promise(resolve => {
+      let settled = false;
+      const t = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(fallbackVal);
+        }
+      }, timeoutMs);
+      Promise.resolve(promise)
+        .then(v => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(t);
+            resolve(Array.isArray(v) ? v : fallbackVal);
+          }
+        })
+        .catch(() => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(t);
+            resolve(fallbackVal);
+          }
+        });
+    });
+  }
+
+  // Водопад «сначала главный источник; дополнительные только если данных не хватило»
+  // При передаче hedgeDelayMs > 0 запускает резервный 2-й источник параллельно, если 1-й не ответил за hedgeDelayMs
+  async function runPrimaryFirstWaterfall(sources, opts = {}) {
+    const {
+      minEnough = 12,
+      filterFn = null,
+      dedupFn = null,
+      signal = null,
+      hedgeDelayMs = 0
+    } = opts;
+
+    const list = (Array.isArray(sources) ? sources : []).filter(Boolean);
+    const applyFilter = arr => (typeof filterFn === 'function' ? arr.filter(filterFn) : arr);
+    const applyDedup = arrays => {
+      if (typeof dedupFn === 'function') return dedupFn(arrays);
+      return arrays.flat();
+    };
+
+    let merged = [];
+    const usedSources = [];
+    let startIndex = 0;
+
+    if (hedgeDelayMs > 0 && list.length >= 2) {
+      if (signal && signal.aborted) {
+        return { items: merged, usedSources, aborted: true };
+      }
+      const runSafe = async src => {
+        try {
+          const raw = await raceWithTimeout(src.run(signal), src.timeoutMs || 3200, []);
+          return { name: src.name || 'source', items: applyFilter(Array.isArray(raw) ? raw : []) };
+        } catch (e) {
+          return { name: src.name || 'source', items: [] };
+        }
+      };
+
+      const pairResult = await new Promise(resolve => {
+        let settled = false;
+        let secondStarted = false;
+        let hedgeTimer = 0;
+        let p0Done = false;
+        let p1Done = false;
+        let r0 = null;
+        let r1 = null;
+
+        const finish = (parts, consumedCount) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(hedgeTimer);
+          resolve({ parts, consumedCount });
+        };
+
+        const checkBothDone = () => {
+          if (settled) return;
+          if (p0Done && (!secondStarted || p1Done)) {
+            const parts = [];
+            if (r0 && r0.items.length) parts.push(r0);
+            if (r1 && r1.items.length) parts.push(r1);
+            finish(parts, secondStarted ? 2 : 1);
+          }
+        };
+
+        const startSecond = () => {
+          if (settled || secondStarted) return;
+          if (signal && signal.aborted) {
+            finish([], 2);
+            return;
+          }
+          secondStarted = true;
+          clearTimeout(hedgeTimer);
+          runSafe(list[1]).then(res => {
+            r1 = res;
+            p1Done = true;
+            if (!settled && res.items.length >= minEnough) {
+              const parts = (r0 && r0.items.length) ? [r0, res] : [res];
+              finish(parts, 2);
+              return;
+            }
+            checkBothDone();
+          });
+        };
+
+        hedgeTimer = setTimeout(startSecond, hedgeDelayMs);
+        runSafe(list[0]).then(res => {
+          r0 = res;
+          p0Done = true;
+          if (!settled && res.items.length >= minEnough) {
+            finish([res], secondStarted ? 2 : 1);
+            return;
+          }
+          if (!secondStarted) {
+            startSecond();
+            return;
+          }
+          checkBothDone();
+        });
+      });
+
+      if (signal && signal.aborted) {
+        return { items: merged, usedSources, aborted: true };
+      }
+      for (const part of pairResult.parts) {
+        usedSources.push(part.name);
+        merged = merged.length ? applyDedup([merged, part.items]) : applyDedup([part.items]);
+      }
+      startIndex = pairResult.consumedCount;
+      if (merged.length >= minEnough) {
+        return { items: merged, usedSources, aborted: Boolean(signal && signal.aborted) };
+      }
+    }
+
+    for (let i = startIndex; i < list.length; i++) {
+      const src = list[i];
+      if (signal && signal.aborted) {
+        return { items: merged, usedSources, aborted: true };
+      }
+      let raw = [];
+      try {
+        raw = await raceWithTimeout(src.run(signal), src.timeoutMs || 3200, []);
+      } catch (e) {
+        raw = [];
+      }
+      if (signal && signal.aborted) {
+        return { items: merged, usedSources, aborted: true };
+      }
+      const filtered = applyFilter(Array.isArray(raw) ? raw : []);
+      if (filtered.length > 0) {
+        usedSources.push(src.name || 'source');
+        merged = merged.length ? applyDedup([merged, filtered]) : applyDedup([filtered]);
+      }
+      if (merged.length >= minEnough) {
+        break;
+      }
+    }
+
+    return { items: merged, usedSources, aborted: Boolean(signal && signal.aborted) };
+  }
+
+  function buildCatalogCacheKey(params) {
+    const p = params || {};
+    const sortedTags = Array.isArray(p.tags) ? [...p.tags].sort() : [];
+    return JSON.stringify([
+      p.g || '',
+      p.sub || '',
+      p.mode || '',
+      String(p.q || '').trim().toLowerCase(),
+      Number(p.page) || 1,
+      p.age || '',
+      p.len || '',
+      p.country || '',
+      Number(p.yrFrom) || 0,
+      Number(p.yrTo) || 0,
+      Boolean(p.ongOnly),
+      Boolean(p.finOnly),
+      sortedTags
+    ]);
+  }
+
+  function createCatalogCache(ttlMs = DEFAULT_CATALOG_CACHE_TTL_MS, maxEntries = DEFAULT_CATALOG_CACHE_MAX) {
+    const store = new Map();
+    return {
+      get(key, now = Date.now()) {
+        const hit = store.get(key);
+        if (!hit) return null;
+        if (now - hit.t > ttlMs) {
+          store.delete(key);
+          return null;
+        }
+        // Обновляем LRU порядок
+        store.delete(key);
+        store.set(key, hit);
+        return hit.v.map(r => ({ ...r }));
+      },
+      set(key, val, now = Date.now()) {
+        if (!Array.isArray(val) || !val.length) return;
+        if (store.has(key)) store.delete(key);
+        store.set(key, { t: now, v: val.map(r => ({ ...r })) });
+        while (store.size > maxEntries) {
+          store.delete(store.keys().next().value);
+        }
+      },
+      clear() {
+        store.clear();
+      },
+      size() {
+        return store.size;
+      },
+      allValues(now = Date.now()) {
+        const out = [];
+        for (const [k, hit] of store.entries()) {
+          if (now - hit.t > ttlMs) {
+            store.delete(k);
+            continue;
+          }
+          if (Array.isArray(hit.v)) out.push(hit.v);
+        }
+        return out;
+      }
+    };
+  }
+
+  function normalizeGridSize(val) {
+    const n = Number(val);
+    if (n <= 150) return 150;
+    if (n >= 240) return 240;
+    return 190;
+  }
+
+  function getGridSizeKey(val) {
+    const n = normalizeGridSize(val);
+    return n <= 150 ? 'sm' : n >= 240 ? 'lg' : 'md';
+  }
+
+  function getNextMobileGridSize(currentVal) {
+    const cur = normalizeGridSize(currentVal);
+    if (cur === 190) return 150; // 2 колонки -> 3 колонки
+    if (cur === 150) return 240; // 3 колонки -> 1 колонка
+    return 190;                  // 1 колонка -> 2 колонки
+  }
+
+  function getGridSizeMobileMeta(val) {
+    const n = normalizeGridSize(val);
+    if (n === 150) return { key: 'sm', cols: 3, shortLabel: '⊞ 3', fullLabel: 'Мелкие (3 в ряд)' };
+    if (n === 240) return { key: 'lg', cols: 1, shortLabel: '⊞ 1', fullLabel: 'Крупные (1 в ряд)' };
+    return { key: 'md', cols: 2, shortLabel: '⊞ 2', fullLabel: 'Средние (2 в ряд)' };
+  }
+
+  const SYSTEM_MANUAL_LIST_KEY = '__sys_manual__';
+  const DEFAULT_MANUAL_LIST_NAME = 'Добавлено вручную';
+
+  const EXTERNAL_CATALOG_SOURCES = new Set([
+    'anilist', 'shikimori', 'jikan', 'mangadex', 'tmdb', 'google books', 'комиксы'
+  ]);
+  const CATALOG_ONLY_EXT_SOURCES = new Set([
+    'google books', 'комиксы'
+  ]);
+
+  function isManualTitleItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (Number(item.aniId) > 0) return false;
+    if (Number(item.mal) > 0) return false;
+    if (Number(item.shikiId) > 0) return false;
+    if (item.mdId && String(item.mdId).trim()) return false;
+    if (item.tmdb && String(item.tmdb).includes('/')) return false;
+    if (item.imdbId && String(item.imdbId).trim()) return false;
+    if (item.isManual === true) return true;
+    const rawSrcLower = String(item.src || '').trim().toLowerCase();
+    if (rawSrcLower && EXTERNAL_CATALOG_SOURCES.has(rawSrcLower)) return false;
+    const extSrcLower = String(item.extSrc || '').trim().toLowerCase();
+    if (extSrcLower && CATALOG_ONLY_EXT_SOURCES.has(extSrcLower)) return false;
+    const urlStr = String(item.url || '').trim().toLowerCase();
+    if (urlStr && /(anilist\.co|shikimori\.(io|one)|myanimelist\.net|themoviedb\.org|mangadex\.org)/.test(urlStr)) {
+      return false;
+    }
+    return true;
+  }
+
+  function resolveManualListName(profObj) {
+    const raw = profObj && typeof profObj === 'object' ? profObj.manualFolderName : '';
+    const clean = String(raw || '').trim();
+    return clean || DEFAULT_MANUAL_LIST_NAME;
+  }
+
+  function isSystemManualListRef(val, profObj) {
+    const clean = String(val || '').trim();
+    if (!clean) return false;
+    const low = clean.toLowerCase();
+    if (low === SYSTEM_MANUAL_LIST_KEY) return true;
+    return low === resolveManualListName(profObj).toLowerCase();
+  }
+
+  function stripSystemManualListFromUserLists(lists, profObj) {
+    if (!Array.isArray(lists)) return [];
+    const sysLow = resolveManualListName(profObj).toLowerCase();
+    return lists.filter(v => {
+      const low = String(v || '').trim().toLowerCase();
+      return Boolean(low && low !== SYSTEM_MANUAL_LIST_KEY && low !== sysLow);
+    });
+  }
+
+  function itemMatchesListFilter(item, filterVal, profObj) {
+    const lf = String(filterVal || 'Все').trim();
+    if (!lf || lf === 'Все' || lf.toLowerCase() === 'все') return true;
+    const low = lf.toLowerCase();
+    if (low === SYSTEM_MANUAL_LIST_KEY) {
+      return isManualTitleItem(item);
+    }
+    return Array.isArray(item && item.lists)
+      && item.lists.some(t => String(t || '').trim().toLowerCase() === low);
+  }
+
+  function resolveBestTitleDescription(activeItem, fallbackItem, cachedRuDesc) {
+    const candidates = [
+      activeItem && activeItem.description,
+      activeItem && activeItem.desc,
+      fallbackItem && fallbackItem.description,
+      fallbackItem && fallbackItem.desc,
+      cachedRuDesc
+    ];
+    const cleaned = candidates
+      .map(v => String(v || '').trim())
+      .filter(Boolean);
+    if (!cleaned.length) return '';
+    // Предпочитаем русское описание, если среди кандидатов есть кириллица
+    const ruHit = cleaned.find(txt => /[а-яё]/i.test(txt));
+    return ruHit || cleaned[0];
+  }
+
+  function filterAndListCollections(allFolders, itemLists, query, countsMap, opts) {
+    const cfg = opts && typeof opts === 'object' ? opts : null;
+    const sysName = cfg && cfg.systemManualName ? String(cfg.systemManualName).trim() : '';
+    const sysLow = sysName ? sysName.toLowerCase() : '';
+    const sysCount = cfg ? Math.max(0, Number(cfg.systemManualCount) || 0) : 0;
+    const isManualItem = Boolean(cfg && cfg.isManualItem);
+
+    const seen = new Map();
+    const addFolder = raw => {
+      const name = String(raw || '').trim();
+      if (!name) return;
+      const key = name.toLowerCase();
+      if (key === SYSTEM_MANUAL_LIST_KEY || (sysLow && key === sysLow)) return;
+      if (!seen.has(key)) seen.set(key, name);
+    };
+    (Array.isArray(allFolders) ? allFolders : []).forEach(addFolder);
+    (Array.isArray(itemLists) ? itemLists : []).forEach(addFolder);
+
+    const itemSet = new Set(
+      (Array.isArray(itemLists) ? itemLists : [])
+        .map(v => String(v || '').trim().toLowerCase())
+        .filter(k => k && k !== SYSTEM_MANUAL_LIST_KEY && (!sysLow || k !== sysLow))
+    );
+
+    const sorted = [...seen.values()].sort((a, b) => a.localeCompare(b, 'ru'));
+    const qRaw = String(query || '').trim();
+    const qLower = qRaw.toLowerCase();
+
+    const filtered = [];
+    if (sysName && (!qLower || sysLow.includes(qLower))) {
+      filtered.push({
+        name: sysName,
+        key: SYSTEM_MANUAL_LIST_KEY,
+        inList: isManualItem,
+        count: sysCount,
+        isSystem: true,
+        locked: true
+      });
+    }
+
+    sorted
+      .filter(name => !qLower || name.toLowerCase().includes(qLower))
+      .forEach(name => {
+        const key = name.toLowerCase();
+        const count = countsMap && typeof countsMap === 'object'
+          ? (Number(countsMap[key]) || 0)
+          : 0;
+        filtered.push({
+          name,
+          key,
+          inList: itemSet.has(key),
+          count,
+          isSystem: false,
+          locked: false
+        });
+      });
+
+    const exactExists = Boolean(qLower && (seen.has(qLower) || (sysLow && qLower === sysLow) || qLower === SYSTEM_MANUAL_LIST_KEY));
+    return {
+      totalCount: sorted.length + (sysName ? 1 : 0),
+      items: filtered,
+      query: qRaw,
+      canCreateNew: Boolean(qRaw && !exactExists)
+    };
+  }
+
+  // Защита облачных чанков от перезаписи до завершения первичной синхронизации или при ошибке/блокировке загрузки
+  function canWriteCollectionChunksToCloud(opts) {
+    const {
+      initialCloudSyncDone = false,
+      initialCloudSyncBlocked = false,
+      localCount = 0,
+      knownCloudCount = null,
+      explicitEmptyAllowed = false,
+      forceAllowOverwrite = false
+    } = opts || {};
+
+    if (forceAllowOverwrite) {
+      return { allowed: true, reason: 'force_overwrite' };
+    }
+    if (!initialCloudSyncDone) {
+      return { allowed: false, reason: 'initial_sync_pending' };
+    }
+    if (initialCloudSyncBlocked) {
+      return { allowed: false, reason: 'initial_sync_blocked' };
+    }
+    const cnt = Math.max(0, Number(localCount) || 0);
+    const cloudCnt = knownCloudCount === null || knownCloudCount === undefined ? null : Number(knownCloudCount);
+    if (cnt === 0 && !explicitEmptyAllowed && (cloudCnt === null || cloudCnt > 0)) {
+      return { allowed: false, reason: 'empty_overwrite_blocked' };
+    }
+    return { allowed: true, reason: 'ok' };
+  }
+
+  // Разбиение чанков на несколько writeBatch-пакетов с безопасным запасом ниже 10 МиБ лимита Firestore
+  function splitChunksIntoBatches(chunks, maxChunksPerBatch = 8, maxBytesPerBatch = 5500000) {
+    const list = Array.isArray(chunks) ? chunks.filter(Boolean) : [];
+    if (!list.length) return [];
+    const maxCnt = Math.max(1, Number(maxChunksPerBatch) || 8);
+    const maxBytes = Math.max(1000, Number(maxBytesPerBatch) || 5500000);
+
+    const batches = [];
+    let current = [];
+    let currentBytes = 0;
+
+    for (const ch of list) {
+      const chBytes = utf8ByteLength(ch.payloadJson || '') + 512;
+      if (current.length > 0 && (current.length >= maxCnt || currentBytes + chBytes > maxBytes)) {
+        batches.push(current);
+        current = [ch];
+        currentBytes = chBytes;
+      } else {
+        current.push(ch);
+        currentBytes += chBytes;
+      }
+    }
+    if (current.length > 0) {
+      batches.push(current);
+    }
+    return batches;
+  }
+
+  // Разбиение произвольного списка операций на безопасные пакеты (<= 350 операций на writeBatch)
+  function splitOperationsIntoBatches(ops, maxOpsPerBatch = 350) {
+    const list = Array.isArray(ops) ? ops : [];
+    if (!list.length) return [];
+    const size = Math.max(1, Number(maxOpsPerBatch) || 350);
+    const out = [];
+    for (let i = 0; i < list.length; i += size) {
+      out.push(list.slice(i, i + size));
+    }
+    return out;
+  }
+
+  // Восстановление вырезанных ради экономии localStorage base64-постеров и мини-значков из IndexedDB
+  function hydrateStrippedBase64FromIdb(primaryItems, idbItems) {
+    const src = Array.isArray(primaryItems) ? primaryItems : [];
+    const idbById = new Map();
+    if (Array.isArray(idbItems)) {
+      for (const it of idbItems) {
+        if (it && it.id !== undefined && it.id !== null) {
+          idbById.set(String(it.id), it);
+        }
+      }
+    }
+    return src.map(item => {
+      if (!item || typeof item !== 'object') return item;
+      const needsCleanFlag = Object.prototype.hasOwnProperty.call(item, '_posterInIdb')
+        || Object.prototype.hasOwnProperty.call(item, '_badgeInIdb');
+      const idbMatch = (item.id !== undefined && item.id !== null) ? idbById.get(String(item.id)) : null;
+      const itemTs = Number(item.updatedAt || 0);
+      const idbTs = idbMatch ? Number(idbMatch.updatedAt || 0) : 0;
+
+      const canRestorePoster = !item.poster
+        && idbMatch
+        && typeof idbMatch.poster === 'string'
+        && idbMatch.poster.startsWith('data:')
+        && (Boolean(item._posterInIdb) || itemTs <= idbTs);
+
+      const canRestoreBadge = !item.badgeCharImg
+        && idbMatch
+        && typeof idbMatch.badgeCharImg === 'string'
+        && idbMatch.badgeCharImg.startsWith('data:')
+        && (Boolean(item._badgeInIdb) || itemTs <= idbTs);
+
+      if (!needsCleanFlag && !canRestorePoster && !canRestoreBadge) return item;
+      const copy = { ...item };
+      delete copy._posterInIdb;
+      delete copy._badgeInIdb;
+      if (canRestorePoster) copy.poster = idbMatch.poster;
+      if (canRestoreBadge) copy.badgeCharImg = idbMatch.badgeCharImg;
+      return copy;
+    });
+  }
+
+  // Защита загруженных с устройства base64-постеров при слиянии с облаком (не затирает свежий локальный постер пустым значением)
+  function preserveLocalUploadedPostersOnCloudMerge(cloudItems, localItems) {
+    const cloud = Array.isArray(cloudItems) ? cloudItems : [];
+    if (!Array.isArray(localItems) || !localItems.length) return cloud;
+    const localById = new Map();
+    for (const it of localItems) {
+      if (it && it.id !== undefined && it.id !== null) {
+        localById.set(String(it.id), it);
+      }
+    }
+    return cloud.map(cItem => {
+      if (!cItem || typeof cItem !== 'object' || cItem.id === undefined || cItem.id === null) return cItem;
+      const lItem = localById.get(String(cItem.id));
+      if (!lItem) return cItem;
+      const localTs = Number(lItem.updatedAt || 0);
+      const cloudTs = Number(cItem.updatedAt || 0);
+      if (localTs < cloudTs) return cItem;
+
+      const restorePoster = !cItem.poster && typeof lItem.poster === 'string' && lItem.poster.startsWith('data:image/');
+      const restoreBadge = !cItem.badgeCharImg && typeof lItem.badgeCharImg === 'string' && lItem.badgeCharImg.startsWith('data:image/');
+      if (!restorePoster && !restoreBadge) return cItem;
+      const merged = { ...cItem };
+      if (restorePoster) merged.poster = lItem.poster;
+      if (restoreBadge) merged.badgeCharImg = lItem.badgeCharImg;
+      return merged;
+    });
+  }
+
+  // Выбор самой свежей локальной копии (IndexedDB vs localStorage) по timestamp обновления, а не по длине массива
+  function pickFresherLocalItems(opts) {
+    const {
+      idbItems = null,
+      idbUpdatedAt = 0,
+      lsItems = null,
+      lsUpdatedAt = 0,
+      lsMetaCount = null
+    } = opts || {};
+
+    const hasIdb = Array.isArray(idbItems);
+    const hasLs = Array.isArray(lsItems);
+
+    if (!hasIdb && !hasLs) return { items: [], source: 'empty', updatedAt: 0 };
+    if (hasIdb && !hasLs) return { items: idbItems, source: 'idb', updatedAt: Number(idbUpdatedAt) || 0 };
+    if (!hasIdb && hasLs) return { items: hydrateStrippedBase64FromIdb(lsItems, []), source: 'ls', updatedAt: Number(lsUpdatedAt) || 0 };
+
+    const idbTs = Math.max(0, Number(idbUpdatedAt) || 0);
+    const lsTs = Math.max(0, Number(lsUpdatedAt) || 0);
+    const expectedLsCnt = (lsMetaCount === null || lsMetaCount === undefined) ? null : Number(lsMetaCount);
+
+    // Если данные localStorage повреждены/очищены, а метаданные ожидали >0 записей — доверяем IndexedDB
+    if (lsItems.length === 0 && expectedLsCnt !== null && expectedLsCnt > 0 && idbItems.length > 0) {
+      return { items: idbItems, source: 'idb', updatedAt: idbTs };
+    }
+
+    if (lsTs > idbTs) {
+      // При первом апгрейде со старой версии (idbTs === 0) для огромной коллекции >1500 записей
+      // с одинаковой длиной предпочитаем полную копию из IndexedDB (в LS описания обрезаются)
+      if (idbTs === 0 && idbItems.length > 1500 && idbItems.length === lsItems.length) {
+        return { items: idbItems, source: 'idb', updatedAt: lsTs };
+      }
+      return { items: hydrateStrippedBase64FromIdb(lsItems, idbItems), source: 'ls', updatedAt: lsTs };
+    }
+
+    if (idbTs > lsTs) {
+      return { items: idbItems, source: 'idb', updatedAt: idbTs };
+    }
+
+    // Одинаковые timestamps (или оба 0 — миграция со старых данных без метаданных)
+    if (idbTs > 0) {
+      return { items: idbItems, source: 'idb', updatedAt: idbTs };
+    }
+    if (idbItems.length >= lsItems.length) {
+      return { items: idbItems, source: 'idb', updatedAt: 0 };
+    }
+    return { items: hydrateStrippedBase64FromIdb(lsItems, idbItems), source: 'ls', updatedAt: 0 };
+  }
+
+  // Фильтрация распакованных из облачных чанков тайтлов по pendingDeletes и recentlyDeletedIds
+  function filterUnpackedItemsByDeletes(itemsList, pendingDeleteIds, recentlyDeletedIds, uid) {
+    const list = Array.isArray(itemsList) ? itemsList : [];
+    const pendingSet = new Set(Array.isArray(pendingDeleteIds) ? pendingDeleteIds.map(String) : [...(pendingDeleteIds || [])].map(String));
+    const recentSet = new Set(Array.isArray(recentlyDeletedIds) ? recentlyDeletedIds.map(String) : [...(recentlyDeletedIds || [])].map(String));
+    if (!pendingSet.size && !recentSet.size) return list.slice();
+
+    const prefix = uid ? String(uid) + '_' : '';
+    return list.filter(it => {
+      if (!it || it.id === undefined || it.id === null) return false;
+      const idStr = String(it.id);
+      const docIdStr = it._docId ? String(it._docId) : '';
+      const prefixedId = prefix ? prefix + idStr : '';
+      if (pendingSet.has(idStr) || (docIdStr && pendingSet.has(docIdStr)) || (prefixedId && pendingSet.has(prefixedId))) {
+        return false;
+      }
+      if (recentSet.has(idStr) || (docIdStr && recentSet.has(docIdStr)) || (prefixedId && recentSet.has(prefixedId))) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  // Очищаем item.dirty только если тайтл не был изменён пользователем пока запрос шёл в Firestore
+  function shouldClearDirtyAfterCommit(currentUpdatedAt, committedUpdatedAt) {
+    const cur = Number(currentUpdatedAt || 0);
+    const committed = Number(committedUpdatedAt || 0);
+    return cur === committed;
+  }
+
+  // Защита legacy-коллекции на новом устройстве: если профиль не на V2-чанках, локально/серверно 0 записей,
+  // но ответ пришёл из офлайн-кэша или нет сети — блокируем запись, чтобы 1 новый тайтл не перезатёр старую коллекцию
+  function shouldBlockLegacyEmptyInitialSync(opts) {
+    const {
+      colStorageV2 = false,
+      loadedCount = 0,
+      fromCache = false,
+      isOnline = true
+    } = opts || {};
+    if (colStorageV2) return false;
+    if (Number(loadedCount || 0) > 0) return false;
+    return Boolean(fromCache || !isOnline);
+  }
+
+  // Совместимость категорий при совпадении внешнего ID (aniId/mal/shikiId/mdId): допускаем пару Манга <-> Ранобэ
+  function areCategoriesCompatibleForExternalId(catA, catB) {
+    if (!catA || !catB) return false;
+    if (catA === catB) return true;
+    const kino = ['Фильм', 'Сериал', 'Мультфильм'];
+    if ((catA === 'Мультфильм' || catB === 'Мультфильм') && kino.includes(catA) && kino.includes(catB)) {
+      return true;
+    }
+    const readPair = ['Манга', 'Ранобэ'];
+    if (readPair.includes(catA) && readPair.includes(catB)) {
+      return true;
+    }
+    return false;
+  }
+
+  function _parseSeasonMarker(marker) {
+    const parts = String(marker || '').split('_').filter(Boolean);
+    let season = '';
+    let part = '';
+    let fmt = '';
+    for (const tok of parts) {
+      if (/^s\d+$/.test(tok)) season = tok;
+      else if (/^p\d+$/.test(tok)) part = tok;
+      else fmt = fmt ? (fmt + '_' + tok) : tok;
+    }
+    return { season, part, fmt };
+  }
+
+  // Проверка совместимости маркеров сезона/части/формата:
+  // строго различаем разные сезоны (s2 != '' и s2 != s3) и запрещаем смешивать ТВ-сериал с фильмом/ova/спешлом
+  // (маркер ona совместим с пустым ТВ-маркером, так как AniList и Shikimori часто по-разному помечают веб-сериалы)
+  function areSeasonMarkersCompatible(markerA, markerB) {
+    const mA = String(markerA || '');
+    const mB = String(markerB || '');
+    if (mA === mB) return true;
+    const a = _parseSeasonMarker(mA);
+    const b = _parseSeasonMarker(mB);
+    if (a.season !== b.season) return false;
+    const normFmt = f => (f === 'ona' ? '' : f);
+    if (normFmt(a.fmt) !== normFmt(b.fmt)) return false;
+    if (a.part && b.part && a.part !== b.part) return false;
+    return true;
+  }
+
+  // Нормализация формата (TV, TV_SHORT, MOVIE, OVA, ONA, SPECIAL) из явных полей format/type и маркеров названия
+  function inferNormalizedFormat(itemOrFields) {
+    if (!itemOrFields || typeof itemOrFields !== 'object') return '';
+    const explicitRaw = String(itemOrFields.format || itemOrFields.type || '').trim().toUpperCase();
+    const mapExplicit = s => {
+      if (!s) return '';
+      if (s === 'MOVIE' || s === 'FILM' || /(?:^|[^A-ZА-Я0-9])(MOVIE|FILM|THEATRICAL|GEKIJOUBAN|ФИЛЬМ|ПОЛНОМЕТРАЖ[А-Я]*)(?=$|[^A-ZА-Я0-9])/i.test(s)) return 'MOVIE';
+      if (s === 'OVA' || s === 'OAD' || /(?:^|[^A-ZА-Я0-9])(OVA|OAD)(?=$|[^A-ZА-Я0-9])/i.test(s)) return 'OVA';
+      if (s === 'SPECIAL' || s === 'TV_SPECIAL' || /(?:^|[^A-ZА-Я0-9])(TV\s*SPECIAL|SPECIAL|RECAP|СПЕШЛ|СПЕЦВЫПУСК[А-Я]*|РЕКАП)(?=$|[^A-ZА-Я0-9])/i.test(s)) return 'SPECIAL';
+      if (s === 'ONA' || /(?:^|[^A-ZА-Я0-9])ONA(?=$|[^A-ZА-Я0-9])/i.test(s)) return 'ONA';
+      if (s === 'TV_SHORT') return 'TV_SHORT';
+      if (s === 'TV' || s === 'SERIES' || /(?:^|[^A-ZА-Я0-9])(TV|TV[\s_-]*SERIES|ТВ|ТВ[\s_-]*СЕРИАЛ|СЕРИАЛ)(?=$|[^A-ZА-Я0-9])/i.test(s)) return 'TV';
+      return '';
+    };
+    const fromExplicit = mapExplicit(explicitRaw);
+    if (fromExplicit) return fromExplicit;
+
+    // Если явного format/type нет — пробуем извлечь из маркера или основных названий
+    const titleBag = [
+      itemOrFields.marker,
+      itemOrFields.title,
+      itemOrFields.titleRu,
+      itemOrFields.titleEn,
+      itemOrFields.en,
+      itemOrFields.romaji,
+      itemOrFields.titleOrig,
+      itemOrFields.orig
+    ].filter(Boolean).join(' ').toLowerCase().replace(/ё/g, 'е');
+
+    if (!titleBag) return '';
+    if (/(?:^|[^a-zа-я0-9])(gekijouban|theatrical|полнометраж[а-я]*|movie|фильм)(?:\s*\d{1,2})?(?=$|[^a-zа-я0-9])/i.test(titleBag)) return 'MOVIE';
+    if (/(?:^|[^a-zа-я0-9])(tv\s*special|спецвыпуск[а-я]*|recap|рекап|special|спешл)(?:\s*\d{1,2})?(?=$|[^a-zа-я0-9])/i.test(titleBag)) return 'SPECIAL';
+    if (/(?:^|[^a-zа-я0-9])(ova|oad)(?:\s*\d{1,2})?(?=$|[^a-zа-я0-9])/i.test(titleBag)) return 'OVA';
+    if (/(?:^|[^a-zа-я0-9])ona(?:\s*\d{1,2})?(?=$|[^a-zа-я0-9])/i.test(titleBag)) return 'ONA';
+    return '';
+  }
+
+  // Проверка, можно ли считать форматы совместимыми для склейки дублей (в т.ч. TV vs ONA и ошибочно помеченная OVA с >= 6 сериями)
+  function areFormatsCompatibleForAlts(fa, fb, epsA = 0, epsB = 0, isReading = false) {
+    const a = String(fa || '').toUpperCase();
+    const b = String(fb || '').toUpperCase();
+    if (!a || !b) return true;
+    if (a === b) return true;
+    const isSeriesFmt = f => f === 'TV' || f === 'TV_SHORT' || f === 'ONA';
+    if (isSeriesFmt(a) && isSeriesFmt(b)) return true;
+    if (!isReading) {
+      const eA = parseInt(epsA, 10) || 0;
+      const eB = parseInt(epsB, 10) || 0;
+      const ovaVsSeries = (a === 'OVA' && isSeriesFmt(b)) || (b === 'OVA' && isSeriesFmt(a));
+      if (ovaVsSeries && eA >= 6 && eB >= 6 && Math.abs(eA - eB) <= 2) return true;
+    }
+    return false;
+  }
+
+  // Проверка совместимости формата (TV/TV_SHORT/ONA против MOVIE/OVA/SPECIAL) и числа серий eps
+  function areFormatsAndEpisodesCompatible(a, b) {
+    if (!a || !b) return false;
+    const catA = String(a.category || '');
+    const catB = String(b.category || '');
+    const isReading = ['Манга', 'Ранобэ'].includes(catA) || ['Манга', 'Ранобэ'].includes(catB);
+
+    const fa = inferNormalizedFormat(a);
+    const fb = inferNormalizedFormat(b);
+    const isSeriesFmt = f => f === 'TV' || f === 'TV_SHORT' || f === 'ONA';
+    const isNonTvFmt = f => f === 'MOVIE' || f === 'OVA' || f === 'SPECIAL';
+    const epsA = parseInt(a.eps, 10) || 0;
+    const epsB = parseInt(b.eps, 10) || 0;
+    const mislabeledMultiEpOva = !isReading
+      && ((fa === 'OVA' && isSeriesFmt(fb)) || (fb === 'OVA' && isSeriesFmt(fa)))
+      && epsA >= 6 && epsB >= 6 && Math.abs(epsA - epsB) <= 2;
+
+    if (fa && fb) {
+      if (!mislabeledMultiEpOva && ((isNonTvFmt(fa) && isSeriesFmt(fb)) || (isNonTvFmt(fb) && isSeriesFmt(fa)))) return false;
+      if (isNonTvFmt(fa) && isNonTvFmt(fb) && fa !== fb) return false;
+    }
+
+    if (!isReading) {
+      if (epsA > 0 && epsB > 0) {
+        if ((epsA <= 2 && epsB >= 6) || (epsB <= 2 && epsA >= 6)) return false;
+      }
+      // Если у одной стороны формат — фильм/OVA/спешл, а у другой формат не указан, но серий >= 6 (явно сериал) — запрещаем склейку
+      // Исключение: если у самой OVA тоже >= 6 совпадающих серий (ошибочно помеченный сериал)
+      const ovaWithSameMultiEps = ((fa === 'OVA' && !fb) || (fb === 'OVA' && !fa))
+        && epsA >= 6 && epsB >= 6 && Math.abs(epsA - epsB) <= 2;
+      if (!ovaWithSameMultiEps && ((isNonTvFmt(fa) && !fb && epsB >= 6) || (isNonTvFmt(fb) && !fa && epsA >= 6))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Единая фильтрация тайтла по выбранной категории и подкатегориям («Моя коллекция» и счётчики статусов)
+  function matchesCategoryFilter(item, opts) {
+    if (!item || typeof item !== 'object') return false;
+    const {
+      cat = 'Всё',
+      kind = 'Все',
+      animeSubKind = 'Все',
+      videoSubKind = 'Все',
+      kinoCategories = ['Фильм', 'Сериал', 'Мультфильм'],
+      getMangaSubKind = null,
+      getAnimeSubKind = null
+    } = opts || {};
+
+    const catMatch = cat === 'Всё'
+      ? true
+      : cat === 'Кино и сериалы'
+        ? (kinoCategories.includes(item.category) && (videoSubKind === 'Все' || item.category === videoSubKind))
+        : item.category === cat;
+
+    if (!catMatch) return false;
+
+    if (cat === 'Манга' && kind !== 'Все') {
+      const mKind = typeof getMangaSubKind === 'function' ? getMangaSubKind(item) : (item.mangaSubKind || 'Манга');
+      if (mKind !== kind) return false;
+    }
+    if (cat === 'Аниме' && animeSubKind !== 'Все') {
+      const aKind = typeof getAnimeSubKind === 'function' ? getAnimeSubKind(item) : (item.animeSubKind || 'Сериал');
+      if (aKind !== animeSubKind) return false;
+    }
+    return true;
+  }
+
+  // Подсчёт статусных вкладок («Все», «Смотрю/Читаю», «В планах», «Просмотрено/Прочитано», «Отложено», «Брошено», «Любимое», «Разобрать»)
+  // строго в рамках выбранной категории/подкатегории
+  function computeCategoryStatusCounts(itemsList, opts) {
+    const list = (Array.isArray(itemsList) ? itemsList : [])
+      .filter(i => i && matchesCategoryFilter(i, opts));
+
+    const counts = {
+      'Все': list.length,
+      'Смотрю/Читаю': 0,
+      'В планах': 0,
+      'Просмотрено/Прочитано': 0,
+      'Отложено': 0,
+      'Брошено': 0,
+      'Любимое': 0
+    };
+    let reviewCount = 0;
+
+    for (const i of list) {
+      if (i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю') counts['Смотрю/Читаю']++;
+      else if (i.status === 'В планах') counts['В планах']++;
+      else if (i.status === 'Просмотрено/Прочитано') counts['Просмотрено/Прочитано']++;
+      else if (i.status === 'Отложено') counts['Отложено']++;
+      else if (i.status === 'Брошено') counts['Брошено']++;
+      if (i.fav) counts['Любимое']++;
+      if (i.needsReview) reviewCount++;
+    }
+
+    return { counts, reviewCount, total: list.length };
+  }
+
+  // Проверка целостности загруженных облачных чанков (не допускаем тихую потерю части коллекции при неполном чтении, битом JSON или смешении ревизий)
+  function validateLoadedChunks(chunkDocs, expectedCount) {
+    const expected = Math.max(0, Number(expectedCount || 0));
+    const list = (Array.isArray(chunkDocs) ? chunkDocs : []).filter(Boolean);
+    if (expected === 0) {
+      return {
+        valid: true,
+        missingIndices: [],
+        corruptedIndices: [],
+        revMismatch: false,
+        expectedCount: 0,
+        loadedCount: list.length
+      };
+    }
+    const present = new Set();
+    const corruptedIndices = [];
+    const distinctRevs = new Set();
+    let inferredTotal = expected;
+    for (const ch of list) {
+      const idx = Number(ch.chunkIdx);
+      const chTotal = Number(ch.chunkTotal || 0);
+      if (chTotal > inferredTotal) inferredTotal = chTotal;
+      if (!Number.isInteger(idx) || idx < 0) continue;
+
+      let payloadOk = false;
+      if (typeof ch.payloadJson === 'string') {
+        try {
+          const parsed = JSON.parse(ch.payloadJson);
+          payloadOk = Array.isArray(parsed);
+        } catch (e) {
+          payloadOk = false;
+        }
+      } else if (Array.isArray(ch.items)) {
+        payloadOk = true;
+      }
+
+      if (payloadOk) {
+        present.add(idx);
+        const rev = Number(ch.chunkRev || 0);
+        if (Number.isFinite(rev) && rev > 0) distinctRevs.add(rev);
+      } else {
+        corruptedIndices.push(idx);
+      }
+    }
+    const missingIndices = [];
+    for (let idx = 0; idx < inferredTotal; idx++) {
+      if (!present.has(idx)) missingIndices.push(idx);
+    }
+    const revMismatch = inferredTotal > 1 && distinctRevs.size > 1;
+    return {
+      valid: missingIndices.length === 0 && corruptedIndices.length === 0 && !revMismatch && present.size >= inferredTotal,
+      missingIndices,
+      corruptedIndices,
+      revMismatch,
+      expectedCount: inferredTotal,
+      loadedCount: present.size
+    };
+  }
+
+  function shouldRetryChunkLoadFromServer(opts) {
+    const {
+      valid = false,
+      anyFromCache = false,
+      usedPrefetched = false,
+      revMismatch = false,
+      isOnline = true,
+      alreadyRetried = false
+    } = opts || {};
+    if (!isOnline || alreadyRetried) return { shouldRetry: false, delayMs: 0 };
+    if (valid && !anyFromCache) return { shouldRetry: false, delayMs: 0 };
+    if (usedPrefetched || anyFromCache) {
+      return { shouldRetry: true, delayMs: 0 };
+    }
+    if (revMismatch) {
+      return { shouldRetry: true, delayMs: 450 };
+    }
+    if (!valid) {
+      return { shouldRetry: true, delayMs: 250 };
+    }
+    return { shouldRetry: false, delayMs: 0 };
+  }
+
+  function shouldReuseActiveCloudSession(opts) {
+    const {
+      activeUid = '',
+      activatingUid = '',
+      incomingUid = '',
+      hasListener = false
+    } = opts || {};
+    const inc = String(incomingUid || '').trim();
+    if (!inc) return false;
+    const act = String(activeUid || '').trim();
+    const inFlight = String(activatingUid || '').trim();
+    if (act !== inc) return false;
+    return Boolean(hasListener || inFlight === inc);
+  }
+
+  function extractProfileDocFromCloudDocs(docsList, uid) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid || !Array.isArray(docsList) || !docsList.length) return null;
+    const targetId = 'prof_' + cleanUid;
+    let fallbackProfileDoc = null;
+    for (const d of docsList) {
+      if (!d) continue;
+      const id = String(d.id || '');
+      const raw = typeof d.data === 'function' ? d.data() : d;
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.isColChunk || id.startsWith(`prof_col_${cleanUid}_`) || id === 'prof_rucache_' + cleanUid) continue;
+      if (id === targetId) return raw;
+      if (!fallbackProfileDoc && (raw.isProfile || raw.kind === 'profile') && (!raw.userId || String(raw.userId) === cleanUid)) {
+        fallbackProfileDoc = raw;
+      }
+    }
+    return fallbackProfileDoc;
+  }
+
+  // --- Умный трекер прогресса серий / глав ---
+  function isTrackableProgressItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    const catName = String(item.category || '').trim();
+    if (catName === 'Фильм') return false;
+    if (catName === 'Манга' || catName === 'Ранобэ' || catName === 'Сериал') return true;
+    if (catName === 'Аниме') {
+      const fmt = String(item.format || '').trim().toUpperCase();
+      if (fmt === 'MOVIE') return false;
+      const epsVal = Number(item.eps) || 0;
+      const durVal = Number(item.dur) || 0;
+      if (epsVal === 1 && durVal >= 50 && fmt !== 'TV' && !item.ongoing) return false;
+      return true;
+    }
+    return false;
+  }
+
+  function getProgressUnit(item) {
+    const catName = String(item?.category || '').trim();
+    return (catName === 'Манга' || catName === 'Ранобэ') ? 'гл.' : 'эп.';
+  }
+
+  function isProgressLocked(item) {
+    if (!item || typeof item !== 'object') return false;
+    return item.status === 'Просмотрено/Прочитано';
+  }
+
+  function clampWatchedEps(val, totalEps) {
+    const clean = Math.max(0, Math.floor(Number(val) || 0));
+    const maxTotal = Math.max(0, Math.floor(Number(totalEps) || 0));
+    if (maxTotal > 0) return Math.min(clean, maxTotal);
+    return Math.min(clean, 99999);
+  }
+
+  function normalizeItemProgress(item) {
+    if (!item || typeof item !== 'object') return 0;
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    let cur = clampWatchedEps(item.watchedEps, total);
+    if (item.status === 'Просмотрено/Прочитано' && total > 0 && cur < total) {
+      cur = total;
+    }
+    item.watchedEps = cur;
+    return cur;
+  }
+
+  function applyStatusProgressTransition(item, newStatus) {
+    if (!item || typeof item !== 'object') return 0;
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    let next = clampWatchedEps(item.watchedEps, total);
+    if (newStatus === 'Просмотрено/Прочитано' && total > 0) {
+      next = total;
+    }
+    item.watchedEps = next;
+    return next;
+  }
+
+  function setWatchedEps(item, nextValue) {
+    if (!item || typeof item !== 'object') return { changed: false, locked: false, value: 0, reachedTotal: false };
+    if (isProgressLocked(item)) {
+      const cur = normalizeItemProgress(item);
+      return { changed: false, locked: true, value: cur, reachedTotal: false };
+    }
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    const prev = clampWatchedEps(item.watchedEps, total);
+    const next = clampWatchedEps(nextValue, total);
+    item.watchedEps = next;
+    return {
+      changed: next !== prev,
+      locked: false,
+      value: next,
+      reachedTotal: total > 0 && next >= total && prev < total
+    };
+  }
+
+  function stepWatchedEps(item, delta) {
+    if (!item || typeof item !== 'object') return { changed: false, locked: false, value: 0, reachedTotal: false };
+    const prev = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
+    return setWatchedEps(item, prev + (Number(delta) || 0));
+  }
+
+  // Безопасный расчёт быстрого шага прогресса прямо с карточки (защита от случайного двойного тапа и выход за границы)
+  function computeCardProgressAction(item, delta, nowMs = Date.now(), lastTapMs = 0, cooldownMs = 320) {
+    const step = Math.trunc(Number(delta) || 0);
+    if (!item || typeof item !== 'object' || step === 0) {
+      return {
+        allowed: false,
+        throttled: false,
+        locked: false,
+        changed: false,
+        prev: 0,
+        next: 0,
+        total: 0,
+        pct: 0,
+        reachedTotal: false,
+        canComplete: false
+      };
+    }
+    const locked = isProgressLocked(item);
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    const prev = clampWatchedEps(item.watchedEps, total);
+    const pctPrev = total > 0 ? Math.min(100, Math.max(0, Math.round((Math.min(prev, total) / total) * 100))) : 0;
+
+    if (locked) {
+      return {
+        allowed: false,
+        throttled: false,
+        locked: true,
+        changed: false,
+        prev,
+        next: prev,
+        total,
+        pct: pctPrev,
+        reachedTotal: false,
+        canComplete: false
+      };
+    }
+
+    const cd = Math.max(0, Number(cooldownMs) || 0);
+    const now = Number(nowMs) || 0;
+    const prevTap = Number(lastTapMs) || 0;
+    if (cd > 0 && prevTap > 0 && now >= prevTap && (now - prevTap) < cd) {
+      return {
+        allowed: false,
+        throttled: true,
+        locked: false,
+        changed: false,
+        prev,
+        next: prev,
+        total,
+        pct: pctPrev,
+        reachedTotal: false,
+        canComplete: total > 0 && prev >= total
+      };
+    }
+
+    const next = clampWatchedEps(prev + step, total);
+    const changed = next !== prev;
+    const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((Math.min(next, total) / total) * 100))) : 0;
+    const reachedTotal = total > 0 && next >= total && prev < total;
+    const canComplete = total > 0 && next >= total;
+
+    return {
+      allowed: changed,
+      throttled: false,
+      locked: false,
+      changed,
+      prev,
+      next,
+      total,
+      pct,
+      reachedTotal,
+      canComplete
+    };
+  }
+
+  // Перевод тайтла в «Просмотрено/Прочитано» с сохранением снимка для мгновенной отмены (Undo)
+  function completeItemFromProgress(item, nowMs = Date.now()) {
+    if (!item || typeof item !== 'object') {
+      return { changed: false, snapshot: null };
+    }
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    const prevStatus = item.status || 'В планах';
+    const prevCompletedAt = item.completedAt || null;
+    const prevWatchedEps = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
+    if (prevStatus === 'Просмотрено/Прочитано') {
+      return {
+        changed: false,
+        snapshot: { prevStatus, prevCompletedAt, prevWatchedEps }
+      };
+    }
+    const ts = Number(nowMs) || Date.now();
+    item.status = 'Просмотрено/Прочитано';
+    if (!item.completedAt) item.completedAt = ts;
+    if (total > 0) item.watchedEps = total;
+    return {
+      changed: true,
+      snapshot: { prevStatus, prevCompletedAt, prevWatchedEps }
+    };
+  }
+
+  function restoreItemProgressSnapshot(item, snapshot) {
+    if (!item || typeof item !== 'object' || !snapshot || typeof snapshot !== 'object') return false;
+    if (typeof snapshot.prevStatus === 'string') item.status = snapshot.prevStatus;
+    if ('prevCompletedAt' in snapshot) {
+      if (snapshot.prevCompletedAt) item.completedAt = snapshot.prevCompletedAt;
+      else delete item.completedAt;
+    }
+    if (typeof snapshot.prevWatchedEps === 'number') {
+      item.watchedEps = Math.max(0, Math.floor(snapshot.prevWatchedEps));
+    }
+    return true;
+  }
+
+  // Сбор активных фильтров «Моей коллекции» для чипов, счётчика на «Дополнительно» и быстрого сброса (Идея №4)
+  function collectCollectionActiveFilters(state) {
+    const s = state && typeof state === 'object' ? state : {};
+    const filters = [];
+    const q = String(s.searchQuery || '').trim();
+    const cat = String(s.cat || 'Всё').trim() || 'Всё';
+    const kind = String(s.kind || 'Все').trim() || 'Все';
+    const animeSubKind = String(s.animeSubKind || 'Все').trim() || 'Все';
+    const videoSubKind = String(s.videoSubKind || 'Все').trim() || 'Все';
+    const status = String(s.status || 'Все').trim() || 'Все';
+    const tagValue = String(s.tagValue || 'Все').trim() || 'Все';
+    const tagLabel = String(s.tagLabel || tagValue).trim();
+    const listValue = String(s.listValue || 'Все').trim() || 'Все';
+    const listLabel = String(s.listLabel || listValue).trim();
+    const ongOnly = Boolean(s.ongOnly);
+    const finOnly = Boolean(s.finOnly);
+    const xf = s.xf && typeof s.xf === 'object' && s.xf.v ? s.xf : null;
+
+    if (q) filters.push({ key: 'search', label: `🔍 «${q}»` });
+    if (cat !== 'Всё' && cat !== 'Все') {
+      const catDisplay = cat === 'Кино и сериалы' ? 'Фильмы и сериалы' : cat;
+      filters.push({ key: 'cat', label: `Категория: ${catDisplay}` });
+    }
+    if (cat === 'Манга' && kind !== 'Все') {
+      filters.push({ key: 'kind', label: `Вид: ${kind}` });
+    }
+    if (cat === 'Аниме' && animeSubKind !== 'Все') {
+      filters.push({ key: 'animeSubKind', label: `Вид: ${animeSubKind === 'Сериал' ? 'Аниме-сериалы' : animeSubKind === 'Фильм' ? 'Аниме-фильмы' : animeSubKind}` });
+    }
+    if (cat === 'Кино и сериалы' && videoSubKind !== 'Все') {
+      filters.push({ key: 'videoSubKind', label: `Вид: ${videoSubKind === 'Фильм' ? 'Фильмы' : videoSubKind === 'Сериал' ? 'Сериалы' : videoSubKind}` });
+    }
+    if (status !== 'Все') {
+      const stLabel = getStatusLabelForCategory(status, cat);
+      filters.push({ key: 'status', label: stLabel });
+    }
+    if (ongOnly) filters.push({ key: 'ongOnly', label: 'Онгоинг' });
+    if (finOnly) filters.push({ key: 'finOnly', label: 'Завершено' });
+    if (tagValue !== 'Все') {
+      filters.push({ key: 'tag', label: `Жанр: ${tagLabel}` });
+    }
+    if (listValue !== 'Все') {
+      filters.push({ key: 'list', label: listLabel });
+    }
+    if (xf) {
+      const prefix = { author: 'Автор', studio: 'Студия', source: 'Источник' }[xf.k] || 'Фильтр';
+      filters.push({ key: 'xf', label: `${prefix}: ${xf.v}` });
+    }
+
+    let moreCount = 0;
+    if (ongOnly || finOnly) moreCount++;
+    if (tagValue !== 'Все') moreCount++;
+    if (listValue !== 'Все') moreCount++;
+
+    return {
+      filters,
+      moreCount,
+      totalCount: filters.length,
+      hasAny: filters.length > 0,
+      showResetAll: filters.length >= 2
+    };
+  }
+
+  // Ограниченная ступенчатая задержка появления карточек (плавная волна без тормозов на больших списках)
+  function computeCardStaggerDelayMs(index, stepMs = 18, maxIndex = 12) {
+    const rawIdx = Math.floor(Number(index));
+    if (!Number.isFinite(rawIdx) || rawIdx <= 0) return 0;
+    const step = Math.max(0, Number(stepMs) || 0);
+    const cap = Math.max(0, Math.floor(Number(maxIndex) || 0));
+    return Math.min(rawIdx, cap) * step;
+  }
+
+
+  // --- Защита от серверного бага Shikimori GraphQL (манга с Сёдзё-ай/Юри приходит с единственным жанром Yaoi id=65) ---
+  function isShikimoriSuspiciousYaoiOnlyGenres(genres, isAnime = false) {
+    if (isAnime || !Array.isArray(genres) || genres.length !== 1) return false;
+    const g = genres[0];
+    if (!g || typeof g !== 'object') return false;
+    const idStr = String(g.id ?? '').trim();
+    const nameLower = String(g.name || '').trim().toLowerCase();
+    const ruLower = String(g.russian || '').trim().toLowerCase();
+    return idStr === '65' || nameLower === 'yaoi' || ruLower === 'яой';
+  }
+
+  function sanitizeSuspiciousShikiTags(existingTags, trustedTags) {
+    const trusted = (Array.isArray(trustedTags) ? trustedTags : [])
+      .map(s => String(s || '').trim())
+      .filter(Boolean);
+    if (!trusted.length) return Array.isArray(existingTags) ? existingTags.slice() : [];
+    const seen = new Set();
+    const out = [];
+    for (const t of trusted) {
+      const k = t.toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  // --- Кросс-матчинг японского аниме из TMDB (Фильмы/Сериалы) с категорией «Аниме» для исключения дубликатов ---
+  function extractCjkCore(str) {
+    if (!str) return '';
+    const matches = String(str).match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g);
+    return matches ? matches.join('') : '';
+  }
+
+  function isTmdbJapaneseAnime(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.isTmdbAnime === true) return true;
+    const cat = String(item.category || '');
+    if (cat !== 'Фильм' && cat !== 'Сериал' && cat !== 'Мультфильм') return false;
+    const genreIds = Array.isArray(item.tmdbGenreIds) ? item.tmdbGenreIds.map(Number) : [];
+    const tagsLower = (Array.isArray(item.tags) ? item.tags : []).map(t => String(t || '').toLowerCase());
+    const hasAnim = genreIds.includes(16) || tagsLower.includes('мультфильм') || tagsLower.includes('animation') || tagsLower.includes('аниме');
+    if (!hasAnim) return false;
+    const lang = String(item.origLang || item.originalLanguage || '').toLowerCase().trim();
+    const countries = Array.isArray(item.originCountry) ? item.originCountry.map(c => String(c || '').toUpperCase()).filter(Boolean) : [];
+    const countriesStr = String(item.countries || '');
+    if (lang === 'ja' || countries.includes('JP') || /япони|japan/i.test(countriesStr)) return true;
+    // Если язык или страна явно указаны и это НЕ Япония (например, Китай/Корея/США) — не путаем с японским аниме
+    if (lang && lang !== 'ja') return false;
+    if (countries.length > 0 && !countries.includes('JP')) return false;
+    if (countriesStr && /китай|china|коре|korea|сша|usa|росси|франц|великобрит/i.test(countriesStr)) return false;
+    const origTitle = String(item.orig || item.titleOrig || '');
+    // Хирагана/катакана — гарантированно японский; чистые иероглифы (напр. 呪術廻戦, 銀魂) при наличии жанра «Мультфильм» и без чужой страны — тоже аниме
+    if (/[\u3040-\u30ff]/.test(origTitle)) return true;
+    if (!/[\uac00-\ud7af]/.test(origTitle) && /[\u4e00-\u9fff]{2,}/.test(origTitle)) return true;
+    return false;
+  }
+
+  function areCategoriesCrossCompatibleForTmdbAnime(a, b) {
+    if (!a || !b) return false;
+    const catA = String(a.category || '');
+    const catB = String(b.category || '');
+    const pairCheck = (animeItem, kinoItem) => {
+      if (String(animeItem.category || '') !== 'Аниме') return false;
+      const kCat = String(kinoItem.category || '');
+      if (kCat !== 'Фильм' && kCat !== 'Сериал' && kCat !== 'Мультфильм') return false;
+      if (!isTmdbJapaneseAnime(kinoItem)) return false;
+      const aFmt = inferNormalizedFormat(animeItem);
+      const isAnimeMovie = aFmt === 'MOVIE';
+      if (kCat === 'Фильм' && aFmt && !isAnimeMovie && (Number(animeItem.eps) || 0) > 2) return false;
+      if (kCat === 'Сериал' && isAnimeMovie) return false;
+      return true;
+    };
+    return pairCheck(a, b) || pairCheck(b, a);
+  }
+
+  // --- Компактный трекер сезонов и серий (статистика хранит и считает только суммарные watchedEps) ---
+  function normalizeSeasonsMeta(seasonsMeta, totalEps = 0, seasonsCount = 0) {
+    if (Array.isArray(seasonsMeta) && seasonsMeta.length) {
+      const byNum = new Map();
+      for (const s of seasonsMeta) {
+        if (!s || typeof s !== 'object') continue;
+        const n = Math.floor(Number(s.n ?? s.season_number ?? s.season) || 0);
+        const eps = Math.floor(Number(s.eps ?? s.episode_count ?? s.episodes) || 0);
+        if (n > 0 && eps > 0) {
+          byNum.set(n, { n, eps });
+        }
+      }
+      const list = [...byNum.values()].sort((a, b) => a.n - b.n);
+      if (list.length) return list;
+    }
+    const sc = Math.floor(Number(seasonsCount) || 0);
+    const tot = Math.floor(Number(totalEps) || 0);
+    if (sc > 1 && tot >= sc) {
+      const base = Math.floor(tot / sc);
+      let rem = tot - base * sc;
+      const out = [];
+      for (let idx = 1; idx <= sc; idx++) {
+        const extra = rem > 0 ? 1 : 0;
+        if (rem > 0) rem--;
+        out.push({ n: idx, eps: base + extra });
+      }
+      return out;
+    }
+    return [];
+  }
+
+  function watchedEpsToSeasonEp(watchedEps, seasonsMeta) {
+    const list = normalizeSeasonsMeta(seasonsMeta);
+    const total = list.reduce((sum, s) => sum + s.eps, 0);
+    const w = Math.max(0, Math.floor(Number(watchedEps) || 0));
+    if (!list.length) {
+      return { season: 1, ep: w, seasonTotal: 0, totalEps: 0, watchedEps: w };
+    }
+    if (w <= 0) {
+      return { season: list[0].n, ep: 0, seasonTotal: list[0].eps, totalEps: total, watchedEps: 0 };
+    }
+    const clamped = Math.min(w, total);
+    let acc = 0;
+    for (const s of list) {
+      if (clamped <= acc + s.eps) {
+        return {
+          season: s.n,
+          ep: clamped - acc,
+          seasonTotal: s.eps,
+          totalEps: total,
+          watchedEps: clamped
+        };
+      }
+      acc += s.eps;
+    }
+    const last = list[list.length - 1];
+    return { season: last.n, ep: last.eps, seasonTotal: last.eps, totalEps: total, watchedEps: total };
+  }
+
+  function seasonEpToWatchedEps(seasonNum, epInSeason, seasonsMeta) {
+    const list = normalizeSeasonsMeta(seasonsMeta);
+    if (!list.length) return Math.max(0, Math.floor(Number(epInSeason) || 0));
+    const targetN = Math.floor(Number(seasonNum) || list[0].n);
+    let offset = 0;
+    let targetSeason = list[0];
+    for (const s of list) {
+      if (s.n === targetN) {
+        targetSeason = s;
+        break;
+      }
+      if (s.n < targetN) offset += s.eps;
+    }
+    const cleanEp = Math.max(0, Math.min(targetSeason.eps, Math.floor(Number(epInSeason) || 0)));
+    return offset + cleanEp;
+  }
+
+  // --- Точная фильтрация авторов/режиссёров и их работ (исключаем второстепенные титры и неверные совпадения) ---
+  function _normPersonNameTokens(str) {
+    return String(str || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[.,/\\()[\]"'`«»\-–—:]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .split(' ')
+      .filter(Boolean);
+  }
+
+  function isCreatorNameMatch(queryName, candidateNames) {
+    const qToks = _normPersonNameTokens(queryName);
+    if (!qToks.length) return false;
+    const qFlat = qToks.join(' ');
+    const qSorted = [...qToks].sort().join(' ');
+    const cands = (Array.isArray(candidateNames) ? candidateNames : [candidateNames]).filter(Boolean);
+    for (const cand of cands) {
+      const cToks = _normPersonNameTokens(cand);
+      if (!cToks.length) continue;
+      const cFlat = cToks.join(' ');
+      if (cFlat === qFlat) return true;
+      if (cToks.length === qToks.length && [...cToks].sort().join(' ') === qSorted) return true;
+      if (qToks.length >= 2 && cToks.length >= 2) {
+        const shorter = qToks.length <= cToks.length ? qToks : cToks;
+        const longerSet = new Set(qToks.length <= cToks.length ? cToks : qToks);
+        if (shorter.every(t => longerSet.has(t))) return true;
+      }
+    }
+    return false;
+  }
+
+  // Уровень значимости роли создателя:
+  // 3 — автор оригинала / сюжет (высший приоритет), 2 — главный режиссёр / художник манги / сценарист,
+  // 1 — прочая неуточнённая роль, 0 — техническая/эпизодическая роль (раскадровка, реж. эпизодов, звукорежиссёр, озвучка и т.д.)
+  function getCreatorRoleTier(roleStr, isAnime = false) {
+    const raw = String(roleStr || '').trim();
+    if (!raw) return 1;
+    // Убираем пояснения в скобках вроде "(eps 1-12)" или "(chs 52-81)" для проверки основной роли
+    const r = raw.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+    if (!r) return 1;
+
+    // 1. Сначала проверяем явные авторские/создательские роли (высший приоритет — Tier 3)
+    if (/(?:^|[^a-zа-я])(original creator|original story|original work|original concept|original manga|original novel|story\s*&\s*art|story and art|author|creator|автор оригинала|сюжет и иллюстрац[а-я]*|автор идеи|автор манги|автор ранобэ|создатель)(?=$|[^a-zа-я])/i.test(r)) {
+      return 3;
+    }
+    if (r === 'story' || r === 'сюжет' || r === 'автор' || r === 'mangaka' || r === 'мангака') {
+      return 3;
+    }
+
+    // 2. Явно отсекаем технические, эпизодические и актёрские/озвучивающие роли (Tier 0)
+    if (/(?:episode director|assistant director|art director|sound director|audio director|animation director|chief animation director|cg director|3d director|cgi director|photography director|director of photography|unit director|action director|mechanical director|color director|casting director|voice director|music director|technical director|storyboard|key animation|in-between|2nd key|character design|prop design|mecha design|color design|background art|theme song|insert song|opening|ending|special thanks|guest|planning|producer|executive producer|voice|actor|actress|cast|seiyuu|music|composer|editing|editor|раскадровк|режиссер эпизод|помощник режиссер|ассистент режиссер|звукорежиссер|художник-постановщик|режиссер анимац|главный режиссер анимац|оператор|дизайн персонаж|ключевая анимац|промежуточная анимац|продюсер|композитор|музык|монтаж|исполнен|песн|озвуч|сэйю|актер|актрис|благодарност|планирован|супервайзер|supervisor)/i.test(r)) {
+      return 0;
+    }
+
+    // 3. Главный режиссёр, художник манги, сценарист, шоураннер (Tier 2)
+    if (/(?:^|[^a-zа-я])(chief director|series director|supervising director|general director|director|showrunner|series composition|screenplay|writer|art|illustration|illustrator|режиссер|главный режиссер|постановщик|шоураннер|компоновка серий|сценарий|сценарист|рисовка|иллюстрац[а-я]*|художник)(?=$|[^a-zа-я])/i.test(r)) {
+      // В аниме слово "art" без "story & art" чаще относится к фоновой графике, а не автору
+      if (isAnime && /^(art|художник|рисовка|иллюстрац[а-я]*)$/i.test(r)) return 0;
+      return 2;
+    }
+
+    return 1;
+  }
+
+  function pickPrimaryAuthorsFromStaff(staffList, isAnime = false, maxCount = 2) {
+    const list = Array.isArray(staffList) ? staffList : [];
+    const byName = new Map();
+    for (let idx = 0; idx < list.length; idx++) {
+      const entry = list[idx];
+      if (!entry) continue;
+      const name = String(entry.name || '').trim();
+      if (!name) continue;
+      const tier = getCreatorRoleTier(entry.role, isAnime);
+      const prev = byName.get(name);
+      if (!prev || tier > prev.tier) {
+        byName.set(name, { name, tier, idx: prev ? prev.idx : idx });
+      }
+    }
+    const all = [...byName.values()];
+    if (!all.length) return [];
+    const primary = all.filter(x => x.tier >= 2);
+    const pool = primary.length ? primary : all.filter(x => x.tier >= 1);
+    const finalPool = pool.length ? pool : all;
+    finalPool.sort((a, b) => (b.tier - a.tier) || (a.idx - b.idx));
+    return finalPool.slice(0, Math.max(1, Number(maxCount) || 2)).map(x => x.name);
+  }
+
+  function filterAndDedupCreatorWorks(entries, opts = {}) {
+    const list = Array.isArray(entries) ? entries : [];
+    const limit = Math.max(1, Number(opts.limit) || 24);
+    const byKey = new Map();
+
+    for (let idx = 0; idx < list.length; idx++) {
+      const e = list[idx];
+      if (!e || !e.item) continue;
+      const idKey = String(e.idKey || idx);
+      const isAnimeItem = typeof e.isAnime === 'boolean' ? e.isAnime : (e.item.category === 'Аниме');
+      const tier = typeof e.tier === 'number' ? e.tier : getCreatorRoleTier(e.role, isAnimeItem);
+      const pop = Number(e.popularity) || Number(e.score) || 0;
+      const prev = byKey.get(idKey);
+      if (!prev) {
+        byKey.set(idKey, { idKey, item: e.item, tier, pop, idx });
+      } else {
+        if (tier > prev.tier) prev.tier = tier;
+        if (pop > prev.pop) prev.pop = pop;
+      }
+    }
+
+    const deduped = [...byKey.values()];
+    if (!deduped.length) return [];
+
+    // Предпочитаем только работы, где человек — реальный автор/режиссёр/сценарист (tier >= 2).
+    // Если таких работ нет вообще (например, кликнули по актёру/композитору), мягко показываем остальные.
+    const primary = deduped.filter(x => x.tier >= 2);
+    const pool = primary.length ? primary : deduped;
+    pool.sort((a, b) => (b.tier - a.tier) || (b.pop - a.pop) || (a.idx - b.idx));
+    return pool.slice(0, limit).map(x => x.item);
+  }
+
+  const MANGA_SUBKIND_SET = new Set(['Манга', 'Манхва', 'Маньхуа', 'Комикс', 'Додзинси']);
+
+  // Корректная подпись формата/типа для карточек каталога, коллекции и страницы тайтла:
+  // Манхва, Маньхуа, Комикс и Додзинси имеют приоритет над общим FORMAT_RU['MANGA'] («Манга»).
+  function resolveDisplayFormatLabel(item, formatRuMap = null) {
+    if (!item || typeof item !== 'object') return '';
+    const sub = (item.subKind && MANGA_SUBKIND_SET.has(item.subKind))
+      ? item.subKind
+      : ((item.kind && MANGA_SUBKIND_SET.has(item.kind)) ? item.kind : '');
+    if (item.category === 'Манга' && sub && sub !== 'Манга') {
+      return sub;
+    }
+    if (isAnimatedTvSeries(item)) {
+      return 'Мультсериал';
+    }
+    const fmt = String(item.format || '').trim();
+    if (fmt === 'DOUJIN') return 'Додзинси';
+    if (fmt && formatRuMap && formatRuMap[fmt]) {
+      return formatRuMap[fmt];
+    }
+    if (item.category === 'Манга') return sub || 'Манга';
+    return item.category || '';
+  }
+
+  // Режим возрастного фильтра: '' (по умолчанию) = показывать всё (вкл. 18+), 'no' = без 18+, 'only' = только 18+.
+  function resolveAdultFilterFlag(ageMode) {
+    const v = String(ageMode || '').trim().toLowerCase();
+    if (v === 'only') return true;
+    if (v === 'no') return false;
+    return undefined;
+  }
+
+  function matchesAdultFilter(item, ageMode) {
+    const v = String(ageMode || '').trim().toLowerCase();
+    if (!v || v === 'all') return true;
+    if (!item || typeof item !== 'object') return false;
+    const rawGenres = Array.isArray(item.rawGenres) ? item.rawGenres : [];
+    const tags = Array.isArray(item.tags) ? item.tags : [];
+    const isAdultOrHentai = Boolean(
+      item.isAdult ||
+      rawGenres.includes('Hentai') ||
+      tags.some(t => /хентай|hentai/i.test(String(t || '')))
+    );
+    if (v === 'no') return !isAdultOrHentai;
+    if (v === 'only') return isAdultOrHentai;
+    return true;
+  }
+
+  // --- Расчёт времени просмотра/чтения (включая онгоинги: на момент последней вышедшей серии/главы + запланированный итог) ---
+  function formatDurationMinsRu(totalMins) {
+    const mins = Math.max(0, Math.round(Number(totalMins) || 0));
+    if (mins <= 0) return '0 мин';
+    if (mins < 60) return `${mins} мин`;
+    const totalHours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    if (totalHours < 48) {
+      return remMins > 0 ? `${totalHours} ч ${remMins} мин` : `${totalHours} ч`;
+    }
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    return remHours > 0 ? `${days} дн ${remHours} ч` : `${days} дн`;
+  }
+
+  function formatOngoingDurationSummary(item, mediaMeta = null) {
+    const it = item || {};
+    const meta = mediaMeta || {};
+    const cat = String(it.category || '');
+    const fmt = String(it.format || meta.format || '').toUpperCase();
+    const isRead = cat === 'Манга' || cat === 'Ранобэ' || fmt === 'MANGA' || fmt === 'NOVEL' || fmt === 'ONE_SHOT';
+    const relStr = String(meta.status || it.releaseStatus || '').toLowerCase();
+    const isOngoing = Boolean(
+      it.ongoing ||
+      relStr === 'releasing' ||
+      relStr === 'ongoing' ||
+      relStr === 'returning series' ||
+      relStr === 'in production'
+    );
+    const watched = Math.max(0, Math.floor(Number(it.watchedEps) || 0));
+    const showWatchedProgress = watched > 0 && it.status && it.status !== 'Просмотрено/Прочитано' && cat !== 'Фильм' && fmt !== 'MOVIE';
+
+    if (isRead) {
+      const airedCh = Math.max(0, Math.floor(Number(meta.releasedChapters || meta.chaptersAired || it.airedEps) || 0));
+      const rawTotalCh = Math.max(0, Math.floor(Number(meta.chapters || it.eps) || 0));
+      const vols = Math.max(0, Math.floor(Number(meta.volumes || it.vols) || 0));
+      const plannedCh = rawTotalCh > 0 ? rawTotalCh : 0;
+
+      let airedCount = airedCh;
+      let knownPlanned = 0;
+      if (isOngoing) {
+        if (airedCh > 0 && plannedCh > airedCh) {
+          knownPlanned = plannedCh;
+        } else if (airedCh === 0 && plannedCh > 0) {
+          airedCount = plannedCh;
+        }
+      } else {
+        airedCount = plannedCh || airedCh;
+        knownPlanned = plannedCh;
+      }
+
+      const episodesLabel = isOngoing && airedCh > 0 && knownPlanned > airedCh
+        ? `вышло ${airedCh} из ${knownPlanned} гл. · ${vols || '?'} т.`
+        : `${airedCount || plannedCh || '?'} гл. · ${vols || '?'} т.`;
+
+      return {
+        isOngoing,
+        isRead: true,
+        airedCount,
+        plannedCount: knownPlanned,
+        airedMinutes: 0,
+        plannedMinutes: 0,
+        perUnitMin: 0,
+        episodesLabel,
+        durationLabel: '',
+        shortBadge: ''
+      };
+    }
+
+    // Фильмы / Сериалы / Аниме
+    const metaDurVal = Math.max(0, Math.round(Number(meta.duration || meta.dur) || 0));
+    const itemDurVal = Math.max(0, Math.round(Number(it.dur) || 0));
+    const rawDur = metaDurVal > 0 ? metaDurVal : itemDurVal;
+    const isMovieItem = cat === 'Фильм' || fmt === 'MOVIE' || String(it.tmdb || '').startsWith('movie/');
+    const perUnitMin = rawDur;
+    const nextEpNum = Number(meta.nextAiringEpisode?.episode) || 0;
+    const airedFromMeta = Math.max(0, Math.floor(Number(meta.episodesAired) || (nextEpNum > 1 ? nextEpNum - 1 : 0)));
+    const airedCount = airedFromMeta || Math.max(0, Math.floor(Number(it.airedEps) || 0));
+    const metaTotalEps = Math.max(0, Math.floor(Number(meta.episodes) || 0));
+    const itemTotalEps = Math.max(0, Math.floor(Number(it.eps) || 0));
+    const seasons = Math.max(0, Math.floor(Number(meta.seasons || it.seasons) || 0));
+
+    // Если Shikimori/TMDB прислал только вышедшие серии без общего плана (meta.episodes === 0), не принимаем airedCount за финал
+    let plannedCount = metaTotalEps > 0
+      ? metaTotalEps
+      : (airedCount > 0 && itemTotalEps === airedCount && isOngoing ? 0 : itemTotalEps);
+    if (plannedCount > 0 && airedCount > plannedCount) {
+      plannedCount = 0;
+    }
+
+    if (!isOngoing) {
+      const totalEps = isMovieItem ? 1 : (plannedCount || airedCount);
+      const totalMins = isMovieItem
+        ? perUnitMin
+        : (totalEps > 0 ? totalEps * perUnitMin : perUnitMin);
+      let base = 'Не указано';
+      if (rawDur > 0) {
+        if (!isMovieItem && totalEps > 1) {
+          base = `${rawDur} мин. (${formatDurationMinsRu(totalMins)} всего)`;
+        } else if (rawDur >= 60) {
+          base = `${rawDur} мин (${formatDurationMinsRu(rawDur)})`;
+        } else {
+          base = `${rawDur} мин`;
+        }
+      }
+      const durationLabel = (showWatchedProgress && perUnitMin > 0)
+        ? `${base} · просмотрено ${formatDurationMinsRu(watched * perUnitMin)}`
+        : base;
+      let episodesLabel = 'Не указано';
+      if (isMovieItem) episodesLabel = 'Полнометражный фильм';
+      else if (totalEps > 0 && seasons > 1) episodesLabel = `${totalEps} эп. (${seasons} сез.)`;
+      else if (totalEps > 0) episodesLabel = `${totalEps} эп.`;
+      else if (seasons > 1) episodesLabel = `${seasons} сез.`;
+      return {
+        isOngoing: false,
+        isRead: false,
+        airedCount: totalEps,
+        plannedCount: totalEps,
+        airedMinutes: totalMins,
+        plannedMinutes: totalMins,
+        perUnitMin,
+        episodesLabel,
+        durationLabel,
+        shortBadge: ''
+      };
+    }
+
+    // Онгоинг (Аниме / Сериал)
+    const effectiveAired = airedCount > 0 ? airedCount : (cat === 'Сериал' && plannedCount > 0 ? plannedCount : 0);
+    const hasDistinctPlanned = plannedCount > 0 && (effectiveAired === 0 || plannedCount > effectiveAired);
+    const airedMinutes = effectiveAired > 0 && perUnitMin > 0 ? effectiveAired * perUnitMin : 0;
+    const plannedMinutes = plannedCount > 0 && perUnitMin > 0 ? plannedCount * perUnitMin : 0;
+
+    let episodesLabel = 'Онгоинг';
+    if (effectiveAired > 0 && hasDistinctPlanned) {
+      episodesLabel = `вышло ${effectiveAired} из ${plannedCount} эп.${seasons > 1 ? ` (${seasons} сез.)` : ''}`;
+    } else if (effectiveAired > 0) {
+      episodesLabel = `вышло ${effectiveAired} эп.${seasons > 1 ? ` (${seasons} сез.)` : ''} (онгоинг)`;
+    } else if (plannedCount > 0) {
+      episodesLabel = `запланировано ${plannedCount} эп.${seasons > 1 ? ` (${seasons} сез.)` : ''} (онгоинг)`;
+    } else if (seasons > 1) {
+      episodesLabel = `${seasons} сез. (онгоинг)`;
+    }
+
+    const parts = [];
+    if (rawDur > 0) parts.push(`${rawDur} мин./эп.`);
+    let shortBadge = '';
+    if (effectiveAired > 0 && hasDistinctPlanned) {
+      const airedTimeTxt = airedMinutes > 0 ? ` (${formatDurationMinsRu(airedMinutes)})` : '';
+      const plannedTimeTxt = plannedMinutes > 0 ? ` (${formatDurationMinsRu(plannedMinutes)})` : '';
+      parts.push(`вышло ${effectiveAired} эп.${airedTimeTxt}`);
+      parts.push(`всего запланировано ${plannedCount} эп.${plannedTimeTxt}`);
+      shortBadge = airedMinutes > 0 && plannedMinutes > 0
+        ? `вышло ${effectiveAired}/${plannedCount} эп. (${formatDurationMinsRu(airedMinutes)} из ${formatDurationMinsRu(plannedMinutes)})`
+        : `вышло ${effectiveAired}/${plannedCount} эп.`;
+    } else if (effectiveAired > 0) {
+      const airedTimeTxt = airedMinutes > 0 ? ` (${formatDurationMinsRu(airedMinutes)})` : '';
+      parts.push(`вышло ${effectiveAired} эп.${airedTimeTxt}`);
+      shortBadge = `вышло ${effectiveAired} эп.${airedTimeTxt}`;
+    } else if (plannedCount > 0) {
+      const plannedTimeTxt = plannedMinutes > 0 ? ` (${formatDurationMinsRu(plannedMinutes)})` : '';
+      parts.push(`всего запланировано ${plannedCount} эп.${plannedTimeTxt}`);
+      shortBadge = `план ${plannedCount} эп.${plannedTimeTxt}`;
+    } else {
+      parts.push('онгоинг (серии уточняются)');
+    }
+
+    if (showWatchedProgress && perUnitMin > 0) {
+      parts.push(`просмотрено ${formatDurationMinsRu(watched * perUnitMin)}`);
+    }
+
+    return {
+      isOngoing: true,
+      isRead: false,
+      airedCount: effectiveAired,
+      plannedCount: hasDistinctPlanned ? plannedCount : 0,
+      airedMinutes,
+      plannedMinutes,
+      perUnitMin,
+      episodesLabel,
+      durationLabel: parts.join(' · '),
+      shortBadge
+    };
+  }
+
+  // --- Отбор недостающих сиквелов/продолжений по дереву франшизы ---
+  function extractMissingSequels(parentItems, relationRecords, isInCollectionFn = null, currentYear = new Date().getFullYear()) {
+    const parents = Array.isArray(parentItems) ? parentItems : [];
+    const records = Array.isArray(relationRecords) ? relationRecords : [];
+    const checkOwned = typeof isInCollectionFn === 'function' ? isInCollectionFn : (() => false);
+
+    const normSimple = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-z0-9а-я]+/g, '');
+    const parentAniIds = new Set();
+    const parentMalIds = new Set();
+    const parentTmdbIds = new Set();
+    const parentTitles = new Set();
+    for (const p of parents) {
+      if (!p) continue;
+      if (Number(p.aniId) > 0) parentAniIds.add(Number(p.aniId));
+      if (Number(p.mal) > 0) parentMalIds.add(Number(p.mal));
+      if (Number(p.shikiId) > 0) parentMalIds.add(Number(p.shikiId));
+      if (p.tmdb) parentTmdbIds.add(String(p.tmdb));
+      [p.title, p.titleEn, p.en, p.titleOrig, p.orig].forEach(t => {
+        const nt = normSimple(t);
+        if (nt.length >= 3) parentTitles.add(nt);
+      });
+    }
+
+    const EXCLUDED_FORMATS = new Set(['MUSIC', 'PV', 'CM']);
+    const isSequelType = rel => {
+      const r = String(rel || '').trim().toLowerCase();
+      return r === 'sequel' || r === 'продолжение' || r === 'tmdb_collection_sequel';
+    };
+
+    const byKey = new Map();
+    for (const rec of records) {
+      if (!rec || !rec.node) continue;
+      if (!isSequelType(rec.relationType)) continue;
+      const n = rec.node;
+      const fmt = String(n.format || '').toUpperCase();
+      if (EXCLUDED_FORMATS.has(fmt)) continue;
+
+      const aniId = Number(n.aniId) || 0;
+      const mal = Number(n.mal || n.shikiId) || 0;
+      const tmdb = n.tmdb ? String(n.tmdb) : '';
+      const cat = String(n.category || 'Аниме');
+      const titleMain = String(n.title || n.titleEn || n.en || n.titleOrig || '').trim();
+      const nt = normSimple(titleMain);
+      if (!titleMain) continue;
+
+      // Пропускаем, если совпадает с исходным тайтлом или уже есть в коллекции
+      if (aniId > 0 && parentAniIds.has(aniId)) continue;
+      if (mal > 0 && parentMalIds.has(mal)) continue;
+      if (tmdb && parentTmdbIds.has(tmdb)) continue;
+      if (checkOwned(n)) continue;
+
+      const dedupKey = aniId > 0
+        ? `ani:${aniId}`
+        : mal > 0
+          ? `mal:${cat}:${mal}`
+          : tmdb
+            ? `tmdb:${cat}:${tmdb}`
+            : `t:${cat}:${nt}`;
+
+      const rawSt = String(n.status || n.releaseStatus || '').toUpperCase();
+      const yr = Number(n.year) || 0;
+      let statusBucket = 'released';
+      if (rawSt === 'RELEASING' || rawSt === 'ONGOING' || rawSt === 'RETURNING SERIES') {
+        statusBucket = 'ongoing';
+      } else if (rawSt === 'NOT_YET_RELEASED' || rawSt === 'ANONS' || rawSt === 'PLANNED' || rawSt === 'IN PRODUCTION' || (!rawSt && yr > currentYear)) {
+        statusBucket = 'announced';
+      }
+
+      const parentTitle = String(rec.parentItem?.title || '').trim();
+      const existing = byKey.get(dedupKey);
+      if (existing) {
+        if (parentTitle && !existing.parentTitles.includes(parentTitle)) {
+          existing.parentTitles.push(parentTitle);
+        }
+        if (!existing.poster && n.poster) existing.poster = n.poster;
+        if (!existing.extRating && (n.extRating || n.ext)) existing.extRating = String(n.extRating || n.ext);
+        continue;
+      }
+
+      byKey.set(dedupKey, {
+        ...n,
+        aniId,
+        mal,
+        tmdb,
+        category: cat,
+        title: titleMain,
+        year: yr ? String(yr) : '',
+        statusBucket,
+        parentTitles: parentTitle ? [parentTitle] : []
+      });
+    }
+
+    const bucketOrder = { released: 0, ongoing: 1, announced: 2 };
+    return [...byKey.values()].sort((a, b) => {
+      const bo = (bucketOrder[a.statusBucket] ?? 3) - (bucketOrder[b.statusBucket] ?? 3);
+      if (bo !== 0) return bo;
+      const yrDiff = (Number(b.year) || 0) - (Number(a.year) || 0);
+      if (yrDiff !== 0) return yrDiff;
+      return (Number(b.extRating || b.ext) || 0) - (Number(a.extRating || a.ext) || 0);
+    });
+  }
+
+  // Компактная сериализация открытой полной страницы тайтла для восстановления после обновления страницы (F5) через sessionStorage
+  function serializeTitlePageSnapshot(item) {
+    if (!item || typeof item !== 'object') return '';
+    const title = String(item.title || '').trim();
+    if (!title) return '';
+    const pickStr = (v, maxLen = 400) => {
+      const s = typeof v === 'string' ? v.trim() : (typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+      return s ? (s.length > maxLen ? s.slice(0, maxLen) : s) : '';
+    };
+    const pickNum = v => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const snap = {
+      v: 1,
+      title: pickStr(title, 260),
+      category: pickStr(item.category, 40)
+    };
+    if (item.id != null && String(item.id).trim()) snap.id = String(item.id).trim().slice(0, 80);
+    if (pickNum(item.aniId)) snap.aniId = pickNum(item.aniId);
+    if (pickNum(item.mal)) snap.mal = pickNum(item.mal);
+    if (pickNum(item.shikiId)) snap.shikiId = pickNum(item.shikiId);
+    if (pickNum(item.tmdb)) snap.tmdb = pickNum(item.tmdb);
+    if (pickStr(item.mdId, 80)) snap.mdId = pickStr(item.mdId, 80);
+    const en = pickStr(item.titleEn || item.en, 260);
+    if (en) { snap.titleEn = en; snap.en = en; }
+    const romaji = pickStr(item.romaji, 260);
+    if (romaji) snap.romaji = romaji;
+    const orig = pickStr(item.titleOrig || item.orig, 260);
+    if (orig) { snap.titleOrig = orig; snap.orig = orig; }
+    const fmt = pickStr(item.format, 40);
+    if (fmt) snap.format = fmt;
+    const subKind = pickStr(item.subKind || item.kind, 40);
+    if (subKind) snap.subKind = subKind;
+    const yr = pickStr(item.year, 20);
+    if (yr) snap.year = yr;
+    if (pickNum(item.eps)) snap.eps = pickNum(item.eps);
+    if (pickNum(item.airedEps)) snap.airedEps = pickNum(item.airedEps);
+    if (pickNum(item.vols)) snap.vols = pickNum(item.vols);
+    if (pickNum(item.dur)) snap.dur = pickNum(item.dur);
+    if (pickNum(item.seasons)) snap.seasons = pickNum(item.seasons);
+    const poster = pickStr(item.poster, 600);
+    if (poster && !poster.startsWith('data:')) snap.poster = poster;
+    const banner = pickStr(item.banner, 600);
+    if (banner && !banner.startsWith('data:')) snap.banner = banner;
+    const ext = pickStr(item.extRating || item.ext, 20);
+    if (ext) { snap.extRating = ext; snap.ext = ext; }
+    if (item.ongoing) snap.ongoing = true;
+    if (item.upcoming) snap.upcoming = true;
+    const relSt = pickStr(item.releaseStatus, 40);
+    if (relSt) snap.releaseStatus = relSt;
+    const url = pickStr(item.url, 400);
+    if (url) snap.url = url;
+    const src = pickStr(item.src || item.extSrc, 40);
+    if (src) snap.src = src;
+    if (Array.isArray(item.tags) && item.tags.length) {
+      snap.tags = item.tags.map(t => pickStr(t, 40)).filter(Boolean).slice(0, 12);
+    }
+    const desc = pickStr(item.description || item.desc, 1200);
+    if (desc) { snap.description = desc; snap.desc = desc; }
+    const author = pickStr(item.author, 160);
+    if (author) snap.author = author;
+    const studio = pickStr(item.studio, 160);
+    if (studio) snap.studio = studio;
+    if (item.isAdult) snap.isAdult = true;
+    try {
+      return JSON.stringify(snap);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function parseTitlePageSnapshot(raw) {
+    if (!raw || typeof raw !== 'string' || raw.length > 16000) return null;
+    try {
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+      const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+      if (!title) return null;
+      return obj;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function parseCatalogYearInput(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!/^\d{4}$/.test(s)) return 0;
+    const n = parseInt(s, 10);
+    return (n >= 1900 && n <= 2100) ? n : 0;
+  }
+
+  function buildFuzzyDateBounds(yrFromRaw, yrToRaw) {
+    let yrFrom = parseCatalogYearInput(yrFromRaw);
+    let yrTo = parseCatalogYearInput(yrToRaw);
+    if (yrFrom && yrTo && yrFrom > yrTo) {
+      const tmp = yrFrom;
+      yrFrom = yrTo;
+      yrTo = tmp;
+    }
+    return {
+      yrFrom,
+      yrTo,
+      sg: yrFrom ? ((yrFrom - 1) * 10000 + 1231) : undefined,
+      sl: yrTo ? ((yrTo + 1) * 10000 + 101) : undefined
+    };
+  }
+
+  function parseDirectIdQuery(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s || s.length > 80) return null;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (uuidRe.test(s)) {
+      return { source: 'mangadex', mdId: s.toLowerCase(), numericId: 0, raw: s };
+    }
+    const mdPref = s.match(/^(?:md|mangadex)\s*[:#/-]\s*([0-9a-f-]{36})$/i);
+    if (mdPref && uuidRe.test(mdPref[1])) {
+      return { source: 'mangadex', mdId: mdPref[1].toLowerCase(), numericId: 0, raw: s };
+    }
+    const imdbMatch = s.match(/^(?:imdb\s*[:#/-]\s*)?(tt\d{6,10})$/i);
+    if (imdbMatch) {
+      return { source: 'imdb', imdbId: imdbMatch[1].toLowerCase(), numericId: 0, raw: s };
+    }
+    const tmdbPathMatch = s.match(/^(?:tmdb\s*[:#/-]\s*)?(movie|tv)\/(\d{1,9})$/i);
+    if (tmdbPathMatch) {
+      const mediaType = tmdbPathMatch[1].toLowerCase();
+      const numId = parseInt(tmdbPathMatch[2], 10);
+      return { source: 'tmdb', tmdbType: mediaType, tmdbPath: `${mediaType}/${numId}`, numericId: numId, raw: s };
+    }
+    const prefNum = s.match(/^(al|anilist|mal|shiki|shikimori|tmdb|id|#)\s*[:#/-]?\s*(\d{1,9})$/i);
+    if (prefNum) {
+      const p = prefNum[1].toLowerCase();
+      const numId = parseInt(prefNum[2], 10);
+      if (!numId || numId <= 0) return null;
+      const srcMap = {
+        al: 'anilist',
+        anilist: 'anilist',
+        mal: 'mal',
+        shiki: 'shiki',
+        shikimori: 'shiki',
+        tmdb: 'tmdb',
+        id: 'any',
+        '#': 'any'
+      };
+      return { source: srcMap[p] || 'any', numericId: numId, raw: s };
+    }
+    if (/^\d{1,9}$/.test(s)) {
+      const numId = parseInt(s, 10);
+      if (numId > 0) return { source: 'any', numericId: numId, raw: s };
+    }
+    return null;
+  }
+
+  function collectExternalIdBadges(item) {
+    if (!item || typeof item !== 'object') return [];
+    const badges = [];
+    const aniId = Number(item.aniId) || 0;
+    const mal = Number(item.mal) || 0;
+    const shikiId = Number(item.shikiId) || 0;
+    const tmdb = String(item.tmdb || '').trim();
+    const imdbId = String(item.imdbId || '').trim();
+    const mdId = String(item.mdId || '').trim();
+    if (aniId > 0) badges.push({ key: 'aniId', label: 'AniList', value: String(aniId), query: `al:${aniId}` });
+    if (mal > 0) badges.push({ key: 'mal', label: 'MAL / Shiki', value: String(mal), query: `mal:${mal}` });
+    else if (shikiId > 0) badges.push({ key: 'shikiId', label: 'Shikimori', value: String(shikiId), query: `shiki:${shikiId}` });
+    if (shikiId > 0 && mal > 0 && shikiId !== mal) {
+      badges.push({ key: 'shikiId', label: 'Shikimori', value: String(shikiId), query: `shiki:${shikiId}` });
+    }
+    if (tmdb) badges.push({ key: 'tmdb', label: 'TMDB', value: tmdb, query: `tmdb:${tmdb}` });
+    if (imdbId) badges.push({ key: 'imdbId', label: 'IMDb', value: imdbId, query: imdbId });
+    if (mdId) badges.push({ key: 'mdId', label: 'MangaDex', value: mdId.slice(0, 8) + '…', fullValue: mdId, query: `md:${mdId}` });
+    return badges;
+  }
+
+  function itemMatchesIdQuery(item, rawQuery) {
+    if (!item || typeof item !== 'object') return false;
+    const parsed = parseDirectIdQuery(rawQuery);
+    if (!parsed) return false;
+    if (parsed.source === 'mangadex') {
+      return String(item.mdId || '').toLowerCase() === parsed.mdId;
+    }
+    if (parsed.source === 'imdb') {
+      return String(item.imdbId || '').toLowerCase() === parsed.imdbId;
+    }
+    if (parsed.source === 'tmdb') {
+      const t = String(item.tmdb || '').toLowerCase();
+      if (parsed.tmdbPath) return t === parsed.tmdbPath;
+      return t === `movie/${parsed.numericId}` || t === `tv/${parsed.numericId}` || t === String(parsed.numericId);
+    }
+    if (parsed.source === 'anilist') {
+      return Number(item.aniId) === parsed.numericId;
+    }
+    if (parsed.source === 'mal' || parsed.source === 'shiki') {
+      return Number(item.mal) === parsed.numericId || Number(item.shikiId) === parsed.numericId;
+    }
+    // source === 'any'
+    const n = parsed.numericId;
+    const t = String(item.tmdb || '').toLowerCase();
+    return Number(item.aniId) === n
+      || Number(item.mal) === n
+      || Number(item.shikiId) === n
+      || String(item.id || '') === String(n)
+      || t === `movie/${n}`
+      || t === `tv/${n}`
+      || t === String(n);
+  }
+
+  function toggleTagInCommaList(csvStr, tagName) {
+    const cleanTag = String(tagName || '').trim();
+    const list = String(csvStr || '')
+      .split(',')
+      .map(x => x.trim())
+      .filter(Boolean);
+    if (!cleanTag) return { value: list.join(', '), active: false };
+    const low = cleanTag.toLowerCase();
+    const exists = list.some(x => x.toLowerCase() === low);
+    let next;
+    if (exists) {
+      next = list.filter(x => x.toLowerCase() !== low);
+    } else {
+      next = [...list, cleanTag];
+    }
+    return { value: next.join(', '), active: !exists };
+  }
+
+  function shouldFallbackAfterCloudReadError(err) {
+    if (!err) return true;
+    const code = String(err.code || '').toLowerCase();
+    const msg = String(err.message || err || '').toLowerCase();
+    if (
+      code.includes('deadline-exceeded')
+      || code.includes('resource-exhausted')
+      || code.includes('unavailable')
+      || code.includes('cancelled')
+      || /quota exceeded|daily usage limit|превышено время ожидания|offline/i.test(msg)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function canCombineChunksAndProfileInSingleBatch(chunkBatches, excessCount, profMetaBytes = 0) {
+    const batches = Array.isArray(chunkBatches) ? chunkBatches : [];
+    if (batches.length > 1) return false;
+    const excess = Math.max(0, Number(excessCount || 0));
+    if (excess > 300) return false;
+    const firstBatch = batches[0] || [];
+    if (firstBatch.length + excess + 1 > 450) return false;
+    let chunksBytes = 0;
+    for (const ch of firstBatch) {
+      chunksBytes += utf8ByteLength(ch && ch.payloadJson ? ch.payloadJson : '') + 512;
+    }
+    const totalBytes = chunksBytes + Math.max(0, Number(profMetaBytes || 0));
+    return totalBytes < 6500000;
+  }
+
+  function decodeFirestoreRestValue(v) {
+    if (!v || typeof v !== 'object') return undefined;
+    if ('nullValue' in v) return null;
+    if ('booleanValue' in v) return Boolean(v.booleanValue);
+    if ('integerValue' in v) {
+      const n = Number(v.integerValue);
+      return Number.isFinite(n) ? n : String(v.integerValue);
+    }
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('stringValue' in v) return String(v.stringValue);
+    if ('timestampValue' in v) {
+      const ms = Date.parse(String(v.timestampValue));
+      return Number.isFinite(ms) ? ms : String(v.timestampValue);
+    }
+    if ('arrayValue' in v) {
+      const vals = v.arrayValue && Array.isArray(v.arrayValue.values) ? v.arrayValue.values : [];
+      return vals.map(decodeFirestoreRestValue);
+    }
+    if ('mapValue' in v) {
+      const out = {};
+      const fields = (v.mapValue && v.mapValue.fields && typeof v.mapValue.fields === 'object') ? v.mapValue.fields : {};
+      for (const [k, fv] of Object.entries(fields)) {
+        out[k] = decodeFirestoreRestValue(fv);
+      }
+      return out;
+    }
+    return undefined;
+  }
+
+  function decodeFirestoreRestDocument(rawDoc) {
+    if (!rawDoc || typeof rawDoc !== 'object' || !rawDoc.fields || typeof rawDoc.fields !== 'object') {
+      return {};
+    }
+    const out = {};
+    for (const [k, fv] of Object.entries(rawDoc.fields)) {
+      const decoded = decodeFirestoreRestValue(fv);
+      if (decoded !== undefined) out[k] = decoded;
+    }
+    return out;
+  }
+
+  const READ_CATEGORIES_SET = new Set(['манга', 'ранобэ', 'манхва', 'маньхуа', 'комикс', 'комиксы', 'додзинси', 'doujinshi', 'doujin', 'новелла', 'ваншот']);
+
+  function isReadCategory(category) {
+    const key = String(category || '').trim().toLowerCase();
+    return Boolean(key && READ_CATEGORIES_SET.has(key));
+  }
+
+  function getStatusLabelForCategory(status, category) {
+    if (!status) return '';
+    const catNorm = String(category || '').trim().toLowerCase();
+    const isAll = !catNorm || catNorm === 'всё' || catNorm === 'все' || catNorm === 'all';
+    if (status === 'Смотрю/Читаю') {
+      if (isReadCategory(category)) return 'Читаю';
+      if (isAll) return 'Смотрю / Читаю';
+      return 'Смотрю';
+    }
+    if (status === 'Просмотрено/Прочитано') {
+      if (isReadCategory(category)) return 'Прочитано';
+      if (isAll) return 'Просмотрено / Прочитано';
+      return 'Просмотрено';
+    }
+    if (status === 'Пересматриваю') {
+      if (isReadCategory(category)) return 'Перечитываю';
+      if (isAll) return 'Пересматриваю / Перечитываю';
+      return 'Пересматриваю';
+    }
+    return status;
+  }
+
+  function getCollectionStatusLabels(itemsList, activeCategory) {
+    const catNorm = String(activeCategory || '').trim().toLowerCase();
+    const isAll = !catNorm || catNorm === 'всё' || catNorm === 'все' || catNorm === 'all';
+    if (!isAll) {
+      return {
+        watching: getStatusLabelForCategory('Смотрю/Читаю', activeCategory),
+        completed: getStatusLabelForCategory('Просмотрено/Прочитано', activeCategory),
+        rewatching: getStatusLabelForCategory('Пересматриваю', activeCategory)
+      };
+    }
+    const list = Array.isArray(itemsList) ? itemsList.filter(Boolean) : [];
+    if (list.length) {
+      let hasRead = false;
+      let hasWatch = false;
+      for (let i = 0; i < list.length; i++) {
+        if (isReadCategory(list[i].category)) hasRead = true;
+        else hasWatch = true;
+        if (hasRead && hasWatch) break;
+      }
+      if (hasRead && !hasWatch) {
+        return { watching: 'Читаю', completed: 'Прочитано', rewatching: 'Перечитываю' };
+      }
+      if (hasWatch && !hasRead) {
+        return { watching: 'Смотрю', completed: 'Просмотрено', rewatching: 'Пересматриваю' };
+      }
+    }
+    return {
+      watching: 'Смотрю / Читаю',
+      completed: 'Просмотрено / Прочитано',
+      rewatching: 'Пересматриваю / Перечитываю'
+    };
+  }
+
+  function normalizeExternalRatingInput(rawRating, rawSource) {
+    const srcRaw = String(rawSource || '').trim();
+    const cleanSrc = srcRaw === '__custom__' ? '' : srcRaw;
+    const str = String(rawRating == null ? '' : rawRating).trim().replace(',', '.');
+    if (!str) {
+      return { valid: true, rating: '', source: cleanSrc };
+    }
+    const n = Number(str);
+    if (!Number.isFinite(n) || n < 0 || n > 10) {
+      return { valid: false, rating: '', source: cleanSrc };
+    }
+    const rounded = Math.round(n * 100) / 100;
+    const formatted = rounded === 0 ? '' : String(rounded);
+    return { valid: true, rating: formatted, source: cleanSrc };
+  }
+
+  function mapItemCategoryToCatalogSection(category) {
+    const raw = String(category || '').trim();
+    const low = raw.toLowerCase();
+    if (low === 'аниме') return 'Аниме';
+    if (low === 'ранобэ' || low === 'новелла') return 'Ранобэ';
+    if (low === 'манга' || low === 'манхва' || low === 'маньхуа' || low === 'додзинси' || low === 'комикс') return 'Манга';
+    if (low === 'фильм' || low === 'сериал' || low === 'кино и сериалы' || low === 'фильмы и сериалы') return 'Кино и сериалы';
+    return 'Аниме';
+  }
+
+  function normalizeTagLookupStr(raw) {
+    return String(raw || '')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function resolveCatalogTagKey(rawLabel, isVideo, aniTagPairs, videoGenresMap) {
+    const clean = String(rawLabel || '').trim();
+    if (!clean) return '';
+    const normTarget = normalizeTagLookupStr(clean);
+    const lowRaw = clean.toLowerCase();
+    if (!normTarget) return '';
+
+    if (isVideo) {
+      const entries = videoGenresMap && typeof videoGenresMap === 'object'
+        ? Object.entries(videoGenresMap)
+        : [];
+      for (const [id, label] of entries) {
+        if (String(id) === clean) return String(id);
+        const lLow = String(label || '').trim().toLowerCase();
+        if (lLow === lowRaw || normalizeTagLookupStr(label) === normTarget) return String(id);
+      }
+      // Распространённые синонимы жанров кино/сериалов
+      const videoAlias = {
+        'экшен': '28',
+        'экшн': '28',
+        'action': '28',
+        'приключение': '12',
+        'adventure': '12',
+        'анимация': '16',
+        'комедия': '35',
+        'comedy': '35',
+        'криминал': '80',
+        'crime': '80',
+        'драма': '18',
+        'drama': '18',
+        'фэнтези': '14',
+        'fantasy': '14',
+        'ужасы': '27',
+        'хоррор': '27',
+        'horror': '27',
+        'детектив': '9648',
+        'мистика': '9648',
+        'mystery': '9648',
+        'романтика': '10749',
+        'мелодрама': '10749',
+        'romance': '10749',
+        'фантастика': '878',
+        'научная фантастика': '878',
+        'sci fi': '878',
+        'триллер': '53',
+        'thriller': '53'
+      };
+      if (videoAlias[normTarget]) return videoAlias[normTarget];
+      return '';
+    }
+
+    const pairs = Array.isArray(aniTagPairs) ? aniTagPairs : [];
+    // 1) Точное совпадение ключа (g:Fantasy / t:Dark Fantasy) или подписи
+    for (const pair of pairs) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const [key, label] = pair;
+      const keyStr = String(key || '').trim();
+      const labelStr = String(label || '').trim();
+      const bareEng = keyStr.replace(/^[gt]:/i, '').trim().toLowerCase();
+      if (keyStr.toLowerCase() === lowRaw || bareEng === lowRaw || labelStr.toLowerCase() === lowRaw) {
+        return keyStr;
+      }
+      if (normalizeTagLookupStr(labelStr) === normTarget || normalizeTagLookupStr(bareEng) === normTarget) {
+        return keyStr;
+      }
+    }
+    // 2) Частичное совпадение для составных подписей (например "Сёнэн" vs "Сёнэн (для юношей)")
+    for (const pair of pairs) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const [key, label] = pair;
+      const parts = String(label || '').split(/[/,·]/).map(normalizeTagLookupStr).filter(Boolean);
+      if (parts.includes(normTarget)) return String(key);
+    }
+    return '';
+  }
+
+  function buildCatalogHistorySnapshot(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const tags = Array.isArray(src.tags)
+      ? src.tags
+          .filter(p => Array.isArray(p) && p.length >= 2 && String(p[0] || '').trim() && Number(p[1]) !== 0)
+          .map(p => [String(p[0]).trim(), Number(p[1]) > 0 ? 1 : -1])
+      : [];
+    const creator = src.creator && typeof src.creator === 'object' && String(src.creator.nameStr || '').trim()
+      ? {
+          kindType: String(src.creator.kindType || 'author'),
+          nameStr: String(src.creator.nameStr).trim(),
+          itemCat: String(src.creator.itemCat || '')
+        }
+      : null;
+    return {
+      g: String(src.g || 'Аниме'),
+      q: String(src.q || '').trim(),
+      tags,
+      creator,
+      mode: String(src.mode || 'actual'),
+      kind: String(src.kind || ''),
+      animeKind: String(src.animeKind || ''),
+      videoKind: String(src.videoKind || 'all'),
+      year: String(src.year || ''),
+      year2: String(src.year2 || ''),
+      len: String(src.len || ''),
+      country: String(src.country || ''),
+      age: String(src.age || ''),
+      min: Number(src.min) || 0,
+      ongOnly: Boolean(src.ongOnly),
+      finOnly: Boolean(src.finOnly),
+      hide: Boolean(src.hide)
+    };
+  }
+
+  function buildCollectionHistorySnapshot(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const xf = src.xf && typeof src.xf === 'object' && String(src.xf.k || '').trim() && String(src.xf.v || '').trim()
+      ? { k: String(src.xf.k).trim(), v: String(src.xf.v).trim() }
+      : null;
+    return {
+      q: String(src.q || '').trim(),
+      xf,
+      tag: String(src.tag || 'Все'),
+      list: String(src.list || 'Все'),
+      status: String(src.status || 'Все'),
+      cat: String(src.cat || 'Всё'),
+      kind: String(src.kind || 'Все'),
+      ongOnly: Boolean(src.ongOnly),
+      finOnly: Boolean(src.finOnly)
+    };
+  }
+
+  function clearSearchForMetadataTransition(snapshot, patch) {
+    const base = snapshot && typeof snapshot === 'object' ? { ...snapshot } : {};
+    return {
+      ...base,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+      q: ''
+    };
+  }
+
+  function normalizeSearchText(str) {
+    if (str == null) return '';
+    return String(str)
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[^a-zа-я0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function tokenizeSearchText(str) {
+    const n = normalizeSearchText(str);
+    return n ? n.split(' ').filter(Boolean) : [];
+  }
+
+  const SPINOFF_MARKER_RE = /(?:^|\s)(антологи[яи]|гайдэн|дополнительн\w*|бонус\w*|спецвыпуск\w*|эпизод\s+с|история\s+[а-яё]+|ёнкома|4\s*koma|anthology|gaiden|side\s*story|bonus|special|one\s*shot|ваншот|альтернатив\w*|иная\s+|another\s+|spin\s*off)(?=$|\s)/i;
+
+  function scoreTitleAgainstQuery(rawTitle, normQ, qTokens) {
+    const nt = normalizeSearchText(rawTitle);
+    if (!nt || !normQ) return { score: 0, exact: false, prefix: false, allWords: false };
+    if (nt === normQ) return { score: 1000, exact: true, prefix: true, allWords: true };
+    if (nt.startsWith(normQ + ' ')) {
+      const extraPenalty = Math.min(180, (nt.length - normQ.length) * 3);
+      return { score: 820 - extraPenalty, exact: false, prefix: true, allWords: true };
+    }
+    if (nt.startsWith(normQ)) {
+      const extraPenalty = Math.min(160, (nt.length - normQ.length) * 3);
+      return { score: 740 - extraPenalty, exact: false, prefix: true, allWords: qTokens.length <= 1 };
+    }
+    const tTokens = nt.split(' ').filter(Boolean);
+    const tSet = new Set(tTokens);
+    const allWholeWords = qTokens.length > 0 && qTokens.every(tok => tSet.has(tok));
+    if (allWholeWords) {
+      const extraTokens = Math.max(0, tTokens.length - qTokens.length);
+      const containsPhrase = nt.includes(normQ);
+      return {
+        score: (containsPhrase ? 620 : 540) - Math.min(160, extraTokens * 32),
+        exact: false,
+        prefix: false,
+        allWords: true
+      };
+    }
+    if (nt.includes(normQ)) {
+      const ratio = normQ.length / Math.max(1, nt.length);
+      return {
+        score: Math.round(320 + ratio * 160),
+        exact: false,
+        prefix: false,
+        allWords: false
+      };
+    }
+    if (qTokens.length >= 2) {
+      let matched = 0;
+      for (const tok of qTokens) {
+        if (tok.length <= 1) continue;
+        if (tSet.has(tok) || (tok.length >= 4 && tTokens.some(w => w.startsWith(tok)))) matched++;
+      }
+      const significant = qTokens.filter(t => t.length > 1).length || qTokens.length;
+      if (matched > 0 && matched >= Math.ceil(significant * 0.6)) {
+        return {
+          score: Math.round(140 + (matched / significant) * 180),
+          exact: false,
+          prefix: false,
+          allWords: matched === significant
+        };
+      }
+    }
+    return { score: 0, exact: false, prefix: false, allWords: false };
+  }
+
+  function extractRuCacheMatches(query, rucMap, type) {
+    const normQ = normalizeSearchText(query);
+    if (!normQ || normQ.length < 2 || !rucMap || typeof rucMap !== 'object') return [];
+    const qTokens = tokenizeSearchText(normQ);
+    const isAnime = type === 'ANIME' || type === 'Аниме';
+    const isNovel = type === 'NOVEL' || type === 'Ранобэ';
+    const allowedPrefixes = isAnime
+      ? ['animes', 't_animes_']
+      : isNovel
+        ? ['ranobe', 't_ranobe_', 'mangas', 't_mangas_']
+        : ['mangas', 't_mangas_'];
+
+    const byMal = new Map();
+    for (const [k, v] of Object.entries(rucMap)) {
+      if (typeof v !== 'string' || !v.trim()) continue;
+      if (k.startsWith('d_')) continue;
+      let malId = 0;
+      for (const pref of allowedPrefixes) {
+        if (k.startsWith(pref)) {
+          const rest = k.slice(pref.length);
+          if (/^\d+$/.test(rest)) {
+            malId = Number(rest);
+            break;
+          }
+        }
+      }
+      if (!malId) continue;
+      const m = scoreTitleAgainstQuery(v, normQ, qTokens);
+      if (m.score < 320) continue;
+      const prev = byMal.get(malId);
+      if (!prev || m.score > prev.score) {
+        byMal.set(malId, { malId, ruTitle: v.trim(), score: m.score, exact: m.exact, prefix: m.prefix });
+      }
+    }
+    return [...byMal.values()]
+      .sort((a, b) => b.score - a.score || a.malId - b.malId)
+      .slice(0, 12);
+  }
+
+  function rankShikimoriRuCandidates(candidates, query, opts) {
+    const list = Array.isArray(candidates) ? candidates : [];
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const normQ = normalizeSearchText(query);
+    const qTokens = tokenizeSearchText(normQ);
+    const qHasSpinoff = SPINOFF_MARKER_RE.test(normQ);
+    const isAnime = Boolean(o.isAnime);
+    const isNovel = Boolean(o.isNovel);
+
+    const scored = list.map((cand, idx) => {
+      if (!cand || typeof cand !== 'object') return null;
+      const kind = String(cand.kind || '').toLowerCase();
+      const candIsNovel = kind === 'light_novel' || kind === 'novel';
+      if (!isAnime) {
+        if (isNovel && kind && !candIsNovel) return null;
+        if (!isNovel && candIsNovel) return null;
+      }
+
+      const ruMatch = scoreTitleAgainstQuery(cand.russian || '', normQ, qTokens);
+      const enMatch = scoreTitleAgainstQuery(cand.english || '', normQ, qTokens);
+      const romajiMatch = scoreTitleAgainstQuery(cand.name || '', normQ, qTokens);
+      let synBest = { score: 0, exact: false, prefix: false, allWords: false };
+      if (Array.isArray(cand.synonyms)) {
+        for (const syn of cand.synonyms) {
+          const sm = scoreTitleAgainstQuery(syn, normQ, qTokens);
+          if (sm.score > synBest.score) synBest = sm;
+        }
+      }
+
+      const bestTitleScore = Math.max(
+        ruMatch.score,
+        Math.round(synBest.score * 0.9),
+        Math.round(enMatch.score * 0.85),
+        Math.round(romajiMatch.score * 0.85)
+      );
+      const numScore = Number(cand.score) || 0;
+      const ratingBonus = numScore > 0 ? numScore * 18 : 0;
+      let total = bestTitleScore + ratingBonus;
+
+      if (!isAnime && kind === 'one_shot' && !qHasSpinoff) total -= 48;
+      if (o.country === 'KR' && kind === 'manhwa') total += 35;
+      else if (o.country === 'CN' && kind === 'manhua') total += 35;
+      else if (o.doujin && kind === 'doujin') total += 35;
+
+      const combinedTitleNorm = normalizeSearchText([cand.russian, cand.english, cand.name].filter(Boolean).join(' '));
+      if (!qHasSpinoff && SPINOFF_MARKER_RE.test(combinedTitleNorm)) {
+        total -= 42;
+      }
+      // Бонус для высокого рейтинга, если Shikimori сам выдал запись в топе по скрытому русскому синониму (напр. «Звёздное дитя» -> «Ребёнок идола»)
+      if (bestTitleScore === 0 && idx < 3 && numScore >= 7.0) {
+        total += 160 - idx * 30;
+      }
+
+      const isStrongMatch = Boolean(
+        (ruMatch.exact && (numScore >= 5.5 || ruMatch.score >= 1000)) ||
+        (ruMatch.prefix && numScore >= 5.5) ||
+        (synBest.exact && numScore >= 6.0)
+      );
+
+      return {
+        cand,
+        malId: Number(cand.malId || cand.id) || 0,
+        enQuery: String(cand.english || cand.name || '').trim(),
+        romajiQuery: String(cand.name || '').trim(),
+        ruTitle: String(cand.russian || '').trim(),
+        totalScore: total,
+        bestTitleScore,
+        numScore,
+        isStrongMatch,
+        idx
+      };
+    }).filter(Boolean);
+
+    scored.sort((a, b) => b.totalScore - a.totalScore || b.numScore - a.numScore || a.idx - b.idx);
+
+    const malIds = [];
+    const seenMal = new Set();
+    const enQueries = [];
+    const seenEn = new Set();
+    for (const row of scored) {
+      if (row.malId > 0 && !seenMal.has(row.malId)) {
+        seenMal.add(row.malId);
+        malIds.push(row.malId);
+      }
+      for (const qCandidate of [row.romajiQuery, row.enQuery]) {
+        const clean = String(qCandidate || '').trim();
+        const key = normalizeSearchText(clean);
+        if (clean && key && !seenEn.has(key)) {
+          seenEn.add(key);
+          enQueries.push(clean);
+        }
+      }
+    }
+
+    const hasStrongRuMatch = scored.some(r => r.isStrongMatch);
+    return {
+      ranked: scored.map(r => r.cand),
+      malIds: malIds.slice(0, 12),
+      enQueries: enQueries.slice(0, 5),
+      hasStrongRuMatch
+    };
+  }
+
+  function rankCatalogSearchResults(itemsList, rawQuery, resolvedMeta) {
+    const list = Array.isArray(itemsList) ? itemsList : [];
+    const normQ = normalizeSearchText(rawQuery);
+    if (!normQ || list.length <= 1) return list.slice();
+
+    const qTokens = tokenizeSearchText(normQ);
+    const qHasSpinoff = SPINOFF_MARKER_RE.test(normQ);
+    const meta = resolvedMeta && typeof resolvedMeta === 'object' ? resolvedMeta : {};
+    const malRankMap = new Map();
+    (Array.isArray(meta.malIds) ? meta.malIds : []).forEach((id, i) => {
+      const n = Number(id) || 0;
+      if (n > 0 && !malRankMap.has(n)) malRankMap.set(n, i);
+    });
+    const translatedNorm = normalizeSearchText(meta.translatedEn || '');
+    const translatedTokens = tokenizeSearchText(translatedNorm);
+    const enAltNorms = (Array.isArray(meta.enQueries) ? meta.enQueries : [])
+      .map(s => normalizeSearchText(s))
+      .filter(Boolean);
+
+    const scored = list.map((item, idx) => {
+      if (!item || typeof item !== 'object') return { item, score: -1e9, idx };
+      const titleM = scoreTitleAgainstQuery(item.title || '', normQ, qTokens);
+      const enM = scoreTitleAgainstQuery(item.en || '', normQ, qTokens);
+      const romM = scoreTitleAgainstQuery(item.romaji || '', normQ, qTokens);
+      const origM = scoreTitleAgainstQuery(item.orig || '', normQ, qTokens);
+      let altBest = 0;
+      if (item.alt) {
+        String(item.alt).split(',').forEach(part => {
+          const pm = scoreTitleAgainstQuery(part, normQ, qTokens);
+          if (pm.score > altBest) altBest = pm.score;
+        });
+      }
+
+      let directScore = Math.max(
+        titleM.score,
+        enM.score,
+        romM.score,
+        Math.round(origM.score * 0.9),
+        Math.round(altBest * 0.85)
+      );
+
+      // Совпадение по переведённому на английский запросу (для вебтунов / неофициальных русских названий)
+      let transScore = 0;
+      if (translatedNorm && translatedNorm !== normQ) {
+        const t1 = scoreTitleAgainstQuery(item.en || '', translatedNorm, translatedTokens);
+        const t2 = scoreTitleAgainstQuery(item.romaji || '', translatedNorm, translatedTokens);
+        const t3 = scoreTitleAgainstQuery(item.title || '', translatedNorm, translatedTokens);
+        let tAlt = 0;
+        if (item.alt) {
+          String(item.alt).split(',').forEach(part => {
+            const pm = scoreTitleAgainstQuery(part, translatedNorm, translatedTokens);
+            if (pm.score > tAlt) tAlt = pm.score;
+          });
+        }
+        transScore = Math.round(Math.max(t1.score, t2.score, t3.score, tAlt * 0.9) * 0.94);
+      }
+
+      let enHintScore = 0;
+      if (meta.hasStrongRuMatch && enAltNorms.length) {
+        const topHint = enAltNorms[0];
+        const topHintTokens = tokenizeSearchText(topHint);
+        const h1 = scoreTitleAgainstQuery(item.en || '', topHint, topHintTokens);
+        const h2 = scoreTitleAgainstQuery(item.romaji || '', topHint, topHintTokens);
+        enHintScore = Math.round(Math.max(h1.score, h2.score) * 0.82);
+      }
+
+      let malBonus = 0;
+      const itemMal = Number(item.mal) || 0;
+      if (itemMal > 0 && malRankMap.has(itemMal)) {
+        const pos = malRankMap.get(itemMal);
+        const baseMal = meta.hasStrongRuMatch ? 780 : 420;
+        malBonus = Math.max(120, baseMal - pos * 55);
+      }
+
+      // Совпадение по автору / студии
+      let creditScore = 0;
+      if (directScore === 0 && transScore === 0) {
+        const authNorm = normalizeSearchText(item.author || '');
+        const studNorm = normalizeSearchText(item.studio || '');
+        if ((authNorm && authNorm.includes(normQ)) || (studNorm && studNorm.includes(normQ))) {
+          creditScore = 260;
+        }
+      }
+
+      const extRating = parseFloat(item.ext) || 0;
+      const qualityBonus = extRating > 0 ? extRating * 16 : 0;
+      const posterBonus = item.poster ? 18 : 0;
+      const hasRuBonus = /[а-яё]/i.test(String(item.title || '')) ? 8 : 0;
+
+      let penalty = 0;
+      if (String(item.format || '').toUpperCase() === 'ONE_SHOT' && !qHasSpinoff) penalty += 40;
+      const titleBag = normalizeSearchText([item.title, item.en, item.romaji].filter(Boolean).join(' '));
+      if (!qHasSpinoff && SPINOFF_MARKER_RE.test(titleBag)) penalty += 38;
+
+      const baseMatch = Math.max(directScore, transScore, enHintScore, malBonus, creditScore);
+      const total = baseMatch + (malBonus > 0 && directScore > 0 ? 110 : 0) + qualityBonus + posterBonus + hasRuBonus - penalty;
+      return { item, score: total, idx };
+    });
+
+    scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    return scored.map(x => x.item);
+  }
+
+  function itemMatchesSearchText(item, rawQuery) {
+    const qRaw = String(rawQuery || '').trim();
+    if (!qRaw) return true;
+    if (!item || typeof item !== 'object') return false;
+    if (itemMatchesIdQuery(item, qRaw)) return true;
+
+    const rawLow = qRaw.toLowerCase();
+    const rawHay = [
+      item.title,
+      item.titleEn,
+      item.romaji,
+      item.titleOrig,
+      item.alt,
+      item.author,
+      item.studio,
+      item.source,
+      item.year,
+      Array.isArray(item.tags) ? item.tags.join(' ') : ''
+    ].filter(Boolean).join(' ').toLowerCase();
+    if (rawHay.includes(rawLow)) return true;
+
+    const normQ = normalizeSearchText(qRaw);
+    if (!normQ) return false;
+    const normHay = normalizeSearchText(rawHay);
+    if (normHay.includes(normQ)) return true;
+
+    const qTokens = tokenizeSearchText(normQ);
+    if (qTokens.length >= 2) {
+      return qTokens.every(tok => normHay.includes(tok));
+    }
+    return false;
+  }
+
+  const STRICT_ANILIST_TAG_KEYS = new Set([
+    'yuri', "girls' love", 'girls love', 'shoujo ai',
+    "boys' love", 'boys love', 'yaoi', 'shounen ai'
+  ]);
+  const DEMOGRAPHIC_ANILIST_TAG_KEYS = new Set([
+    'shounen', 'seinen', 'shoujo', 'josei', 'kids'
+  ]);
+
+  function getMinAniListTagRank(tagName) {
+    const key = String(tagName || '').trim().toLowerCase();
+    if (!key) return 65;
+    if (STRICT_ANILIST_TAG_KEYS.has(key)) return 75;
+    if (DEMOGRAPHIC_ANILIST_TAG_KEYS.has(key)) return 60;
+    return 65;
+  }
+
+  function mapAniListTagAlias(tagName) {
+    const raw = String(tagName || '').trim();
+    const low = raw.toLowerCase();
+    if (low === 'yuri' || low === "girls' love" || low === 'girls love' || low === 'shoujo ai') return 'Yuri';
+    if (low === 'yaoi' || low === "boys' love" || low === 'boys love' || low === 'shounen ai') return "Boys' Love";
+    if (low === 'harem') return 'Female Harem';
+    if (low === 'reverse harem') return 'Male Harem';
+    if (low === 'time travel') return 'Time Manipulation';
+    return raw;
+  }
+
+  function computeAniListQueryMinTagRank(includeTags, excludeTags) {
+    const all = [
+      ...(Array.isArray(includeTags) ? includeTags : []),
+      ...(Array.isArray(excludeTags) ? excludeTags : [])
+    ].filter(Boolean);
+    if (!all.length) return undefined;
+    let minRank = 100;
+    for (const tag of all) {
+      const r = getMinAniListTagRank(tag);
+      if (r < minRank) minRank = r;
+    }
+    return minRank;
+  }
+
+  function filterAniListTags(tagsArray, limit) {
+    if (!Array.isArray(tagsArray) || !tagsArray.length) return [];
+    const filtered = tagsArray
+      .filter(t => t && typeof t === 'object' && t.name && !t.isMediaSpoiler && (Number(t.rank) || 0) >= getMinAniListTagRank(t.name))
+      .sort((a, b) => (Number(b.rank) || 0) - (Number(a.rank) || 0));
+    const maxN = Number(limit);
+    return maxN > 0 ? filtered.slice(0, maxN) : filtered;
+  }
+
+  const EXPLICIT_YURI_TAG_KEYS = new Set([
+    'erotica', 'nudity', 'bondage', 'bdsm', 'femdom', 'scissoring', 'tribadism',
+    'cunnilingus', 'masturbation', 'exhibitionism', 'voyeur', 'netorare',
+    'human pet', 'prostitution', 'rape', 'ahegao', 'public sex', 'defloration'
+  ]);
+
+  function isShoujoAiKey(tagName) {
+    const low = String(tagName || '').trim().toLowerCase();
+    return low === 'shoujo ai' || low === "girls' love" || low === 'girls love' || low === 'сёдзё-ай' || low === 'сёдзе-ай';
+  }
+
+  function isExplicitYuriKey(tagName) {
+    const low = String(tagName || '').trim().toLowerCase();
+    return low === 'yuri' || low === 'юри';
+  }
+
+  // Разделение тайтлов с женской романтикой AniList на лёгкий «Сёдзё-ай» ('Shoujo Ai') и откровенный/этти/18+ «Юри» ('Yuri')
+  function classifyAniListYuriSubtype(mediaNode) {
+    if (!mediaNode || typeof mediaNode !== 'object') return null;
+    const genres = Array.isArray(mediaNode.genres)
+      ? mediaNode.genres.map(g => String(g || '').trim().toLowerCase())
+      : [];
+    const rawTags = Array.isArray(mediaNode.tags) ? mediaNode.tags : [];
+    const cleanTags = filterAniListTags(rawTags);
+    const hasYuriTag = cleanTags.some(t => {
+      const low = String(t.name || '').trim().toLowerCase();
+      return low === 'yuri' || low === "girls' love" || low === 'girls love' || low === 'shoujo ai';
+    });
+    const hasGirlsLoveGenre = genres.includes("girls' love") || genres.includes('girls love') || genres.includes('yuri') || genres.includes('shoujo ai');
+    if (!hasYuriTag && !hasGirlsLoveGenre) return null;
+
+    if (Boolean(mediaNode.isAdult) || genres.includes('hentai') || genres.includes('ecchi')) {
+      return 'Yuri';
+    }
+    const hasExplicitTag = rawTags.some(t => {
+      if (!t || typeof t !== 'object' || t.isMediaSpoiler) return false;
+      const low = String(t.name || '').trim().toLowerCase();
+      const rank = Number(t.rank) || 0;
+      return EXPLICIT_YURI_TAG_KEYS.has(low) && rank >= 60;
+    });
+    return hasExplicitTag ? 'Yuri' : 'Shoujo Ai';
+  }
+
+  // На Shikimori жанр «Yuri» (id 34/75) часто навешивается и на лёгкий сёдзё-ай (PG-13 вроде Bloom Into You / Citrus / YuruYuri).
+  // Отделяем откровенное/этти/18+ Юри (rx / r_plus / Hentai / Ecchi / Erotica) от лёгкого Сёдзё-ай.
+  function classifyShikimoriYuriSubtype(shikiNode) {
+    if (!shikiNode || typeof shikiNode !== 'object') return null;
+    const rawGenres = Array.isArray(shikiNode.genres)
+      ? shikiNode.genres.map(g => String((g && g.name) || g || '').trim().toLowerCase())
+      : (Array.isArray(shikiNode.rawGenres) ? shikiNode.rawGenres.map(g => String(g || '').trim().toLowerCase()) : []);
+    const hasGirlsLove = rawGenres.some(g => g === 'yuri' || g === "girls' love" || g === 'girls love' || g === 'shoujo ai');
+    if (!hasGirlsLove) return null;
+    const rating = String(shikiNode.rating || '').trim().toLowerCase();
+    const isExplicit = rating === 'rx' || rating === 'r_plus'
+      || rawGenres.includes('hentai')
+      || rawGenres.includes('ecchi')
+      || rawGenres.includes('erotica');
+    return isExplicit ? 'Yuri' : 'Shoujo Ai';
+  }
+
+  function getAniListYuriFilterMode(includeTags, excludeTags) {
+    const inc = Array.isArray(includeTags) ? includeTags : [];
+    const exc = Array.isArray(excludeTags) ? excludeTags : [];
+    return {
+      wantShoujoAi: inc.some(isShoujoAiKey),
+      wantExplicitYuri: inc.some(isExplicitYuriKey),
+      excludeShoujoAi: exc.some(isShoujoAiKey),
+      excludeExplicitYuri: exc.some(isExplicitYuriKey)
+    };
+  }
+
+  function matchesAniListYuriFilter(mediaNode, filterMode) {
+    if (!filterMode || typeof filterMode !== 'object') return true;
+    const { wantShoujoAi, wantExplicitYuri, excludeShoujoAi, excludeExplicitYuri } = filterMode;
+    if (!wantShoujoAi && !wantExplicitYuri && !excludeShoujoAi && !excludeExplicitYuri) return true;
+    const subtype = classifyAniListYuriSubtype(mediaNode);
+    if (wantShoujoAi && !wantExplicitYuri && subtype !== 'Shoujo Ai') return false;
+    if (wantExplicitYuri && !wantShoujoAi && subtype !== 'Yuri') return false;
+    if (wantShoujoAi && wantExplicitYuri && !subtype) return false;
+    if (excludeShoujoAi && subtype === 'Shoujo Ai') return false;
+    if (excludeExplicitYuri && subtype === 'Yuri') return false;
+    return true;
+  }
+
+  // --- Автоповтор первичной облачной синхронизации, состояния пустого экрана и безопасное восстановление Firebase SDK ---
+  const INITIAL_CLOUD_RETRY_DELAYS_MS = Object.freeze([3000, 10000, 30000, 60000]);
+
+  function getInitialCloudRetryDelayMs(attemptIndex, delays = INITIAL_CLOUD_RETRY_DELAYS_MS) {
+    const list = (Array.isArray(delays) && delays.length) ? delays : INITIAL_CLOUD_RETRY_DELAYS_MS;
+    const raw = Math.floor(Number(attemptIndex));
+    const idx = !Number.isFinite(raw) || raw < 0 ? 0 : Math.min(raw, list.length - 1);
+    const val = Number(list[idx]);
+    return Number.isFinite(val) && val > 0 ? val : 60000;
+  }
+
+  function computeInitialCloudNextDelayMs(opts) {
+    const {
+      attemptIndex = 0,
+      quotaBlockedUntil = 0,
+      nowMs = Date.now(),
+      delays = INITIAL_CLOUD_RETRY_DELAYS_MS
+    } = opts || {};
+    const baseDelay = getInitialCloudRetryDelayMs(attemptIndex, delays);
+    const until = Number(quotaBlockedUntil || 0);
+    const now = Number(nowMs || 0);
+    if (Number.isFinite(until) && until > now) {
+      return Math.max(baseDelay, (until - now) + 1000);
+    }
+    return baseDelay;
+  }
+
+  function resolveEmptyCollectionUiState(opts) {
+    const {
+      isCloudUser = false,
+      loaded = false,
+      authReady = false,
+      isSessionActivating = false,
+      isInitialCloudLoading = false,
+      initialCloudSyncDone = false,
+      initialCloudSyncBlocked = false,
+      isQuotaBlocked = false,
+      hasCloudError = false,
+      isOnline = true,
+      isOfflineFallback = false
+    } = opts || {};
+    if (!loaded) return 'loading';
+    if (!isCloudUser) return 'empty';
+    if (isInitialCloudLoading) return 'loading';
+    if (isQuotaBlocked) return 'error_quota';
+    if (isOfflineFallback || isOnline === false) return 'error_cloud';
+    if ((!authReady || isSessionActivating) && !hasCloudError && !initialCloudSyncBlocked) return 'loading';
+    if (initialCloudSyncDone && !initialCloudSyncBlocked && !hasCloudError) return 'empty';
+    return 'error_cloud';
+  }
+
+  function evaluateFirebaseRecoveryReload(opts) {
+    const {
+      hasOpenModal = false,
+      hasFocusedEditable = false,
+      reloadTimestamps = [],
+      nowMs = Date.now(),
+      windowMs = 180000,
+      maxReloads = 2,
+      manual = false
+    } = opts || {};
+    const now = Number(nowMs) || Date.now();
+    const win = Math.max(1000, Number(windowMs) || 180000);
+    const cap = Math.max(1, Math.floor(Number(maxReloads) || 2));
+    const prunedTimestamps = (Array.isArray(reloadTimestamps) ? reloadTimestamps : [])
+      .map(Number)
+      .filter(ts => Number.isFinite(ts) && ts > 0 && ts <= now + 60000 && (now - ts) < win);
+
+    if (manual) {
+      return {
+        canReload: true,
+        deferredReason: '',
+        limitReached: false,
+        prunedTimestamps: [...prunedTimestamps, now]
+      };
+    }
+    if (prunedTimestamps.length >= cap) {
+      return {
+        canReload: false,
+        deferredReason: '',
+        limitReached: true,
+        prunedTimestamps
+      };
+    }
+    if (hasOpenModal) {
+      return {
+        canReload: false,
+        deferredReason: 'modal',
+        limitReached: false,
+        prunedTimestamps
+      };
+    }
+    if (hasFocusedEditable) {
+      return {
+        canReload: false,
+        deferredReason: 'input',
+        limitReached: false,
+        prunedTimestamps
+      };
+    }
+    return {
+      canReload: true,
+      deferredReason: '',
+      limitReached: false,
+      prunedTimestamps: [...prunedTimestamps, now]
+    };
+  }
+
+  function buildCloudDiagnosticsProfileProbe(uid, nowMs = Date.now()) {
+    return {
+      kind: 'profile',
+      isProfile: true,
+      userId: String(uid || ''),
+      lastVisit: Number(nowMs) || Date.now()
+    };
+  }
+
+  // Маршруты API TMDB: прямой домен + проверенные зеркала (работают в РФ без VPN и с CORS)
+  const TMDB_API_ROUTES = [
+    { id: 'direct', origin: 'https://api.themoviedb.org/3', kind: 'direct' },
+    { id: 'cub_red', origin: 'https://apitmdb.cub.red/3', kind: 'mirror' },
+    { id: 'cub_black', origin: 'https://apitmdb.cub.black/3', kind: 'mirror' },
+    { id: 'cub_notrip', origin: 'https://apitmdb.cubnotrip.top/3', kind: 'mirror' },
+    { id: 'tmdb_alt', origin: 'https://api.tmdb.org/3', kind: 'mirror' }
+  ];
+
+  // Проверенные зеркала постеров TMDB (обходят блокировку image.tmdb.org без VPN)
+  const TMDB_IMAGE_MIRROR_HOSTS = [
+    'imagetmdb.com',
+    'imagetmdb.cub.red',
+    'nl.imagetmdb.com',
+    'imagetmdb.cub.black',
+    'imagetmdb.cubnotrip.top'
+  ];
+
+  function extractTmdbApiRelativePath(targetUrl) {
+    const raw = String(targetUrl || '').trim();
+    if (!raw) return '';
+    if (raw.startsWith('/')) return raw;
+    const m = raw.match(/^https?:\/\/(?:api\.themoviedb\.org|api\.tmdb\.org|apitmdb\.[a-z0-9.-]+)\/3(\/[^\s]*)$/i);
+    return m ? m[1] : '';
+  }
+
+  function buildTmdbTransportCandidates(targetUrl, opts = {}) {
+    const relPath = extractTmdbApiRelativePath(targetUrl);
+    if (!relPath) {
+      const clean = String(targetUrl || '').trim();
+      return clean ? [{ id: 'direct', url: clean, kind: 'direct' }] : [];
+    }
+    const preferredId = String(opts.preferredId || '').trim();
+    const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+    const blocked = opts.blockedUntil || {};
+    const isBlocked = id => {
+      if (blocked instanceof Map) return (Number(blocked.get(id)) || 0) > nowMs;
+      if (blocked instanceof Set) return blocked.has(id);
+      return (Number(blocked[id]) || 0) > nowMs;
+    };
+
+    const all = TMDB_API_ROUTES.map(r => ({
+      id: r.id,
+      url: r.origin + relPath,
+      kind: r.kind
+    }));
+
+    const available = all.filter(c => !isBlocked(c.id));
+    const pool = available.length ? available : all;
+
+    if (preferredId) {
+      const prefIdx = pool.findIndex(c => c.id === preferredId);
+      if (prefIdx > 0) {
+        const [picked] = pool.splice(prefIdx, 1);
+        pool.unshift(picked);
+      }
+    }
+    return pool;
+  }
+
+  function validateTmdbApiPayload(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, isInvalidKey: false };
+    }
+    if (Number(data.status_code) === 7) {
+      return { ok: false, isInvalidKey: true };
+    }
+    if (data.success === false) {
+      return { ok: false, isInvalidKey: false };
+    }
+    const hasKnownShape = Array.isArray(data.results)
+      || typeof data.id === 'number'
+      || Array.isArray(data.parts)
+      || Array.isArray(data.cast)
+      || Array.isArray(data.crew)
+      || Array.isArray(data.movie_results)
+      || Array.isArray(data.tv_results)
+      || Array.isArray(data.genres);
+    return { ok: hasKnownShape, isInvalidKey: false };
+  }
+
+  function extractTmdbImagePath(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return '';
+    const m = s.match(/^https?:\/\/(?:image\.tmdb\.org|(?:[a-z0-9-]+\.)?imagetmdb(?:\.[a-z0-9-]+)+)(\/t\/p\/[^\s]+)$/i);
+    return m ? m[1] : '';
+  }
+
+  function buildTmdbPosterMirrorUrls(rawUrl, preferredHost = '') {
+    const s = String(rawUrl || '').trim();
+    const imgPath = extractTmdbImagePath(s);
+    if (!imgPath) return [];
+    const canonical = 'https://image.tmdb.org' + imgPath;
+    const out = [];
+    const push = u => {
+      if (u && !out.includes(u)) out.push(u);
+    };
+    const pref = String(preferredHost || '').trim().toLowerCase();
+    if (pref && TMDB_IMAGE_MIRROR_HOSTS.includes(pref)) {
+      push(`https://${pref}${imgPath}`);
+    }
+    push('https://wsrv.nl/?url=' + encodeURIComponent(canonical));
+    for (const host of TMDB_IMAGE_MIRROR_HOSTS) {
+      push(`https://${host}${imgPath}`);
+    }
+    push('https://i0.wp.com/image.tmdb.org' + imgPath);
+    push(canonical);
+    return out;
+  }
+
+  const TVMAZE_GENRE_TO_RU = {
+    Action: 'Боевик',
+    Adventure: 'Приключения',
+    Anime: 'Мультфильм',
+    Comedy: 'Комедия',
+    Crime: 'Криминал',
+    Drama: 'Драма',
+    Espionage: 'Боевик',
+    Family: 'Семейный',
+    Fantasy: 'Фэнтези',
+    History: 'История',
+    Horror: 'Ужасы',
+    Legal: 'Драма',
+    Medical: 'Драма',
+    Music: 'Музыка',
+    Mystery: 'Детектив',
+    Romance: 'Мелодрама',
+    'Science-Fiction': 'Фантастика',
+    Supernatural: 'Фэнтези',
+    Thriller: 'Триллер',
+    War: 'Военный',
+    Western: 'Вестерн'
+  };
+
+  function stripSimpleHtml(html) {
+    return String(html || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function normalizeTvmazeShowsToCatalogItems(rawList, limit = 20) {
+    if (!Array.isArray(rawList)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const entry of rawList) {
+      const sh = entry && entry.show ? entry.show : entry;
+      if (!sh || !sh.name) continue;
+      const key = String(sh.id || sh.name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const poster = sh.image?.medium || sh.image?.original || '';
+      const posterHi = sh.image?.original || '';
+      const year = sh.premiered ? String(sh.premiered).slice(0, 4) : '';
+      const rating = sh.rating && typeof sh.rating.average === 'number' && sh.rating.average > 0
+        ? sh.rating.average.toFixed(1)
+        : '';
+      const tags = [...new Set((sh.genres || []).map(g => TVMAZE_GENRE_TO_RU[g] || '').filter(Boolean))];
+      out.push({
+        title: String(sh.name),
+        en: String(sh.name),
+        orig: String(sh.name),
+        alt: '',
+        isAdult: false,
+        poster,
+        posterFallbacks: [poster, posterHi].filter(Boolean),
+        banner: posterHi,
+        ongoing: sh.status === 'Running' || sh.status === 'In Development',
+        upcoming: sh.status === 'In Development' || sh.status === 'To Be Determined',
+        releaseStatus: sh.status || '',
+        year,
+        ext: rating,
+        tags,
+        imdbId: sh.externals?.imdb || '',
+        src: 'TVMaze',
+        url: sh.url || '',
+        desc: stripSimpleHtml(sh.summary || ''),
+        category: 'Сериал'
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  const ITUNES_GENRE_TO_RU = {
+    'Боевики и приключения': ['Боевик', 'Приключения'],
+    'Комедии': ['Комедия'],
+    'Драмы': ['Драма'],
+    'Триллеры': ['Триллер'],
+    'Ужасы': ['Ужасы'],
+    'Фантастика и фэнтези': ['Фантастика', 'Фэнтези'],
+    'Мелодрамы': ['Мелодрама'],
+    'Для всей семьи и детей': ['Семейный'],
+    'Мультфильмы': ['Мультфильм'],
+    'Документальные': ['Документальный'],
+    'Детективы': ['Детектив'],
+    'Криминал': ['Криминал']
+  };
+
+  function normalizeItunesRuMoviesToCatalogItems(rawFeed, filterOpts = {}) {
+    const entries = rawFeed && rawFeed.feed && Array.isArray(rawFeed.feed.entry)
+      ? rawFeed.feed.entry
+      : [];
+    const qLow = String(filterOpts.query || '').trim().toLowerCase();
+    const yrFrom = Number(filterOpts.yrFrom) || 0;
+    const yrTo = Number(filterOpts.yrTo) || 0;
+    const limit = Number(filterOpts.limit) || 20;
+    const out = [];
+    for (const e of entries) {
+      const title = String(e?.['im:name']?.label || '').trim();
+      if (!title) continue;
+      const summary = String(e?.summary?.label || '').trim();
+      const relRaw = String(e?.['im:releaseDate']?.label || '');
+      const year = relRaw ? relRaw.slice(0, 4) : '';
+      const yrNum = parseInt(year, 10) || 0;
+      if (yrFrom && yrNum && yrNum < yrFrom) continue;
+      if (yrTo && yrNum && yrNum > yrTo) continue;
+      if (qLow && !title.toLowerCase().includes(qLow) && !summary.toLowerCase().includes(qLow)) continue;
+      const imgs = Array.isArray(e?.['im:image']) ? e['im:image'] : [];
+      const rawImg = imgs.length ? String(imgs[imgs.length - 1]?.label || '') : '';
+      const hiImg = rawImg ? rawImg.replace(/\/\d+x\d+bb\.[a-z]+$/i, '/400x600bb.jpg') : '';
+      const rawGenre = String(e?.category?.attributes?.label || '').trim();
+      const mappedTags = ITUNES_GENRE_TO_RU[rawGenre] || (rawGenre ? [rawGenre] : []);
+      const linkObj = Array.isArray(e?.link) ? e.link.find(l => l?.attributes?.href) : e?.link;
+      const url = String(linkObj?.attributes?.href || '');
+      out.push({
+        title,
+        en: '',
+        orig: title,
+        alt: '',
+        isAdult: false,
+        poster: hiImg || rawImg,
+        posterFallbacks: [hiImg, rawImg].filter(Boolean),
+        banner: hiImg || rawImg,
+        ongoing: false,
+        upcoming: false,
+        releaseStatus: 'Released',
+        year,
+        ext: '',
+        tags: mappedTags,
+        src: 'iTunes',
+        url,
+        desc: summary,
+        category: 'Фильм'
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  function decodeFirestoreRestQueryResponse(rows) {
+    if (!Array.isArray(rows)) return [];
+    const docs = [];
+    for (const row of rows) {
+      const rawDoc = row && row.document;
+      if (!rawDoc || typeof rawDoc !== 'object' || !rawDoc.name) continue;
+      const parts = String(rawDoc.name).split('/');
+      const id = parts[parts.length - 1] || '';
+      if (!id) continue;
+      const decoded = decodeFirestoreRestDocument(rawDoc);
+      docs.push({
+        id,
+        exists: () => true,
+        data: () => decoded,
+        metadata: { fromCache: false }
+      });
+    }
+    return docs;
+  }
+
+  function buildSpeculativeColdStartDocIds(uid, maxSpeculativeChunks = 1) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return { profileDocId: '', chunkDocIds: [] };
+    const cnt = Math.max(0, Math.min(4, Number(maxSpeculativeChunks) || 0));
+    const chunkDocIds = [];
+    for (let i = 0; i < cnt; i++) {
+      chunkDocIds.push(`prof_col_${cleanUid}_${i}`);
+    }
+    return {
+      profileDocId: `prof_${cleanUid}`,
+      chunkDocIds
+    };
+  }
+
+  function isFatalCloudReadError(err) {
+    const code = String(err?.code || '').toLowerCase();
+    return code.includes('resource-exhausted') || code.includes('permission-denied');
+  }
+
+  // Быстрая гонка чтения Firestore SDK vs REST: не ждёт 20 секунд при подвисании WebChannel
+  function runHedgedCloudRead(sdkFn, restFn, opts = {}) {
+    const hedgeDelayMs = Math.max(0, Number(opts.hedgeDelayMs ?? 750));
+    const canRest = typeof restFn === 'function';
+    const isValidSnap = typeof opts.isValidResult === 'function'
+      ? opts.isValidResult
+      : (val => Boolean(val));
+
+    if (!canRest) {
+      return Promise.resolve().then(() => sdkFn()).then(result => ({ result, winner: 'sdk' }));
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let restStarted = false;
+      let hedgeTimer = 0;
+      let pending = 1;
+      let lastErr = null;
+
+      const finishOk = (result, winner) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hedgeTimer);
+        resolve({ result, winner });
+      };
+
+      const finishErr = err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hedgeTimer);
+        reject(err || new Error('Firestore read failed'));
+      };
+
+      const onBranchFail = err => {
+        if (settled) return;
+        if (isFatalCloudReadError(err)) {
+          finishErr(err);
+          return;
+        }
+        if (err) lastErr = err;
+        pending--;
+        if (!restStarted) {
+          startRest();
+          return;
+        }
+        if (pending <= 0) {
+          finishErr(lastErr);
+        }
+      };
+
+      const startRest = () => {
+        if (settled || restStarted) return;
+        restStarted = true;
+        clearTimeout(hedgeTimer);
+        pending++;
+        Promise.resolve().then(() => restFn()).then(
+          val => {
+            if (isValidSnap(val)) {
+              finishOk(val, 'rest');
+            } else {
+              onBranchFail(null);
+            }
+          },
+          err => onBranchFail(err)
+        );
+      };
+
+      if (hedgeDelayMs === 0) {
+        startRest();
+      } else {
+        hedgeTimer = setTimeout(startRest, hedgeDelayMs);
+      }
+
+      Promise.resolve().then(() => sdkFn()).then(
+        val => {
+          if (isValidSnap(val)) {
+            finishOk(val, 'sdk');
+          } else {
+            onBranchFail(null);
+          }
+        },
+        err => onBranchFail(err)
+      );
+    });
+  }
+
+  function formatRussianTitleCount(n) {
+    const num = Math.max(0, Math.floor(Number(n) || 0));
+    const mod100 = num % 100;
+    const mod10 = num % 10;
+    if (mod100 >= 11 && mod100 <= 14) return `${num} тайтлов`;
+    if (mod10 === 1) return `${num} тайтл`;
+    if (mod10 >= 2 && mod10 <= 4) return `${num} тайтла`;
+    return `${num} тайтлов`;
+  }
+
+  function getDataModalActionDialogConfig(actionKey, ctx = {}) {
+    const itemCount = Math.max(0, Math.floor(Number(ctx.itemCount) || 0));
+    const pendingCount = Math.max(0, Math.floor(Number(ctx.pendingCount) || 0));
+    const isLocal = Boolean(ctx.isLocal);
+    const isOnline = ctx.isOnline !== false;
+
+    switch (actionKey) {
+      case 'universalImport':
+        return {
+          title: '📂 Загрузить файл в коллекцию',
+          message:
+            'Откроется выбор файла на твоём устройстве (Anixart, CSV/таблица, JSON, XML, Кинопоиск).\n\n' +
+            'Что делает эта кнопка: сначала откроется окно предпросмотра с проверкой повторов и выбором категорий. ' +
+            'Текущие записи сами по себе не удалятся — при загрузке полного бэкапа (.json) ты сам выберешь, добавить его к коллекции или заменить её.',
+          okLabel: 'Выбрать файл',
+          danger: false,
+          canProceed: true
+        };
+      case 'exportBackup':
+        return {
+          title: '⬇ Скачать резервную копию (.json)',
+          message: itemCount > 0
+            ? `На устройство сохранится файл .json со всей твоей текущей коллекцией (${formatRussianTitleCount(itemCount)}), подборками и настройками профиля.\n\n` +
+              'В самой коллекции и в облаке ничего не изменится — это просто резервная копия для страховки или переноса.'
+            : 'Твоя коллекция сейчас пуста — в файле пока нечего сохранять.',
+          okLabel: itemCount > 0 ? 'Скачать файл' : 'Понятно',
+          danger: false,
+          canProceed: itemCount > 0
+        };
+      case 'restoreSafetyBackup':
+        return {
+          title: '🛟 Восстановить из страховочной копии',
+          message:
+            'Загрузит автоматически сохранённую резервную копию из локальной памяти этого браузера в окно предпросмотра.\n\n' +
+            'Что делает эта кнопка: добавит только недостающие тайтлы, а все твои текущие записи останутся на месте.',
+          okLabel: 'Продолжить',
+          danger: false,
+          canProceed: true
+        };
+      case 'cleanupAndEnrich':
+        return {
+          title: '🧹 Навести порядок в коллекции',
+          message:
+            'Запустит проверку в два шага:\n' +
+            '1. Найдёт возможные дубликаты и покажет их на экране — без твоего подтверждения ничего не удалится.\n' +
+            '2. В фоне догрузит недостающие обложки, описания и связи с каталогом для записей, у которых их нет.',
+          okLabel: 'Продолжить',
+          danger: false,
+          canProceed: true
+        };
+      case 'cloudSync': {
+        if (isLocal) {
+          return {
+            title: '⇄ Сверка с облаком недоступна',
+            message:
+              'Сейчас включён локальный режим без аккаунта — коллекция хранится только в памяти этого браузера.\n\n' +
+              'Чтобы сохранять и сверять коллекцию между телефоном и компьютером, войди в аккаунт Google или по почте.',
+            okLabel: 'Понятно',
+            danger: false,
+            canProceed: false
+          };
+        }
+        const pendingNote = pendingCount > 0
+          ? ` (сейчас ждут отправки: ${pendingCount})`
+          : '';
+        const offlineNote = !isOnline
+          ? '\n\n⚠ Сейчас нет подключения к интернету — при запуске мы просто проверим сеть и сохраним локальные правки.'
+          : '';
+        return {
+          title: '⇄ Сверить коллекцию с облаком',
+          message:
+            'Выполнит безопасную двустороннюю сверку между этим устройством и облаком:\n' +
+            '1. Скачает свежие изменения из облака (например, добавленные на другом устройстве) и объединит с твоей коллекцией.\n' +
+            `2. Отправит в облако несохранённые правки с этого устройства${pendingNote}.\n\n` +
+            'Никакие тайтлы при этом не удалятся и не перезапишутся пустым списком.' +
+            offlineNote,
+          okLabel: 'Сверить сейчас',
+          danger: false,
+          canProceed: true
+        };
+      }
+      case 'cloudDiag':
+        return {
+          title: '🩺 Проверка подключения к облаку',
+          message:
+            'Проверит связь с базой данных Firebase:\n' +
+            '• чтение твоих документов из облака;\n' +
+            '• запись и мгновенное удаление одного временного тестового документа;\n' +
+            '• проверку доступа к профилю и самопроверку парсеров импорта.\n\n' +
+            'Твоя коллекция и настройки профиля при этом не изменятся.',
+          okLabel: 'Запустить проверку',
+          danger: false,
+          canProceed: true
+        };
+      default:
+        return {
+          title: 'Подтверждение действия',
+          message: 'Продолжить выполнение выбранного действия?',
+          okLabel: 'Продолжить',
+          danger: false,
+          canProceed: true
+        };
+    }
+  }
+
+  function getProfileCardStyleHint(cardStyle) {
+    const key = String(cardStyle || '').trim();
+    if (key === 'sharp') {
+      return 'Убирает скругления у карточек и постеров — более строгая сетка.';
+    }
+    if (key === 'minimal') {
+      return 'Скрывает теги и заметки на карточках — остаются только постер, название и прогресс.';
+    }
+    return 'Скруглённые карточки со всеми тегами, жанрами и твоими заметками.';
+  }
+
+  function getProfileBgAllHint(bgAll, hasCoverOrGradient) {
+    const enabled = Boolean(bgAll);
+    const hasBg = Boolean(hasCoverOrGradient);
+    if (enabled && !hasBg) {
+      return {
+        text: 'Обложка или градиент пока не выбраны — выбери их выше, иначе фон сайта останется стандартным.',
+        warn: true
+      };
+    }
+    if (enabled && hasBg) {
+      return {
+        text: 'Выбранная обложка или градиент растянутся на задний план всех страниц с мягким затемнением.',
+        warn: false
+      };
+    }
+    return {
+      text: 'Если включить, выбранная выше обложка или градиент станут мягко затемнённым фоном на всех страницах.',
+      warn: false
+    };
+  }
+
+  function getThemeDescriptionHint(themeKey) {
+    const key = String(themeKey || '').trim();
+    switch (key) {
+      case 'black':
+        return 'Глубокий чёрный фон для OLED-экранов и максимального контраста. Сохраняется в аккаунте.';
+      case 'white':
+        return 'Светлая тема для дневного чтения и яркого освещения. Сохраняется в аккаунте.';
+      case 'neon':
+        return 'Тёмно-фиолетовая палитра с яркими акцентами. Сохраняется в аккаунте.';
+      case 'mocha':
+        return 'Тёплая кофейная тёмная тема с мягким контрастом для глаз. Сохраняется в аккаунте.';
+      default:
+        return 'Тёмная тема с мягкой глубиной и полупрозрачными панелями. Сохраняется в аккаунте.';
+    }
+  }
+
+  function formatLastActivityTimestampRu(tsMs, nowMs = Date.now(), emptyFallback = 'ещё не выполнялась') {
+    const ts = Number(tsMs || 0);
+    if (!Number.isFinite(ts) || ts <= 0) return String(emptyFallback || 'ещё не было');
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const diff = now - ts;
+    if (diff >= 0 && diff < 60000) return 'только что';
+
+    const d = new Date(ts);
+    const n = new Date(now);
+    const pad2 = x => String(x).padStart(2, '0');
+    const timePart = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+
+    const startOfDay = dt => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+    const dayDiff = Math.round((startOfDay(n) - startOfDay(d)) / 86400000);
+    if (dayDiff === 0) return `сегодня в ${timePart}`;
+    if (dayDiff === 1) return `вчера в ${timePart}`;
+    return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} в ${timePart}`;
+  }
+
+  function getCollectionRenderBatchSize(viewportWidth = 1280) {
+    const w = Number(viewportWidth);
+    if (Number.isFinite(w) && w > 0 && w <= 768) return 48;
+    return 60;
+  }
+
+  function getCardImageLoadingStrategy(cardIndex = 0, opts = {}) {
+    const idx = Math.max(0, Math.floor(Number(cardIndex) || 0));
+    const isAppend = Boolean(opts && opts.isAppend);
+    const isMobile = Boolean(opts && opts.isMobile);
+    const eagerCount = Number.isFinite(Number(opts && opts.eagerCount))
+      ? Math.max(0, Math.floor(Number(opts.eagerCount)))
+      : (isMobile ? 4 : 6);
+    if (isAppend) {
+      return {
+        loading: 'lazy',
+        decoding: 'async',
+        fetchPriority: 'low',
+        animateEntrance: false
+      };
+    }
+    const isEager = idx < eagerCount;
+    return {
+      loading: isEager ? 'eager' : 'lazy',
+      decoding: 'async',
+      fetchPriority: idx < 2 ? 'high' : (isEager ? 'auto' : 'low'),
+      animateEntrance: idx < 12
+    };
+  }
+
+  function mergeDirtyItemWithRemote(localItem, remoteItem) {
+    if (!localItem && !remoteItem) return { item: null, winner: 'remote', needsPush: false };
+    if (!remoteItem) {
+      return { item: { ...localItem, dirty: true }, winner: 'local', needsPush: true };
+    }
+    if (!localItem) {
+      const cleanRemote = { ...remoteItem };
+      delete cleanRemote.dirty;
+      return { item: cleanRemote, winner: 'remote', needsPush: false };
+    }
+
+    const localTs = Number(localItem.updatedAt || 0);
+    const remoteTs = Number(remoteItem.updatedAt || 0);
+    const metaScalarKeys = [
+      'poster', 'aniId', 'mal', 'shikiId', 'tmdb', 'imdbId', 'mdId',
+      'orig', 'ru', 'en', 'year', 'total', 'totalVol', 'desc', 'description',
+      'studio', 'author', 'country', 'format', 'runtime', 'episodeDuration'
+    ];
+    const metaArrayKeys = ['posterFallbacks', 'genres', 'seasons'];
+    const isEmptyVal = v => v === undefined || v === null || (typeof v === 'string' && !v.trim()) || v === 0;
+
+    const backfillCatalogMeta = (target, donor) => {
+      for (const k of metaScalarKeys) {
+        if (isEmptyVal(target[k]) && !isEmptyVal(donor[k])) {
+          target[k] = donor[k];
+        }
+      }
+      for (const k of metaArrayKeys) {
+        if ((!Array.isArray(target[k]) || target[k].length === 0) && Array.isArray(donor[k]) && donor[k].length > 0) {
+          target[k] = donor[k].slice();
+        }
+      }
+    };
+
+    if (localTs >= remoteTs) {
+      const merged = { ...localItem, dirty: true };
+      backfillCatalogMeta(merged, remoteItem);
+      return { item: merged, winner: 'local', needsPush: true };
+    }
+
+    // Удалённая версия новее по updatedAt: берём её базой, но не теряем дополняющие офлайн-поля (заметку, теги, подборки, оценку, критерии, обложку), если в облачной версии они пустые
+    const merged = { ...remoteItem };
+    delete merged.dirty;
+    let contributed = false;
+
+    const localPoster = String(localItem.poster || '').trim();
+    const remotePoster = String(merged.poster || '').trim();
+    if (!remotePoster && localPoster) {
+      merged.poster = localItem.poster;
+      contributed = true;
+    }
+    backfillCatalogMeta(merged, localItem);
+
+    if (!String(merged.note || '').trim() && String(localItem.note || '').trim()) {
+      merged.note = localItem.note;
+      contributed = true;
+    }
+    if (!(Number(merged.rating) > 0) && Number(localItem.rating) > 0) {
+      merged.rating = localItem.rating;
+      contributed = true;
+    }
+    if ((!Array.isArray(merged.tags) || merged.tags.length === 0) && Array.isArray(localItem.tags) && localItem.tags.length > 0) {
+      merged.tags = localItem.tags.slice();
+      contributed = true;
+    }
+    if ((!Array.isArray(merged.lists) || merged.lists.length === 0) && Array.isArray(localItem.lists) && localItem.lists.length > 0) {
+      merged.lists = localItem.lists.slice();
+      contributed = true;
+    }
+    const remoteHasCriteria = merged.criteria && typeof merged.criteria === 'object' && Object.keys(merged.criteria).length > 0;
+    const localHasCriteria = localItem.criteria && typeof localItem.criteria === 'object' && Object.keys(localItem.criteria).length > 0;
+    if (!remoteHasCriteria && localHasCriteria) {
+      merged.criteria = { ...localItem.criteria };
+      contributed = true;
+    }
+
+    if (contributed) {
+      merged.dirty = true;
+      merged.updatedAt = Math.max(remoteTs + 1, localTs);
+      return { item: merged, winner: 'merged', needsPush: true };
+    }
+    return { item: merged, winner: 'remote', needsPush: false };
+  }
+
+  function mergeCloudListWithDirtyLocal(remoteList, localList) {
+    const out = (Array.isArray(remoteList) ? remoteList : []).map(it => (it && typeof it === 'object' ? { ...it } : it));
+    const idxById = new Map();
+    out.forEach((it, idx) => {
+      if (it && it.id !== undefined && it.id !== null) idxById.set(String(it.id), idx);
+    });
+    const dirtyLocals = (Array.isArray(localList) ? localList : []).filter(x => x && x.dirty);
+    let dirtyStillPendingCount = 0;
+    let localWinsCount = 0;
+    let mergedCount = 0;
+    let remoteWinsCount = 0;
+    let addedLocalCount = 0;
+
+    for (const dIt of dirtyLocals) {
+      if (dIt.id === undefined || dIt.id === null) continue;
+      const key = String(dIt.id);
+      if (idxById.has(key)) {
+        const idx = idxById.get(key);
+        const res = mergeDirtyItemWithRemote(dIt, out[idx]);
+        if (res.item) out[idx] = res.item;
+        if (res.winner === 'local') localWinsCount++;
+        else if (res.winner === 'merged') mergedCount++;
+        else remoteWinsCount++;
+        if (res.needsPush) dirtyStillPendingCount++;
+      } else {
+        idxById.set(key, out.length);
+        out.push({ ...dIt, dirty: true });
+        addedLocalCount++;
+        dirtyStillPendingCount++;
+      }
+    }
+
+    return {
+      items: out,
+      dirtyStillPendingCount,
+      localWinsCount,
+      mergedCount,
+      remoteWinsCount,
+      addedLocalCount
+    };
+  }
+
+  function hasUncommittedCollectionMutations(opts) {
+    const {
+      committedIds = [],
+      committedTsMap = null,
+      liveItems = [],
+      livePendingDeletes = [],
+      committedPendingDeletes = []
+    } = opts || {};
+
+    const committedIdSet = committedIds instanceof Set
+      ? committedIds
+      : new Set((Array.isArray(committedIds) ? committedIds : []).map(String));
+    const committedDelSet = committedPendingDeletes instanceof Set
+      ? committedPendingDeletes
+      : new Set((Array.isArray(committedPendingDeletes) ? committedPendingDeletes : []).map(String));
+    const liveList = Array.isArray(liveItems) ? liveItems : [];
+    const liveIdSet = new Set();
+
+    for (const it of liveList) {
+      if (!it || it.id === undefined || it.id === null) continue;
+      const idStr = String(it.id);
+      liveIdSet.add(idStr);
+      if (!committedIdSet.has(idStr)) return true;
+      if (it.dirty) {
+        const committedTs = committedTsMap instanceof Map
+          ? committedTsMap.get(idStr)
+          : (committedTsMap && typeof committedTsMap === 'object' ? committedTsMap[idStr] : undefined);
+        if (!shouldClearDirtyAfterCommit(it.updatedAt, committedTs)) return true;
+      }
+    }
+    for (const cid of committedIdSet) {
+      if (!liveIdSet.has(cid)) return true;
+    }
+    for (const delId of (Array.isArray(livePendingDeletes) ? livePendingDeletes : [])) {
+      if (delId != null && !committedDelSet.has(String(delId))) return true;
+    }
+    return false;
+  }
+
+  function shouldReconcileBeforeCloudFlush(opts) {
+    const {
+      hasPendingChanges = false,
+      isOnline = true,
+      isCloudBlocked = false,
+      reason = 'online',
+      hiddenDurationMs = 0
+    } = opts || {};
+
+    if (!isOnline || isCloudBlocked) {
+      return { action: 'none' };
+    }
+    if (reason === 'online') {
+      return { action: hasPendingChanges ? 'reconcile_then_flush' : 'pull_if_remote_newer' };
+    }
+    if (reason === 'visible' || reason === 'pageshow') {
+      const dur = Math.max(0, Number(hiddenDurationMs || 0));
+      if (hasPendingChanges) {
+        return { action: dur >= 15000 ? 'reconcile_then_flush' : 'flush_only' };
+      }
+      if (dur >= 30000) {
+        return { action: 'pull_if_remote_newer' };
+      }
+      return { action: 'none' };
+    }
+    return { action: hasPendingChanges ? 'flush_only' : 'none' };
+  }
+
+  function computePageExitFlushPlan(opts) {
+    const {
+      isCloudUser = false,
+      isCloudBlocked = false,
+      isInitialSyncDone = false,
+      isInitialSyncBlocked = false,
+      chunkStorageEnabled = true,
+      hasPendingLocalItems = false,
+      hasPendingLocalProf = false,
+      hasChunkTimer = false,
+      hasDirtyItems = false,
+      hasPendingDeletes = false,
+      hasDirtyChunks = false,
+      hasDirtyProf = false,
+      hasUiSyncTimer = false,
+      hasLegacyTimers = false,
+      inFlightCloudOps = 0
+    } = opts || {};
+
+    const canCloudWrite = Boolean(isCloudUser && !isCloudBlocked && isInitialSyncDone && !isInitialSyncBlocked);
+    const hasCollectionPending = Boolean(hasChunkTimer || hasDirtyItems || hasPendingDeletes || hasDirtyChunks);
+    const hasProfPending = Boolean(hasDirtyProf || hasUiSyncTimer);
+    const flushChunksNow = Boolean(canCloudWrite && chunkStorageEnabled && hasCollectionPending);
+    const flushLegacyNow = Boolean(canCloudWrite && !chunkStorageEnabled && (hasLegacyTimers || hasDirtyItems || hasPendingDeletes));
+    const flushProfCloudNow = Boolean(canCloudWrite && hasProfPending && !flushChunksNow);
+
+    return {
+      flushLocalItems: Boolean(hasPendingLocalItems || hasDirtyItems),
+      flushLocalProf: Boolean(hasPendingLocalProf || hasUiSyncTimer),
+      markProfDirty: Boolean(isCloudUser && hasUiSyncTimer),
+      flushChunksNow,
+      flushLegacyNow,
+      flushProfCloudNow,
+      shouldWarnBeforeUnload: Boolean(
+        isCloudUser && (Number(inFlightCloudOps || 0) > 0 || hasCollectionPending || hasProfPending || hasLegacyTimers)
+      )
+    };
+  }
+
+  // --- A3: Надёжная синхронизация профиля, подборок и пользовательских настроек ---
+  const VALID_PROFILE_THEMES = new Set(['', 'black', 'white', 'neon', 'mocha']);
+  const VALID_CARD_STYLES = new Set(['', 'sharp', 'minimal']);
+  const VALID_CARD_VIEWS = new Set(['grid', 'list']);
+
+  function extractNormalizedProfileSettings(profObj) {
+    const p = (profObj && typeof profObj === 'object') ? profObj : {};
+
+    const hasTheme = p.theme !== undefined && p.theme !== null;
+    const rawTheme = hasTheme ? String(p.theme).trim().toLowerCase() : '';
+    const theme = VALID_PROFILE_THEMES.has(rawTheme) ? rawTheme : '';
+
+    const hasAcc = p.acc !== undefined && p.acc !== null && p.acc !== '';
+    const parsedAcc = Number(p.acc);
+    const acc = (hasAcc && Number.isFinite(parsedAcc))
+      ? Math.max(0, Math.min(4, Math.trunc(parsedAcc)))
+      : 0;
+
+    const rawColor = typeof p.customColor === 'string' ? p.customColor.trim() : '';
+    const customColor = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : '';
+
+    const rawCardStyle = typeof p.cardStyle === 'string' ? p.cardStyle.trim().toLowerCase() : '';
+    const cardStyle = VALID_CARD_STYLES.has(rawCardStyle) ? rawCardStyle : '';
+
+    const rawView = typeof p.cardView === 'string' ? p.cardView.trim().toLowerCase() : '';
+    const hasCardView = VALID_CARD_VIEWS.has(rawView);
+    const cardView = hasCardView ? rawView : null;
+
+    const hasCardSize = p.cardSize !== undefined && p.cardSize !== null && p.cardSize !== '' && Number.isFinite(Number(p.cardSize));
+    const cardSize = hasCardSize ? normalizeGridSize(Number(p.cardSize)) : null;
+
+    const parsedCoverColor = Number(p.coverColor);
+    const coverColor = Number.isFinite(parsedCoverColor)
+      ? Math.max(0, Math.min(6, Math.trunc(parsedCoverColor)))
+      : 0;
+
+    return {
+      hasTheme,
+      theme,
+      hasAcc,
+      acc,
+      customColor,
+      cardStyle,
+      hasCardView,
+      cardView,
+      hasCardSize,
+      cardSize,
+      bgAll: Boolean(p.bgAll),
+      coverColor
+    };
+  }
+
+  function orderCustomListsForDisplay(customLists, itemListNames, systemManualKey = SYSTEM_MANUAL_LIST_KEY, systemManualName = DEFAULT_MANUAL_LIST_NAME) {
+    const sysKeyLow = String(systemManualKey || SYSTEM_MANUAL_LIST_KEY).trim().toLowerCase();
+    const sysNameLow = String(systemManualName || DEFAULT_MANUAL_LIST_NAME).trim().toLowerCase();
+    const ordered = [];
+    const seen = new Set();
+
+    const tryPush = (raw, target) => {
+      const clean = String(raw || '').trim();
+      if (!clean) return;
+      const low = clean.toLowerCase();
+      if (low === sysKeyLow || (sysNameLow && low === sysNameLow)) return;
+      if (seen.has(low)) return;
+      seen.add(low);
+      target.push([low, clean]);
+    };
+
+    // 1. Сначала строго в пользовательском порядке из prof.customLists
+    (Array.isArray(customLists) ? customLists : []).forEach(name => tryPush(name, ordered));
+
+    // 2. Затем любые неявные подборки, встречающиеся только в тайтлах (в алфавитном порядке)
+    const extra = [];
+    (Array.isArray(itemListNames) ? itemListNames : []).forEach(name => tryPush(name, extra));
+    extra.sort((a, b) => a[1].localeCompare(b[1], 'ru'));
+
+    return ordered.concat(extra);
+  }
+
+  function renameCustomListInOrder(customLists, oldName, newName) {
+    const cleanOld = String(oldName || '').trim();
+    const cleanNew = String(newName || '').trim();
+    const list = Array.isArray(customLists) ? customLists : [];
+    if (!cleanNew) return list.slice();
+    const oldLow = cleanOld.toLowerCase();
+    const newLow = cleanNew.toLowerCase();
+
+    const out = [];
+    const seen = new Set();
+    let replaced = false;
+
+    for (const raw of list) {
+      const clean = String(raw || '').trim();
+      if (!clean) continue;
+      const low = clean.toLowerCase();
+      if (low === oldLow) {
+        if (!seen.has(newLow)) {
+          out.push(cleanNew);
+          seen.add(newLow);
+        }
+        replaced = true;
+      } else if (low === newLow) {
+        if (!seen.has(newLow)) {
+          out.push(cleanNew);
+          seen.add(newLow);
+        }
+        replaced = true;
+      } else if (!seen.has(low)) {
+        out.push(clean);
+        seen.add(low);
+      }
+    }
+
+    if (!replaced && !seen.has(newLow)) {
+      out.push(cleanNew);
+    }
+    return out;
+  }
+
+  function _mergeListMetaMaps(remoteMeta, localMeta) {
+    const out = {};
+    const keyByLower = new Map();
+    const applyMap = src => {
+      if (!src || typeof src !== 'object') return;
+      for (const [k, v] of Object.entries(src)) {
+        const cleanK = String(k || '').trim();
+        if (!cleanK || !v || typeof v !== 'object') continue;
+        const low = cleanK.toLowerCase();
+        const prevKey = keyByLower.get(low);
+        if (prevKey && prevKey !== cleanK) {
+          delete out[prevKey];
+        }
+        keyByLower.set(low, cleanK);
+        out[cleanK] = { ...(out[cleanK] || {}), ...v };
+      }
+    };
+    applyMap(remoteMeta);
+    applyMap(localMeta);
+    return out;
+  }
+
+  function _mergeCustomListsPreservingOrder(primaryLists, secondaryLists) {
+    const out = [];
+    const seen = new Set();
+    const pushArr = arr => {
+      if (!Array.isArray(arr)) return;
+      for (const raw of arr) {
+        const clean = String(raw || '').trim();
+        if (!clean) continue;
+        const low = clean.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
+        out.push(clean);
+      }
+    };
+    pushArr(primaryLists);
+    pushArr(secondaryLists);
+    return out;
+  }
+
+  function mergeProfileDocsForSync(localProf, remoteProf, opts = {}) {
+    const { hasLocalDirtyProf = false } = opts || {};
+    const loc = (localProf && typeof localProf === 'object') ? { ...localProf } : {};
+    const remRaw = (remoteProf && typeof remoteProf === 'object') ? remoteProf : {};
+    const {
+      isProfile: _ip,
+      kind: _k,
+      userId: _u,
+      _docId: _d,
+      statsSummary: _ss,
+      friends: _fr,
+      ...rem
+    } = remRaw;
+
+    const SYNC_META_KEYS = ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'schemaMigratedV4'];
+
+    if (hasLocalDirtyProf) {
+      const merged = { ...loc };
+      SYNC_META_KEYS.forEach(k => {
+        if (rem[k] !== undefined) merged[k] = rem[k];
+      });
+      if (Array.isArray(rem.customLists) && rem.customLists.length) {
+        merged.customLists = _mergeCustomListsPreservingOrder(loc.customLists, rem.customLists);
+      }
+      if (rem.listMeta && typeof rem.listMeta === 'object') {
+        merged.listMeta = _mergeListMetaMaps(rem.listMeta, loc.listMeta);
+      }
+      if (!merged.manualFolderName && rem.manualFolderName) {
+        merged.manualFolderName = rem.manualFolderName;
+      }
+      if (!merged.manualFolderMeta && rem.manualFolderMeta && typeof rem.manualFolderMeta === 'object') {
+        merged.manualFolderMeta = { ...rem.manualFolderMeta };
+      }
+      if (!merged.avatar && rem.avatar) merged.avatar = rem.avatar;
+      if (!merged.cover && !merged.coverColor && rem.cover) merged.cover = rem.cover;
+      if (!merged.cover && !merged.coverColor && rem.coverColor) merged.coverColor = rem.coverColor;
+      return { profile: merged, restoredVisuals: false };
+    }
+
+    // Чистый локальный профиль: серверная копия авторитетна, локальные устаревшие поля сбрасываем
+    const baseDefault = {
+      name: '',
+      bio: '',
+      mood: '',
+      realName: '',
+      bday: '',
+      avatar: '',
+      cover: '',
+      coverColor: 0,
+      bgAll: false
+    };
+    const merged = { ...baseDefault, ...rem };
+    let restoredVisuals = false;
+    if (!merged.avatar && loc.avatar) {
+      merged.avatar = loc.avatar;
+      restoredVisuals = true;
+    }
+    if (!merged.cover && loc.cover && !merged.coverColor) {
+      merged.cover = loc.cover;
+      restoredVisuals = true;
+    }
+    if (!merged.cover && !merged.coverColor && loc.coverColor) {
+      merged.coverColor = loc.coverColor;
+      restoredVisuals = true;
+    }
+    return { profile: merged, restoredVisuals };
+  }
+
+  function sanitizeProfilePayloadForFirestoreLimit(profPayload, maxBytes = 900000) {
+    const limit = Math.max(10000, Number(maxBytes) || 900000);
+    const out = (profPayload && typeof profPayload === 'object') ? { ...profPayload } : {};
+    let strippedCover = false;
+    let strippedAvatar = false;
+
+    const measure = obj => utf8ByteLength(JSON.stringify(obj));
+
+    if (typeof out.cover === 'string' && out.cover.startsWith('data:') && (out.cover.length > 750000 || measure(out) > limit)) {
+      delete out.cover;
+      strippedCover = true;
+    }
+    if (measure(out) > limit && typeof out.avatar === 'string' && out.avatar.startsWith('data:')) {
+      delete out.avatar;
+      strippedAvatar = true;
+    }
+
+    return {
+      payload: out,
+      strippedCover,
+      strippedAvatar,
+      byteLength: measure(out)
+    };
+  }
+
+  // --- A4: Понятная индикация состояния синхронизации и авто-восстановление после сбоя ---
+  const PENDING_AUTO_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
+
+  function formatPendingQueueBreakdownRu(counts) {
+    const c = (counts && typeof counts === 'object') ? counts : {};
+    const parts = [];
+    const dirtyItems = Math.max(0, Number(c.dirtyItems) || 0);
+    const pendingDeletes = Math.max(0, Number(c.pendingDeletes) || 0);
+    const dirtyProf = Boolean(c.dirtyProf);
+    const dirtyChunks = Boolean(c.dirtyChunks);
+
+    if (dirtyItems > 0) parts.push(`тайтлов: ${dirtyItems}`);
+    if (pendingDeletes > 0) parts.push(`удалений: ${pendingDeletes}`);
+    if (dirtyProf) parts.push('настройки профиля');
+    if (!parts.length && dirtyChunks) parts.push('изменения коллекции');
+    return parts.join(', ');
+  }
+
+  function resolveSyncIndicatorState(opts) {
+    const {
+      isLocal = false,
+      isManualSyncActive = false,
+      isInitialLoading = false,
+      isOfflineFallback = false,
+      isOnline = true,
+      cloudAccessError = '',
+      isQuotaBlocked = false,
+      isSaving = false,
+      pendingTotal = 0,
+      pendingBreakdown = '',
+      syncBad = false,
+      lastSyncLabel = ''
+    } = opts || {};
+
+    const pTotal = Math.max(0, Number(pendingTotal) || 0);
+    const detailSuffix = pendingBreakdown ? ` (${pendingBreakdown})` : '';
+    const lastSyncSuffix = lastSyncLabel ? ` · Последняя сверка: ${lastSyncLabel}` : '';
+
+    if (isLocal) {
+      return {
+        cls: 'sync warn clickable',
+        icon: '💻',
+        label: 'Локально (только браузер)',
+        mobileBadgeCount: 0,
+        tooltip: 'Данные хранятся только в этом браузере. Нажми для подробностей',
+        action: 'show_banner'
+      };
+    }
+    if (isManualSyncActive) {
+      return {
+        cls: 'sync sav sync-spinning',
+        icon: '⟳',
+        label: 'Сверяем с облаком...',
+        mobileBadgeCount: 0,
+        tooltip: 'Идёт двусторонняя сверка с облаком',
+        action: 'noop'
+      };
+    }
+    if (isInitialLoading) {
+      return {
+        cls: 'sync sav sync-spinning',
+        icon: '⟳',
+        label: 'Загрузка из облака...',
+        mobileBadgeCount: 0,
+        tooltip: 'Идёт первичная загрузка коллекции из Firestore',
+        action: 'noop'
+      };
+    }
+    if (isOfflineFallback) {
+      return {
+        cls: 'sync err clickable' + (pTotal > 0 ? ' has-cnt' : ''),
+        icon: '⚠',
+        label: pTotal > 0 ? `Офлайн · в очереди ${pTotal}` : 'Офлайн (только локально)',
+        mobileBadgeCount: pTotal,
+        tooltip: pTotal > 0
+          ? `Firebase SDK недоступен. Не отправлено: ${pTotal}${detailSuffix}. Отправится автоматически при восстановлении связи`
+          : 'Firebase SDK недоступен, включено локальное сохранение',
+        action: 'show_banner'
+      };
+    }
+    if (!isOnline) {
+      return {
+        cls: 'sync err clickable' + (pTotal > 0 ? ' has-cnt' : ''),
+        icon: '📡',
+        label: pTotal > 0 ? `Нет сети · в очереди ${pTotal}` : 'Нет сети (локально)',
+        mobileBadgeCount: pTotal,
+        tooltip: pTotal > 0
+          ? `Нет подключения к интернету. В очереди: ${pTotal}${detailSuffix}. Отправится автоматически при появлении сети`
+          : 'Нет подключения к интернету. Изменения сохраняются в браузер',
+        action: 'show_banner'
+      };
+    }
+    if (cloudAccessError === 'resource-exhausted' || isQuotaBlocked) {
+      return {
+        cls: 'sync warn clickable' + (pTotal > 0 ? ' has-cnt' : ''),
+        icon: '⏳',
+        label: pTotal > 0 ? `Лимит · в очереди ${pTotal}` : 'Лимит Firebase (локально)',
+        mobileBadgeCount: pTotal,
+        tooltip: pTotal > 0
+          ? `Дневной лимит запросов Spark исчерпан. В очереди: ${pTotal}${detailSuffix}`
+          : 'Дневной лимит запросов Spark исчерпан. Изменения сохраняются локально',
+        action: 'show_banner'
+      };
+    }
+    if (isSaving) {
+      return {
+        cls: 'sync sav sync-spinning',
+        icon: '⟳',
+        label: 'Сохранение...',
+        mobileBadgeCount: 0,
+        tooltip: 'Идёт запись изменений в облако Firestore',
+        action: 'noop'
+      };
+    }
+    if (cloudAccessError === 'timeout' || cloudAccessError === 'unavailable') {
+      return {
+        cls: 'sync warn clickable' + (pTotal > 0 ? ' has-cnt' : ''),
+        icon: '↻',
+        label: pTotal > 0 ? `Отправить (${pTotal})` : 'Повторить синхронизацию',
+        mobileBadgeCount: pTotal,
+        tooltip: pTotal > 0
+          ? `Временный сбой связи с облаком. Не отправлено: ${pTotal}${detailSuffix}. Нажми, чтобы отправить сейчас (автоповтор активен)`
+          : 'Ответ Firestore задержался. Нажми, чтобы повторить синхронизацию',
+        action: 'force_sync'
+      };
+    }
+    if (cloudAccessError) {
+      return {
+        cls: 'sync err clickable' + (pTotal > 0 ? ' has-cnt' : ''),
+        icon: '⚠',
+        label: pTotal > 0 ? `Ошибка · в очереди ${pTotal}` : ('Облако: ' + cloudAccessError),
+        mobileBadgeCount: pTotal,
+        tooltip: `Проблема доступа к облаку (${cloudAccessError}). Нажми для повтора и подробностей`,
+        action: 'show_banner'
+      };
+    }
+    if (pTotal > 0) {
+      return {
+        cls: 'sync warn clickable has-cnt',
+        icon: '⏳',
+        label: `Отправить (${pTotal})`,
+        mobileBadgeCount: pTotal,
+        tooltip: `Не отправлено в облако: ${pTotal}${detailSuffix}. Нажми, чтобы отправить сейчас в 1 клик`,
+        action: 'flush_pending'
+      };
+    }
+    if (syncBad) {
+      return {
+        cls: 'sync err clickable',
+        icon: '↻',
+        label: 'Повторить сохранение',
+        mobileBadgeCount: 0,
+        tooltip: 'Последнее сохранение не подтверждено. Нажми, чтобы повторить синхронизацию',
+        action: 'force_sync'
+      };
+    }
+    return {
+      cls: 'sync clickable',
+      icon: '☁',
+      label: 'Синхронизировано',
+      mobileBadgeCount: 0,
+      tooltip: `Все изменения в облаке${lastSyncSuffix}. Нажми, чтобы сверить коллекцию с облаком`,
+      action: 'force_sync'
+    };
+  }
+
+  function computePendingAutoRetryPlan(opts) {
+    const {
+      isCloudUser = false,
+      isOnline = true,
+      isOfflineFallback = false,
+      isQuotaBlocked = false,
+      isInitialSyncPending = false,
+      hasPendingChanges = false,
+      hasTransientError = false,
+      attemptCount = 0,
+      delaysMs = PENDING_AUTO_RETRY_DELAYS_MS
+    } = opts || {};
+
+    if (!isCloudUser) return { shouldSchedule: false, delayMs: 0, nextAttempt: 0, reason: 'not_cloud_user' };
+    if (!isOnline || isOfflineFallback) return { shouldSchedule: false, delayMs: 0, nextAttempt: 0, reason: 'offline' };
+    if (isQuotaBlocked) return { shouldSchedule: false, delayMs: 0, nextAttempt: 0, reason: 'quota_blocked' };
+    if (isInitialSyncPending) return { shouldSchedule: false, delayMs: 0, nextAttempt: 0, reason: 'initial_sync_pending' };
+    if (!hasPendingChanges && !hasTransientError) return { shouldSchedule: false, delayMs: 0, nextAttempt: 0, reason: 'nothing_pending' };
+
+    const list = (Array.isArray(delaysMs) && delaysMs.length) ? delaysMs : PENDING_AUTO_RETRY_DELAYS_MS;
+    const idx = Math.max(0, Math.trunc(Number(attemptCount) || 0));
+    if (idx >= list.length) {
+      return { shouldSchedule: false, delayMs: 0, nextAttempt: idx, reason: 'max_attempts_reached' };
+    }
+    return {
+      shouldSchedule: true,
+      delayMs: Math.max(500, Number(list[idx]) || 5000),
+      nextAttempt: idx + 1,
+      reason: 'retry_scheduled'
+    };
+  }
+
+  // --- Шаг 1: Метаданные сериалов TMDB, строгий матчинг импорта и идемпотентное слияние дублей ---
+
+  function isAnimatedTvSeries(item) {
+    if (!item || typeof item !== 'object') return false;
+    const cat = String(item.category || '');
+    const tmdbStr = String(item.tmdb || '');
+    const isTv = cat === 'Сериал' || tmdbStr.startsWith('tv/');
+    if (!isTv || cat === 'Аниме' || item.isTmdbAnime) return false;
+    if (item.isAnimatedSeries) return true;
+    const gIds = Array.isArray(item.tmdbGenreIds) ? item.tmdbGenreIds.map(Number) : [];
+    if (gIds.includes(16)) {
+      const lang = String(item.origLang || '').toLowerCase();
+      const countries = Array.isArray(item.originCountry) ? item.originCountry.map(c => String(c).toUpperCase()) : [];
+      if (lang === 'ja' || countries.includes('JP')) return false;
+      return true;
+    }
+    const tags = Array.isArray(item.tags) ? item.tags : [];
+    return tags.some(t => /^(?:мультфильм|мультсериал|анимация|animation)$/i.test(String(t || '').trim()));
+  }
+
+  function _pickTmdbEpisodeRuntime(rawDoc) {
+    if (!rawDoc || typeof rawDoc !== 'object') return 0;
+    const runTimes = Array.isArray(rawDoc.episode_run_time)
+      ? rawDoc.episode_run_time.map(v => Math.round(Number(v) || 0)).filter(v => v > 0 && v <= 180)
+      : [];
+    if (runTimes.length) {
+      const sorted = [...runTimes].sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)];
+    }
+    const lastEpRun = Math.round(Number(rawDoc.last_episode_to_air?.runtime) || 0);
+    if (lastEpRun > 0 && lastEpRun <= 180) return lastEpRun;
+    const nextEpRun = Math.round(Number(rawDoc.next_episode_to_air?.runtime) || 0);
+    if (nextEpRun > 0 && nextEpRun <= 180) return nextEpRun;
+    return 0;
+  }
+
+  function normalizeTmdbSeriesMetadata(rawDoc, explicitMediaType = '') {
+    const d = rawDoc && typeof rawDoc === 'object' ? rawDoc : {};
+    const inferredType = String(explicitMediaType || '').toLowerCase()
+      || (Array.isArray(d.seasons) || d.number_of_seasons != null || d.number_of_episodes != null || d.first_air_date ? 'tv' : 'movie');
+    const isTv = inferredType === 'tv';
+
+    const validSeasons = isTv && Array.isArray(d.seasons)
+      ? d.seasons
+          .filter(s => Number(s?.season_number) > 0 && Number(s?.episode_count) > 0)
+          .sort((a, b) => Number(a.season_number) - Number(b.season_number))
+      : [];
+    const seasonsMeta = validSeasons.map(s => ({ n: Number(s.season_number), eps: Number(s.episode_count) }));
+    const sumSeasonsEps = seasonsMeta.reduce((sum, x) => sum + (Number(x.eps) || 0), 0);
+
+    const seasons = isTv ? (Math.max(Number(d.number_of_seasons) || 0, seasonsMeta.length)) : 0;
+    const eps = isTv
+      ? (Number(d.number_of_episodes) > 0 ? Number(d.number_of_episodes) : sumSeasonsEps)
+      : 0;
+    const dur = isTv
+      ? _pickTmdbEpisodeRuntime(d)
+      : Math.max(0, Math.round(Number(d.runtime) || 0));
+
+    const rawStatus = String(d.status || '').trim();
+    const ongoing = isTv && (rawStatus === 'Returning Series' || rawStatus === 'In Production');
+    const upcoming = rawStatus === 'Planned' || rawStatus === 'Post Production' || rawStatus === 'Rumored';
+    const releaseStatus = ongoing
+      ? 'RELEASING'
+      : upcoming
+        ? 'NOT_YET_RELEASED'
+        : (rawStatus ? 'FINISHED' : '');
+
+    const genreIds = Array.isArray(d.genres)
+      ? d.genres.map(g => Number(g?.id)).filter(Boolean)
+      : (Array.isArray(d.genre_ids) ? d.genre_ids.map(Number).filter(Boolean) : []);
+    const originCountry = Array.isArray(d.origin_country) ? d.origin_country : [];
+    const origLang = String(d.original_language || '');
+    const isTmdbAnime = genreIds.includes(16) && (origLang === 'ja' || originCountry.includes('JP'));
+    const isAnimatedSeries = isTv && genreIds.includes(16) && !isTmdbAnime;
+    const relDate = String(d.first_air_date || d.release_date || '');
+    const endDate = String(d.last_air_date || '');
+
+    return {
+      mediaType: isTv ? 'tv' : 'movie',
+      category: isTv ? 'Сериал' : 'Фильм',
+      format: isTv ? 'TV' : 'MOVIE',
+      year: relDate.slice(0, 4),
+      seasons,
+      seasonsMeta: seasonsMeta.length ? seasonsMeta : undefined,
+      eps,
+      dur,
+      ongoing,
+      upcoming,
+      releaseStatus,
+      endDate,
+      endYear: endDate ? endDate.slice(0, 4) : '',
+      tmdbGenreIds: genreIds.length ? genreIds : undefined,
+      origLang,
+      originCountry: originCountry.length ? originCountry : undefined,
+      isTmdbAnime,
+      isAnimatedSeries
+    };
+  }
+
+  function reconcileTvSeriesItemMetadata(item, tmdbMeta, opts = {}) {
+    if (!item || typeof item !== 'object' || !tmdbMeta || typeof tmdbMeta !== 'object') {
+      return { changed: false, patch: {} };
+    }
+    const tmdbStr = String(item.tmdb || tmdbMeta.tmdb || '');
+    const isTv = tmdbMeta.mediaType === 'tv' || tmdbStr.startsWith('tv/') || tmdbMeta.category === 'Сериал';
+    if (!isTv) return { changed: false, patch: {} };
+
+    const patch = {};
+    const curCat = String(item.category || '');
+    if (curCat !== 'Аниме' && curCat !== 'Сериал') {
+      patch.category = 'Сериал';
+    }
+    const curFmt = String(item.format || '').toUpperCase();
+    if (curCat !== 'Аниме' && (!curFmt || curFmt === 'MOVIE' || curFmt === 'FILM')) {
+      patch.format = 'TV';
+    }
+
+    const metaSeasons = Math.max(0, Math.floor(Number(tmdbMeta.seasons) || 0));
+    const curSeasons = Math.max(0, Math.floor(Number(item.seasons) || 0));
+    if (metaSeasons > 0 && metaSeasons !== curSeasons) {
+      patch.seasons = metaSeasons;
+    }
+
+    if (Array.isArray(tmdbMeta.seasonsMeta) && tmdbMeta.seasonsMeta.length) {
+      const curSmJson = JSON.stringify(item.seasonsMeta || []);
+      const nextSmJson = JSON.stringify(tmdbMeta.seasonsMeta);
+      if (curSmJson !== nextSmJson) {
+        patch.seasonsMeta = tmdbMeta.seasonsMeta.map(s => ({ n: Number(s.n), eps: Number(s.eps) }));
+      }
+    }
+
+    const metaEps = Math.max(0, Math.floor(Number(tmdbMeta.eps || tmdbMeta.episodes) || 0));
+    const curEps = Math.max(0, Math.floor(Number(item.eps) || 0));
+    // Исправляем ошибочные 0 или 1 эп. у многосерийных сериалов (и обновляем число серий при выходе новых)
+    if (metaEps > 0 && (curEps <= 1 || metaEps > curEps || (metaSeasons > 1 && curEps < metaSeasons))) {
+      patch.eps = metaEps;
+    }
+
+    const metaDur = Math.max(0, Math.round(Number(tmdbMeta.dur || tmdbMeta.duration) || 0));
+    const curDur = Math.max(0, Math.round(Number(item.dur) || 0));
+    const looksLikeBogusMovieRuntime = curDur === 105 || (curDur >= 85 && metaDur > 0 && metaDur <= 65);
+    if (metaDur > 0 && (!curDur || looksLikeBogusMovieRuntime)) {
+      patch.dur = metaDur;
+    }
+
+    if (typeof tmdbMeta.ongoing === 'boolean' && Boolean(item.ongoing) !== tmdbMeta.ongoing) {
+      patch.ongoing = tmdbMeta.ongoing;
+    }
+    if (typeof tmdbMeta.upcoming === 'boolean' && Boolean(item.upcoming) !== tmdbMeta.upcoming) {
+      patch.upcoming = tmdbMeta.upcoming;
+    }
+    const nextRelSt = String(tmdbMeta.releaseStatus || (tmdbMeta.status === 'RELEASING' ? 'RELEASING' : tmdbMeta.status === 'NOT_YET_RELEASED' ? 'NOT_YET_RELEASED' : tmdbMeta.status === 'FINISHED' ? 'FINISHED' : ''));
+    if (nextRelSt && String(item.releaseStatus || '') !== nextRelSt) {
+      patch.releaseStatus = nextRelSt;
+    }
+
+    if (tmdbMeta.isAnimatedSeries && !item.isAnimatedSeries) {
+      patch.isAnimatedSeries = true;
+    }
+    if (Array.isArray(tmdbMeta.tmdbGenreIds) && tmdbMeta.tmdbGenreIds.length && (!Array.isArray(item.tmdbGenreIds) || !item.tmdbGenreIds.length)) {
+      patch.tmdbGenreIds = [...tmdbMeta.tmdbGenreIds];
+    }
+    if (tmdbMeta.origLang && !item.origLang) patch.origLang = tmdbMeta.origLang;
+    if (Array.isArray(tmdbMeta.originCountry) && tmdbMeta.originCountry.length && (!Array.isArray(item.originCountry) || !item.originCountry.length)) {
+      patch.originCountry = [...tmdbMeta.originCountry];
+    }
+    if (tmdbMeta.endDate && !item.endDate && !tmdbMeta.ongoing) patch.endDate = tmdbMeta.endDate;
+    if (tmdbMeta.endYear && !item.endYear && !tmdbMeta.ongoing) patch.endYear = tmdbMeta.endYear;
+
+    const changed = Object.keys(patch).length > 0;
+    if (changed && opts.mutate) {
+      Object.assign(item, patch);
+    }
+    return { changed, patch };
+  }
+
+  function _normImportTitle(s) {
+    if (!s) return '';
+    return String(s)
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[\(\[](?:(?:мини-)?сериал|тв-?1|tv-?1|1\s*сезон|season\s*1|тв|tv|\d{4})[\)\]]/gi, ' ')
+      .replace(/[«»"'„“”‘’`´:;.,!?~—–\-_/\\|()[\]{}]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function _extractImportMarker(s) {
+    const raw = String(s || '').toLowerCase().replace(/ё/g, 'е');
+    let season = '', part = '', fmt = '';
+    const mS = raw.match(/(?:^|[^a-zа-я0-9])(?:сезон|season|s|тв|tv)\s*[-:]?\s*(\d{1,2})(?=$|[^a-zа-я0-9])/i)
+      || raw.match(/(?:^|[^a-zа-я0-9])(\d{1,2})\s*(?:сезон|season|nd\s+season|rd\s+season|th\s+season)(?=$|[^a-zа-я0-9])/i);
+    if (mS && Number(mS[1]) > 1) season = 's' + Number(mS[1]);
+    const mP = raw.match(/(?:^|[^a-zа-я0-9])(?:часть|part|cour)\s*[-:]?\s*(\d{1,2})(?=$|[^a-zа-я0-9])/i)
+      || raw.match(/(?:^|[^a-zа-я0-9])(\d{1,2})\s*(?:часть|part)(?=$|[^a-zа-я0-9])/i);
+    if (mP && Number(mP[1]) > 1) part = 'p' + Number(mP[1]);
+    const mFmt = raw.match(/(?:^|[^a-zа-я0-9])(gekijouban|theatrical|полнометраж[а-я]*|фильм|movie|tv\s*special|спецвыпуск[а-я]*|recap|рекап|спешл|special|ova|oad|ona)(?:\s*(\d{1,2}))?(?=$|[^a-zа-я0-9])/i);
+    if (mFmt) {
+      const tok = mFmt[1].replace(/\s+/g, ' ').trim();
+      let normFmt = tok;
+      if (/^(?:gekijouban|theatrical|полнометраж|movie|фильм)/.test(tok)) normFmt = 'фильм';
+      else if (/^(?:tv special|спецвыпуск|recap|рекап|special|спешл)/.test(tok)) normFmt = 'спешл';
+      else if (/^(?:ova|oad)$/.test(tok)) normFmt = 'ova';
+      else if (tok === 'ona') normFmt = 'ona';
+      fmt = normFmt + (mFmt[2] || '');
+    }
+    const mTrail = raw.match(/(?:\s|:)(ii|iii|iv|v|2|3|4|5)\s*$/i);
+    const romanMap = { ii: '2', iii: '3', iv: '4', v: '5' };
+    const trail = mTrail ? (romanMap[mTrail[1].toLowerCase()] || mTrail[1]) : '';
+    return [season || (trail ? 's' + trail : ''), part, fmt].filter(Boolean).join('_');
+  }
+
+  function _tokenizeTitleForMatch(normStr) {
+    const stop = new Set(['the', 'a', 'an', 'of', 'in', 'to', 'and', 'no', 'wa', 'ga', 'wo', 'de', 'ni', 'и', 'в', 'во', 'на', 'с', 'со', 'о', 'об', 'к', 'из', 'от', 'по', 'для', 'не']);
+    const raw = String(normStr || '').split(' ').filter(w => w.length >= 2);
+    const filtered = raw.filter(w => !stop.has(w));
+    return filtered.length ? filtered : raw;
+  }
+
+  function _tokenOverlapScore(normA, normB) {
+    if (!normA || !normB) return 0;
+    if (normA === normB) return 1;
+    const wa = _tokenizeTitleForMatch(normA);
+    const wb = _tokenizeTitleForMatch(normB);
+    if (!wa.length || !wb.length) return 0;
+    const setB = new Set(wb);
+    const common = wa.filter(w => setB.has(w)).length;
+    if (!common) return 0;
+    // Защита от ложного совпадения короткого 1-словного названия ("дом") с длинным ("дом дракона")
+    const dice = (2 * common) / (wa.length + wb.length);
+    const maxCov = common / Math.max(wa.length, wb.length);
+    return Math.min(dice, maxCov * 1.15);
+  }
+
+  function _extractLatinOrOrigNames(obj) {
+    if (!obj || typeof obj !== 'object') return [];
+    const raw = [obj.titleOrig, obj.orig, obj.titleEn, obj.en, obj.romaji].filter(Boolean);
+    const out = [];
+    for (const r of raw) {
+      const s = String(r || '').trim();
+      if (!s) continue;
+      // Латинские / японские / оригинальные названия (отделяем от чисто русских)
+      if (/[a-z]/i.test(s) || extractCjkCore(s).length >= 2) {
+        const n = _normImportTitle(s);
+        if (n && n.length >= 2 && !out.includes(n)) out.push(n);
+      }
+    }
+    return out;
+  }
+
+  function _extractPrimaryRuOrAllNames(obj) {
+    if (!obj || typeof obj !== 'object') return [];
+    const raw = [obj.title, obj.titleRu, obj.titleEn, obj.en, obj.romaji, obj.titleOrig, obj.orig].filter(Boolean);
+    const out = [];
+    for (const r of raw) {
+      const n = _normImportTitle(r);
+      if (n && n.length >= 2 && !out.includes(n)) out.push(n);
+    }
+    return out;
+  }
+
+  function _extractAltNames(obj) {
+    if (!obj || typeof obj !== 'object') return [];
+    const raw = String(obj.alt || '').split(/[,;/|]+/).map(s => _normImportTitle(s)).filter(n => n && n.length >= 3);
+    return [...new Set(raw)];
+  }
+
+  // Строгая оценка и классификация кандидатов при импорте и связывании с каталогом:
+  // учитывает оригинальное название, год, тип/формат, маркер сезона и блокирует ложные авто-привязки
+  // («Связанные» 2010 vs 2016, «Игра престолов» vs «Дом дракона» / «Дом» 2015, «Рохан Кисибэ» vs «Озорная Такаги»).
+  function scoreAndClassifyImportCatalogMatch(item, candidates, opts = {}) {
+    const it = item || {};
+    const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+    if (!list.length) {
+      return { confident: false, match: null, candidates: [], reason: 'no_candidates' };
+    }
+
+    const allowCrossFilmToTv = opts.allowCrossFilmToTv !== false;
+    const itemCat = String(it.category || '');
+    const isReading = itemCat === 'Манга' || itemCat === 'Ранобэ';
+    const yearDiffLimit = isReading ? 2 : 1;
+    const itemYear = parseInt(it.year, 10) || 0;
+    const itemFmt = inferNormalizedFormat(it);
+    const itemMarker = _extractImportMarker(it.title || it.titleEn || it.romaji || it.titleOrig || '');
+    const itemTitleRuNorm = _normImportTitle(it.title || '');
+    const itemPrimaryNames = _extractPrimaryRuOrAllNames(it);
+    const itemOrigNames = _extractLatinOrOrigNames(it);
+    const itemCjk = extractCjkCore(it.titleOrig || it.orig || it.title || '');
+    const itemWordCount = itemTitleRuNorm ? itemTitleRuNorm.split(' ').filter(Boolean).length : 0;
+    const isAmbiguousSingleWordRu = itemWordCount <= 1 && /[а-яё]/i.test(String(it.title || ''));
+
+    const scored = list.map(cand => {
+      const cCat = String(cand.category || '');
+      const cYear = parseInt(cand.year, 10) || 0;
+      const hasBothYears = Boolean(itemYear > 0 && cYear > 0);
+      const yearDiff = hasBothYears ? Math.abs(itemYear - cYear) : -1;
+      const yearExact = hasBothYears && yearDiff === 0;
+      const yearCompatible = !hasBothYears || yearDiff <= yearDiffLimit;
+      const yearMismatch = hasBothYears && yearDiff > yearDiffLimit;
+
+      const candPrimaryNames = _extractPrimaryRuOrAllNames(cand);
+      const candAllNames = [...new Set([...candPrimaryNames, ..._extractAltNames(cand)])];
+      const candOrigNames = _extractLatinOrOrigNames(cand);
+      const candCjk = extractCjkCore(cand.titleOrig || cand.orig || cand.title || '');
+      const candMarker = _extractImportMarker(cand.title || cand.en || cand.romaji || cand.orig || '');
+
+      const markerOk = areSeasonMarkersCompatible(itemMarker, candMarker);
+      const fmtCompatible = areFormatsAndEpisodesCompatible(
+        { ...it, marker: itemMarker },
+        { ...cand, marker: candMarker }
+      );
+
+      // 1. Проверка оригинального / английского / CJK названия
+      let origExact = false;
+      let bestOrigOverlap = 0;
+      if (itemOrigNames.length && candOrigNames.length) {
+        for (const a of itemOrigNames) {
+          for (const b of candOrigNames) {
+            if (a === b) { origExact = true; bestOrigOverlap = 1; }
+            else {
+              const ov = _tokenOverlapScore(a, b);
+              if (ov > bestOrigOverlap) bestOrigOverlap = ov;
+            }
+          }
+        }
+      }
+      const cjkExact = Boolean(itemCjk && candCjk && itemCjk.length >= 2 && itemCjk === candCjk);
+      if (cjkExact) {
+        origExact = true;
+        bestOrigOverlap = 1;
+      }
+      // Противоречие оригинальных названий: у обоих есть непустой оригинал, но они вообще не пересекаются
+      const origContradiction = Boolean(
+        itemOrigNames.length > 0
+        && candOrigNames.length > 0
+        && !origExact
+        && bestOrigOverlap < 0.35
+      );
+
+      // 2. Проверка русского / основного названия
+      let primaryExact = false;
+      let altExact = false;
+      let bestTitleOverlap = 0;
+      for (const a of itemPrimaryNames) {
+        for (const b of candPrimaryNames) {
+          if (a === b) { primaryExact = true; bestTitleOverlap = 1; }
+          else {
+            const ov = _tokenOverlapScore(a, b);
+            if (ov > bestTitleOverlap) bestTitleOverlap = ov;
+          }
+        }
+      }
+      if (!primaryExact) {
+        for (const a of itemPrimaryNames) {
+          if (candAllNames.includes(a)) {
+            altExact = true;
+            if (bestTitleOverlap < 0.9) bestTitleOverlap = 0.9;
+            break;
+          }
+        }
+      }
+
+      // 3. Проверка категории (допускаем аккуратный апгрейд дефолтного 'Фильм' из Кинопоиска -> 'Сериал', если формат не залочен на MOVIE)
+      const exactCatMatch = !itemCat || !cCat || itemCat === cCat
+        || ((itemCat === 'Мультфильм' || cCat === 'Мультфильм') && ['Фильм', 'Сериал', 'Мультфильм'].includes(itemCat) && ['Фильм', 'Сериал', 'Мультфильм'].includes(cCat));
+      const crossFilmToTvAllowed = Boolean(
+        !exactCatMatch
+        && allowCrossFilmToTv
+        && itemCat === 'Фильм'
+        && cCat === 'Сериал'
+        && itemFmt !== 'MOVIE'
+        && !itemMarker.includes('фильм')
+      );
+      const crossFilmToAnimeAllowed = Boolean(
+        !exactCatMatch
+        && allowCrossFilmToTv
+        && (itemCat === 'Фильм' || itemCat === 'Сериал')
+        && cCat === 'Аниме'
+        && Boolean(origExact || (primaryExact && yearExact))
+      );
+      const categoryCompatible = exactCatMatch || crossFilmToTvAllowed || crossFilmToAnimeAllowed;
+
+      // 4. Подсчёт итогового балла кандидата для ранжирования
+      let score = 0;
+      if (origExact) score += 65;
+      else if (bestOrigOverlap >= 0.75) score += 42;
+      if (primaryExact) score += 45;
+      else if (altExact) score += 30;
+      else if (bestTitleOverlap >= 0.8) score += Math.round(bestTitleOverlap * 32);
+      else if (bestTitleOverlap >= 0.5) score += Math.round(bestTitleOverlap * 16);
+      else score -= 35;
+
+      if (yearExact) score += 26;
+      else if (hasBothYears && yearCompatible) score += 14;
+      else if (yearMismatch) score -= 85;
+
+      if (exactCatMatch) score += 16;
+      else if (crossFilmToTvAllowed || crossFilmToAnimeAllowed) score += 4;
+      else score -= 60;
+
+      if (!fmtCompatible) score -= 70;
+      if (!markerOk) score -= 60;
+      if (origContradiction) score -= 95;
+
+      // 5. Решение об автоматической (уверенной) привязке
+      let canAutoLink = Boolean(
+        categoryCompatible
+        && fmtCompatible
+        && markerOk
+        && yearCompatible
+        && !origContradiction
+      );
+
+      if (canAutoLink) {
+        if (origExact && (primaryExact || altExact || bestTitleOverlap >= 0.5 || yearCompatible)) {
+          // Точное совпадение оригинального названия + совместимый год/формат/категория
+          canAutoLink = true;
+        } else if (primaryExact) {
+          // Однословное русское название без оригинала и без подтверждения годом слишком рискованно («Связанные», «Дом»)
+          if (isAmbiguousSingleWordRu && !origExact && !hasBothYears) {
+            canAutoLink = false;
+          } else if ((crossFilmToTvAllowed || crossFilmToAnimeAllowed) && !origExact && !hasBothYears) {
+            canAutoLink = false;
+          } else {
+            canAutoLink = true;
+          }
+        } else if (altExact && hasBothYears && yearCompatible && !isAmbiguousSingleWordRu) {
+          canAutoLink = true;
+        } else if (hasBothYears && yearExact && bestTitleOverlap >= 0.85 && !isAmbiguousSingleWordRu) {
+          canAutoLink = true;
+        } else {
+          canAutoLink = false;
+        }
+      }
+
+      const reasonParts = [];
+      if (origExact) reasonParts.push('оригинал');
+      else if (primaryExact) reasonParts.push('точное название');
+      if (yearExact) reasonParts.push('год');
+      if (origContradiction) reasonParts.push('другой оригинал');
+      if (yearMismatch) reasonParts.push('другой год');
+      if (!fmtCompatible) reasonParts.push('другой формат');
+      if (!categoryCompatible) reasonParts.push('другой тип');
+
+      return {
+        cand,
+        score,
+        canAutoLink,
+        exactCatMatch,
+        origExact,
+        primaryExact,
+        yearExact,
+        yearMismatch,
+        origContradiction,
+        reason: reasonParts.join(', ')
+      };
+    });
+
+    scored.sort((a, b) => {
+      if (a.canAutoLink !== b.canAutoLink) return a.canAutoLink ? -1 : 1;
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.exactCatMatch !== b.exactCatMatch) return a.exactCatMatch ? -1 : 1;
+      return 0;
+    });
+
+    const rankedCandidates = scored.map(s => ({
+      ...s.cand,
+      _matchScore: s.score,
+      _matchReason: s.reason
+    }));
+
+    const top = scored[0];
+    const second = scored[1];
+    // Защита от двусмысленности: если два разных кандидата оба проходят auto-link и имеют почти одинаковый балл,
+    // причём нет точного совпадения по оригиналу или точному году у лидера — отдаём пользователю на выбор!
+    const ambiguousTie = Boolean(
+      top && top.canAutoLink
+      && second && second.canAutoLink
+      && Math.abs(top.score - second.score) <= 10
+      && !(top.origExact && !second.origExact)
+      && !(top.yearExact && !second.yearExact)
+    );
+
+    const filteredCandidates = filterAmbiguousCatalogCandidates(it, rankedCandidates, {
+      allowCrossFilmToTv,
+      maxResults: opts.maxFilteredResults || 8
+    });
+
+    if (top && top.canAutoLink && !ambiguousTie) {
+      return {
+        confident: true,
+        match: top.cand,
+        candidates: rankedCandidates,
+        filteredCandidates,
+        reason: top.reason || 'exact_match'
+      };
+    }
+
+    return {
+      confident: false,
+      match: null,
+      candidates: rankedCandidates,
+      filteredCandidates,
+      reason: ambiguousTie ? 'ambiguous_tie' : (top?.reason || 'low_confidence')
+    };
+  }
+
+  function hasExternalCatalogIdPure(item) {
+    if (!item || typeof item !== 'object') return false;
+    return Boolean(
+      Number(item.aniId) > 0
+      || Number(item.mal) > 0
+      || Number(item.shikiId) > 0
+      || Boolean(item.mdId && String(item.mdId).trim())
+      || Boolean(item.tmdb && String(item.tmdb).includes('/'))
+      || Boolean(item.imdbId && String(item.imdbId).trim())
+    );
+  }
+
+  function isItemEligibleForAutoCatalogLink(item, opts = {}) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
+    if (opts.manualOnly) {
+      return Boolean(isManualTitleItem(item) || !hasExternalCatalogIdPure(item));
+    }
+    const isBrokenTv = Boolean(
+      String(item.tmdb || '').startsWith('tv/')
+      && ((item.category !== 'Сериал' && item.category !== 'Аниме') || Number(item.eps || 0) <= 1 || Number(item.dur || 0) === 105 || !item.releaseStatus)
+    );
+    if (isBrokenTv) return true;
+    const hasId = hasExternalCatalogIdPure(item);
+    const hasPoster = Boolean(item.poster && /^https?:\/\//i.test(String(item.poster).trim()));
+    const hasVolume = Boolean(Number(item.eps || 0) > 0 || Number(item.dur || 0) > 0);
+    if (!hasId || !hasPoster || !hasVolume) return true;
+    if (opts.requireRichMeta && (!item.description || !Array.isArray(item.tags) || !item.tags.length)) return true;
+    return false;
+  }
+
+  function markItemSkipAutoMatch(item, nowTs = Date.now(), opts = {}) {
+    if (!item || typeof item !== 'object') return item;
+    const ts = Math.max(Number(item.updatedAt || 0) + 1, Number(nowTs) || Date.now());
+    const target = opts.mutate ? item : { ...item };
+    target.skipAutoMatch = true;
+    target.needsReview = false;
+    target.updatedAt = ts;
+    return target;
+  }
+
+  function buildExternalSourceUrlForCandidate(cand) {
+    if (!cand || typeof cand !== 'object') return '';
+    const existing = String(cand.url || '').trim();
+    if (/^https?:\/\//i.test(existing)) return existing;
+    const cat = String(cand.category || '');
+    const isReading = cat === 'Манга' || cat === 'Ранобэ';
+    if (cand.tmdb && /^(movie|tv)\/\d+$/i.test(String(cand.tmdb).trim())) {
+      return 'https://www.themoviedb.org/' + String(cand.tmdb).trim().toLowerCase();
+    }
+    if (Number(cand.aniId) > 0) {
+      return `https://anilist.co/${isReading ? 'manga' : 'anime'}/${Number(cand.aniId)}`;
+    }
+    if (Number(cand.mal) > 0) {
+      const shikiKind = cat === 'Ранобэ' ? 'ranobe' : (isReading ? 'mangas' : 'animes');
+      return `https://shikimori.one/${shikiKind}/${Number(cand.mal)}`;
+    }
+    if (Number(cand.shikiId) > 0) {
+      const shikiKind = cat === 'Ранобэ' ? 'ranobe' : (isReading ? 'mangas' : 'animes');
+      return `https://shikimori.one/${shikiKind}/${Number(cand.shikiId)}`;
+    }
+    if (cand.mdId && String(cand.mdId).trim()) {
+      return 'https://mangadex.org/title/' + encodeURIComponent(String(cand.mdId).trim());
+    }
+    if (cand.imdbId && /^tt\d+$/i.test(String(cand.imdbId).trim())) {
+      return 'https://www.imdb.com/title/' + String(cand.imdbId).trim() + '/';
+    }
+    return '';
+  }
+
+  function _areCategoriesStrictlyCompatibleForSuggestion(item, cand, allowCrossFilmToTv = false) {
+    const itemCat = String(item?.category || '').trim();
+    const candCat = String(cand?.category || '').trim();
+    if (!itemCat || !candCat) return true;
+    const itemReading = itemCat === 'Манга' || itemCat === 'Ранобэ';
+    const candReading = candCat === 'Манга' || candCat === 'Ранобэ';
+    if (itemReading !== candReading) return false;
+    if (itemReading && candReading) {
+      return itemCat === candCat;
+    }
+    if (itemCat === candCat) return true;
+    const itemFmt = inferNormalizedFormat(item);
+    const candFmt = inferNormalizedFormat(cand);
+    // Аниме не должно получать обычные не-аниме фильмы/сериалы (только японскую анимацию из TMDB)
+    if (itemCat === 'Аниме') {
+      return Boolean(cand.isTmdbAnime || isTmdbJapaneseAnime(cand));
+    }
+    if (candCat === 'Аниме') {
+      return Boolean(allowCrossFilmToTv && (itemCat === 'Фильм' || itemCat === 'Сериал'));
+    }
+    // Мультфильм совместим с кино/сериалами в рамках своего формата (фильм vs сериал)
+    if (itemCat === 'Мультфильм' || candCat === 'Мультфильм') {
+      if (itemFmt === 'MOVIE' && candFmt === 'TV') return false;
+      if (itemFmt === 'TV' && candFmt === 'MOVIE') return false;
+      return true;
+    }
+    // Сериал не должен предлагать полнометражный фильм
+    if (itemCat === 'Сериал' && candCat === 'Фильм') return false;
+    // Фильм может предлагать Сериал ТОЛЬКО если allowCrossFilmToTv=true и формат не зафиксирован как MOVIE
+    if (itemCat === 'Фильм' && candCat === 'Сериал') {
+      if (!allowCrossFilmToTv) return false;
+      if (itemFmt === 'MOVIE' || String(item?.tmdb || '').startsWith('movie/')) return false;
+      const m = _extractImportMarker(item?.title || item?.titleEn || '');
+      if (m.includes('фильм')) return false;
+      return true;
+    }
+    return false;
+  }
+
+  function _tokenizeStrictSuggestionWords(normStr) {
+    const extraStop = new Set([
+      'the', 'a', 'an', 'of', 'in', 'to', 'and', 'or', 'for', 'on', 'at', 'by', 'from', 'with',
+      'no', 'wa', 'ga', 'wo', 'de', 'ni', 'to', 'mo', 'ka',
+      'и', 'в', 'во', 'на', 'с', 'со', 'о', 'об', 'к', 'из', 'от', 'по', 'для', 'не', 'ни',
+      'за', 'до', 'при', 'под', 'над', 'про', 'как', 'это', 'все', 'всё', 'часть', 'сезон', 'фильм', 'сериал', 'movie', 'series', 'season', 'part'
+    ]);
+    const raw = String(normStr || '').split(' ').filter(w => w.length >= 2);
+    const filtered = raw.filter(w => !extraStop.has(w));
+    return filtered.length ? filtered : raw;
+  }
+
+  // Строгая фильтрация мусорных кандидатов для окна «Подтверждение спорных совпадений»:
+  // отсекает чужие типы (фильм вместо сериала, манга вместо аниме), конфликтующие оригиналы,
+  // и случайные совпадения всего по 1 слову из многословного названия (напр. «Закулисье: Реальность» vs «Реальность»).
+  function filterAmbiguousCatalogCandidates(item, candidates, opts = {}) {
+    const it = item || {};
+    const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+    if (!list.length) return [];
+
+    const allowCrossFilmToTv = Boolean(opts.allowCrossFilmToTv);
+    const maxResults = Math.max(1, Number(opts.maxResults || 8));
+    const itemYear = parseInt(it.year, 10) || 0;
+    const itemPrimaryNames = _extractPrimaryRuOrAllNames(it);
+    const itemOrigNames = _extractLatinOrOrigNames(it);
+    const itemCjk = extractCjkCore(it.titleOrig || it.orig || it.title || '');
+    const itemFmt = inferNormalizedFormat(it);
+
+    const passed = [];
+    for (const cand of list) {
+      // 1. Строгая проверка совместимости типа/категории
+      if (!_areCategoriesStrictlyCompatibleForSuggestion(it, cand, allowCrossFilmToTv)) {
+        continue;
+      }
+
+      // Проверка явного конфликта формата (если оба известны и несовместимы: MOVIE vs TV)
+      const candFmt = inferNormalizedFormat(cand);
+      if (itemFmt === 'MOVIE' && candFmt === 'TV' && !allowCrossFilmToTv) continue;
+      if (itemFmt === 'TV' && candFmt === 'MOVIE') continue;
+
+      const candPrimaryNames = _extractPrimaryRuOrAllNames(cand);
+      const candAllNames = [...new Set([...candPrimaryNames, ..._extractAltNames(cand)])];
+      const candOrigNames = _extractLatinOrOrigNames(cand);
+      const candCjk = extractCjkCore(cand.titleOrig || cand.orig || cand.title || '');
+
+      let origExact = false;
+      let bestOrigOverlap = 0;
+      if (itemOrigNames.length && candOrigNames.length) {
+        for (const a of itemOrigNames) {
+          for (const b of candOrigNames) {
+            if (a === b) { origExact = true; bestOrigOverlap = 1; }
+            else {
+              const ov = _tokenOverlapScore(a, b);
+              if (ov > bestOrigOverlap) bestOrigOverlap = ov;
+            }
+          }
+        }
+      }
+      const cjkExact = Boolean(itemCjk && candCjk && itemCjk.length >= 2 && itemCjk === candCjk);
+      if (cjkExact) {
+        origExact = true;
+        bestOrigOverlap = 1;
+      }
+
+      // 2. Отсекаем явное противоречие оригинальных названий
+      const origContradiction = Boolean(
+        itemOrigNames.length > 0
+        && candOrigNames.length > 0
+        && !origExact
+        && bestOrigOverlap < 0.45
+      );
+      if (origContradiction) continue;
+
+      // 3. Проверка критического расхождения по году (если оба года указаны и нет точного совпадения оригинала)
+      const cYear = parseInt(cand.year, 10) || 0;
+      if (itemYear > 0 && cYear > 0 && !origExact && Math.abs(itemYear - cYear) > 5) {
+        continue;
+      }
+
+      // 4. Проверка текстового совпадения и отсечение мусора по 1 случайному слову
+      let exactNameHit = origExact || cjkExact;
+      if (!exactNameHit) {
+        for (const a of itemPrimaryNames) {
+          if (candAllNames.includes(a)) {
+            exactNameHit = true;
+            break;
+          }
+        }
+      }
+
+      let textPassed = exactNameHit;
+      if (!textPassed) {
+        for (const qName of itemPrimaryNames) {
+          const qTokens = _tokenizeStrictSuggestionWords(qName);
+          if (!qTokens.length) continue;
+          const qSet = new Set(qTokens);
+          for (const cName of candAllNames) {
+            const cTokens = _tokenizeStrictSuggestionWords(cName);
+            if (!cTokens.length) continue;
+            const cSet = new Set(cTokens);
+            let common = 0;
+            for (const tok of qSet) {
+              if (cSet.has(tok)) common++;
+            }
+            if (!common) continue;
+            const dice = (2 * common) / (qSet.size + cSet.size);
+            const qCov = common / qSet.size;
+            if (qSet.size >= 2) {
+              // Для многословных названий (≥ 2 значимых слов) ЗАПРЕЩАЕМ совпадение только по 1 слову!
+              if (common >= 2 && (dice >= 0.5 || qCov >= 0.6)) {
+                textPassed = true;
+                break;
+              }
+            } else {
+              // Для однословных названий требуем либо точное 1-словное совпадение, либо короткое родственное название (≤ 2 слов)
+              const onlyTok = qTokens[0] || '';
+              if (cSet.size === 1) {
+                textPassed = true;
+                break;
+              }
+              if (cSet.size <= 2 && onlyTok.length >= 4 && (cTokens[0] === onlyTok || dice >= 0.65)) {
+                textPassed = true;
+                break;
+              }
+            }
+          }
+          if (textPassed) break;
+        }
+      }
+
+      if (!textPassed) continue;
+      passed.push(cand);
+      if (passed.length >= maxResults) break;
+    }
+
+    return passed;
+  }
+
+  function _itemsShareSameExternalId(a, b) {
+    if (!a || !b) return false;
+    if (a.tmdb && b.tmdb && String(a.tmdb).toLowerCase() === String(b.tmdb).toLowerCase()) return true;
+    if (Number(a.aniId) > 0 && Number(b.aniId) > 0 && Number(a.aniId) === Number(b.aniId)) {
+      return areCategoriesCompatibleForExternalId(a.category, b.category);
+    }
+    const malA = Number(a.mal) || Number(a.shikiId) || 0;
+    const malB = Number(b.mal) || Number(b.shikiId) || 0;
+    if (malA > 0 && malB > 0 && malA === malB) {
+      return areCategoriesCompatibleForExternalId(a.category, b.category);
+    }
+    if (a.mdId && b.mdId && String(a.mdId) === String(b.mdId)) return true;
+    if (a.imdbId && b.imdbId && String(a.imdbId).toLowerCase() === String(b.imdbId).toLowerCase()) return true;
+    return false;
+  }
+
+  function _defaultApplyCatalogMetaToClone(baseItem, catalogMatch, forceManual = true) {
+    const out = { ...baseItem };
+    if (!catalogMatch || typeof catalogMatch !== 'object') return out;
+    if (catalogMatch.aniId) out.aniId = Number(catalogMatch.aniId);
+    if (catalogMatch.mal) out.mal = Number(catalogMatch.mal);
+    if (catalogMatch.shikiId) out.shikiId = Number(catalogMatch.shikiId);
+    if (catalogMatch.mdId) out.mdId = String(catalogMatch.mdId);
+    if (catalogMatch.tmdb) out.tmdb = String(catalogMatch.tmdb);
+    if (catalogMatch.imdbId) out.imdbId = String(catalogMatch.imdbId);
+    if (catalogMatch.category && (forceManual || !out.category)) out.category = catalogMatch.category;
+    if (catalogMatch.format && (forceManual || !out.format)) out.format = catalogMatch.format;
+    if (catalogMatch.title && (forceManual || !out.title)) out.title = catalogMatch.title;
+    if (catalogMatch.en && (forceManual || !out.titleEn)) out.titleEn = catalogMatch.en;
+    if (catalogMatch.romaji && (forceManual || !out.romaji)) out.romaji = catalogMatch.romaji;
+    if (catalogMatch.orig && (forceManual || !out.titleOrig)) out.titleOrig = catalogMatch.orig;
+    if (catalogMatch.alt && (forceManual || !out.alt)) out.alt = catalogMatch.alt;
+    if (catalogMatch.year && (forceManual || !out.year)) out.year = String(catalogMatch.year);
+    if (catalogMatch.poster && (forceManual || !out.poster)) out.poster = catalogMatch.poster;
+    if (Array.isArray(catalogMatch.posterFallbacks) && catalogMatch.posterFallbacks.length) {
+      out.posterFallbacks = [...new Set([out.poster, ...catalogMatch.posterFallbacks].filter(Boolean))].slice(0, 6);
+    }
+    if ((catalogMatch.desc || catalogMatch.description) && (forceManual || !out.description)) {
+      out.description = catalogMatch.desc || catalogMatch.description;
+    }
+    if (Number(catalogMatch.eps) > 0 && (forceManual || !Number(out.eps))) out.eps = Number(catalogMatch.eps);
+    if (Number(catalogMatch.vols) > 0 && (forceManual || !Number(out.vols))) out.vols = Number(catalogMatch.vols);
+    if (Number(catalogMatch.dur) > 0 && (forceManual || !Number(out.dur))) out.dur = Number(catalogMatch.dur);
+    if (Number(catalogMatch.seasons) > 0 && (forceManual || !Number(out.seasons))) out.seasons = Number(catalogMatch.seasons);
+    if (catalogMatch.ext && (forceManual || !out.extRating)) {
+      out.extRating = String(catalogMatch.ext);
+      out.extSrc = catalogMatch.src || out.extSrc || '';
+    }
+    if (Array.isArray(catalogMatch.tags) && catalogMatch.tags.length && (forceManual || !Array.isArray(out.tags) || !out.tags.length)) {
+      out.tags = [...catalogMatch.tags];
+    }
+    if (catalogMatch.author && (forceManual || !out.author)) out.author = catalogMatch.author;
+    if (catalogMatch.studio && (forceManual || !out.studio)) out.studio = catalogMatch.studio;
+    if (catalogMatch.source && (forceManual || !out.source)) out.source = catalogMatch.source;
+    if (catalogMatch.url && (forceManual || !out.url)) out.url = catalogMatch.url;
+    if (catalogMatch.src && !out.src) out.src = catalogMatch.src;
+    return out;
+  }
+
+  function _defaultMergeManualIntoOfficial(official, manual, profObj) {
+    const merged = { ...official };
+    if (!Number(merged.rating || 0) && Number(manual.rating || 0) > 0) {
+      merged.rating = manual.rating;
+    }
+    if (!merged.criteria && manual.criteria) merged.criteria = manual.criteria;
+    if (merged.status === 'В планах' && manual.status && manual.status !== 'В планах') {
+      merged.status = manual.status;
+    }
+    if (!merged.completedAt && manual.completedAt) merged.completedAt = manual.completedAt;
+    if (Number(manual.addedAt || 0) > 0 && (!Number(merged.addedAt || 0) || Number(manual.addedAt) < Number(merged.addedAt))) {
+      merged.addedAt = manual.addedAt;
+    }
+    merged.fav = Boolean(merged.fav || manual.fav);
+    merged.pin = Boolean(merged.pin || manual.pin);
+    merged.rewatchCount = Math.max(Number(merged.rewatchCount || 0), Number(manual.rewatchCount || 0));
+    merged.watchedEps = Math.max(Math.floor(Number(merged.watchedEps || 0)), Math.floor(Number(manual.watchedEps || 0)));
+    if (manual.myNote && !merged.myNote) merged.myNote = manual.myNote;
+    else if (manual.myNote && merged.myNote && !String(merged.myNote).includes(String(manual.myNote))) {
+      merged.myNote = merged.myNote + '\n' + manual.myNote;
+    }
+    const cleanMergedLists = stripSystemManualListFromUserLists(
+      [...(merged.lists || []), ...(manual.lists || [])],
+      profObj
+    );
+    merged.lists = [...new Set(cleanMergedLists)];
+    return merged;
+  }
+
+  // Единый планировщик привязки ручной карточки к официальной базе:
+  // - Case A ('merge'): если официальный тайтл уже есть в коллекции -> переносит статус/дату/оценку/подборки из ручной записи в официальную и удаляет ручной дубль.
+  // - Case B ('upgrade'): если в коллекции ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
+  function planManualItemBindToCatalog(itemsList, manualItem, catalogMatch, opts = {}) {
+    const list = Array.isArray(itemsList) ? itemsList : [];
+    if (!manualItem || !catalogMatch) {
+      return {
+        action: 'noop',
+        targetItem: manualItem || null,
+        removedItem: null,
+        nextItems: list.slice(),
+        removedDocIds: [],
+        removedRawIds: []
+      };
+    }
+
+    const nowTs = Number(opts.nowTs) || Date.now();
+    const profObj = opts.profObj || null;
+    const getDocIdFn = typeof opts.getDocIdFn === 'function' ? opts.getDocIdFn : null;
+    const sameFn = typeof opts.sameFn === 'function' ? opts.sameFn : null;
+    const applyMatchFn = typeof opts.applyMatchFn === 'function' ? opts.applyMatchFn : null;
+    const mergeFn = typeof opts.mergeFn === 'function' ? opts.mergeFn : null;
+
+    const previewUpgraded = { ...manualItem };
+    if (applyMatchFn) {
+      applyMatchFn(previewUpgraded, catalogMatch, true, true);
+    } else {
+      Object.assign(previewUpgraded, _defaultApplyCatalogMetaToClone(previewUpgraded, catalogMatch, true));
+    }
+
+    const isSameRecordRef = x => x === manualItem || (manualItem.id != null && x && String(x.id) === String(manualItem.id));
+
+    // Ищем, есть ли уже официальная запись в коллекции, совпадающая с выбранным тайтлом из базы
+    const existingCandidates = list.filter(x => {
+      if (!x || isSameRecordRef(x)) return false;
+      if (_itemsShareSameExternalId(x, previewUpgraded) || _itemsShareSameExternalId(x, catalogMatch)) return true;
+      if (sameFn && sameFn(x, previewUpgraded)) return true;
+      return false;
+    });
+
+    const existingOfficial = existingCandidates.sort((a, b) => {
+      const aId = hasExternalCatalogIdPure(a) ? 1 : 0;
+      const bId = hasExternalCatalogIdPure(b) ? 1 : 0;
+      if (aId !== bId) return bId - aId;
+      const aScore = (a.poster ? 2 : 0) + (a.description ? 2 : 0) + (Number(a.rating || 0) > 0 ? 1 : 0);
+      const bScore = (b.poster ? 2 : 0) + (b.description ? 2 : 0) + (Number(b.rating || 0) > 0 ? 1 : 0);
+      return bScore - aScore;
+    })[0] || null;
+
+    if (existingOfficial) {
+      let merged = mergeFn
+        ? mergeFn(existingOfficial, manualItem)
+        : _defaultMergeManualIntoOfficial(existingOfficial, manualItem, profObj);
+      // Гарантируем перенос даты добавления, оценки и статуса при ручной привязке, даже если mergeFn был более консервативным
+      if (!Number(merged.rating || 0) && Number(manualItem.rating || 0) > 0) merged.rating = manualItem.rating;
+      if (!merged.completedAt && manualItem.completedAt) merged.completedAt = manualItem.completedAt;
+      if (Number(manualItem.addedAt || 0) > 0 && (!Number(merged.addedAt || 0) || Number(manualItem.addedAt) < Number(merged.addedAt))) {
+        merged.addedAt = manualItem.addedAt;
+      }
+      if (merged.status === 'В планах' && manualItem.status && manualItem.status !== 'В планах') {
+        merged.status = manualItem.status;
+      }
+      // Дополняем официальные поля из выбранного каталога (без перезаписи существующих)
+      if (applyMatchFn) {
+        applyMatchFn(merged, catalogMatch, true, false);
+      } else {
+        merged = _defaultApplyCatalogMetaToClone(merged, catalogMatch, false);
+      }
+      merged.isManual = false;
+      merged.needsReview = false;
+      delete merged.skipAutoMatch;
+      merged.lists = [...new Set(stripSystemManualListFromUserLists(merged.lists || [], profObj))];
+      merged.updatedAt = Math.max(Number(merged.updatedAt || 0) + 1, nowTs);
+      merged.lastActionAt = Math.max(Number(merged.lastActionAt || 0), nowTs);
+
+      const removedDocIdsSet = new Set();
+      const removedRawIdsSet = new Set();
+      const targetDocId = getDocIdFn ? String(getDocIdFn(merged) || '') : String(merged._docId || '');
+      if (manualItem.id != null && String(manualItem.id) !== String(merged.id)) {
+        removedRawIdsSet.add(String(manualItem.id));
+      }
+      if (getDocIdFn) {
+        const mDocId = String(getDocIdFn(manualItem) || '');
+        if (mDocId && mDocId !== targetDocId) removedDocIdsSet.add(mDocId);
+      }
+      if (manualItem._docId && String(manualItem._docId) !== targetDocId) {
+        removedDocIdsSet.add(String(manualItem._docId));
+      }
+
+      const nextItems = [];
+      for (const x of list) {
+        if (isSameRecordRef(x)) continue;
+        if (x === existingOfficial || (existingOfficial.id != null && x && String(x.id) === String(existingOfficial.id))) {
+          nextItems.push(merged);
+        } else {
+          nextItems.push(x);
+        }
+      }
+
+      return {
+        action: 'merge',
+        targetItem: merged,
+        removedItem: manualItem,
+        nextItems,
+        removedDocIds: [...removedDocIdsSet],
+        removedRawIds: [...removedRawIdsSet]
+      };
+    }
+
+    // Case B: официального тайтла ещё нет в коллекции -> апгрейдим ручную карточку до полноценной и убираем метку «Добавлено вручную»
+    previewUpgraded.isManual = false;
+    previewUpgraded.needsReview = false;
+    delete previewUpgraded.skipAutoMatch;
+    previewUpgraded.lists = [...new Set(stripSystemManualListFromUserLists(previewUpgraded.lists || [], profObj))];
+    previewUpgraded.updatedAt = Math.max(Number(previewUpgraded.updatedAt || 0) + 1, nowTs);
+    previewUpgraded.lastActionAt = Math.max(Number(previewUpgraded.lastActionAt || 0), nowTs);
+
+    const nextItems = list.map(x => (isSameRecordRef(x) ? previewUpgraded : x));
+    return {
+      action: 'upgrade',
+      targetItem: previewUpgraded,
+      removedItem: null,
+      nextItems,
+      removedDocIds: [],
+      removedRawIds: []
+    };
+  }
+
+  function getItemMediaNamespace(item) {
+    if (!item || typeof item !== 'object') return 'watch';
+    const cat = String(item.category || '').trim();
+    const fmt = String(item.format || '').trim().toUpperCase();
+    const sk = String(item.subKind || item.kind || '').trim();
+    if (
+      cat === 'Манга' || cat === 'Ранобэ' ||
+      cat === 'Манхва' || cat === 'Маньхуа' || cat === 'Додзинси' ||
+      sk === 'Манхва' || sk === 'Маньхуа' || sk === 'Додзинси' || sk === 'Комикс' ||
+      fmt === 'MANGA' || fmt === 'NOVEL' || fmt === 'ONE_SHOT' || fmt === 'DOUJIN' || fmt === 'LIGHT_NOVEL'
+    ) {
+      return 'reading';
+    }
+    return 'watch';
+  }
+
+  function _normalizeTmdbIdValue(item) {
+    if (!item || typeof item !== 'object') return '';
+    const raw = String(item.tmdb || '').trim().toLowerCase();
+    if (raw) {
+      if (raw.includes('/')) return raw.replace(/^\/+/, '');
+      const mt = String(item.tmdbMediaType || '').trim().toLowerCase();
+      if (mt === 'movie' || mt === 'tv') return `${mt}/${raw}`;
+      const cat = String(item.category || '').trim();
+      if (cat === 'Сериал') return `tv/${raw}`;
+      if (cat === 'Фильм') return `movie/${raw}`;
+      return raw;
+    }
+    const tid = Number(item.tmdbId) || 0;
+    if (tid > 0) {
+      const mt = String(item.tmdbMediaType || '').trim().toLowerCase();
+      if (mt === 'movie' || mt === 'tv') return `${mt}/${tid}`;
+      const cat = String(item.category || '').trim();
+      return (cat === 'Сериал' ? 'tv/' : 'movie/') + tid;
+    }
+    return '';
+  }
+
+  function extractItemExternalIdSet(item) {
+    const mals = new Set();
+    if (item && typeof item === 'object') {
+      [item.mal, item.malId, item.mal_id, item.idMal, item.shikiId, item.shiki_id].forEach(v => {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) mals.add(Math.floor(n));
+      });
+    }
+    const aniRaw = Number(item?.aniId || item?.anilistId || 0);
+    const ani = (Number.isFinite(aniRaw) && aniRaw > 0) ? Math.floor(aniRaw) : 0;
+    const tmdb = _normalizeTmdbIdValue(item);
+    const imdbRaw = String(item?.imdbId || item?.imdb_id || '').trim().toLowerCase();
+    const imdb = /^tt\d{4,}$/.test(imdbRaw) ? imdbRaw : '';
+    const md = String(item?.mdId || item?.mangadexId || '').trim();
+    const ns = getItemMediaNamespace(item);
+    return { ns, tmdb, imdb, ani, mals, md };
+  }
+
+  function _setsIntersect(setA, setB) {
+    if (!setA || !setB || !setA.size || !setB.size) return false;
+    for (const v of setA) {
+      if (setB.has(v)) return true;
+    }
+    return false;
+  }
+
+  function haveSharedExternalCatalogId(a, b) {
+    if (!a || !b) return false;
+    const idA = extractItemExternalIdSet(a);
+    const idB = extractItemExternalIdSet(b);
+    if (idA.tmdb && idB.tmdb && idA.tmdb === idB.tmdb) return true;
+    if (idA.imdb && idB.imdb && idA.imdb === idB.imdb) return true;
+    if (idA.ns === idB.ns) {
+      if (_setsIntersect(idA.mals, idB.mals)) return true;
+      if (idA.ani > 0 && idB.ani > 0 && idA.ani === idB.ani) return true;
+      if (idA.md && idB.md && idA.md === idB.md) return true;
+    }
+    return false;
+  }
+
+  function _itemsHaveConflictingExternalIds(a, b) {
+    if (!a || !b) return false;
+    const idA = extractItemExternalIdSet(a);
+    const idB = extractItemExternalIdSet(b);
+    if (idA.tmdb && idB.tmdb && idA.tmdb !== idB.tmdb) return true;
+    if (idA.imdb && idB.imdb && idA.imdb !== idB.imdb) return true;
+    if (idA.ns === idB.ns) {
+      if (idA.ani > 0 && idB.ani > 0 && idA.ani !== idB.ani) return true;
+      if (idA.mals.size > 0 && idB.mals.size > 0 && !_setsIntersect(idA.mals, idB.mals)) return true;
+      if (idA.md && idB.md && idA.md !== idB.md) return true;
+    }
+    return false;
+  }
+
+  function normalizeContentTypeBucket(item) {
+    if (!item || typeof item !== 'object') return '';
+    const ns = getItemMediaNamespace(item);
+    const rawFmt = String(item.format || '').trim().toUpperCase();
+    const cat = String(item.category || '').trim();
+    if (ns === 'reading') {
+      if (rawFmt === 'ONE_SHOT') return 'ONE_SHOT';
+      if (cat === 'Ранобэ' || rawFmt === 'NOVEL' || rawFmt === 'LIGHT_NOVEL') return 'NOVEL';
+      return 'MANGA';
+    }
+    if (rawFmt === 'OVA' || rawFmt === 'OAD') return 'OVA';
+    if (rawFmt === 'SPECIAL' || rawFmt === 'TV_SPECIAL') return 'SPECIAL';
+    if (rawFmt === 'MOVIE' || rawFmt === 'FILM') return 'MOVIE';
+    if (rawFmt === 'MUSIC') return 'MUSIC';
+    if (rawFmt === 'TV' || rawFmt === 'TV_SHORT' || rawFmt === 'ONA') return 'SERIES';
+    const inferred = String(inferNormalizedFormat(item) || '').toUpperCase();
+    if (inferred === 'OVA' || inferred === 'OAD') return 'OVA';
+    if (inferred === 'SPECIAL') return 'SPECIAL';
+    if (inferred === 'MOVIE') return 'MOVIE';
+    if (inferred === 'TV' || inferred === 'TV_SHORT' || inferred === 'ONA') return 'SERIES';
+    if (cat === 'Фильм') return 'MOVIE';
+    if (cat === 'Сериал') return 'SERIES';
+    if (cat === 'Мультфильм') {
+      return (Number(item.eps) > 1 || Number(item.seasons) > 0 || String(item.tmdb || '').startsWith('tv/')) ? 'SERIES' : 'MOVIE';
+    }
+    if (cat === 'Аниме' && Number(item.eps) >= 2) return 'SERIES';
+    return '';
+  }
+
+  function _normExactDupTitle(str, stripBucketSuffix = '') {
+    let s = String(str || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[\(\[](?:(?:мини-)?сериал|тв-?1|tv-?1|1\s*сезон|season\s*1|тв|tv|\d{4})[\)\]]/gi, ' ')
+      .replace(/[«»"'„“”‘’`´:;.,!?~—–\-_/\\|()[\]{}]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (stripBucketSuffix === 'OVA') {
+      s = s.replace(/\s+(?:ova|oad)$/i, '').trim();
+    } else if (stripBucketSuffix === 'MOVIE') {
+      s = s.replace(/\s+(?:movie|film|фильм|полнометражный\s+фильм|the\s+movie)$/i, '').trim();
+    } else if (stripBucketSuffix === 'SPECIAL') {
+      s = s.replace(/\s+(?:special|спешл|спецвыпуск)$/i, '').trim();
+    }
+    return s;
+  }
+
+  function _collectCanonicalTitleVariants(item, bucket = '') {
+    const out = new Set();
+    if (!item || typeof item !== 'object') return out;
+    const raw = [
+      item.titleOrig,
+      item.orig,
+      item.origTitle,
+      item.romaji,
+      item.titleEn,
+      item.en,
+      item.title
+    ];
+    for (const r of raw) {
+      if (!r) continue;
+      const base = _normExactDupTitle(r, '');
+      if (base && base.length >= 2) out.add(base);
+      if (bucket) {
+        const stripped = _normExactDupTitle(r, bucket);
+        if (stripped && stripped.length >= 2) out.add(stripped);
+      }
+      const cjk = extractCjkCore(r);
+      if (cjk && cjk.length >= 2) out.add('cjk:' + cjk);
+    }
+    return out;
+  }
+
+  function _areDupMarkersCompatibleForBucket(a, b, bucket) {
+    const pickMarker = it => {
+      const fields = [it.title, it.titleEn || it.en, it.romaji, it.titleOrig || it.orig || it.origTitle];
+      for (const f of fields) {
+        const m = _extractImportMarker(f || '');
+        if (m) return m;
+      }
+      return '';
+    };
+    const mA = pickMarker(a);
+    const mB = pickMarker(b);
+    if (areSeasonMarkersCompatible(mA, mB)) return true;
+    // Если тип контента у обоих явно OVA/MOVIE/SPECIAL, допускаем отличие лишь в наличии слова «OVA»/«Фильм»/«Спешл» в заголовке одного из них
+    const stripFmtOnly = m => {
+      if (bucket === 'OVA' && m === 'ova') return '';
+      if (bucket === 'MOVIE' && m === 'фильм') return '';
+      if (bucket === 'SPECIAL' && m === 'спешл') return '';
+      return m;
+    };
+    return areSeasonMarkersCompatible(stripFmtOnly(mA), stripFmtOnly(mB));
+  }
+
+  // Точное определение кросс-базового дубликата (Shikimori / AniList / MAL / TMDB):
+  // 1) Общий внешний ID (mal_id/shikiId, aniId, tmdb, imdbId, mdId в одном пространстве имён), ИЛИ
+  // 2) Полное совпадение оригинального/канонического названия, года выхода и типа контента (фильм/сериал/OVA/спешл/манга/ранобэ).
+  function isExactCrossSourceDuplicate(a, b) {
+    if (!a || !b || a === b) return { isDuplicate: false, reason: '' };
+    if (_itemsHaveConflictingExternalIds(a, b)) return { isDuplicate: false, reason: '' };
+    if (haveSharedExternalCatalogId(a, b)) return { isDuplicate: true, reason: 'shared_id' };
+
+    const nsA = getItemMediaNamespace(a);
+    const nsB = getItemMediaNamespace(b);
+    if (nsA !== nsB) return { isDuplicate: false, reason: '' };
+
+    const ya = parseInt(a.year, 10) || 0;
+    const yb = parseInt(b.year, 10) || 0;
+    if (ya < 1900 || yb < 1900 || ya !== yb) return { isDuplicate: false, reason: '' };
+
+    const typeA = normalizeContentTypeBucket(a);
+    const typeB = normalizeContentTypeBucket(b);
+    if (!typeA || !typeB || typeA !== typeB) return { isDuplicate: false, reason: '' };
+
+    if (nsA === 'watch') {
+      const epsA = parseInt(a.eps, 10) || 0;
+      const epsB = parseInt(b.eps, 10) || 0;
+      if (epsA > 0 && epsB > 0 && ((epsA <= 2 && epsB >= 6) || (epsB <= 2 && epsA >= 6))) {
+        return { isDuplicate: false, reason: '' };
+      }
+    }
+
+    if (!_areDupMarkersCompatibleForBucket(a, b, typeA)) {
+      return { isDuplicate: false, reason: '' };
+    }
+
+    const titlesA = _collectCanonicalTitleVariants(a, typeA);
+    const titlesB = _collectCanonicalTitleVariants(b, typeB);
+    if (_setsIntersect(titlesA, titlesB)) {
+      return { isDuplicate: true, reason: 'orig_year_type' };
+    }
+    return { isDuplicate: false, reason: '' };
+  }
+
+  function _scorePosterCandidate(url) {
+    const u = String(url || '').trim();
+    if (!u) return 0;
+    if (/(?:missing|no[_-]?poster|placeholder|default\.png|blank\.)/i.test(u)) return 0;
+    if (/^data:image\//i.test(u)) return 25;
+    if (!/^https?:\/\//i.test(u)) return 0;
+    let s = 100;
+    if (/\/(?:extraLarge|large|original|w500|w780|w600|main_2x)\b/i.test(u)) s += 15;
+    if (/\/(?:preview|x48|x96|w92|w154|w185|thumb)\b/i.test(u)) s -= 15;
+    if (/anilist\.co|tmdb\.org|cub\.|shikimori|shiki|myanimelist|mangadex/i.test(u)) s += 5;
+    return s;
+  }
+
+  function pickBestPosterForMergedItem(a, b) {
+    const pool = [];
+    const seen = new Set();
+    const push = u => {
+      const s = String(u || '').trim();
+      if (!s || seen.has(s) || _scorePosterCandidate(s) <= 0) return;
+      seen.add(s);
+      pool.push(s);
+    };
+    push(a?.poster);
+    (Array.isArray(a?.posterFallbacks) ? a.posterFallbacks : []).forEach(push);
+    push(b?.poster);
+    (Array.isArray(b?.posterFallbacks) ? b.posterFallbacks : []).forEach(push);
+    if (!pool.length) {
+      return { poster: String(a?.poster || b?.poster || '').trim(), posterFallbacks: [] };
+    }
+    const ranked = pool
+      .map((u, idx) => ({ u, idx, score: _scorePosterCandidate(u) }))
+      .sort((x, y) => (y.score - x.score) || (x.idx - y.idx));
+    return {
+      poster: ranked[0].u,
+      posterFallbacks: ranked.map(x => x.u).slice(0, 6)
+    };
+  }
+
+  function pickBestExtRatingForMergedItem(a, b) {
+    const parseR = it => {
+      const v = Number(String(it?.extRating ?? it?.ext ?? '').replace(',', '.'));
+      return (Number.isFinite(v) && v > 0 && v <= 10) ? Math.round(v * 100) / 100 : 0;
+    };
+    const rA = parseR(a);
+    const rB = parseR(b);
+    if (rB > rA) {
+      return {
+        extRating: b?.extRating ?? b?.ext ?? rB,
+        ext: b?.ext ?? b?.extRating ?? rB,
+        extSrc: String(b?.extSrc || b?.src || a?.extSrc || a?.src || '')
+      };
+    }
+    if (rA > 0) {
+      return {
+        extRating: a?.extRating ?? a?.ext ?? rA,
+        ext: a?.ext ?? a?.extRating ?? rA,
+        extSrc: String(a?.extSrc || a?.src || b?.extSrc || b?.src || '')
+      };
+    }
+    return {
+      extRating: a?.extRating || b?.extRating || '',
+      ext: a?.ext || b?.ext || '',
+      extSrc: String(a?.extSrc || a?.src || b?.extSrc || b?.src || '')
+    };
+  }
+
+  // Транзитивное объединение дубликатов в связные группы (BFS) с защитой от склейки разных сезонов/ID
+  function clusterDuplicateItemGroups(itemsList, areSameFn, getPeerIndicesFn = null) {
+    const list = Array.isArray(itemsList) ? itemsList : [];
+    const n = list.length;
+    if (n < 2 || typeof areSameFn !== 'function') return [];
+
+    const visited = new Uint8Array(n);
+    const groups = [];
+
+    for (let i = 0; i < n; i++) {
+      if (visited[i] || !list[i]) continue;
+      visited[i] = 1;
+      const groupIndices = [i];
+      const queue = [i];
+
+      while (queue.length) {
+        const curIdx = queue.shift();
+        const curItem = list[curIdx];
+        const peerIndices = typeof getPeerIndicesFn === 'function'
+          ? getPeerIndicesFn(curIdx, curItem)
+          : null;
+
+        const checkCandidate = j => {
+          if (j === curIdx || j < 0 || j >= n || visited[j]) return;
+          const cand = list[j];
+          if (!cand) return;
+          const exactCur = isExactCrossSourceDuplicate(curItem, cand);
+          if (!exactCur.isDuplicate && !areSameFn(curItem, cand)) return;
+          // Проверяем совместимость со ВСЕМИ уже вошедшими в группу элементами (защита от транзитивного моста между разными сезонами)
+          for (const gIdx of groupIndices) {
+            const member = list[gIdx];
+            if (_itemsHaveConflictingExternalIds(member, cand)) return;
+            // Общий внешний ID (mal_id / shikiId / aniId / tmdb / imdbId / mdId) или точное совпадение (оригинал + год + тип)
+            // считаются авторитетным совпадением и не должны отбрасываться из-за различий SPECIAL vs MOVIE между базами
+            const exactMem = isExactCrossSourceDuplicate(member, cand);
+            if (exactMem.isDuplicate) continue;
+            if (!areFormatsAndEpisodesCompatible(member, cand)) return;
+            const mA = _extractImportMarker(member.title || member.titleEn || member.romaji || '');
+            const mB = _extractImportMarker(cand.title || cand.titleEn || cand.romaji || '');
+            if (!areSeasonMarkersCompatible(mA, mB)) return;
+          }
+          visited[j] = 1;
+          groupIndices.push(j);
+          queue.push(j);
+        };
+
+        if (peerIndices) {
+          for (const j of peerIndices) checkCandidate(j);
+        } else {
+          for (let j = 0; j < n; j++) checkCandidate(j);
+        }
+      }
+
+      if (groupIndices.length > 1) {
+        groups.push(groupIndices.map(idx => list[idx]));
+      }
+    }
+
+    return groups;
+  }
+
+  // Делит найденные группы дубликатов на:
+  // - autoGroups: точные дубликаты (общий ID либо точное совпадение оригинала/названия + года + типа) — склеиваются автоматически без участия пользователя
+  // - manualGroups: нечёткие / спорные совпадения — требуют подтверждения пользователем
+  function splitDuplicateGroupsByAutoEligibility(groups) {
+    const autoGroups = [];
+    const manualGroups = [];
+    for (const grp of (Array.isArray(groups) ? groups : [])) {
+      if (!Array.isArray(grp) || grp.length < 2) continue;
+      // Проверяем, что группа связна по точным кросс-базовым правилам и не имеет конфликтов ID
+      let hasConflict = false;
+      for (let i = 0; i < grp.length && !hasConflict; i++) {
+        for (let j = i + 1; j < grp.length; j++) {
+          if (_itemsHaveConflictingExternalIds(grp[i], grp[j])) {
+            hasConflict = true;
+            break;
+          }
+        }
+      }
+      if (hasConflict) {
+        manualGroups.push(grp);
+        continue;
+      }
+      const seen = new Uint8Array(grp.length);
+      seen[0] = 1;
+      const q = [0];
+      let reached = 1;
+      while (q.length) {
+        const u = q.shift();
+        for (let v = 0; v < grp.length; v++) {
+          if (seen[v]) continue;
+          if (isExactCrossSourceDuplicate(grp[u], grp[v]).isDuplicate) {
+            seen[v] = 1;
+            reached++;
+            q.push(v);
+          }
+        }
+      }
+      if (reached === grp.length) autoGroups.push(grp);
+      else manualGroups.push(grp);
+    }
+    return { autoGroups, manualGroups };
+  }
+
+  // Дедупликация одинаковых частей внутри одной франшизы (сохраняет лучший постер, рейтинг и пользовательский прогресс)
+  function deduplicateFranchiseParts(partsList) {
+    const list = (Array.isArray(partsList) ? partsList : []).filter(x => x && typeof x === 'object');
+    if (list.length < 2) return list.slice();
+
+    const statusPriority = st => {
+      if (st === 'Просмотрено/Прочитано') return 5;
+      if (st === 'Пересматриваю') return 4;
+      if (st === 'Смотрю/Читаю') return 3;
+      if (st === 'Отложено') return 2;
+      if (st === 'Брошено') return 1;
+      return 0;
+    };
+    const hasRuStr = s => /[а-яё]/i.test(String(s || ''));
+    const partQualityScore = it => {
+      let s = 0;
+      const ids = extractItemExternalIdSet(it);
+      if (ids.ani || ids.mals.size || ids.tmdb || ids.imdb || ids.md) s += 40;
+      s += statusPriority(it.status) * 6;
+      if (Number(it.rating) > 0) s += 20;
+      if (hasRuStr(it.title)) s += 8;
+      s += Math.round(_scorePosterCandidate(it.poster) / 10);
+      const er = Number(String(it.extRating ?? it.ext ?? '').replace(',', '.')) || 0;
+      if (er > 0) s += Math.min(10, er);
+      if (it.description || it.desc) s += 4;
+      return s;
+    };
+
+    const areFranchisePartsDuplicate = (a, b) => {
+      if (_itemsHaveConflictingExternalIds(a, b)) return false;
+      if (isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
+      // Дополнительно внутри одной франшизы: одинаковые название + год + тип (даже если один из элементов без внешнего ID)
+      const nsA = getItemMediaNamespace(a);
+      const nsB = getItemMediaNamespace(b);
+      if (nsA !== nsB) return false;
+      const ya = parseInt(a.year, 10) || 0;
+      const yb = parseInt(b.year, 10) || 0;
+      if (ya > 0 && yb > 0 && ya !== yb) return false;
+      if (ya <= 0 && yb <= 0) return false;
+      const typeA = normalizeContentTypeBucket(a);
+      const typeB = normalizeContentTypeBucket(b);
+      if (typeA && typeB && typeA !== typeB) return false;
+      if (!typeA && !typeB) return false;
+      if (!_areDupMarkersCompatibleForBucket(a, b, typeA || typeB)) return false;
+      const epsA = parseInt(a.eps, 10) || 0;
+      const epsB = parseInt(b.eps, 10) || 0;
+      if (nsA === 'watch' && epsA > 0 && epsB > 0 && ((epsA <= 2 && epsB >= 6) || (epsB <= 2 && epsA >= 6))) return false;
+      const tA = _collectCanonicalTitleVariants(a, typeA || typeB);
+      const tB = _collectCanonicalTitleVariants(b, typeA || typeB);
+      return _setsIntersect(tA, tB);
+    };
+
+    const clusters = [];
+    const visited = new Uint8Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      if (visited[i]) continue;
+      visited[i] = 1;
+      const grp = [list[i]];
+      for (let j = i + 1; j < list.length; j++) {
+        if (visited[j]) continue;
+        if (grp.some(member => areFranchisePartsDuplicate(member, list[j])) && !grp.some(member => _itemsHaveConflictingExternalIds(member, list[j]))) {
+          visited[j] = 1;
+          grp.push(list[j]);
+        }
+      }
+      clusters.push(grp);
+    }
+
+    return clusters.map(grp => {
+      if (grp.length === 1) return grp[0];
+      const ranked = grp.slice().sort((x, y) => partQualityScore(y) - partQualityScore(x));
+      let merged = { ...ranked[0] };
+      const mergedIds = [];
+      const pushId = x => {
+        if (x && x.id != null && !mergedIds.includes(String(x.id))) mergedIds.push(String(x.id));
+      };
+      pushId(merged);
+
+      for (let k = 1; k < ranked.length; k++) {
+        const other = ranked[k];
+        pushId(other);
+
+        // Лучший постер и запасные постеры
+        const bestPoster = pickBestPosterForMergedItem(merged, other);
+        if (bestPoster.poster) merged.poster = bestPoster.poster;
+        if (bestPoster.posterFallbacks.length) merged.posterFallbacks = bestPoster.posterFallbacks;
+
+        // Лучший внешний рейтинг
+        const bestRating = pickBestExtRatingForMergedItem(merged, other);
+        if (bestRating.extRating) merged.extRating = bestRating.extRating;
+        if (bestRating.ext) merged.ext = bestRating.ext;
+        if (bestRating.extSrc) merged.extSrc = bestRating.extSrc;
+
+        // Пользовательский статус, оценка и прогресс
+        if (statusPriority(other.status) > statusPriority(merged.status)) merged.status = other.status;
+        const mrA = Number(merged.rating) || 0;
+        const mrB = Number(other.rating) || 0;
+        if (mrB > mrA) merged.rating = other.rating;
+        merged.fav = Boolean(merged.fav || other.fav);
+        merged.pin = Boolean(merged.pin || other.pin);
+        merged.watchedEps = Math.max(Number(merged.watchedEps) || 0, Number(other.watchedEps) || 0);
+        merged.eps = Math.max(Number(merged.eps) || 0, Number(other.eps) || 0);
+        if (!merged.dur && other.dur) merged.dur = other.dur;
+        if (!merged.year && other.year) merged.year = other.year;
+        if (!merged.format && other.format) merged.format = other.format;
+
+        // Внешние ID со всех баз
+        if (!Number(merged.aniId) && Number(other.aniId) > 0) merged.aniId = Number(other.aniId);
+        if (!Number(merged.mal) && Number(other.mal) > 0) merged.mal = Number(other.mal);
+        if (!Number(merged.shikiId) && Number(other.shikiId) > 0) merged.shikiId = Number(other.shikiId);
+        if (!merged.mal && merged.shikiId) merged.mal = merged.shikiId;
+        if (!merged.tmdb && other.tmdb) merged.tmdb = other.tmdb;
+        if (!merged.imdbId && other.imdbId) merged.imdbId = other.imdbId;
+        if (!merged.mdId && other.mdId) merged.mdId = other.mdId;
+
+        // Русское название в приоритете с сохранением оригинала
+        if (hasRuStr(other.title) && !hasRuStr(merged.title)) {
+          if (!merged.titleEn && merged.title) merged.titleEn = merged.title;
+          merged.title = other.title;
+        }
+        ['titleEn', 'en', 'romaji', 'titleOrig', 'orig', 'description', 'desc', 'studio', 'author', 'trailerId'].forEach(f => {
+          if (!merged[f] && other[f]) merged[f] = other[f];
+        });
+        if (Array.isArray(other.tags) && other.tags.length) {
+          merged.tags = [...new Set([...(Array.isArray(merged.tags) ? merged.tags : []), ...other.tags])];
+        }
+      }
+      if (mergedIds.length > 1) merged._mergedPartIds = mergedIds;
+      return merged;
+    });
+  }
+
+  // Идемпотентный планировщик слияния дубликатов: удаляет дубликаты по ссылке на объект (не теряя победителя даже при совпадении id)
+  // и формирует полный список docId + rawId для надёжной очистки облака и локального кэша.
+  function planDuplicateMerge(itemsList, groups, scoreFn, mergeFn, opts = {}) {
+    const list = Array.isArray(itemsList) ? itemsList : [];
+    const grpList = Array.isArray(groups) ? groups : [];
+    const uid = String(opts.uid || '');
+    const nowTs = Number(opts.nowTs) || Date.now();
+    const getDocId = typeof opts.getDocIdFn === 'function'
+      ? opts.getDocIdFn
+      : (it => (it && it._docId) ? String(it._docId) : (uid ? `${uid}_${it.id}` : String(it.id)));
+
+    const removedRefSet = new Set();
+    const winnerByRef = new Map();
+    const winners = [];
+    const removedItems = [];
+    const removedDocIdsSet = new Set();
+    const removedRawIdsSet = new Set();
+
+    grpList.forEach(grp => {
+      if (!Array.isArray(grp) || grp.length < 2) return;
+      const sorted = [...grp].sort((x, y) => (Number(scoreFn(y)) || 0) - (Number(scoreFn(x)) || 0));
+      const baseRef = sorted[0];
+      let winner = { ...baseRef };
+      for (let k = 1; k < sorted.length; k++) {
+        const dupRef = sorted[k];
+        winner = mergeFn(winner, dupRef);
+        removedRefSet.add(dupRef);
+        removedItems.push(dupRef);
+        if (dupRef && dupRef.id != null) {
+          const rawId = String(dupRef.id);
+          // Никогда не помечаем ID победителя как удалённый, если у дубля случайно совпал тот же id
+          if (String(winner.id) !== rawId) {
+            removedRawIdsSet.add(rawId);
+            if (uid) removedDocIdsSet.add(`${uid}_${rawId}`);
+          }
+        }
+        const pId = getDocId(dupRef);
+        const wDocId = getDocId(winner);
+        if (pId && pId !== wDocId) removedDocIdsSet.add(String(pId));
+        if (dupRef?._docId && String(dupRef._docId) !== wDocId) removedDocIdsSet.add(String(dupRef._docId));
+      }
+      winner.updatedAt = Math.max(Number(winner.updatedAt || 0) + 1, nowTs);
+      winnerByRef.set(baseRef, winner);
+      winners.push(winner);
+    });
+
+    const nextItems = [];
+    for (const it of list) {
+      if (removedRefSet.has(it)) continue;
+      nextItems.push(winnerByRef.get(it) || it);
+    }
+
+    return {
+      nextItems,
+      winners,
+      removedItems,
+      removedDocIds: [...removedDocIdsSet],
+      removedRawIds: [...removedRawIdsSet]
+    };
+  }
+
+  // --- Шаг 2: Парсинг длительности, чистая мета-строка мини-карточек и скрытие пустой «Моей оценки» ---
+  function parseDurationToMinutes(raw) {
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+    }
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || /^(?:unknown|n\/a|none|не\s*указан[оа]?|-|—)$/i.test(s)) return 0;
+
+    // Формат «1:52» или «01:52:00» (часы:минуты)
+    const colonMatch = s.match(/^(\d{1,2})\s*:\s*(\d{2})(?:\s*:\s*\d{2})?$/);
+    if (colonMatch) {
+      const h = Number(colonMatch[1]) || 0;
+      const m = Number(colonMatch[2]) || 0;
+      return h * 60 + m;
+    }
+
+    // Формат «1 hr 52 min», «2 hr», «1 ч 45 мин», «2 часа 10 мин.»
+    const hrMatch = s.match(/(\d+(?:[.,]\d+)?)\s*(?:hr|hrs|hour|hours|h|ч|час|часа|часов)(?=$|[^a-zа-яё])/i);
+    const minMatch = s.match(/(\d+(?:[.,]\d+)?)\s*(?:min|mins|minute|minutes|m|мин|минут|минуты|минута)(?=$|[^a-zа-яё])/i);
+    if (hrMatch || minMatch) {
+      const hrs = hrMatch ? parseFloat(hrMatch[1].replace(',', '.')) || 0 : 0;
+      const mins = minMatch ? parseFloat(minMatch[1].replace(',', '.')) || 0 : 0;
+      const total = Math.round(hrs * 60 + mins);
+      return total > 0 ? total : 0;
+    }
+
+    // Чистое число (минуты)
+    const numMatch = s.match(/^(\d+(?:[.,]\d+)?)$/);
+    if (numMatch) {
+      const v = Math.round(parseFloat(numMatch[1].replace(',', '.')) || 0);
+      return v > 0 ? v : 0;
+    }
+    return 0;
+  }
+
+  function shouldReplaceItemDurationWithCatalog(item, catalogDur, opts = {}) {
+    const dbDur = Math.max(0, Math.round(Number(catalogDur) || 0));
+    if (!item || typeof item !== 'object' || dbDur <= 0) return false;
+    if (opts.forceManual) return true;
+    const curDur = Math.max(0, Math.round(Number(item.dur) || 0));
+    if (curDur === dbDur) return false;
+    if (curDur <= 0) return true;
+    const hasCatalogLink = Boolean(
+      item.tmdb || item.aniId || item.mal || item.shikiId || item.imdbId
+    );
+    if (item.isManual && !hasCatalogLink) return false;
+    // Заменяем устаревшую заглушку 24 мин / 105 мин / 110 мин или некорректную длительность у привязанных тайтлов
+    if (curDur === 24 || curDur === 105 || curDur === 110) return true;
+    const fmt = String(item.format || '').trim().toUpperCase();
+    const isMovie = item.category === 'Фильм' || fmt === 'MOVIE' || String(item.tmdb || '').startsWith('movie/');
+    if (isMovie && hasCatalogLink) return true;
+    if (hasCatalogLink && Math.abs(curDur - dbDur) >= 5) return true;
+    return false;
+  }
+
+  function formatMiniCardMetaLine(item, fmtLabel = '', opts = {}) {
+    if (!item || typeof item !== 'object') return '';
+    const yearStr = String(item.year || '').trim();
+    const fmtStr = String(fmtLabel || '').trim();
+    const cat = String(item.category || '').trim();
+    const fmtUpper = String(item.format || '').trim().toUpperCase();
+    const isMovie = cat === 'Фильм' || fmtUpper === 'MOVIE' || String(item.tmdb || '').startsWith('movie/');
+    const isRead = isReadCategory(cat);
+    const unit = isRead ? 'гл.' : 'эп.';
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    const watched = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
+
+    let epsStr = '';
+    if (!isMovie) {
+      const showProgress = Boolean(opts.includeProgress)
+        && isTrackableProgressItem(item)
+        && (
+          item.status === 'Смотрю/Читаю'
+          || item.status === 'Пересматриваю'
+          || (watched > 0 && (total === 0 || watched < total) && item.status !== 'Просмотрено/Прочитано')
+        );
+      if (showProgress) {
+        if (total > 0) epsStr = `${Math.min(watched, total)} / ${total} ${unit}`;
+        else if (watched > 0) epsStr = `${watched} ${unit}`;
+      } else if (total > 0) {
+        epsStr = `${total} ${unit}`;
+      }
+    }
+
+    return [yearStr, fmtStr, epsStr].filter(Boolean).join(' • ');
+  }
+
+  function resolveTitleRatingDisplay(item) {
+    const it = item && typeof item === 'object' ? item : {};
+    const myNum = parseFloat(String(it.rating || '').replace(',', '.')) || 0;
+    const hasMyRating = myNum > 0;
+    const myRating = hasMyRating ? String(it.rating).trim() : '';
+
+    const rawExt = it.extRating != null && String(it.extRating).trim() !== ''
+      ? String(it.extRating).trim()
+      : (it.ext != null ? String(it.ext).trim() : '');
+    const extNum = parseFloat(rawExt.replace(',', '.')) || 0;
+    const hasExtRating = extNum > 0;
+    const extRating = hasExtRating ? rawExt : '';
+    const extSrc = String(it.extSrc || it.src || '').trim();
+
+    return {
+      hasMyRating,
+      myRating,
+      myRatingLabel: hasMyRating ? `★ ${myRating} / 10` : '',
+      hasExtRating,
+      extRating,
+      extSrc,
+      extRatingLabel: hasExtRating ? `★ ${extRating}${extSrc ? ` (${extSrc})` : ''}` : ''
+    };
+  }
+
+  function formatTitleRatingLine(item) {
+    const info = resolveTitleRatingDisplay(item);
+    const parts = [];
+    if (info.hasMyRating) {
+      parts.push(`★ Моя оценка: ${info.myRating}/10`);
+    }
+    if (info.hasExtRating) {
+      const prefix = info.hasMyRating ? '' : '★ ';
+      parts.push(`${prefix}Рейтинг сообщества: ${info.extRating}${info.extSrc ? ` (${info.extSrc})` : ''}`);
+    }
+    let text = parts.join(' | ');
+    const c = item && typeof item === 'object' ? item.criteria : null;
+    if (info.hasMyRating && c && typeof c === 'object') {
+      text += ` · [Сюжет: ${c.story} | Рисовка: ${c.art} | Герои: ${c.chars} | Музыка: ${c.music}]`;
+    }
+    return text;
+  }
+
+  // --- Шаг 3: Фильтрация и очистка альтернативных названий (без лишних языков и дублей латиницей) ---
+  const ALT_FORBIDDEN_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0E00-\u0E7F\u0900-\u0DFF\u0370-\u03FF\u0530-\u058F\u10A0-\u10FF\u1EA0-\u1EFF\u0110\u0111]/;
+  const ALT_NON_RU_CYRILLIC_RE = /[іїєґўђјљњћџѕ]/i;
+  const ALT_UKRAINIAN_WORD_RE = /(?:^|[^а-яёіїєґ])(мисливець|мисливці|хлопець|хлопці|дівчина|дівчата|кохання|подорож|подорожі|пригоди|таємниця|володар|серце|лицар|лицарі|переродження|повернення|полювання|помста|оповідь|наречена|життєпис|підземелля|світанок)(?=$|[^а-яёіїєґ])/i;
+  const ALT_NON_EN_LATIN_DIACRITIC_RE = /[ąćęłńśźżčďěňřšťůžğışİçăşț]/i;
+  const ALT_CYRILLIC_RE = /[а-яё]/i;
+  const ALT_LATIN_RE = /[a-z]/i;
+  const ALT_NATIVE_CJK_RE = /[\u3040-\u30FF\u4E00-\u9FFF\u3400-\u4DBF\uAC00-\uD7AF]/;
+
+  function _pickFirstNonEmptyTitleStr(val) {
+    if (Array.isArray(val)) {
+      for (const el of val) {
+        const s = String(el || '').trim();
+        if (s) return s;
+      }
+      return '';
+    }
+    return String(val || '').trim();
+  }
+
+  function _isCleanRussianAltTitle(str) {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    if (!ALT_CYRILLIC_RE.test(s)) return false;
+    if (ALT_FORBIDDEN_SCRIPT_RE.test(s)) return false;
+    if (ALT_NON_RU_CYRILLIC_RE.test(s)) return false;
+    if (ALT_UKRAINIAN_WORD_RE.test(s)) return false;
+    return true;
+  }
+
+  function _isCleanLatinAltTitle(str) {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    if (!ALT_LATIN_RE.test(s)) return false;
+    if (ALT_CYRILLIC_RE.test(s)) return false;
+    if (ALT_NATIVE_CJK_RE.test(s)) return false;
+    if (ALT_FORBIDDEN_SCRIPT_RE.test(s)) return false;
+    if (ALT_NON_EN_LATIN_DIACRITIC_RE.test(s)) return false;
+    return true;
+  }
+
+  function _isCleanNativeOriginalTitle(str) {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    if (!ALT_NATIVE_CJK_RE.test(s)) return false;
+    if (ALT_FORBIDDEN_SCRIPT_RE.test(s)) return false;
+    if (ALT_CYRILLIC_RE.test(s)) return false;
+    return true;
+  }
+
+  function normalizeAltTitleComparisonKey(str, stripYear = false) {
+    let s = String(str || '').normalize('NFKC').toLowerCase();
+    s = s.replace(/ё/g, 'е').replace(/[×✕✖*]/g, 'x');
+    s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (stripYear) {
+      s = s.replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ').replace(/\b(?:19|20)\d{2}\b/g, ' ');
+    }
+    return s.replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
+  function extractCleanAlternativeTitles(item, mediaMeta = null) {
+    const it = item && typeof item === 'object' ? item : {};
+    const meta = mediaMeta && typeof mediaMeta === 'object' ? mediaMeta : null;
+    const metaTitle = meta && meta.title && typeof meta.title === 'object' ? meta.title : null;
+
+    const mainTitle = _pickFirstNonEmptyTitleStr(it.title);
+    const mainIsRussian = _isCleanRussianAltTitle(mainTitle);
+    const mainIsLatin = _isCleanLatinAltTitle(mainTitle);
+
+    const seenExact = new Set();
+    const seenBase = new Set();
+    const registerIfUnique = candidate => {
+      const val = String(candidate || '').trim();
+      if (!val) return false;
+      const exact = normalizeAltTitleComparisonKey(val, false);
+      const base = normalizeAltTitleComparisonKey(val, true);
+      if (!exact) return false;
+      if (seenExact.has(exact)) return false;
+      if (base && base.length >= 4 && seenBase.has(base)) return false;
+      seenExact.add(exact);
+      if (base && base.length >= 4) seenBase.add(base);
+      return true;
+    };
+
+    if (mainTitle) registerIfUnique(mainTitle);
+
+    const rawAltParts = String(it.alt || '')
+      .split(/\s*(?:,|\/|;|\||\n)\s*/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const metaSynonyms = Array.isArray(meta?.synonyms)
+      ? meta.synonyms.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+    const altPool = [...metaSynonyms, ...rawAltParts];
+
+    const rawRu = _pickFirstNonEmptyTitleStr(metaTitle?.russian)
+      || _pickFirstNonEmptyTitleStr(meta?.russian)
+      || _pickFirstNonEmptyTitleStr(it.titleRu);
+    const rawEn = _pickFirstNonEmptyTitleStr(it.titleEn)
+      || _pickFirstNonEmptyTitleStr(it.en)
+      || _pickFirstNonEmptyTitleStr(metaTitle?.english);
+    const rawRomaji = _pickFirstNonEmptyTitleStr(it.romaji)
+      || _pickFirstNonEmptyTitleStr(metaTitle?.romaji);
+    const rawOrig = _pickFirstNonEmptyTitleStr(metaTitle?.native)
+      || _pickFirstNonEmptyTitleStr(it.titleOrig)
+      || _pickFirstNonEmptyTitleStr(it.orig);
+
+    const out = [];
+
+    // 1. Русское название — только если в основном заголовке НЕ русское
+    if (!mainIsRussian) {
+      let ruCand = _isCleanRussianAltTitle(rawRu) ? rawRu : '';
+      if (!ruCand) {
+        ruCand = altPool.find(c => _isCleanRussianAltTitle(c)) || '';
+      }
+      if (ruCand && registerIfUnique(ruCand)) {
+        out.push({ key: 'ru', label: 'Русское', value: ruCand });
+      }
+    }
+
+    // 2. Английское название — если в основном заголовке русское (или иероглифы/ромадзи, отличные от английского)
+    const mainMatchesRomaji = Boolean(
+      mainIsLatin && rawRomaji && normalizeAltTitleComparisonKey(mainTitle, true) === normalizeAltTitleComparisonKey(rawRomaji, true)
+    );
+    const allowEnSlot = mainIsRussian || !mainIsLatin || mainMatchesRomaji;
+    if (allowEnSlot) {
+      let enCand = _isCleanLatinAltTitle(rawEn) ? rawEn : '';
+      if (!enCand && _isCleanLatinAltTitle(rawOrig) && !_isCleanLatinAltTitle(rawRomaji)) {
+        enCand = rawOrig;
+      }
+      if (enCand && registerIfUnique(enCand)) {
+        out.push({ key: 'en', label: 'Английское', value: enCand });
+      }
+    }
+
+    // 3. Ромадзи — японское название латиницей (без дублирования основного или английского)
+    if (_isCleanLatinAltTitle(rawRomaji) && registerIfUnique(rawRomaji)) {
+      out.push({ key: 'romaji', label: 'Ромадзи', value: rawRomaji });
+    }
+
+    // 4. Оригинальное название — японское иероглифами/каной (или оригинальное название на родном языке без мусорных языков и дублей)
+    let origCand = _isCleanNativeOriginalTitle(rawOrig) ? rawOrig : '';
+    if (!origCand) {
+      origCand = altPool.find(c => _isCleanNativeOriginalTitle(c)) || '';
+    }
+    if (!origCand && mainIsRussian && rawOrig && !ALT_FORBIDDEN_SCRIPT_RE.test(rawOrig) && !ALT_CYRILLIC_RE.test(rawOrig) && ALT_LATIN_RE.test(rawOrig)) {
+      origCand = rawOrig;
+    }
+    if (origCand && registerIfUnique(origCand)) {
+      out.push({ key: 'orig', label: 'Оригинал', value: origCand });
+    }
+
+    return out;
+  }
+
+  // --- Шаг 4: Сортировка коллекции по дате последнего действия, любимые персонажи и зум постера ---
+  function getItemLastActivityTs(item) {
+    if (!item || typeof item !== 'object') return 0;
+    const toTs = v => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const rawId = toTs(item.id);
+    const bornTs = rawId > 1e14 ? Math.floor(rawId / 1000) : (rawId > 1e11 && rawId < 1e13 ? rawId : 0);
+    return Math.max(
+      toTs(item.lastActionAt),
+      toTs(item.updatedAt),
+      toTs(item.addedAt),
+      bornTs
+    );
+  }
+
+  function compareCollectionItems(a, b, sortMode = 'dateDesc') {
+    const pinDiff = (b && b.pin ? 1 : 0) - (a && a.pin ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+
+    const mode = String(sortMode || 'dateDesc');
+    const idA = Number(a?.id) || 0;
+    const idB = Number(b?.id) || 0;
+    const tsA = getItemLastActivityTs(a);
+    const tsB = getItemLastActivityTs(b);
+    const numVal = v => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    if (mode === 'dateAsc') {
+      if (tsA !== tsB) return tsA - tsB;
+      return idA - idB;
+    }
+    if (mode === 'titleAsc') {
+      return String(a?.title || '').localeCompare(String(b?.title || ''), 'ru');
+    }
+    if (mode === 'ratingDesc') {
+      const diff = numVal(b?.rating) - numVal(a?.rating);
+      if (diff !== 0) return diff;
+    } else if (mode === 'extDesc') {
+      const diff = numVal(b?.extRating) - numVal(a?.extRating);
+      if (diff !== 0) return diff;
+    } else if (mode === 'yearDesc') {
+      const diff = numVal(b?.year) - numVal(a?.year);
+      if (diff !== 0) return diff;
+    } else if (mode === 'yearAsc') {
+      const diff = (numVal(a?.year) || 9999) - (numVal(b?.year) || 9999);
+      if (diff !== 0) return diff;
+    }
+
+    if (tsB !== tsA) return tsB - tsA;
+    if (idB !== idA) return idB - idA;
+    return String(a?.title || '').localeCompare(String(b?.title || ''), 'ru');
+  }
+
+  function getFavCharacterKey(ch) {
+    if (!ch || typeof ch !== 'object') return '';
+    return String(ch.enName || ch.name || '').trim().toLowerCase();
+  }
+
+  function normalizeFavCharacterEntry(ch) {
+    if (!ch || typeof ch !== 'object') return null;
+    const name = String(ch.name || ch.enName || '').trim();
+    const enName = String(ch.enName || ch.name || '').trim();
+    if (!name && !enName) return null;
+    const entry = {
+      name: name || enName,
+      enName: enName || name,
+      img: String(ch.img || '').trim(),
+      vaName: String(ch.vaName || '').trim(),
+      vaEn: String(ch.vaEn || '').trim(),
+      vaImg: String(ch.vaImg || '').trim(),
+      role: String(ch.role || 'MAIN').trim().toUpperCase() === 'SUPPORTING' ? 'SUPPORTING' : 'MAIN'
+    };
+    if (ch.isLiveActor) entry.isLiveActor = true;
+    const srcTitle = String(ch.sourceTitle || '').trim();
+    if (srcTitle) entry.sourceTitle = srcTitle;
+    const srcTitleEn = String(ch.sourceTitleEn || '').trim();
+    if (srcTitleEn) entry.sourceTitleEn = srcTitleEn;
+    const srcId = ch.sourceId != null ? String(ch.sourceId).trim() : '';
+    if (srcId) entry.sourceId = srcId;
+    const srcCat = String(ch.sourceCat || '').trim();
+    if (srcCat) entry.sourceCat = srcCat;
+    const srcAniId = Number(ch.sourceAniId);
+    if (Number.isFinite(srcAniId) && srcAniId > 0) entry.sourceAniId = srcAniId;
+    const srcMal = Number(ch.sourceMal);
+    if (Number.isFinite(srcMal) && srcMal > 0) entry.sourceMal = srcMal;
+    const srcShikiId = ch.sourceShikiId != null ? String(ch.sourceShikiId).trim() : '';
+    if (srcShikiId) entry.sourceShikiId = srcShikiId;
+    const srcTmdb = String(ch.sourceTmdb || '').trim();
+    if (srcTmdb) entry.sourceTmdb = srcTmdb;
+    const srcMdId = String(ch.sourceMdId || '').trim();
+    if (srcMdId) entry.sourceMdId = srcMdId;
+    const srcPoster = String(ch.sourcePoster || '').trim();
+    if (srcPoster) entry.sourcePoster = srcPoster;
+    const srcYear = String(ch.sourceYear || '').trim();
+    if (srcYear) entry.sourceYear = srcYear;
+    const srcFormat = String(ch.sourceFormat || '').trim();
+    if (srcFormat) entry.sourceFormat = srcFormat;
+    const addedAt = Number(ch.addedAt);
+    entry.addedAt = Number.isFinite(addedAt) && addedAt > 0 ? addedAt : Date.now();
+    return entry;
+  }
+
+  function resolveFavCharacterSourceTarget(favChar, collectionItems) {
+    if (!favChar || typeof favChar !== 'object') return null;
+    const list = Array.isArray(collectionItems) ? collectionItems.filter(Boolean) : [];
+    const srcId = favChar.sourceId != null ? String(favChar.sourceId).trim() : '';
+    const srcAniId = Number(favChar.sourceAniId) > 0 ? Number(favChar.sourceAniId) : 0;
+    const srcMal = Number(favChar.sourceMal) > 0 ? Number(favChar.sourceMal) : 0;
+    const srcShikiId = favChar.sourceShikiId != null ? String(favChar.sourceShikiId).trim() : '';
+    const srcTmdb = String(favChar.sourceTmdb || '').trim();
+    const srcMdId = String(favChar.sourceMdId || '').trim();
+    const srcCat = String(favChar.sourceCat || '').trim();
+    const srcTitle = String(favChar.sourceTitle || '').trim();
+    const srcTitleEn = String(favChar.sourceTitleEn || '').trim();
+
+    const norm = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const srcTitleNorm = norm(srcTitle);
+    const srcTitleEnNorm = norm(srcTitleEn);
+
+    // 1. Exact ID match in user's collection
+    let matched = null;
+    if (srcId) {
+      matched = list.find(it => it.id != null && String(it.id).trim() === srcId) || null;
+    }
+    if (!matched && srcAniId) {
+      matched = list.find(it => Number(it.aniId) === srcAniId && (!srcCat || it.category === srcCat))
+        || list.find(it => Number(it.aniId) === srcAniId) || null;
+    }
+    if (!matched && srcMal) {
+      matched = list.find(it => Number(it.mal) === srcMal && (!srcCat || it.category === srcCat))
+        || list.find(it => Number(it.mal) === srcMal) || null;
+    }
+    if (!matched && srcShikiId) {
+      matched = list.find(it => it.shikiId != null && String(it.shikiId).trim() === srcShikiId) || null;
+    }
+    if (!matched && srcTmdb) {
+      matched = list.find(it => String(it.tmdb || '').trim() === srcTmdb) || null;
+    }
+    if (!matched && srcMdId) {
+      matched = list.find(it => String(it.mdId || '').trim() === srcMdId) || null;
+    }
+
+    // 2. Title match in user's collection (supports legacy favChars that only stored sourceTitle)
+    if (!matched && (srcTitleNorm || srcTitleEnNorm)) {
+      const candidates = list.filter(it => {
+        const names = [it.title, it.titleEn, it.titleRomaji, it.titleOrig].map(norm).filter(Boolean);
+        return (srcTitleNorm && names.includes(srcTitleNorm)) || (srcTitleEnNorm && names.includes(srcTitleEnNorm));
+      });
+      if (candidates.length) {
+        matched = (srcCat ? candidates.find(it => it.category === srcCat) : null) || candidates[0];
+      }
+    }
+
+    if (matched) {
+      return { matchedInCollection: true, item: matched };
+    }
+
+    // 3. Fallback synthetic catalog item so openFullTitlePage can still open it directly
+    if (!srcTitle && !srcTitleEn && !srcAniId && !srcMal && !srcTmdb && !srcMdId) {
+      return null;
+    }
+    const synthetic = {
+      title: srcTitle || srcTitleEn || 'Без названия',
+      titleEn: srcTitleEn || '',
+      category: srcCat || 'Аниме'
+    };
+    if (srcAniId) synthetic.aniId = srcAniId;
+    if (srcMal) synthetic.mal = srcMal;
+    if (srcShikiId) synthetic.shikiId = srcShikiId;
+    if (srcTmdb) synthetic.tmdb = srcTmdb;
+    if (srcMdId) synthetic.mdId = srcMdId;
+    if (favChar.sourcePoster) synthetic.poster = String(favChar.sourcePoster).trim();
+    if (favChar.sourceYear) synthetic.year = String(favChar.sourceYear).trim();
+    if (favChar.sourceFormat) synthetic.format = String(favChar.sourceFormat).trim();
+    return { matchedInCollection: false, item: synthetic };
+  }
+
+  function toggleFavoriteCharacter(list, ch) {
+    const arr = Array.isArray(list) ? list.filter(Boolean) : [];
+    const key = getFavCharacterKey(ch);
+    if (!key) return { list: arr.slice(), added: false, entry: null };
+    const exists = arr.some(f => getFavCharacterKey(f) === key);
+    if (exists) {
+      return {
+        list: arr.filter(f => getFavCharacterKey(f) !== key),
+        added: false,
+        entry: null
+      };
+    }
+    const entry = normalizeFavCharacterEntry(ch);
+    if (!entry) return { list: arr.slice(), added: false, entry: null };
+    return {
+      list: [entry, ...arr],
+      added: true,
+      entry
+    };
+  }
+
+  function computePosterZoomScale(currentScale, actionOrDelta, opts = {}) {
+    const min = Number.isFinite(Number(opts.min)) ? Number(opts.min) : 0.5;
+    const max = Number.isFinite(Number(opts.max)) ? Number(opts.max) : 4;
+    const wheelStep = Number.isFinite(Number(opts.wheelStep)) ? Number(opts.wheelStep) : 0.2;
+    const buttonStep = Number.isFinite(Number(opts.buttonStep)) ? Number(opts.buttonStep) : 0.35;
+    const cur = Number.isFinite(Number(currentScale)) && Number(currentScale) > 0 ? Number(currentScale) : 1;
+
+    let next = cur;
+    if (actionOrDelta === 'reset') {
+      next = 1;
+    } else if (actionOrDelta === 'in') {
+      next = cur + buttonStep;
+    } else if (actionOrDelta === 'out') {
+      next = cur - buttonStep;
+    } else if (actionOrDelta === 'toggle') {
+      next = cur > 1.05 ? 1 : 2;
+    } else if (typeof actionOrDelta === 'number') {
+      if (actionOrDelta < 0) next = cur + wheelStep;
+      else if (actionOrDelta > 0) next = cur - wheelStep;
+    } else if (actionOrDelta && typeof actionOrDelta === 'object') {
+      if (actionOrDelta.mode === 'factor') {
+        const factor = Number(actionOrDelta.factor);
+        if (Number.isFinite(factor) && factor > 0) next = cur * factor;
+      } else {
+        const dy = Number(actionOrDelta.deltaY) || 0;
+        if (dy < 0) next = cur + wheelStep;
+        else if (dy > 0) next = cur - wheelStep;
+      }
+    }
+
+    const clamped = Math.max(min, Math.min(max, next));
+    return Math.round(clamped * 100) / 100;
+  }
+
+  function clampPosterPanOffset(tx, ty, scale, stageW, stageH, imgW, imgH) {
+    const s = Number(scale) || 1;
+    if (s <= 1.001) return { tx: 0, ty: 0 };
+    const sw = Math.max(0, Number(stageW) || 0);
+    const sh = Math.max(0, Number(stageH) || 0);
+    const iw = Math.max(0, Number(imgW) || 0);
+    const ih = Math.max(0, Number(imgH) || 0);
+    const margin = 40;
+    const maxX = iw > 0 && sw > 0 ? Math.max(0, (iw * s - sw) / 2 + (iw * s > sw ? margin : 0)) : 0;
+    const maxY = ih > 0 && sh > 0 ? Math.max(0, (ih * s - sh) / 2 + (ih * s > sh ? margin : 0)) : 0;
+    const clamp = (v, lim) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || lim <= 0) return 0;
+      return Math.round(Math.max(-lim, Math.min(lim, n)));
+    };
+    return {
+      tx: clamp(tx, maxX),
+      ty: clamp(ty, maxY)
+    };
+  }
+
+  // --- Шаг 5: Группировка по франшизам и ссылка на GitHub ---
+
+  const FRANCHISE_GENERIC_PREFIXES = new Set([
+    'дом', 'мир', 'жизнь', 'история', 'истории', 'тайна', 'тайны', 'любовь', 'город',
+    'время', 'ночь', 'день', 'путь', 'легенда', 'легенды', 'хроники', 'приключения',
+    'новый', 'новая', 'новое', 'последний', 'последняя', 'великий', 'великая',
+    'король', 'королева', 'принц', 'принцесса', 'герой', 'герои', 'девушка', 'девочка',
+    'мальчик', 'человек', 'люди', 'война', 'игра', 'игры', 'книга', 'тень', 'свет',
+    'огонь', 'вода', 'небо', 'земля', 'сердце', 'душа', 'кровь', 'смерть', 'страх',
+    'the', 'my', 'new', 'last', 'final', 'dark', 'black', 'white', 'red', 'blue',
+    'love', 'life', 'world', 'story', 'stories', 'secret', 'secrets', 'legend', 'legends',
+    'chronicles', 'adventures', 'city', 'time', 'night', 'day', 'way', 'king', 'queen',
+    'house', 'home', 'hero', 'heroes', 'man', 'men', 'woman', 'girl', 'boy', 'war',
+    'game', 'games', 'book', 'shadow', 'light', 'fire', 'sky', 'heart', 'soul', 'blood',
+    'dead', 'death', 'project', 'super', 'ultra', 'mega', 'star', 'stars'
+  ]);
+
+  // Высокоточная таблица канонических франшиз для сериалов/аниме/кино с нетривиальными сиквелами
+  const FRANCHISE_CANONICAL_RULES = [
+    { key: 'naruto', ru: 'Наруто', en: 'Naruto', rx: /^(?:наруто|боруто|naruto|boruto)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'monogatari', ru: 'Истории (Monogatari)', en: 'Monogatari Series', rx: /^(?:истории\s+(?:монстров|подделок|кошки|ран|финала|цветов|одержимости|коёми|коеми)|bakemonogatari|nisemonogatari|nekomonogatari|monogatari\s+series|hanamonogatari|tsukimonogatari|owarimonogatari|koyomimonogatari|kizumonogatari|zoku\s+owarimonogatari|off\s*&\s*monster\s*season)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'aot', ru: 'Атака титанов', en: 'Attack on Titan', rx: /^(?:атака\s+титанов|вторжение\s+гигантов|attack\s+on\s+titan|shingeki\s+no\s+kyojin)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'hxh', ru: 'Охотник х Охотник', en: 'Hunter x Hunter', rx: /^(?:охотник\s*[xх×]\s*охотник|hunter\s*[xх×]\s*hunter)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'fate', ru: 'Судьба (Fate)', en: 'Fate Series', rx: /^(?:fate\s*[/\\:–—\-]|судьба\s*[/\\:]\s*(?:ночь|начало|великий|апокриф|линия|девочка|странная|экстра)|lord\s+el-melloi\s+ii)/i },
+    { key: 'jojo', ru: 'Невероятные приключения ДжоДжо', en: "JoJo's Bizarre Adventure", rx: /^(?:невероятные\s+приключения\s+джоджо|так\s+говорил\s+(?:рохан|кисибэ)|jojo'?s\s+bizarre\s+adventure|jojo\s+no\s+kimyou\s+na\s+bouken|kishibe\s+rohan|thus\s+spoke\s+kishibe\s+rohan)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'dragon_ball', ru: 'Драконий жемчуг', en: 'Dragon Ball', rx: /^(?:драконий\s+жемчуг|драгонболл|dragon\s*ball)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'one_piece', ru: 'Ван-Пис', en: 'One Piece', rx: /^(?:ван[\s\-]пис|one\s+piece)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'bleach', ru: 'Блич', en: 'Bleach', rx: /^(?:блич|bleach)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'gintama', ru: 'Гинтама', en: 'Gintama', rx: /^(?:гинтама|gintama)(?:$|[\s:：—–\-.,!?°'])/i },
+    { key: 'sao', ru: 'Мастера меча онлайн', en: 'Sword Art Online', rx: /^(?:мастера\s+меча\s+онлайн|sword\s+art\s+online)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'evangelion', ru: 'Евангелион', en: 'Evangelion', rx: /^(?:евангелион|neon\s+genesis\s+evangelion|evangelion|rebuild\s+of\s+evangelion|the\s+end\s+of\s+evangelion)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'code_geass', ru: 'Код Гиас', en: 'Code Geass', rx: /^(?:код\s+гиасс?|code\s+geass)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'steins_gate', ru: 'Врата Штейна', en: 'Steins;Gate', rx: /^(?:врата[\s;]+штейна|steins[\s;]*gate)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 're_zero', ru: 'Re:Zero', en: 'Re:Zero', rx: /^(?:re\s*[:\s\-]\s*zero|ре\s*[:\s\-]\s*зеро|жизнь\s+в\s+альтернативном\s+мире\s+с\s+нуля)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'konosuba', ru: 'Этот замечательный мир!', en: 'KonoSuba', rx: /^(?:этот\s+замечательный\s+мир|богиня\s+благословляет\s+этот\s+прекрасный\s+мир|konosuba|kono\s+subarashii\s+sekai)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'jjk', ru: 'Магическая битва', en: 'Jujutsu Kaisen', rx: /^(?:магическая\s+битва|jujutsu\s+kaisen)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'demon_slayer', ru: 'Клинок, рассекающий демонов', en: 'Demon Slayer', rx: /^(?:клинок[,\s]+рассекающий\s+демонов|demon\s+slayer|kimetsu\s+no\s+yaiba)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'mha', ru: 'Моя геройская академия', en: 'My Hero Academia', rx: /^(?:моя\s+геройская\s+академия|my\s+hero\s+academia|boku\s+no\s+hero\s+academia)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'fma', ru: 'Стальной алхимик', en: 'Fullmetal Alchemist', rx: /^(?:стальной\s+алхимик|fullmetal\s+alchemist|hagane\s+no\s+renkinjutsushi)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'mob_psycho', ru: 'Моб Психо 100', en: 'Mob Psycho 100', rx: /^(?:моб\s+психо\s+100|mob\s+psycho\s+100)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'kaguya', ru: 'Госпожа Кагуя', en: 'Kaguya-sama: Love is War', rx: /^(?:госпожа\s+кагуя|kaguya[\s\-]sama)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'spy_family', ru: 'Семья шпиона', en: 'Spy x Family', rx: /^(?:семья\s+шпиона|spy\s*[xх×]\s*family)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'chainsaw_man', ru: 'Человек-бензопила', en: 'Chainsaw Man', rx: /^(?:человек[\s\-]бензопила|chainsaw\s+man)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'tokyo_ghoul', ru: 'Токийский гуль', en: 'Tokyo Ghoul', rx: /^(?:токийский\s+гуль|tokyo\s+ghoul)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'haikyuu', ru: 'Волейбол!!', en: 'Haikyu!!', rx: /^(?:волейбол|haikyuu?)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'bungou', ru: 'Проза бродячих псов', en: 'Bungo Stray Dogs', rx: /^(?:проза\s+бродячих\s+псов|великий\s+из\s+бродячих\s+псов|bungou?\s+stray\s+dogs)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'overlord', ru: 'Повелитель', en: 'Overlord', rx: /^(?:повелитель|overlord)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'mushoku', ru: 'Реинкарнация безработного', en: 'Mushoku Tensei', rx: /^(?:реинкарнация\s+безработного|mushoku\s+tensei)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'tensura', ru: 'О моём перерождении в слизь', en: 'That Time I Got Reincarnated as a Slime', rx: /^(?:о\s+мо[её]м\s+перерождении\s+в\s+слизь|tensei\s+shitara\s+slime\s+datta\s+ken|that\s+time\s+i\s+got\s+reincarnated\s+as\s+a\s+slime)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'harry_potter', ru: 'Гарри Поттер', en: 'Harry Potter', rx: /^(?:гарри\s+поттер|фантастические\s+твари|harry\s+potter|fantastic\s+beasts)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'lotr', ru: 'Властелин колец', en: 'The Lord of the Rings', rx: /^(?:властелин\s+колец|хоббит|the\s+lord\s+of\s+the\s+rings|lord\s+of\s+the\s+rings|the\s+hobbit)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'star_wars', ru: 'Звёздные войны', en: 'Star Wars', rx: /^(?:зв[её]здные\s+войны|star\s+wars)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'matrix', ru: 'Матрица', en: 'The Matrix', rx: /^(?:матрица|the\s+matrix|matrix)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'john_wick', ru: 'Джон Уик', en: 'John Wick', rx: /^(?:джон\s+уик|john\s+wick)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'got', ru: 'Игра престолов', en: 'Game of Thrones', rx: /^(?:игра\s+престолов|дом\s+дракона|рыцарь\s+семи\s+королевств|game\s+of\s+thrones|house\s+of\s+the\s+dragon|a\s+knight\s+of\s+the\s+seven\s+kingdoms)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'breaking_bad', ru: 'Во все тяжкие', en: 'Breaking Bad', rx: /^(?:во\s+все\s+тяжкие|лучше\s+звоните\s+солу|эль\s+камино|breaking\s+bad|better\s+call\s+saul|el\s+camino)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'rick_and_morty', ru: 'Рик и Морти', en: 'Rick and Morty', rx: /^(?:рик\s+и\s+морти|rick\s+and\s+morty)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'witcher', ru: 'Ведьмак', en: 'The Witcher', rx: /^(?:ведьмак|the\s+witcher)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'dune', ru: 'Дюна', en: 'Dune', rx: /^(?:дюна|dune)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'shrek', ru: 'Шрек', en: 'Shrek', rx: /^(?:шр[еэ]к|shrek)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'toy_story', ru: 'История игрушек', en: 'Toy Story', rx: /^(?:история\s+игрушек|toy\s+story)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'httyd', ru: 'Как приручить дракона', en: 'How to Train Your Dragon', rx: /^(?:как\s+приручить\s+дракона|how\s+to\s+train\s+your\s+dragon)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'kung_fu_panda', ru: 'Кунг-фу панда', en: 'Kung Fu Panda', rx: /^(?:кунг[\s\-]фу\s+панда|kung\s+fu\s+panda)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'spider_man', ru: 'Человек-паук', en: 'Spider-Man', rx: /^(?:человек[\s\-]паук|spider[\s\-]man)(?:$|[\s:：—–\-.,!?])/i }
+  ];
+
+  function _cleanFranchiseTitleBase(rawStr) {
+    let s = String(rawStr || '').trim();
+    if (!s) return '';
+    // Убираем год/формат в скобках в конце: (2011), (ТВ), [ТВ-1], (OVA), (Фильм), (Movie)
+    for (let pass = 0; pass < 3; pass++) {
+      const prev = s;
+      s = s
+        .replace(/\s*[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]\s*$/i, '')
+        .replace(/\s*[\(\[]\s*(?:тв|tv|ova|oad|ona|special|спешл|спецвыпуск|фильм|movie|film|uncensored|bd|рекап|recap|часть\s*\d+|part\s*\d+|сезон\s*\d+|season\s*\d+|тв[\-\s]*\d+|tv[\-\s]*\d+)\s*[\)\]]\s*$/i, '')
+        .trim();
+      if (s === prev) break;
+    }
+    // Убираем хвостовые маркеры сезонов/частей/фильмов/спешлов
+    for (let pass = 0; pass < 4; pass++) {
+      const prev = s;
+      s = s
+        .replace(/(?:[\s:：—–\-]+)(?:the\s+)?(?:final\s+season|final\s+chapters?|season\s*\d+|s\d{1,2}|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|the\s+movie(?:\s*\d+)?|movie(?:\s*\d+)?|film(?:\s*\d+)?|ova(?:\s*\d+)?|oad(?:\s*\d+)?|ona(?:\s*\d+)?|tv\s*special|specials?(?:\s*\d+)?|recap|tv[\-\s]*\d+)$/i, '')
+        .replace(/(?:[\s:：—–\-]+)(?:финальный\s+сезон|финал|заключительные\s+главы|сезон\s*\d+|\d+[\-\s]*(?:й|ой|ий)?\s*сезон|часть\s*\d+|\d+[\-\s]*(?:я|ая)?\s*часть|тв[\-\s]*\d+|полнометражный\s+фильм(?:\s*\d+)?|фильм(?:\s*\d+)?|спецвыпуск(?:\s*\d+)?|спешл(?:\s*\d+)?|рекап|ова(?:\s*\d+)?)$/i, '')
+        .trim();
+      // Убираем хвостовые римские цифры II..VIII или одиночный номер сиквела 2..9 (если перед ним непустая база >= 4 символов)
+      const romanMatch = s.match(/^(.{4,}?)(?:[\s:：—–\-]+)(?:II|III|IV|V|VI|VII|VIII)$/);
+      if (romanMatch) {
+        s = romanMatch[1].trim();
+      } else {
+        const numMatch = s.match(/^(.{4,}?)(?:[\s:：—–\-]+)([2-9]|1[0-2])$/);
+        if (numMatch && !/(?:психо|psycho|район|district|метро|metro|агент|agent|номер|number|отряд|squad|станция|station|зона|zone|квартал|улица|street|комната|room)\s*$/i.test(numMatch[1])) {
+          s = numMatch[1].trim();
+        }
+      }
+      s = s.replace(/[\s:：—–\-]+$/, '').trim();
+      if (s === prev) break;
+    }
+    return s;
+  }
+
+  function _normFranchiseKey(str) {
+    return String(str || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[’'`"«»]/g, '')
+      .replace(/[^a-zа-я0-9\u3040-\u30ff\u4e00-\u9faf]+/gi, ' ')
+      .trim()
+      .replace(/\s+/g, ' ');
+  }
+
+  function _extractSafeFranchisePrefix(rawClean) {
+    const s = String(rawClean || '').trim();
+    if (!s) return '';
+    // Делитель подзаголовка: двоеточие или тире с пробелами
+    const splitMatch = s.match(/^(.+?)\s*(?:[:：]|[\s]+(?:—|–|-)[\s]+)\s*(.+)$/);
+    if (!splitMatch) return '';
+    const left = _cleanFranchiseTitleBase(splitMatch[1]);
+    const normLeft = _normFranchiseKey(left);
+    if (!normLeft || normLeft.length < 5) return '';
+    const words = normLeft.split(' ').filter(Boolean);
+    if (!words.length) return '';
+    if (words.length === 1 && FRANCHISE_GENERIC_PREFIXES.has(words[0])) return '';
+    return left;
+  }
+
+  function extractFranchiseRootInfo(item) {
+    if (!item || typeof item !== 'object') {
+      return {
+        mediaFamily: 'watch',
+        explicitKey: '',
+        canonicalKey: '',
+        canonicalLabelRu: '',
+        canonicalLabelEn: '',
+        baseKeys: [],
+        prefixKeys: [],
+        displayRoot: ''
+      };
+    }
+    const cat = String(item.category || '').trim();
+    const mediaFamily = (cat === 'Манга' || cat === 'Ранобэ') ? 'read' : 'watch';
+    const explicitKey = item.franchiseKey
+      ? 'fk:' + String(item.franchiseKey).trim().toLowerCase()
+      : (item.tmdbCollectionId ? 'tmdbc:' + String(item.tmdbCollectionId).trim() : '');
+
+    const rawTitles = [
+      item.title,
+      item.titleRu,
+      item.titleEn,
+      item.en,
+      item.romaji,
+      item.titleOrig,
+      item.orig
+    ].map(x => String(x || '').trim()).filter(Boolean);
+
+    let canonicalKey = '';
+    let canonicalLabelRu = '';
+    let canonicalLabelEn = '';
+    for (const t of rawTitles) {
+      for (const rule of FRANCHISE_CANONICAL_RULES) {
+        if (rule.rx.test(t)) {
+          canonicalKey = 'canon:' + rule.key;
+          canonicalLabelRu = rule.ru;
+          canonicalLabelEn = rule.en;
+          break;
+        }
+      }
+      if (canonicalKey) break;
+    }
+
+    const baseKeySet = new Set();
+    const prefixKeySet = new Set();
+    let displayRoot = '';
+
+    for (let idx = 0; idx < rawTitles.length; idx++) {
+      const cleaned = _cleanFranchiseTitleBase(rawTitles[idx]);
+      if (idx === 0 && cleaned) displayRoot = cleaned;
+      const bKey = _normFranchiseKey(cleaned);
+      if (bKey && bKey.length >= 2) baseKeySet.add(bKey);
+      const pref = _extractSafeFranchisePrefix(cleaned);
+      if (pref) {
+        const pKey = _normFranchiseKey(pref);
+        if (pKey && pKey.length >= 5) {
+          prefixKeySet.add(pKey);
+          if (idx === 0 && pref.length >= 4) {
+            // Запомним чистый префикс основного названия как кандидат на короткое имя франшизы
+            if (!displayRoot || pref.length < displayRoot.length) {
+              // Используем только если группа действительно объединится
+            }
+          }
+        }
+      }
+    }
+
+    if (!displayRoot) {
+      displayRoot = String(item.title || item.titleEn || item.romaji || 'Без названия').trim();
+    }
+
+    return {
+      mediaFamily,
+      explicitKey,
+      canonicalKey,
+      canonicalLabelRu,
+      canonicalLabelEn,
+      baseKeys: [...baseKeySet],
+      prefixKeys: [...prefixKeySet],
+      displayRoot
+    };
+  }
+
+  function _getFranchisePartFormatRank(item) {
+    const fmt = inferNormalizedFormat(item);
+    const cat = String(item?.category || '').trim();
+    if (cat === 'Сериал' || fmt === 'TV' || fmt === 'TV_SHORT') return 0;
+    if (cat === 'Фильм' || cat === 'Мультфильм') return 1;
+    if (fmt === 'ONA') return 2;
+    if (fmt === 'MOVIE') return 3;
+    if (fmt === 'OVA') return 4;
+    if (fmt === 'SPECIAL') return 5;
+    return 2;
+  }
+
+  function _collectItemExternalIdsForFranchise(item) {
+    const out = [];
+    if (!item || typeof item !== 'object') return out;
+    if (item.aniId) out.push('ani:' + String(item.aniId));
+    if (item.malId) out.push('mal:' + String(item.malId));
+    if (item.shikiId) out.push('shiki:' + String(item.shikiId));
+    if (item.tmdbId) out.push('tmdb:' + String(item.tmdbType || '') + ':' + String(item.tmdbId));
+    if (item.kpId) out.push('kp:' + String(item.kpId));
+    return out;
+  }
+
+  function _pickFranchiseGroupDisplayTitle(parts, infos) {
+    if (!parts.length) return '';
+    if (parts.length === 1) return String(parts[0].title || '').trim();
+    const hasRu = parts.some(p => /[а-яё]/i.test(String(p.title || '')));
+    for (const inf of infos) {
+      if (inf.canonicalKey) {
+        return hasRu ? (inf.canonicalLabelRu || inf.canonicalLabelEn) : (inf.canonicalLabelEn || inf.canonicalLabelRu);
+      }
+    }
+    // Если части объединены через общий подзаголовочный префикс на языке основного заголовка — берём этот короткий префикс
+    const primaryCleanTitles = parts.map(p => _cleanFranchiseTitleBase(p.title || ''));
+    const primaryPrefixes = primaryCleanTitles.map(t => _extractSafeFranchisePrefix(t)).filter(Boolean);
+    if (primaryPrefixes.length) {
+      const prefCounts = new Map();
+      primaryPrefixes.forEach(pr => {
+        const k = _normFranchiseKey(pr);
+        if (!k) return;
+        const cur = prefCounts.get(k);
+        if (!cur) prefCounts.set(k, { label: pr, count: 1 });
+        else cur.count++;
+      });
+      // Если хотя бы у одной части базовое название совпадает с этим префиксом, или >= 2 частей имеют этот префикс
+      let best = null;
+      prefCounts.forEach((v, k) => {
+        const exactBaseHit = primaryCleanTitles.some(t => _normFranchiseKey(t) === k);
+        if (exactBaseHit || v.count >= 2) {
+          if (!best || v.count > best.count || (v.count === best.count && v.label.length < best.label.length)) {
+            best = v;
+          }
+        }
+      });
+      if (best && best.label) return best.label;
+    }
+    // Иначе берём самое короткое непустое очищенное название среди основных частей
+    const sortedCandidates = primaryCleanTitles.filter(Boolean).sort((a, b) => a.length - b.length);
+    return sortedCandidates[0] || String(parts[0].title || '').trim();
+  }
+
+  function groupItemsByFranchise(itemsList, opts = null) {
+    const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
+    const n = list.length;
+    if (!n) {
+      return { groups: [], totalItems: 0, totalFranchises: 0, multiPartCount: 0 };
+    }
+    const separateByMediaFamily = opts?.separateByMediaFamily !== false;
+    const infos = list.map(extractFranchiseRootInfo);
+
+    // Union-Find для транзитивного объединения всех связанных частей
+    const parent = Array.from({ length: n }, (_, i) => i);
+    const find = x => {
+      while (parent[x] !== x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    const union = (a, b) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+
+    const keyOwner = new Map();
+    const bindKey = (fam, key, idx) => {
+      if (!key) return;
+      const fullKey = (separateByMediaFamily ? (fam + '|') : 'all|') + key;
+      if (keyOwner.has(fullKey)) union(keyOwner.get(fullKey), idx);
+      else keyOwner.set(fullKey, idx);
+    };
+
+    // Индекс внешних ID для явных связей relations / relatedIds
+    const extIdToIdx = new Map();
+    for (let i = 0; i < n; i++) {
+      const fam = infos[i].mediaFamily;
+      _collectItemExternalIdsForFranchise(list[i]).forEach(eid => {
+        const k = (separateByMediaFamily ? (fam + '|') : 'all|') + eid;
+        if (!extIdToIdx.has(k)) extIdToIdx.set(k, i);
+      });
+    }
+
+    for (let i = 0; i < n; i++) {
+      const inf = infos[i];
+      const fam = inf.mediaFamily;
+      if (inf.explicitKey) bindKey(fam, inf.explicitKey, i);
+      if (inf.canonicalKey) bindKey(fam, inf.canonicalKey, i);
+      for (const bk of inf.baseKeys) {
+        bindKey(fam, 'b:' + bk, i);
+      }
+      for (const pk of inf.prefixKeys) {
+        // Префикс связывается как с одноимённой базой («Наруто» <-> «Наруто: Фильм»), так и с другими частями с тем же безопасным префиксом
+        bindKey(fam, 'b:' + pk, i);
+        bindKey(fam, 'p:' + pk, i);
+      }
+      const relIds = Array.isArray(list[i].relatedIds) ? list[i].relatedIds : [];
+      for (const rid of relIds) {
+        const k = (separateByMediaFamily ? (fam + '|') : 'all|') + String(rid);
+        if (extIdToIdx.has(k)) union(extIdToIdx.get(k), i);
+      }
+    }
+
+    const buckets = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = find(i);
+      if (!buckets.has(r)) buckets.set(r, []);
+      buckets.get(r).push(i);
+    }
+
+    const groups = [];
+    let multiPartCount = 0;
+
+    buckets.forEach(indices => {
+      const rawParts = indices.map(i => list[i]);
+      const dedupedParts = opts?.deduplicateParts === false
+        ? rawParts
+        : deduplicateFranchiseParts(rawParts);
+      const partInfos = dedupedParts.map(extractFranchiseRootInfo);
+      // Сортируем части внутри франшизы хронологически: по году, затем основной сериал/фильм раньше OVA/спешлов
+      const parts = dedupedParts.slice().sort((a, b) => {
+        const ya = Number(a.year) || 9999;
+        const yb = Number(b.year) || 9999;
+        if (ya !== yb) return ya - yb;
+        const fa = _getFranchisePartFormatRank(a);
+        const fb = _getFranchisePartFormatRank(b);
+        if (fa !== fb) return fa - fb;
+        return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
+      });
+
+      const isFranchise = parts.length > 1;
+      if (isFranchise) multiPartCount++;
+
+      const rep = parts.find(p => p.poster && String(p.poster).trim()) || parts[0];
+      const title = _pickFranchiseGroupDisplayTitle(parts, partInfos);
+
+      const years = parts.map(p => Number(p.year) || 0).filter(y => y >= 1900 && y <= 2100);
+      const yearMin = years.length ? Math.min(...years) : 0;
+      const yearMax = years.length ? Math.max(...years) : 0;
+
+      const statusCounts = {
+        completed: 0,
+        watching: 0,
+        planned: 0,
+        onHold: 0,
+        dropped: 0
+      };
+      let favCount = 0;
+      let totalEps = 0;
+      let watchedEps = 0;
+      let myRatingSum = 0;
+      let myRatingCnt = 0;
+      let maxExtRating = 0;
+      let extSrc = '';
+      let lastActionAt = 0;
+      let pin = false;
+      let ongoing = false;
+      let upcoming = false;
+      const tagSet = new Set();
+
+      for (const p of parts) {
+        if (p.status === 'Просмотрено/Прочитано') statusCounts.completed++;
+        else if (p.status === 'Смотрю/Читаю' || p.status === 'Пересматриваю') statusCounts.watching++;
+        else if (p.status === 'В планах') statusCounts.planned++;
+        else if (p.status === 'Отложено') statusCounts.onHold++;
+        else if (p.status === 'Брошено') statusCounts.dropped++;
+        if (p.fav) favCount++;
+        totalEps += Math.max(0, Number(p.eps) || 0);
+        watchedEps += Math.max(0, Number(p.watchedEps) || 0);
+        const mr = Number(p.rating) || 0;
+        if (mr > 0) { myRatingSum += mr; myRatingCnt++; }
+        const er = Number(p.extRating || p.ext) || 0;
+        if (er > maxExtRating) {
+          maxExtRating = er;
+          extSrc = String(p.extSrc || p.src || '');
+        }
+        const actTs = getItemLastActivityTs(p);
+        if (actTs > lastActionAt) lastActionAt = actTs;
+        if (p.pin) pin = true;
+        if (p.ongoing) ongoing = true;
+        if (p.upcoming) upcoming = true;
+        if (Array.isArray(p.tags)) {
+          p.tags.slice(0, 4).forEach(tg => { if (tg) tagSet.add(tg); });
+        }
+      }
+
+      const avgMyRating = myRatingCnt > 0 ? Math.round((myRatingSum / myRatingCnt) * 10) / 10 : 0;
+      const dominantStatus = statusCounts.watching > 0
+        ? 'Смотрю/Читаю'
+        : (statusCounts.completed === parts.length && parts.length > 0
+            ? 'Просмотрено/Прочитано'
+            : (statusCounts.completed > 0
+                ? 'Просмотрено/Прочитано'
+                : (statusCounts.planned > 0
+                    ? 'В планах'
+                    : (statusCounts.onHold > 0 ? 'Отложено' : (statusCounts.dropped > 0 ? 'Брошено' : String(parts[0].status || ''))))));
+
+      const groupKey = 'fr_' + _normFranchiseKey(title) + '_' + (partInfos[0]?.mediaFamily || 'watch') + '_' + String(rep.id || rep.aniId || rep.tmdbId || rep.shikiId || indices[0]);
+
+      groups.push({
+        key: groupKey,
+        title,
+        items: parts,
+        count: parts.length,
+        isFranchise,
+        poster: rep.poster || '',
+        representative: rep,
+        category: rep.category || '',
+        mediaFamily: partInfos[0]?.mediaFamily || 'watch',
+        year: yearMin || Number(rep.year) || 0,
+        yearMin,
+        yearMax,
+        statusCounts,
+        dominantStatus,
+        completedCount: statusCounts.completed,
+        watchingCount: statusCounts.watching,
+        plannedCount: statusCounts.planned,
+        favCount,
+        totalEps,
+        watchedEps,
+        rating: avgMyRating,
+        avgMyRating,
+        extRating: maxExtRating,
+        maxExtRating,
+        extSrc,
+        lastActionAt,
+        pin,
+        ongoing,
+        upcoming: !ongoing && upcoming,
+        tags: [...tagSet].slice(0, 4),
+        id: Number(rep.id) || 0
+      });
+    });
+
+    return {
+      groups,
+      totalItems: n,
+      totalFranchises: groups.length,
+      multiPartCount
+    };
+  }
+
+  function computeFranchiseStats(itemsList, opts = null) {
+    const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
+    const allGrouped = groupItemsByFranchise(list, opts);
+    const completedList = list.filter(i => i.status === 'Просмотрено/Прочитано');
+    const watchingList = list.filter(i => i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю');
+    const plannedList = list.filter(i => i.status === 'В планах');
+    const favList = list.filter(i => Boolean(i.fav));
+
+    return {
+      totalItems: list.length,
+      totalFranchises: allGrouped.totalFranchises,
+      multiPartFranchises: allGrouped.multiPartCount,
+      completedItems: completedList.length,
+      completedFranchises: groupItemsByFranchise(completedList, opts).totalFranchises,
+      watchingItems: watchingList.length,
+      watchingFranchises: groupItemsByFranchise(watchingList, opts).totalFranchises,
+      plannedItems: plannedList.length,
+      plannedFranchises: groupItemsByFranchise(plannedList, opts).totalFranchises,
+      favItems: favList.length,
+      favFranchises: groupItemsByFranchise(favList, opts).totalFranchises
+    };
+  }
+
+  function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
+    const cleanFallback = String(fallbackUrl || 'https://github.com/Ueste/Kirokucho').trim().replace(/\/+$/, '');
+    try {
+      const host = String(locationLike?.hostname || '').trim().toLowerCase();
+      const pathname = String(locationLike?.pathname || '').trim();
+      const ghPagesMatch = host.match(/^([a-z0-9-]+)\.github\.io$/i);
+      if (ghPagesMatch) {
+        const owner = ghPagesMatch[1];
+        const segs = pathname.split('/').filter(Boolean);
+        const repo = segs.length > 0 && !/\.[a-z0-9]{2,5}$/i.test(segs[0]) ? segs[0] : `${owner}.github.io`;
+        return `https://github.com/${owner}/${repo}`;
+      }
+    } catch (e) {}
+    return cleanFallback;
+  }
+
+  const api = {
+    DEFAULT_CHUNK_MAX_BYTES,
+    utf8ByteLength,
+    sanitizeItemForChunk,
+    packCollectionChunks,
+    unpackCollectionChunks,
+    shouldPullCollectionFromCloud,
+    runPrimaryFirstWaterfall,
+    buildCatalogCacheKey,
+    createCatalogCache,
+    normalizeGridSize,
+    getGridSizeKey,
+    getNextMobileGridSize,
+    getGridSizeMobileMeta,
+    SYSTEM_MANUAL_LIST_KEY,
+    DEFAULT_MANUAL_LIST_NAME,
+    isManualTitleItem,
+    resolveManualListName,
+    isSystemManualListRef,
+    stripSystemManualListFromUserLists,
+    itemMatchesListFilter,
+    resolveBestTitleDescription,
+    filterAndListCollections,
+    canWriteCollectionChunksToCloud,
+    splitChunksIntoBatches,
+    splitOperationsIntoBatches,
+    pickFresherLocalItems,
+    filterUnpackedItemsByDeletes,
+    shouldClearDirtyAfterCommit,
+    shouldBlockLegacyEmptyInitialSync,
+    areCategoriesCompatibleForExternalId,
+    areSeasonMarkersCompatible,
+    inferNormalizedFormat,
+    areFormatsCompatibleForAlts,
+    areFormatsAndEpisodesCompatible,
+    matchesCategoryFilter,
+    computeCategoryStatusCounts,
+    validateLoadedChunks,
+    isTrackableProgressItem,
+    getProgressUnit,
+    isProgressLocked,
+    clampWatchedEps,
+    normalizeItemProgress,
+    applyStatusProgressTransition,
+    setWatchedEps,
+    stepWatchedEps,
+    computeCardProgressAction,
+    completeItemFromProgress,
+    restoreItemProgressSnapshot,
+    collectCollectionActiveFilters,
+    computeCardStaggerDelayMs,
+    isShikimoriSuspiciousYaoiOnlyGenres,
+    sanitizeSuspiciousShikiTags,
+    extractCjkCore,
+    isTmdbJapaneseAnime,
+    areCategoriesCrossCompatibleForTmdbAnime,
+    normalizeSeasonsMeta,
+    watchedEpsToSeasonEp,
+    seasonEpToWatchedEps,
+    isCreatorNameMatch,
+    getCreatorRoleTier,
+    pickPrimaryAuthorsFromStaff,
+    filterAndDedupCreatorWorks,
+    resolveDisplayFormatLabel,
+    resolveAdultFilterFlag,
+    matchesAdultFilter,
+    formatDurationMinsRu,
+    formatOngoingDurationSummary,
+    extractMissingSequels,
+    serializeTitlePageSnapshot,
+    parseTitlePageSnapshot,
+    parseCatalogYearInput,
+    buildFuzzyDateBounds,
+    parseDirectIdQuery,
+    collectExternalIdBadges,
+    itemMatchesIdQuery,
+    toggleTagInCommaList,
+    shouldFallbackAfterCloudReadError,
+    canCombineChunksAndProfileInSingleBatch,
+    decodeFirestoreRestValue,
+    decodeFirestoreRestDocument,
+    isReadCategory,
+    getStatusLabelForCategory,
+    getCollectionStatusLabels,
+    normalizeExternalRatingInput,
+    hydrateStrippedBase64FromIdb,
+    preserveLocalUploadedPostersOnCloudMerge,
+    mapItemCategoryToCatalogSection,
+    resolveCatalogTagKey,
+    buildCatalogHistorySnapshot,
+    buildCollectionHistorySnapshot,
+    clearSearchForMetadataTransition,
+    normalizeSearchText,
+    tokenizeSearchText,
+    extractRuCacheMatches,
+    rankShikimoriRuCandidates,
+    rankCatalogSearchResults,
+    itemMatchesSearchText,
+    getMinAniListTagRank,
+    mapAniListTagAlias,
+    computeAniListQueryMinTagRank,
+    filterAniListTags,
+    classifyAniListYuriSubtype,
+    classifyShikimoriYuriSubtype,
+    getAniListYuriFilterMode,
+    matchesAniListYuriFilter,
+    INITIAL_CLOUD_RETRY_DELAYS_MS,
+    getInitialCloudRetryDelayMs,
+    computeInitialCloudNextDelayMs,
+    resolveEmptyCollectionUiState,
+    evaluateFirebaseRecoveryReload,
+    buildCloudDiagnosticsProfileProbe,
+    TMDB_API_ROUTES,
+    TMDB_IMAGE_MIRROR_HOSTS,
+    extractTmdbApiRelativePath,
+    buildTmdbTransportCandidates,
+    validateTmdbApiPayload,
+    extractTmdbImagePath,
+    buildTmdbPosterMirrorUrls,
+    normalizeTvmazeShowsToCatalogItems,
+    normalizeItunesRuMoviesToCatalogItems,
+    decodeFirestoreRestQueryResponse,
+    buildSpeculativeColdStartDocIds,
+    runHedgedCloudRead,
+    getDataModalActionDialogConfig,
+    getProfileCardStyleHint,
+    getProfileBgAllHint,
+    getThemeDescriptionHint,
+    formatLastActivityTimestampRu,
+    getCollectionRenderBatchSize,
+    getCardImageLoadingStrategy,
+    shouldRetryChunkLoadFromServer,
+    shouldReuseActiveCloudSession,
+    extractProfileDocFromCloudDocs,
+    mergeDirtyItemWithRemote,
+    mergeCloudListWithDirtyLocal,
+    hasUncommittedCollectionMutations,
+    shouldReconcileBeforeCloudFlush,
+    computePageExitFlushPlan,
+    extractNormalizedProfileSettings,
+    orderCustomListsForDisplay,
+    renameCustomListInOrder,
+    mergeProfileDocsForSync,
+    sanitizeProfilePayloadForFirestoreLimit,
+    PENDING_AUTO_RETRY_DELAYS_MS,
+    formatPendingQueueBreakdownRu,
+    resolveSyncIndicatorState,
+    computePendingAutoRetryPlan,
+    isAnimatedTvSeries,
+    normalizeTmdbSeriesMetadata,
+    reconcileTvSeriesItemMetadata,
+    scoreAndClassifyImportCatalogMatch,
+    clusterDuplicateItemGroups,
+    planDuplicateMerge,
+    parseDurationToMinutes,
+    shouldReplaceItemDurationWithCatalog,
+    formatMiniCardMetaLine,
+    resolveTitleRatingDisplay,
+    formatTitleRatingLine,
+    normalizeAltTitleComparisonKey,
+    extractCleanAlternativeTitles,
+    getItemLastActivityTs,
+    compareCollectionItems,
+    getFavCharacterKey,
+    normalizeFavCharacterEntry,
+    toggleFavoriteCharacter,
+    resolveFavCharacterSourceTarget,
+    computePosterZoomScale,
+    clampPosterPanOffset,
+    extractFranchiseRootInfo,
+    groupItemsByFranchise,
+    computeFranchiseStats,
+    resolveGithubRepoUrl,
+    hasExternalCatalogIdPure,
+    isItemEligibleForAutoCatalogLink,
+    markItemSkipAutoMatch,
+    buildExternalSourceUrlForCandidate,
+    filterAmbiguousCatalogCandidates,
+    planManualItemBindToCatalog,
+    getItemMediaNamespace,
+    extractItemExternalIdSet,
+    haveSharedExternalCatalogId,
+    normalizeContentTypeBucket,
+    isExactCrossSourceDuplicate,
+    pickBestPosterForMergedItem,
+    pickBestExtRatingForMergedItem,
+    splitDuplicateGroupsByAutoEligibility,
+    deduplicateFranchiseParts
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.KirokuEngine = api;
+  }
+
+})(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this));

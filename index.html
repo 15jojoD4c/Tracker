@@ -8,24 +8,33 @@
 <meta name="theme-color" content="#0a0b12">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://graphql.anilist.co" crossorigin>
+<link rel="preconnect" href="https://shikimori.one" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Kiroku</title>
-<meta name="description" content="Kiroku — трекер фильмов, сериалов, аниме, манги и ранобэ с каталогом и облачной синхронизацией">
-<meta property="og:title" content="Kiroku">
-<meta property="og:description" content="Kiroku — трекер фильмов, сериалов, аниме, манги и ранобэ с каталогом и облачной синхронизацией">
+<title>Kirokucho</title>
+<meta name="description" content="Kirokucho — трекер фильмов, сериалов, аниме, манги и ранобэ с каталогом и облачной синхронизацией">
+<meta property="og:title" content="Kirokucho">
+<meta property="og:description" content="Kirokucho — трекер фильмов, сериалов, аниме, манги и ранобэ с каталогом и облачной синхронизацией">
 <meta property="og:type" content="website">
-<link rel="preload" href="./app_core.js?v=20261118" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261118" as="script">
-<link rel="preload" href="./app.js?v=20261118" as="script">
-<link rel="stylesheet" href="./style.css?v=20261118">
-<style>body.auth-checking #authScreen,body.auth-checking #appScreen{display:none!important}</style>
+<link rel="icon" href="./favicon.ico" sizes="any">
+<!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
+<style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
+<link rel="preload" href="./kiroku_engine.js?v=20261243" as="script">
+<link rel="preload" href="./app_core.js?v=20261243" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261243" as="script">
+<link rel="preload" href="./app.js?v=20261243" as="script">
+<link rel="stylesheet" href="./style.css?v=20261243">
+<link rel="stylesheet" href="./mobile.css?v=20261243" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
 <div id="authScreen">
   <div class="auth-logo">▶</div>
-  <h1 style="margin:0;font-size:26px">Kiroku</h1>
+  <h1 style="margin:0;font-size:26px">Kirokucho</h1>
   <p style="color:var(--mu);max-width:400px;margin:0;line-height:1.5;font-size:14px">Твоя коллекция фильмов, сериалов, аниме, манги и ранобэ с облачной синхронизацией на всех устройствах.</p>
 
   <button class="btn btn-g" id="loginBtn" type="button" title="Войти через аккаунт Google">
@@ -51,14 +60,14 @@
 <div id="appScreen">
   <header>
     <div class="hdr-inner">
-      <div class="row"><span class="brand" aria-hidden="true">▶</span><span class="logo">Kiroku</span><span id="syncState" class="sync">☁ Синхронизировано</span><span id="accountBadge" class="sync" style="display:none"></span></div>
+      <div class="row"><span class="brand" aria-hidden="true">▶</span><span class="logo">Kirokucho</span><button class="hdr-info-btn" id="aboutSiteBtn" type="button" title="О сайте и обратная связь" aria-label="О сайте и обратная связь"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></button><span id="syncState" class="sync">☁ Синхронизировано</span><span id="accountBadge" class="sync" style="display:none"></span></div>
       <div class="row hdr-actions">
         <input type="file" id="universalImportFile" accept=".csv,.tsv,.txt,.json,.xml,.html,.htm,.xls" style="display:none" onchange="handleUniversalFileImport(event)">
         <input type="file" id="importFile" accept=".json" onchange="importData(event)">
         <input type="file" id="malXmlFile" accept=".xml,.json" onchange="importMalXml(event)">
-        <input type="file" id="kpFile" accept=".csv,.xls,.html,.htm,.json,.txt" style="display:none" onchange="importKinopoiskFile(event)">
-        <select id="sizeSel" title="Размер карточек"><option value="150">Карточки: мелкие</option><option value="190">Карточки: средние</option><option value="240">Карточки: крупные</option></select>
-        <button class="btn" id="openModalBtn" type="button">+ Добавить</button>
+        <select id="sizeSel" title="Размер карточек" aria-label="Размер карточек"><option value="150">Мелкие карточки</option><option value="190">Средние карточки</option><option value="240">Крупные карточки</option></select>
+        <button class="btn btn-s hdr-mob-size-btn" id="hdrMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек">⊞ 2</button>
+        <button class="btn" id="openModalBtn" type="button" aria-label="Добавить тайтл"><span class="add-btn-plus">+</span><span class="add-btn-lbl"> Добавить</span></button>
         <div class="acc">
           <button class="av" id="accBtn" title="Аккаунт и настройки" aria-haspopup="true"><img id="hdrAvatar" referrerpolicy="no-referrer" alt=""></button>
           <div class="menu" id="accMenu">
@@ -66,7 +75,7 @@
             <button id="menuSettingsBtn" type="button">Настройки профиля</button>
             <button id="accThemeModalBtn" type="button">Оформление</button>
             <button id="accDataBtn" type="button">Данные и импорт</button>
-            <button id="accKey" type="button">Свой ключ TMDB</button>
+            <button id="accAboutBtn" type="button">О сайте и связь</button>
             <button class="out" id="logoutBtn" type="button">Выйти</button>
           </div>
         </div>
@@ -75,6 +84,7 @@
   </header>
 
   <div class="app-container">
+    <div id="cloudStatusBanner" class="cloud-status-banner" style="display:none" role="status" aria-live="polite"></div>
     <div class="nav-bar-wrap">
       <div class="tabs" id="mainTabs">
         <button class="tab on" data-v="catalog" type="button">Каталог</button>
@@ -108,13 +118,13 @@
       <div id="cgFilters">
         <div class="cg-top-controls">
           <div class="cg-search-row">
-            <input id="cgSearch" placeholder="Поиск по названию...">
+            <input id="cgSearch" placeholder="Поиск по названию, автору, студии или ID...">
             <button id="cgClear" title="Очистить поиск" type="button">✕</button>
           </div>
           <div id="cgSubKindBar" class="cg-subkind-bar" aria-label="Категория"></div>
           <select id="cgAnimeKind" title="Вид аниме"><option value="">Все аниме</option><option value="TV">Аниме-сериалы</option><option value="MOVIE">Аниме-фильмы</option></select>
           <select id="cgVideoKind" style="display:none" title="Вид фильмов и сериалов"><option value="all">Все (фильмы и сериалы)</option><option value="movie">Фильмы</option><option value="tv">Сериалы</option></select>
-          <select id="cgKind" style="display:none" title="Вид манги"><option value="">Все виды</option><option value="JP">Манга</option><option value="KR">Манхва</option><option value="CN">Маньхуа</option><option value="COMIC">Комикс</option></select>
+          <select id="cgKind" style="display:none" title="Вид манги"><option value="">Все виды</option><option value="JP">Манга</option><option value="KR">Манхва</option><option value="CN">Маньхуа</option><option value="DOUJIN">Додзинси</option><option value="COMIC">Комикс</option></select>
           <select id="cgMode" title="Сортировка каталога">
             <option value="actual" selected>Сейчас актуально</option>
             <option value="trend">В тренде недели</option>
@@ -130,6 +140,7 @@
             <option value="rare">Малоизвестные</option>
           </select>
           <button class="tb" id="cgFltBtn" type="button" aria-expanded="false">Фильтры ▾</button>
+          <button class="tb mob-size-btn" id="cgMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек">⊞ 2</button>
           <div class="pick-menu-wrap" id="cgPickMenuWrap">
             <button class="btn" id="cgPickMenuBtn" type="button">Подобрать ▾</button>
             <div class="pick-menu-pop" id="cgPickMenuPop">
@@ -140,25 +151,44 @@
             </div>
           </div>
         </div>
-        <div class="cg-extra-row">
-          <button class="tb" id="cgTagsToggleBtn" type="button">Жанры и теги <span id="cgTagsCountBadge"></span></button>
-          <button class="tb" id="cgOngBtn" type="button">Онгоинг</button>
-          <button class="tb" id="cgHide" type="button">Скрыть добавленные</button>
-          <select id="cgMin" title="Минимальная внешняя оценка"><option value="0">Любой рейтинг</option><option value="6">★ 6+</option><option value="7">★ 7+</option><option value="8">★ 8+</option></select>
-          <div class="row" style="gap:4px;background:var(--inp);padding:2px 8px;border-radius:var(--rad-sm);border:1px solid var(--bd)">
-            <input type="number" id="cgYear" placeholder="Год от" aria-label="Год от" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
-            <span class="meta" style="margin:0">—</span>
-            <input type="number" id="cgYear2" placeholder="Год до" aria-label="Год до" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
+        <div class="cg-filter-backdrop" id="cgFilterBackdrop" aria-hidden="true"></div>
+        <div class="cg-filter-sheet" id="cgFilterSheet" role="region" aria-label="Фильтры каталога">
+          <div class="cg-filter-sheet-hdr" id="cgFilterSheetHdr">
+            <span class="cg-filter-sheet-handle" aria-hidden="true"></span>
+            <div class="cg-filter-sheet-title-row">
+              <span>Фильтры каталога</span>
+              <button type="button" class="cg-filter-sheet-close" id="cgFilterSheetCloseBtn" aria-label="Закрыть фильтры">✕</button>
+            </div>
           </div>
-          <select id="cgLen"></select>
-          <select id="cgAge" title="Возрастной контент"><option value="">Без 18+</option><option value="all">С 18+</option><option value="only">Только 18+</option></select>
-          <select id="cgCountry"><option value="">Любая страна</option><option value="US">США</option><option value="RU">Россия</option><option value="GB">Великобритания</option><option value="FR">Франция</option><option value="DE">Германия</option><option value="JP">Япония</option><option value="KR">Южная Корея</option><option value="CN">Китай</option><option value="IN">Индия</option></select>
-          <button class="tb" id="cgReset" type="button">Сбросить <span id="cgActiveFiltersBadge"></span></button>
+          <div class="cg-filter-sheet-body" id="cgFilterSheetBody">
+            <button class="tb cg-mode-mob-btn" id="cgModeMobBtn" type="button" aria-haspopup="dialog" aria-expanded="false">Сейчас актуально ▾</button>
+            <div class="cg-extra-row">
+              <button class="tb" id="cgTagsToggleBtn" type="button">Жанры и теги <span id="cgTagsCountBadge"></span></button>
+              <button class="tb" id="cgOngBtn" type="button">Онгоинг</button>
+              <button class="tb" id="cgFinBtn" type="button">Завершено</button>
+              <button class="tb" id="cgHide" type="button">Скрыть добавленные</button>
+              <button class="tb" id="cgFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">📚 По франшизам</button>
+              <select id="cgMin" title="Минимальная внешняя оценка"><option value="0">Любой рейтинг</option><option value="6">★ 6+</option><option value="7">★ 7+</option><option value="8">★ 8+</option></select>
+              <div class="row cg-year-pair" style="gap:4px;background:var(--inp);padding:2px 8px;border-radius:var(--rad-sm);border:1px solid var(--bd)">
+                <input type="number" id="cgYear" placeholder="Год от" aria-label="Год от" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
+                <span class="meta" style="margin:0">—</span>
+                <input type="number" id="cgYear2" placeholder="Год до" aria-label="Год до" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
+              </div>
+              <select id="cgLen"></select>
+              <select id="cgAge" title="Возрастной контент"><option value="">Все (вкл. 18+)</option><option value="no">Без 18+</option><option value="only">Только 18+</option></select>
+              <select id="cgCountry"><option value="">Любая страна</option><option value="US">США</option><option value="RU">Россия</option><option value="GB">Великобритания</option><option value="FR">Франция</option><option value="DE">Германия</option><option value="JP">Япония</option><option value="KR">Южная Корея</option><option value="CN">Китай</option><option value="IN">Индия</option></select>
+              <button class="tb" id="cgReset" type="button">Сбросить <span id="cgActiveFiltersBadge"></span></button>
+            </div>
+            <div class="cg-tags-panel" id="cgTagsPanel" style="display:none"></div>
+          </div>
+          <div class="cg-mob-filter-footer" id="cgMobFilterFooter">
+            <button class="btn" id="cgMobApplyBtn" type="button" style="flex:1">Применить и скрыть</button>
+          </div>
         </div>
-        <div class="cg-tags-panel" id="cgTagsPanel" style="display:none"></div>
       </div>
       <!-- Видимые чипы активных фильтров каталога (показываются даже если панель фильтров свёрнута на телефоне — Часть 1 п.5) -->
       <div id="cgActiveChipsBar" class="cg-active-chips" style="display:none"></div>
+      <div id="cgCreatorMatchesBar" class="cg-creators-bar" style="display:none"></div>
       <div class="grid" id="cgGrid"></div>
       <div style="text-align:center;margin:24px"><button class="btn btn-s" id="cgMore" type="button" style="display:none">Показать ещё</button></div>
     </div>
@@ -170,11 +200,12 @@
         <div class="hyb-banner" id="hybBanner">
           <div class="hyb-now-watching" id="hybNowWatching" style="display:none" title="Нажми, чтобы открыть тайтл">
             <img id="hybNwPoster" src="" alt="" referrerpolicy="no-referrer">
-            <div style="min-width:0">
+            <div style="min-width:0;flex:1">
               <div class="hyb-nw-tag" id="hybNwTag">СЕЙЧАС СМОТРЮ</div>
               <div class="hyb-nw-title" id="hybNwTitle"></div>
               <div class="hyb-nw-sub" id="hybNwSub">активно сейчас</div>
             </div>
+            <button type="button" class="hyb-nw-close" id="hybNwCloseBtn" title="Скрыть для этого тайтла" aria-label="Скрыть">✕</button>
           </div>
           <div style="margin-left:auto;display:flex;gap:8px;position:relative;z-index:2">
             <button class="hyb-cover-btn" id="quickCoverChangeBtn" type="button">Изменить обложку</button>
@@ -222,8 +253,8 @@
                   <button class="btn btn-s" id="hybMoreBtn" type="button" title="Дополнительные инструменты">Ещё ▾</button>
                   <div class="hyb-more-pop" id="hybMorePop">
                     <button id="downloadPngCardBtn" type="button">🪪 Скачать PNG-визитку</button>
-                    <button id="battleBtn" type="button">Битва тайтлов (Топ-турнир)</button>
                     <button id="statsBtn" type="button">Полная статистика</button>
+                    <button id="profCheckSequelsBtn" type="button">🔔 Проверить сиквелы</button>
                   </div>
                 </div>
               </div>
@@ -250,11 +281,12 @@
 
       <!-- Отдельный блок «Мои подборки» (личные папки) -->
       <div class="my-lists-sec" id="myListsBlock">
-        <div class="row" style="justify-content:space-between;gap:8px">
-          <div class="row" style="gap:8px">
+        <div class="row my-lists-hdr" style="justify-content:space-between;gap:8px">
+          <button class="my-lists-toggle-btn" id="myListsToggleBtn" type="button" aria-expanded="true" aria-label="Свернуть или развернуть подборки" title="Свернуть подборки">
+            <span class="my-lists-chev" aria-hidden="true">▾</span>
             <b style="font-size:14px">Мои подборки</b>
             <span class="meta" id="myListsCountMeta" style="margin:0">0 папок</span>
-          </div>
+          </button>
           <div class="row" style="gap:6px" id="myListsActionsRow">
             <button class="btn btn-s" id="createListTopBtn" type="button" style="padding:6px 12px;font-size:12px">+ Подборка</button>
             <button class="btn btn-s" id="resetListFilterBtn" type="button" style="display:none;padding:6px 12px;font-size:12px">✕ Сбросить фильтр</button>
@@ -267,15 +299,16 @@
       <div class="hyb-subtabs-bar">
         <div class="hyb-status-tabs" id="hybStatusTabs">
           <button class="hyb-st-tab on" data-st="Все" type="button">Все (0)</button>
-          <button class="hyb-st-tab" data-st="Смотрю/Читаю" type="button">Смотрю (0)</button>
+          <button class="hyb-st-tab" data-st="Смотрю/Читаю" type="button">Смотрю / Читаю (0)</button>
           <button class="hyb-st-tab" data-st="В планах" type="button">В планах (0)</button>
-          <button class="hyb-st-tab" data-st="Просмотрено/Прочитано" type="button">Просмотрено (0)</button>
+          <button class="hyb-st-tab" data-st="Просмотрено/Прочитано" type="button">Просмотрено / Прочитано (0)</button>
+          <button class="hyb-st-tab" data-st="Отложено" type="button">Отложено (0)</button>
           <button class="hyb-st-tab" data-st="Брошено" type="button">Брошено (0)</button>
           <button class="hyb-st-tab" data-st="Любимое" id="favStatusTabBtn" type="button">Любимое (0)</button>
           <button class="hyb-st-tab" data-st="__review__" id="reviewTabBtn" type="button" style="display:none">Разобрать (0)</button>
         </div>
-        <div class="row" style="gap:6px">
-          <button class="btn btn-s" id="colStatsBtn" type="button" style="font-size:12.5px;padding:7px 12px">📊 Полная статистика</button>
+        <div class="row col-stats-wrap" style="gap:6px">
+          <button class="btn btn-s" id="colStatsBtn" type="button" style="font-size:12.5px;padding:7px 12px" title="Полная статистика" aria-label="Полная статистика"><span class="col-stats-ic" aria-hidden="true">📊</span><span class="col-stats-lbl"> Полная статистика</span></button>
         </div>
       </div>
 
@@ -294,6 +327,15 @@
       <!-- Панель «📥 Разобрать» -->
       <div id="reviewItemsBox" class="pb" style="display:none;margin-bottom:16px"></div>
 
+      <!-- Подвкладки внутри раздела «Любимое» -->
+      <div id="favSectionTabs" class="fav-subtabs-bar" style="display:none" role="tablist" aria-label="Раздел Любимое">
+        <button class="hyb-st-tab on" id="favTitlesTabBtn" data-fav-sub="titles" type="button" role="tab" aria-selected="true">❤ Любимые тайтлы (0)</button>
+        <button class="hyb-st-tab" id="favCharsTabBtn" data-fav-sub="chars" type="button" role="tab" aria-selected="false">🌟 Любимые персонажи (0)</button>
+      </div>
+
+      <!-- Вкладка «Любимые персонажи» -->
+      <div id="favCharsViewBox" class="fav-chars-panel" style="display:none"></div>
+
       <!-- Блок Списка/Сетки коллекции (как на Скриншоте 1) -->
       <div id="profColWrap">
         <div class="row" id="colToolbar">
@@ -303,20 +345,20 @@
             <option>В планах</option>
             <option>Смотрю/Читаю</option>
             <option>Просмотрено/Прочитано</option>
+            <option>Отложено</option>
             <option>Любимое</option>
             <option>Пересматриваю</option>
             <option>Брошено</option>
-            <option value="Архив">📦 Архив</option>
           </select>
           <button class="btn btn-s" id="viewBtn" type="button" title="Переключить вид: Сетка ↔ Список">Вид: Сетка</button>
+          <button class="btn btn-s mob-size-btn" id="colMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек">⊞ 2</button>
           <button class="btn btn-s" id="selBtn" type="button">Выбрать</button>
-          <button class="btn btn-s" id="colBattleBtn" type="button" title="Запустить турнир среди завершённых тайтлов">⚔ Битва тайтлов</button>
           <div class="toolbar-more-wrap" id="colMoreWrap">
             <button class="btn btn-s" id="colMoreBtn" type="button">Дополнительно ▾</button>
             <div class="toolbar-more-pop" id="colMorePop">
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Сортировка списка</label>
                 <select id="sortSelect" style="width:100%">
-                  <option value="dateDesc">Сортировать: сначала новые</option>
+                  <option value="dateDesc">Сортировать: по последнему действию</option>
                   <option value="dateAsc">Сначала старые</option>
                   <option value="titleAsc">По алфавиту (А-Я)</option>
                   <option value="ratingDesc">По моей оценке</option>
@@ -325,6 +367,12 @@
                   <option value="yearAsc">По году (старые)</option>
                 </select>
               </div>
+              <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Статус выхода</label>
+                <div class="row col-release-toggles" style="gap:6px">
+                  <button class="tb" id="ongBtn" type="button" style="flex:1;justify-content:center">Онгоинг</button>
+                  <button class="tb" id="finBtn" type="button" style="flex:1;justify-content:center">Завершено</button>
+                </div>
+              </div>
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Фильтр по жанру</label><select id="tagFilter" style="width:100%"><option value="Все">Жанры: Все</option></select></div>
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Фильтр по подборке</label><select id="listFilter" style="width:100%"><option value="Все">📁 Все подборки</option></select></div>
               <div class="row" style="gap:6px">
@@ -332,10 +380,12 @@
                 <button class="btn btn-s" id="manageListBtn" type="button" style="display:none;font-size:12.5px;padding:8px 10px">✏ Изменить</button>
                 <button class="btn btn-d" id="deleteListBtn" type="button" style="display:none;font-size:12.5px;padding:8px 10px">🗑 Удалить подборку</button>
               </div>
+              <button class="btn btn-s col-more-reset-btn" id="colMoreResetBtn" type="button" style="display:none;width:100%;font-size:12.5px;padding:8px 10px">✕ Сбросить фильтры</button>
+              <button class="btn btn-s" id="checkSequelsBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">🔔 Проверить сиквелы</button>
               <button class="btn btn-s" id="rndBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">🎲 Случайный тайтл из списка</button>
-              <button class="btn btn-s" id="colMoreBattleBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">⚔ Битва тайтлов (Топ-турнир)</button>
             </div>
           </div>
+          <button class="btn btn-s tb" id="colFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">📚 По франшизам</button>
         </div>
 
         <div class="filters" id="catFilters">
@@ -375,11 +425,10 @@
               <button class="kb" data-k="Манга" type="button">Манга</button>
               <button class="kb" data-k="Манхва" type="button">Манхва</button>
               <button class="kb" data-k="Маньхуа" type="button">Маньхуа</button>
+              <button class="kb" data-k="Додзинси" type="button">Додзинси</button>
               <button class="kb" data-k="Комикс" type="button">Комикс</button>
             </div>
           </div>
-          <button class="tb" id="ongBtn" type="button">Онгоинг</button>
-          <button class="tb" id="archiveToggleBtn" type="button">Архив</button>
           <button class="tb on" id="xfBtn" type="button" style="display:none"></button>
           <div id="chips" class="chips"></div>
           <span id="countInfo" style="margin-left:auto;font-size:12px;color:var(--mu)"></span>
@@ -392,8 +441,32 @@
 
     <!-- Внутренняя полная страница тайтла (с деревом франшизы, трейлером YouTube и OP/ED AnimeThemes) -->
     <div id="titlePageView" style="display:none"></div>
+
+    <footer class="site-footer" id="siteFooter">
+      <span class="site-footer-brand">Kirokucho</span>
+      <span class="site-footer-dot" aria-hidden="true">·</span>
+      <button type="button" class="site-footer-link" id="footerAboutBtn">О сайте</button>
+      <span class="site-footer-dot" aria-hidden="true">·</span>
+      <a class="site-footer-link" id="footerGithubLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">Исходный код на GitHub ↗</a>
+    </footer>
   </div>
 </div>
+
+<!-- Модальное окно: Состав франшизы (все сезоны, фильмы и OVA одной серии) -->
+<div class="modal" id="franchiseModal" style="z-index:995"><div class="mc franchise-modal-mc" style="max-width:680px">
+  <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap;gap:12px">
+    <div style="min-width:0">
+      <div class="fr-modal-kicker">📚 Франшиза</div>
+      <h2 id="franchiseModalTitle" style="margin:2px 0 0;font-size:20px;line-height:1.25"></h2>
+    </div>
+    <button class="btn btn-s" id="closeFranchiseTopBtn" type="button" aria-label="Закрыть" style="flex-shrink:0">✕</button>
+  </div>
+  <div id="franchiseModalSummary" class="fr-modal-summary"></div>
+  <div id="franchiseModalList" class="fr-parts-list"></div>
+  <div class="mb" style="justify-content:flex-end;margin-top:4px">
+    <button class="btn btn-s" id="closeFranchiseBtn" type="button">Закрыть</button>
+  </div>
+</div></div>
 
 <!-- Модальное окно: Добавление / редактирование тайтла -->
 <div class="modal" id="addModal"><div class="mc">
@@ -402,54 +475,80 @@
   <div class="fs">Основное</div>
   <div class="row2">
     <select id="inputCategory"><option>Фильм</option><option>Сериал</option><option>Аниме</option><option>Манга</option><option>Ранобэ</option></select>
-    <select id="inputStatus"><option>В планах</option><option>Смотрю/Читаю</option><option>Просмотрено/Прочитано</option><option>Пересматриваю</option><option>Брошено</option></select>
+    <select id="inputStatus"><option>В планах</option><option>Смотрю/Читаю</option><option>Просмотрено/Прочитано</option><option>Отложено</option><option>Пересматриваю</option><option>Брошено</option></select>
   </div>
   <div class="row" style="gap:16px;padding:4px 2px">
     <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;color:#f472b6;font-weight:700"><input type="checkbox" id="inputFavHeart" style="width:18px;height:18px"> ❤ Отметить как «Любимое» (не сбрасывает статус просмотра)</label>
   </div>
-  <select id="inputKind" style="display:none"><option>Манга</option><option>Манхва</option><option>Маньхуа</option><option>Комикс</option></select>
+  <select id="inputKind" style="display:none"><option>Манга</option><option>Манхва</option><option>Маньхуа</option><option>Додзинси</option><option>Комикс</option></select>
   <div id="manualTitlesSec" style="display:flex;flex-direction:column;gap:8px">
     <div class="fs">Название</div>
     <input type="text" id="inputTitle" placeholder="Название (русское) *">
-    <button type="button" class="btn btn-s other-titles-toggle" id="toggleOtherTitlesBtn">▸ Другие названия (Английское, Оригинальное, Синонимы)</button>
+    <button type="button" class="btn btn-s other-titles-toggle" id="toggleOtherTitlesBtn">▸ Другие названия (Английское, Романдзи, Оригинальное, Синонимы)</button>
     <div id="otherTitlesBox" class="other-titles-box" style="display:none">
-      <div class="row2"><input id="inputTitleEn" placeholder="Английское"><input id="inputTitleOrig" placeholder="Оригинальное"></div>
-      <input id="inputAlt" placeholder="Другие названия (через запятую)">
+      <div class="row2"><input id="inputTitleEn" placeholder="Английское"><input id="inputRomaji" placeholder="Романдзи (напр. Shingeki no Kyojin)"></div>
+      <div class="row2"><input id="inputTitleOrig" placeholder="Оригинальное (яп. / кор. / др.)"><input id="inputAlt" placeholder="Синонимы (через запятую)"></div>
     </div>
   </div>
-  <div class="fs">Постер, год и оценка</div>
+  <div class="fs">Постер и год</div>
   <div class="row"><img id="posterPreview" alt="" referrerpolicy="no-referrer"><div style="flex:1;display:flex;flex-direction:column;gap:8px">
     <input id="inputPoster" placeholder="Ссылка на постер (URL)">
     <div class="row"><input type="file" id="inputPosterFile" accept="image/*" style="flex:1"><button class="btn btn-s" id="clearPoster" type="button">Убрать</button></div>
   </div></div>
-  <div class="row2"><input type="number" id="inputYear" placeholder="Год" min="1900" max="2100"><input type="number" id="inputRating" placeholder="Моя оценка (1-10)" min="1" max="10" step="0.1"></div>
-  <div class="fs">Жанры и описание</div>
-  <input id="inputTags" placeholder="Жанры и теги (через запятую)">
+  <input type="number" id="inputYear" placeholder="Год выхода (напр. 2024)" min="1900" max="2100">
+
+  <div class="fs">Оценки</div>
+  <div class="ratings-unified-box">
+    <div class="row2 ratings-pair-row">
+      <input type="number" id="inputRating" placeholder="Необязательно (1–10)" min="1" max="10" step="0.1">
+      <input type="number" id="inputExtRating" placeholder="Напр. 8.5 (0–10)" min="0" max="10" step="0.01">
+    </div>
+    <div class="row2">
+      <select id="inputExtSrcSelect">
+        <option value="">— Выбрать площадку —</option>
+        <option value="AniList">AniList</option>
+        <option value="Shikimori">Shikimori</option>
+        <option value="MangaUpdates">MangaUpdates</option>
+        <option value="MyAnimeList">MyAnimeList</option>
+        <option value="MangaDex">MangaDex</option>
+        <option value="TMDB">TMDB</option>
+        <option value="IMDb">IMDb</option>
+        <option value="Кинопоиск">Кинопоиск</option>
+        <option value="__custom__">Другая площадка…</option>
+      </select>
+      <input type="text" id="inputExtSrc" placeholder="Название площадки (напр. ReadManga, NovelUpdates…)">
+    </div>
+    <div class="ext-rating-hint">Моя оценка и сторонний рейтинг хранятся раздельно и не смешиваются</div>
+    <div id="criteriaAnchor"></div>
+  </div>
+
+  <div class="fs">Создатели и объём</div>
+  <div class="row2"><input id="inputAuthor" placeholder="Автор / режиссёр"><input id="inputStudio" placeholder="Студия / издатель"></div>
+  <div class="row2">
+    <select id="inputSource"><option value="">Источник: не указан</option><option>Оригинал</option><option>Манга</option><option>Додзинси</option><option>Ранобэ</option><option>Визуальная новелла</option><option>Игра</option><option>Книга</option><option>Комикс</option><option>Другое</option></select>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;padding-top:16px"><input type="checkbox" id="inputOngoing" style="flex:none;width:18px;height:18px;padding:0"> Онгоинг (выходит сейчас)</label>
+  </div>
+  <div class="row3">
+    <input type="number" id="inputEps" placeholder="Серий или глав" min="0">
+    <input type="number" id="inputWatchedEps" placeholder="Просмотрено / прочитано" min="0">
+    <input type="number" id="inputVols" placeholder="Томов (манга/ранобэ)" min="0">
+    <input type="number" id="inputDur" placeholder="Минут на серию/фильм" min="0">
+  </div>
+
+  <div class="fs">Жанры, подборки и описание</div>
+  <div class="add-tags-row" id="addTagsRow">
+    <input id="inputTags" placeholder="Жанры и теги (через запятую)">
+    <button type="button" class="btn btn-s add-tags-pick-btn" id="addSysTagsBtn" title="Выбрать жанры и теги из системного списка">🏷 Выбрать</button>
+  </div>
+  <div id="addSysTagsPicker" class="add-sys-tags-picker" style="display:none"></div>
   <input id="inputLists" placeholder="Подборки (через запятую)">
   <textarea id="inputDescription" placeholder="Синопсис / Описание..."></textarea>
 
-  <details class="form-spoiler" id="spoilerVolume">
-    <summary>📺 Объём и серии</summary>
-    <div class="form-spoiler-body">
-      <div class="row2"><input type="number" id="inputEps" placeholder="Серий или глав" min="0"><input type="number" id="inputVols" placeholder="Томов (для манги и ранобэ)" min="0"><input type="number" id="inputDur" placeholder="Минут на серию или фильм" min="0"></div>
-      <div class="row2"><select id="inputSource"><option value="">Источник: не указан</option><option>Оригинал</option><option>Манга</option><option>Ранобэ</option><option>Визуальная новелла</option><option>Игра</option><option>Книга</option><option>Комикс</option><option>Другое</option></select><label style="display:flex;align-items:center;gap:8px;font-size:14px"><input type="checkbox" id="inputOngoing" style="flex:none;width:18px;height:18px;padding:0"> Онгоинг (выходит сейчас)</label></div>
-    </div>
-  </details>
-
-  <details class="form-spoiler" id="spoilerDates">
-    <summary>📅 Даты и пересмотры</summary>
-    <div class="form-spoiler-body">
-      <div class="row2"><input type="date" id="inputCompletedAt" title="Дата завершения просмотра/чтения"><input type="number" id="inputRewatchCount" placeholder="Повторных просмотров (0+)" min="0" max="100"></div>
-    </div>
-  </details>
-
-  <details class="form-spoiler" id="spoilerCreators">
-    <summary>🎬 Создатели, студия и оценка базы</summary>
-    <div class="form-spoiler-body">
-      <div class="row2"><input id="inputAuthor" placeholder="Автор / режиссёр"><input id="inputStudio" placeholder="Студия"></div>
-      <input type="number" id="inputExtRating" placeholder="Внешняя оценка (AniList/TMDB, напр. 8.5)" min="0" max="10" step="0.01"><input type="hidden" id="inputExtSrc">
-    </div>
-  </details>
+  <div class="fs">Даты и пересмотры</div>
+  <div class="row2">
+    <input type="date" id="inputCompletedAt" title="Дата завершения просмотра/чтения">
+    <input type="number" id="inputRewatchCount" placeholder="Повторных просмотров (0+)" min="0" max="100">
+  </div>
 
   <div class="fs">Как будет выглядеть</div><div id="pvCard" class="pv"></div>
   <div class="mb" style="justify-content:flex-end">
@@ -473,6 +572,7 @@
     <button class="btn btn-s" id="detailFavToggleBtn" type="button">🤍 В любимое</button>
     <div class="row" style="gap:4px"><button class="btn btn-s" id="detailRewatchMinusBtn" type="button" title="Убрать 1 пересмотр" style="padding:9px 10px">−1</button><button class="btn btn-s" id="detailRewatchPlusBtn" type="button" title="Добавить +1 к счётчику пересмотров">🔁 Пересмотрено: 0</button></div>
   </div>
+  <div id="detailProgressWrap" class="ep-tracker-bar" style="display:none"></div>
   <div id="detailDescription"></div>
   <div id="detailExtra" class="row"></div>
   <div id="detailCharsSec" class="jutsu-chars-sec" style="display:none"></div>
@@ -480,6 +580,7 @@
     <button class="btn btn-d" id="deleteItemBtn" type="button">Удалить</button>
     <div class="row">
       <button class="btn btn-s" id="openFullPageFromDetailBtn" type="button">📖 Полная страница (Трейлер / OP / Франшиза) ↗</button>
+      <button class="btn" id="bindToBaseBtn" type="button" style="display:none">🔗 Привязать к базе</button>
       <button class="btn" id="editItemBtn" type="button">Редактировать</button>
       <button class="btn btn-s" id="closeDetailBtn" type="button">Закрыть</button>
     </div>
@@ -501,7 +602,7 @@
   <div class="row" style="justify-content:center">
     <button class="btn" id="rndAdd" type="button">＋ В планы</button>
     <button class="btn btn-s" id="openFullPageFromRndBtn" type="button">📖 Полная страница ↗</button>
-    <button class="btn btn-s" id="rndEdit" type="button">✎ Настроить</button>
+    <button class="btn btn-s" id="rndEdit" type="button" style="display:none">✎ Настроить</button>
     <button class="btn btn-s" id="rndMore" type="button">🎲 Ещё</button>
     <button class="btn btn-s" id="rndClose" type="button">Закрыть</button>
   </div>
@@ -514,6 +615,32 @@
   <div class="mb" style="justify-content:flex-end"><button class="btn btn-s" id="closeStatsBtn" type="button">Закрыть</button></div>
 </div></div>
 
+<!-- Модальное окно: Проверка вышедших и анонсированных сиквелов -->
+<div class="modal" id="sequelsModal"><div class="mc" style="max-width:680px">
+  <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:10px">
+    <h3 style="margin:0;line-height:1.25">🔔 Проверка сиквелов и продолжений</h3>
+    <button class="btn btn-s" id="closeSequelsTopBtn" type="button" aria-label="Закрыть" style="flex-shrink:0">✕</button>
+  </div>
+  <div class="meta" id="sequelsSummary" style="margin:0;line-height:1.45">Проверяем продолжения для твоих просмотренных и любимых тайтлов, которых ещё нет в коллекции.</div>
+  <div id="sequelsProgressWrap" class="seq-prog-wrap" style="display:none">
+    <div class="row" style="justify-content:space-between;align-items:center;gap:8px">
+      <span id="sequelsProgressTxt" style="font-size:12.5px;color:var(--tx)">Подготовка списка…</span>
+      <button class="btn btn-s" id="sequelsStopBtn" type="button" style="padding:4px 10px;font-size:12px">⏹ Остановить</button>
+    </div>
+    <div class="seq-prog-track"><div id="sequelsProgressBar" class="seq-prog-fill"></div></div>
+  </div>
+  <div id="sequelsTabs" class="seq-tabs" style="display:none">
+    <button class="fb on" data-sf="all" type="button">Все (0)</button>
+    <button class="fb" data-sf="out" type="button">Вышли / Онгоинг (0)</button>
+    <button class="fb" data-sf="anons" type="button">Анонсы (0)</button>
+  </div>
+  <div id="sequelsList" class="seq-list"></div>
+  <div class="mb" style="justify-content:space-between">
+    <button class="btn btn-s" id="sequelsRescanBtn" type="button">↻ Проверить снова</button>
+    <button class="btn btn-s" id="closeSequelsBtn" type="button">Закрыть</button>
+  </div>
+</div></div>
+
 <!-- Модальное окно: Настройки профиля и приватности -->
 <div id="profModal" class="modal"><div class="mc" style="max-width:560px">
   <h2 style="margin:0">⚙ Настройки профиля</h2>
@@ -522,22 +649,42 @@
     <div class="fs" style="margin-top:2px">Способы входа в этот аккаунт</div>
     <div id="pfAuthProvidersBox" style="display:flex;flex-direction:column;gap:8px"></div>
   </div>
-  <div class="fld"><label>Публичный никнейм</label><input id="pfName" maxlength="40" placeholder="Твой никнейм"></div>
-  <div class="row2">
-    <div class="fld"><label>Настоящее имя (по желанию)</label><input id="pfRealName" maxlength="40" placeholder="Напр.: Павел"></div>
-    <div class="fld"><label>День рождения (по желанию)</label><input id="pfBday" maxlength="20" placeholder="Напр.: 06.09.2007"></div>
+  <div class="fld">
+    <label for="pfName">Публичный никнейм</label>
+    <input id="pfName" maxlength="40" placeholder="Твой никнейм" aria-describedby="pfNameHint">
+    <div class="fld-hint" id="pfNameHint">Отображается в шапке профиля и рядом с твоими комментариями в каталоге.</div>
   </div>
-  <div class="fld"><label>О себе</label><textarea id="pfBio" maxlength="300" placeholder="Пара слов о себе: любимые жанры, девиз, что смотришь сейчас…"></textarea></div>
+  <div class="row2">
+    <div class="fld"><label for="pfRealName">Настоящее имя (по желанию)</label><input id="pfRealName" maxlength="40" placeholder="Напр.: Павел"></div>
+    <div class="fld"><label for="pfBday">День рождения (по желанию)</label><input id="pfBday" maxlength="20" placeholder="Напр.: 06.09.2007"></div>
+  </div>
+  <div class="fld"><label for="pfBio">О себе</label><textarea id="pfBio" maxlength="300" placeholder="Пара слов о себе: любимые жанры, девиз, что смотришь сейчас…"></textarea></div>
   <div class="fs">Аватар</div>
   <div class="row"><img id="pfAv" class="pfav" referrerpolicy="no-referrer" alt=""><button class="btn btn-s" id="pfAvBtn" type="button">Выбрать фото</button><button class="btn btn-s" id="pfAvDel" type="button">Убрать</button></div>
+  <div class="fld-hint" style="margin-top:-6px">После выбора фото откроется кадрирование. Картинка сжимается автоматически и сохраняется в профиле.</div>
   <div class="fs">Обложка профиля (1920 × 320 px)</div>
   <div class="row"><button class="btn btn-s" id="pfCvBtn" type="button">Загрузить обложку</button><button class="btn btn-s" id="pfCvDel" type="button">Убрать</button></div>
   <div class="row" id="pfGrad"></div>
-  <label style="display:flex;gap:8px;align-items:center;cursor:pointer;font-size:14px"><input type="checkbox" id="pfBgAll"> Использовать этот фон на всём сайте</label>
+  <div class="fld-hint" style="margin-top:-6px">Загрузи свою картинку или выбери градиент выше — обложка отображается в шапке профиля.</div>
+  <label class="pf-toggle-box" for="pfBgAll">
+    <input type="checkbox" id="pfBgAll" aria-describedby="pfBgAllHint">
+    <span class="pf-toggle-copy">
+      <span class="pf-toggle-title">Использовать этот фон на всём сайте</span>
+      <span class="fld-hint" id="pfBgAllHint">Если включить, выбранная выше обложка или градиент станут мягко затемнённым фоном на всех страницах.</span>
+    </span>
+  </label>
   <div class="fs">Стиль и оформление</div>
   <div class="row2">
-    <div class="fld"><label>Вид карточек</label><select id="pfCardStyle"><option value="">Стандартный</option><option value="sharp">Строгие углы</option><option value="minimal">Минимализм (без подписей)</option></select></div>
-    <div class="fld"><label>Свой цвет акцента</label><div class="row" style="flex-wrap:nowrap"><input type="color" id="pfCustomColor" value="#8b5cf6" style="height:40px;padding:4px;cursor:pointer;flex:1"><button class="btn btn-s" id="pfColReset" type="button">Сбросить</button></div></div>
+    <div class="fld">
+      <label for="pfCardStyle">Вид карточек</label>
+      <select id="pfCardStyle" aria-describedby="pfCardStyleHint"><option value="">Стандартный</option><option value="sharp">Строгие углы</option><option value="minimal">Минимализм (без подписей)</option></select>
+      <div class="fld-hint" id="pfCardStyleHint">Скруглённые карточки со всеми тегами, жанрами и твоими заметками.</div>
+    </div>
+    <div class="fld">
+      <label for="pfCustomColor">Свой цвет акцента</label>
+      <div class="row" style="flex-wrap:nowrap"><input type="color" id="pfCustomColor" value="#8b5cf6" aria-describedby="pfCustomColorHint" style="height:40px;padding:4px;cursor:pointer;flex:1"><button class="btn btn-s" id="pfColReset" type="button">Сбросить</button></div>
+      <div class="fld-hint" id="pfCustomColorHint">Перекрашивает кнопки и активные вкладки поверх палитры из «Оформления». «Сбросить» вернёт стандартный цвет.</div>
+    </div>
   </div>
 
   <div class="fs" style="color:#fda4af">⚠ Управление аккаунтом</div>
@@ -550,6 +697,7 @@
 </div></div>
 
 <div id="toasts"></div>
+<button id="scrollTopBtn" class="scroll-top-btn" type="button" title="Наверх" aria-label="Прокрутить наверх">↑</button>
 <nav id="botnav">
   <button data-go="catalog" class="on" type="button"><span>Каталог</span></button>
   <button data-go="collection" type="button"><span>Моя коллекция</span></button>
@@ -583,26 +731,26 @@
     <button class="btn btn-s" id="shikiImportBtn" type="button" style="width:100%">🌐 Импорт по никнейму (AniList / Shikimori)</button>
   </div>
 
-  <div id="lastImportBatchBar" style="display:none;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.35);border-radius:10px;padding:10px 12px;font-size:13px" class="row">
-    <span id="lastImportBatchTxt" style="flex:1">Последний импорт</span>
-    <button class="btn btn-d" id="undoLastImportBtn" type="button" style="padding:6px 12px;font-size:12px">↩ Отменить импорт</button>
-  </div>
-
   <div class="fs">Резервная копия и порядок в коллекции</div>
-  <div class="row2">
-    <button class="btn btn-s" onclick="exportData()" type="button">⬇ Скачать бэкап (.json)</button>
-    <button class="btn btn-s" id="dedupMergeBtn" type="button">🧹 Объединить дубликаты</button>
-  </div>
+  <button class="btn btn-s" id="exportDataBtn" type="button" style="width:100%">⬇ Скачать бэкап (.json)</button>
+  <div id="dataLastBackupMeta" class="data-btn-meta">Последний бэкап: ещё не скачивался</div>
   <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">🛟 Восстановить из локального кэша / страховочной копии</button>
-  <button class="btn btn-s" id="linkCollectionCatalogBtn" type="button" style="width:100%">🔗 Подгрузить постеры и описания из каталога</button>
+  <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">🧹 Навести порядок (дубликаты и обложки)</button>
+  <button class="btn btn-s" id="autoBindManualItemsBtn" type="button" style="width:100%">🔎 Найти и привязать автоматически («Добавлено вручную»)</button>
 
-  <div class="fs">Локальная копия и диагностика облака</div>
-  <div class="row2">
-    <button class="btn btn-s" id="manualLocalMigrateBtn" type="button">☁ Перенести локальную коллекцию в облако</button>
-    <button class="btn btn-s" id="cloudDiagBtn" type="button">🩺 Проверка облака</button>
-  </div>
-  <button class="btn btn-s" id="runSchemaMigrationBtn" type="button" style="width:100%">⚙ Обновить схему старых записей</button>
-  <div id="cloudDiagResultBox" style="display:none;margin-top:8px;max-height:260px;overflow-y:auto;background:rgba(0,0,0,.3);border:1px solid var(--bd);border-radius:12px;padding:10px"></div>
+  <div class="fs">Облако</div>
+  <button class="btn btn-s" id="manualCloudSyncBtn" type="button" style="width:100%">⇄ Сверить с облаком</button>
+  <div id="dataLastCloudSyncMeta" class="data-btn-meta">Последняя сверка: ещё не выполнялась</div>
+  <div id="cloudSyncStatusBox" class="data-sync-status" style="display:none" role="status" aria-live="polite"></div>
+
+  <details id="cloudDiagSpoiler" class="data-diag-spoiler">
+    <summary>Диагностика для отладки</summary>
+    <div class="data-diag-spoiler-body">
+      <div class="meta" style="margin:0;line-height:1.4">Нужна, только если возникли проблемы с синхронизацией или доступом к облаку.</div>
+      <button class="btn btn-s" id="cloudDiagBtn" type="button" style="width:100%">🩺 Проверка облака</button>
+      <div id="cloudDiagResultBox" style="display:none;margin-top:4px;max-height:260px;overflow-y:auto;background:rgba(0,0,0,.3);border:1px solid var(--bd);border-radius:12px;padding:10px"></div>
+    </div>
+  </details>
 </div></div>
 
 <!-- Модальное окно: Оформление, темы и цвета (сохранены id accSw, accTh, accReset) -->
@@ -610,8 +758,10 @@
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">🎨 Оформление сайта</h2><button class="btn btn-s" id="closeThemeModalBtn" type="button">✕</button></div>
   <div class="fs">Цвет акцента</div>
   <div class="sw" id="accSw" title="Цвет оформления" style="padding:4px 0"></div>
+  <div class="fld-hint" style="margin-top:-6px">Меняет цвет кнопок и выделений. Выбор готового цвета сбрасывает свой оттенок из настроек профиля.</div>
   <div class="fs">Тема оформления</div>
   <div class="th" id="accTh" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+  <div class="fld-hint" id="accThHint" style="margin-top:-6px">Тёмная тема с мягкой глубиной и полупрозрачными панелями. Сохраняется в аккаунте.</div>
   <div class="mb" style="justify-content:space-between;margin-top:12px">
     <button class="btn btn-s" id="accReset" type="button">↺ Сбросить оформление</button>
     <button class="btn" id="doneThemeModalBtn" type="button">Готово</button>
@@ -656,6 +806,7 @@
       <div id="charPopBadge" class="char-pop-badge">Главный персонаж</div>
       <h3 id="charPopRuName" class="char-pop-ru"></h3>
       <div id="charPopEnName" class="char-pop-en"></div>
+      <button type="button" id="charPopSourceBtn" class="char-pop-src-btn" style="display:none"></button>
       <div id="charPopVaBlock">
         <div id="charPopVaHdr" class="char-pop-va-hdr">СЕЙЮ · ЯПОНСКАЯ ОЗВУЧКА</div>
         <div class="char-pop-va-row">
@@ -673,42 +824,359 @@
   </div>
 </div></div>
 
+<div id="aboutSiteModal" class="modal" style="z-index:1350"><div class="mc about-modal-mc" style="max-width:460px">
+  <div class="row" style="justify-content:space-between;align-items:center">
+    <h3 style="margin:0;display:flex;align-items:center;gap:8px"><span class="brand" aria-hidden="true" style="width:24px;height:24px;font-size:11px">▶</span>О сайте Kirokucho</h3>
+    <button class="btn btn-s" id="closeAboutSiteBtn" type="button" aria-label="Закрыть" style="padding:5px 10px">✕</button>
+  </div>
+  <p class="about-lead">Kirokucho — личный медиа-трекер фильмов, сериалов, аниме, манги и ранобэ с каталогом, подборками, подробной статистикой и облачной синхронизацией между устройствами.</p>
+  <p class="about-lead" style="margin-top:8px">Изначально сайт создавался автором исключительно для личного пользования и не предназначался для других пользователей, однако пользоваться им может любой желающий. Если у вас появятся вопросы, пожелания или вы заметите ошибку — напишите в Telegram ниже.</p>
+  <div class="about-card">
+    <div class="about-card-title">Связь с автором</div>
+    <p class="about-card-sub">Нашли ошибку, есть идея для улучшения или вопрос по сайту — напишите в Telegram:</p>
+    <div class="about-row">
+      <div class="about-row-info">
+        <span class="about-row-lbl">Telegram</span>
+        <a class="about-link" href="https://t.me/Ueste" target="_blank" rel="noopener noreferrer">@Ueste ↗</a>
+      </div>
+      <div class="about-row-btns">
+        <a class="btn" href="https://t.me/Ueste" target="_blank" rel="noopener noreferrer" style="text-decoration:none;padding:7px 12px;font-size:12.5px">Написать</a>
+        <button class="btn btn-s" id="copyAboutTgBtn" type="button" style="padding:7px 10px;font-size:12.5px">Копировать</button>
+      </div>
+    </div>
+  </div>
+  <div class="about-card">
+    <div class="about-card-title">Исходный код на GitHub</div>
+    <p class="about-card-sub">Исходники сайта открыты — можно посмотреть файлы проекта, скачать себе локальную копию или предложить доработки:</p>
+    <div class="about-row">
+      <div class="about-row-info">
+        <span class="about-row-lbl">Репозиторий</span>
+        <a class="about-link" id="aboutGithubLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">github.com/Ueste/Kirokucho ↗</a>
+      </div>
+      <div class="about-row-btns">
+        <a class="btn" id="aboutGithubOpenBtn" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer" style="text-decoration:none;padding:7px 12px;font-size:12.5px">Открыть</a>
+        <button class="btn btn-s" id="copyAboutGhBtn" type="button" style="padding:7px 10px;font-size:12.5px">Копировать</button>
+      </div>
+    </div>
+  </div>
+  <div class="mb" style="justify-content:flex-end;margin-top:4px">
+    <button class="btn btn-s" id="doneAboutSiteBtn" type="button">Закрыть</button>
+  </div>
+</div></div>
+
 <div id="posterLightboxModal" role="dialog" aria-label="Просмотр постера">
-  <img id="posterLightboxImg" src="" alt="Постер" referrerpolicy="no-referrer">
+  <div class="poster-lb-stage" id="posterLightboxStage">
+    <img id="posterLightboxImg" src="" alt="Постер" referrerpolicy="no-referrer" draggable="false">
+  </div>
   <div class="poster-lb-bar" onclick="event.stopPropagation()">
-    <span id="posterLightboxTitle" style="font-size:13.5px;font-weight:600;color:#f1f3f9;max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></span>
-    <a id="posterLightboxOrigLink" class="btn btn-s" target="_blank" rel="noopener" style="padding:5px 12px;font-size:12px;text-decoration:none">↗ Открыть оригинал</a>
-    <button type="button" class="btn btn-s" id="posterLightboxCloseBtn" style="padding:5px 12px;font-size:12px">✕ Закрыть</button>
+    <span id="posterLightboxTitle" class="poster-lb-title"></span>
+    <div class="poster-lb-zoom-group" role="group" aria-label="Масштаб постера">
+      <button type="button" class="btn btn-s poster-lb-zbtn" id="posterLightboxZoomOutBtn" aria-label="Уменьшить постер" title="Уменьшить (−)">−</button>
+      <button type="button" class="btn btn-s poster-lb-zpct" id="posterLightboxZoomResetBtn" aria-label="Сбросить масштаб до 100%" title="Сбросить масштаб (100%)">100%</button>
+      <button type="button" class="btn btn-s poster-lb-zbtn" id="posterLightboxZoomInBtn" aria-label="Увеличить постер" title="Увеличить (+)">+</button>
+    </div>
+    <a id="posterLightboxOrigLink" class="btn btn-s poster-lb-act" target="_blank" rel="noopener">↗ Открыть оригинал</a>
+    <button type="button" class="btn btn-s poster-lb-act" id="posterLightboxCloseBtn">✕ Закрыть</button>
+  </div>
+</div>
+
+<div class="cg-mode-sheet-backdrop" id="cgModeSheetBackdrop" style="display:none" role="dialog" aria-modal="true" aria-label="Сортировка каталога">
+  <div class="cg-mode-sheet" id="cgModeSheet">
+    <div class="cg-mode-sheet-hdr">
+      <span>Сортировка каталога</span>
+      <button type="button" class="cg-mode-sheet-close" id="cgModeSheetCloseBtn" aria-label="Закрыть">✕</button>
+    </div>
+    <div class="cg-mode-sheet-list" id="cgModeSheetList"></div>
   </div>
 </div>
 
 <script type="module">
-const importWithTimeout = (url, ms = 8000) => Promise.race([
-  import(url),
-  new Promise((_, rej) => setTimeout(() => rej(new Error("Firebase load timeout")), ms))
-]);
+const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    reject(new Error("Firebase load timeout"));
+  }, ms);
+  import(/* @vite-ignore */ url).then(
+    mod => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(mod);
+    },
+    err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    }
+  );
+});
 
-// Запускаем предзагрузку локальных скриптов в кэш браузера параллельно с импортом Firebase
-const APP_VER = "20261118";
-const prefetchLocal = ["./app_core.js?v=" + APP_VER, "./app_catalog.js?v=" + APP_VER, "./app.js?v=" + APP_VER].map(u => fetch(u).catch(() => null));
+// ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
+const APP_VER = "20261243";
+const FIREBASE_SDK_URLS = [
+  "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
+  "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
+  "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js"
+];
+const FB_RECOVERY_RELOAD_KEY = "kiroku_fb_recovery_reloads_v1";
+const FB_RECOVERY_WINDOW_MS = 180000;
+const FB_RECOVERY_MAX_RELOADS = 2;
+const FB_RECOVERY_DELAYS_MS = [3000, 10000, 30000, 60000];
+
+window.__FIREBASE_CONFIG__ = {
+  apiKey: "AIzaSyCBBC6gBLvCV7Jx1C8NaMheXwqqKPvpnt8",
+  authDomain: "mymediatracker-6e179.firebaseapp.com",
+  projectId: "mymediatracker-6e179",
+  storageBucket: "mymediatracker-6e179.firebasestorage.app",
+  messagingSenderId: "642718397694",
+  appId: "1:642718397694:web:7a4e175ed593cc364961af",
+  measurementId: "G-NKNYFSP981"
+};
+
+const readFbRecoveryReloadTimestamps = () => {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(FB_RECOVERY_RELOAD_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isFinite) : [];
+  } catch (e) {
+    return [];
+  }
+};
+const writeFbRecoveryReloadTimestamps = arr => {
+  try {
+    if (Array.isArray(arr) && arr.length) sessionStorage.setItem(FB_RECOVERY_RELOAD_KEY, JSON.stringify(arr));
+    else sessionStorage.removeItem(FB_RECOVERY_RELOAD_KEY);
+  } catch (e) {}
+};
+const hasOpenUiModalForReload = () => {
+  try {
+    if (document.querySelector(".modal.open, .modal.show, .cg-filter-sheet.open, .sheet.open, .drawer.open")) return true;
+    const dialogs = document.querySelectorAll('.modal, [role="dialog"], [aria-modal="true"]');
+    for (const el of dialogs) {
+      const st = window.getComputedStyle(el);
+      if (st && st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity || 1) > 0) return true;
+    }
+  } catch (e) {}
+  return false;
+};
+const hasFocusedEditableForReload = () => {
+  try {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return false;
+    if (active.isContentEditable) return true;
+    const tag = String(active.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const t = String(active.type || "text").toLowerCase();
+      if (!["button", "submit", "reset"].includes(t)) return true;
+    }
+  } catch (e) {}
+  return false;
+};
+const evaluateSafeFirebaseReload = manual => {
+  const payload = {
+    hasOpenModal: hasOpenUiModalForReload(),
+    hasFocusedEditable: hasFocusedEditableForReload(),
+    reloadTimestamps: readFbRecoveryReloadTimestamps(),
+    nowMs: Date.now(),
+    windowMs: FB_RECOVERY_WINDOW_MS,
+    maxReloads: FB_RECOVERY_MAX_RELOADS,
+    manual: Boolean(manual)
+  };
+  if (typeof window.KirokuEngine !== "undefined" && typeof window.KirokuEngine.evaluateFirebaseRecoveryReload === "function") {
+    return window.KirokuEngine.evaluateFirebaseRecoveryReload(payload);
+  }
+  const now = payload.nowMs;
+  const prunedTimestamps = payload.reloadTimestamps.filter(ts => ts > 0 && ts <= now + 60000 && (now - ts) < FB_RECOVERY_WINDOW_MS);
+  if (payload.manual) return { canReload: true, deferredReason: "", limitReached: false, prunedTimestamps: [...prunedTimestamps, now] };
+  if (prunedTimestamps.length >= FB_RECOVERY_MAX_RELOADS) return { canReload: false, deferredReason: "", limitReached: true, prunedTimestamps };
+  if (payload.hasOpenModal) return { canReload: false, deferredReason: "modal", limitReached: false, prunedTimestamps };
+  if (payload.hasFocusedEditable) return { canReload: false, deferredReason: "input", limitReached: false, prunedTimestamps };
+  return { canReload: true, deferredReason: "", limitReached: false, prunedTimestamps: [...prunedTimestamps, now] };
+};
+
+let _fbRecoveryInFlight = null;
+let _fbRecoveryTimer = 0;
+let _fbDeferredReloadTimer = 0;
+let _fbRecoveryAttempt = 0;
+let _fbModulesVerified = false;
+let _fbReloadLimitReached = false;
+let _fbRecoveryListenersBound = false;
+
+const performSafeFirebaseRecoveryReload = manual => {
+  if (!window.__FIREBASE_OFFLINE_FALLBACK) return true;
+  const decision = evaluateSafeFirebaseReload(manual);
+  writeFbRecoveryReloadTimestamps(decision.prunedTimestamps);
+  if (decision.limitReached) {
+    _fbReloadLimitReached = true;
+    clearTimeout(_fbRecoveryTimer); _fbRecoveryTimer = 0;
+    clearTimeout(_fbDeferredReloadTimer); _fbDeferredReloadTimer = 0;
+    return false;
+  }
+  if (!decision.canReload) {
+    scheduleDeferredFirebaseReloadCheck();
+    return false;
+  }
+  clearTimeout(_fbRecoveryTimer); _fbRecoveryTimer = 0;
+  clearTimeout(_fbDeferredReloadTimer); _fbDeferredReloadTimer = 0;
+  // Сохраняем все локальные правки перед перезагрузкой для инициализации настоящего SDK
+  try { if (typeof window.flushLocalItemsNow === "function") window.flushLocalItemsNow(false); } catch (e) {}
+  try { if (typeof window.profSaveLocal === "function") window.profSaveLocal(true); } catch (e) {}
+  if (manual && typeof window.toast === "function") {
+    window.toast("Связь с Firebase восстановлена — перезагружаем сессию...");
+  }
+  setTimeout(() => location.reload(), manual ? 250 : 120);
+  return true;
+};
+
+const scheduleDeferredFirebaseReloadCheck = () => {
+  if (!window.__FIREBASE_OFFLINE_FALLBACK || !_fbModulesVerified || _fbReloadLimitReached) return;
+  if (_fbDeferredReloadTimer) return;
+  _fbDeferredReloadTimer = setTimeout(() => {
+    _fbDeferredReloadTimer = 0;
+    if (!window.__FIREBASE_OFFLINE_FALLBACK || !_fbModulesVerified || _fbReloadLimitReached) return;
+    performSafeFirebaseRecoveryReload(false);
+  }, 4000);
+};
+
+const scheduleFirebaseFallbackRecovery = () => {
+  if (!window.__FIREBASE_OFFLINE_FALLBACK || _fbReloadLimitReached) return;
+  const preCheck = evaluateSafeFirebaseReload(false);
+  if (preCheck.limitReached) {
+    _fbReloadLimitReached = true;
+    clearTimeout(_fbRecoveryTimer); _fbRecoveryTimer = 0;
+    return;
+  }
+  clearTimeout(_fbRecoveryTimer);
+  const delayMs = (typeof window.KirokuEngine !== "undefined" && typeof window.KirokuEngine.getInitialCloudRetryDelayMs === "function")
+    ? window.KirokuEngine.getInitialCloudRetryDelayMs(_fbRecoveryAttempt, FB_RECOVERY_DELAYS_MS)
+    : FB_RECOVERY_DELAYS_MS[Math.min(_fbRecoveryAttempt, FB_RECOVERY_DELAYS_MS.length - 1)];
+  _fbRecoveryAttempt++;
+  _fbRecoveryTimer = setTimeout(async () => {
+    _fbRecoveryTimer = 0;
+    if (!window.__FIREBASE_OFFLINE_FALLBACK || _fbReloadLimitReached) return;
+    if (!navigator.onLine) return;
+    const reloaded = await window.retryFirebaseBootstrap(false);
+    if (!reloaded && window.__FIREBASE_OFFLINE_FALLBACK && !_fbReloadLimitReached && !_fbModulesVerified) {
+      scheduleFirebaseFallbackRecovery();
+    }
+  }, delayMs);
+};
+
+window.retryFirebaseBootstrap = async function retryFirebaseBootstrap(manual = true) {
+  if (!window.__FIREBASE_OFFLINE_FALLBACK) return true;
+  if (!navigator.onLine) {
+    if (manual && typeof window.toast === "function") {
+      window.toast("Нет подключения к сети — работаем на локальном кэше.", true);
+    }
+    return false;
+  }
+  if (_fbModulesVerified) {
+    return performSafeFirebaseRecoveryReload(manual);
+  }
+  if (_fbRecoveryInFlight) {
+    return _fbRecoveryInFlight;
+  }
+  _fbRecoveryInFlight = (async () => {
+    try {
+      if (manual && typeof window.toast === "function") {
+        window.toast("Проверяем подключение к серверу Firebase...");
+      }
+      const timeoutMs = manual ? 25000 : 12000;
+      const [fbApp, fbAuth, fbDb] = await Promise.all(
+        FIREBASE_SDK_URLS.map(url => importWithTimeout(url, timeoutMs))
+      );
+      if (!fbApp?.initializeApp || !fbAuth?.getAuth || !fbDb?.getFirestore) {
+        throw new Error("Неполная загрузка модулей Firebase SDK");
+      }
+      _fbModulesVerified = true;
+      return performSafeFirebaseRecoveryReload(manual);
+    } catch (err) {
+      if (manual && typeof window.toast === "function") {
+        window.toast("Сервер Firebase по-прежнему недоступен. Данные сохранены локально.", true);
+      }
+      return false;
+    } finally {
+      _fbRecoveryInFlight = null;
+    }
+  })();
+  return _fbRecoveryInFlight;
+};
+
+const startFirebaseFallbackAutoRecovery = () => {
+  if (!window.__FIREBASE_OFFLINE_FALLBACK || _fbRecoveryListenersBound) return;
+  _fbRecoveryListenersBound = true;
+  const triggerNow = () => {
+    if (!window.__FIREBASE_OFFLINE_FALLBACK || _fbReloadLimitReached) return;
+    if (_fbModulesVerified) {
+      performSafeFirebaseRecoveryReload(false);
+      return;
+    }
+    if (!navigator.onLine) return;
+    clearTimeout(_fbRecoveryTimer); _fbRecoveryTimer = 0;
+    window.retryFirebaseBootstrap(false).then(reloaded => {
+      if (!reloaded && window.__FIREBASE_OFFLINE_FALLBACK && !_fbReloadLimitReached && !_fbModulesVerified) {
+        scheduleFirebaseFallbackRecovery();
+      }
+    });
+  };
+  window.addEventListener("online", triggerNow);
+  window.addEventListener("pageshow", triggerNow);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") triggerNow();
+  });
+  document.addEventListener("focusout", () => {
+    if (_fbModulesVerified && window.__FIREBASE_OFFLINE_FALLBACK && !_fbReloadLimitReached) {
+      setTimeout(() => {
+        if (_fbModulesVerified && window.__FIREBASE_OFFLINE_FALLBACK && !_fbReloadLimitReached) {
+          performSafeFirebaseRecoveryReload(false);
+        }
+      }, 300);
+    }
+  });
+  if (navigator.onLine) scheduleFirebaseFallbackRecovery();
+};
+
+const loadScript = src => new Promise((resolve, reject) => {
+  const s = document.createElement("script");
+  s.src = src;
+  s.onload = resolve;
+  s.onerror = () => {
+    document.body.classList.remove("auth-checking");
+    reject(new Error("Не удалось загрузить " + src));
+  };
+  document.body.appendChild(s);
+});
+
+// Запускаем загрузку и парсинг kiroku_engine.js параллельно с Firebase SDK, чтобы сократить холодный старт
+const engineLoadPromise = loadScript("./kiroku_engine.js?v=" + APP_VER);
 
 try {
-  const [fbApp, fbAuth, fbDb] = await Promise.all([
-    importWithTimeout("https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js"),
-    importWithTimeout("https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js"),
-    importWithTimeout("https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js")
-  ]);
+  const [fbApp, fbAuth, fbDb] = await Promise.all(
+    FIREBASE_SDK_URLS.map(url => importWithTimeout(url, 7000))
+  );
+  if (!fbApp?.initializeApp || !fbAuth?.getAuth || !fbDb?.getFirestore) {
+    throw new Error("Неполная загрузка модулей Firebase SDK");
+  }
   window.__FIREBASE_OFFLINE_FALLBACK = false;
+  writeFbRecoveryReloadTimestamps([]);
   Object.assign(window, fbApp, fbAuth, fbDb);
 } catch (e) {
   console.warn("Firebase недоступен или медленный VPN (включён быстрый офлайн-фоллбэк):", e);
   window.__FIREBASE_OFFLINE_FALLBACK = true;
   const noop = () => Promise.resolve();
+  const offlineErr = () => Promise.reject(Object.assign(new Error("Firebase SDK недоступен (офлайн-режим)"), { code: "unavailable" }));
   Object.assign(window, {
     initializeApp: () => ({}),
     getAuth: () => ({ currentUser: null }),
     getFirestore: () => ({}),
     initializeFirestore: () => ({}),
+    persistentLocalCache: () => ({}),
+    persistentMultipleTabManager: () => ({}),
+    persistentSingleTabManager: () => ({}),
+    memoryLocalCache: () => ({}),
     GoogleAuthProvider: class { setCustomParameters() {} },
     EmailAuthProvider: { credential: () => ({}) },
     signInWithPopup: noop, signInWithRedirect: noop, getRedirectResult: () => Promise.resolve(null),
@@ -727,33 +1195,27 @@ try {
     signInWithEmailAndPassword: noop, createUserWithEmailAndPassword: noop,
     sendPasswordResetEmail: noop, sendEmailVerification: noop, deleteUser: noop,
     collection: () => ({}), doc: () => ({}), setDoc: noop, deleteDoc: noop,
-    getDoc: () => Promise.resolve({ exists: () => false }),
-    getDocs: () => Promise.resolve({ docs: [] }),
+    getDoc: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
+    getDocFromCache: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
+    getDocFromServer: offlineErr,
+    getDocs: () => Promise.resolve({ docs: [], metadata: { fromCache: true } }),
+    getDocsFromCache: () => Promise.resolve({ docs: [], metadata: { fromCache: true } }),
+    getDocsFromServer: offlineErr,
     query: () => ({}), where: () => ({}), orderBy: () => ({}), limit: () => ({}),
     serverTimestamp: () => Date.now(), deleteField: () => undefined,
     onSnapshot: () => () => {},
+    disableNetwork: noop, enableNetwork: noop,
     writeBatch: () => ({ set() {}, delete() {}, commit: noop })
   });
 }
 
-await Promise.allSettled(prefetchLocal);
-
-const loadScript = src => new Promise((resolve, reject) => {
-  const s = document.createElement("script");
-  s.src = src;
-  s.onload = resolve;
-  s.onerror = () => {
-    document.body.classList.remove("auth-checking");
-    reject(new Error("Не удалось загрузить " + src));
-  };
-  document.body.appendChild(s);
-});
-
 try {
+  await engineLoadPromise;
   await loadScript("./app_core.js?v=" + APP_VER);
   await loadScript("./app_catalog.js?v=" + APP_VER);
   await loadScript("./app.js?v=" + APP_VER);
   if (typeof window.startApp === "function") window.startApp();
+  if (window.__FIREBASE_OFFLINE_FALLBACK) startFirebaseFallbackAutoRecovery();
 } catch (err) {
   console.error(err);
 } finally {

@@ -762,7 +762,13 @@ const fix = i => {
       else i.subKind = 'Манга';
     }
   } else if (i.category === 'Мультфильм') {
-    i.category = (num(i.eps) > 1 || num(i.seasons) > 0) ? 'Сериал' : 'Фильм';
+    i.category = (num(i.eps) > 1 || num(i.seasons) > 0 || String(i.tmdb || '').startsWith('tv/')) ? 'Сериал' : 'Фильм';
+  }
+  if (String(i.tmdb || '').startsWith('tv/') && i.category !== 'Аниме' && i.category !== 'Сериал') {
+    i.category = 'Сериал';
+    if (!i.format || String(i.format).toUpperCase() === 'MOVIE' || String(i.format).toUpperCase() === 'FILM') {
+      i.format = 'TV';
+    }
   }
   if (i.status === 'Любимое') {
     i.fav = true;
@@ -797,6 +803,9 @@ const catLabel = i => {
   if (i.category === 'Манга') {
     const sk = getMangaSubKind(i);
     return sk && sk !== 'Манга' ? sk : 'Манга';
+  }
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isAnimatedTvSeries === 'function' && KirokuEngine.isAnimatedTvSeries(i)) {
+    return 'Мультсериал';
   }
   return i.category || '';
 };
@@ -7945,16 +7954,17 @@ function openDetail(id) {
   const detStLabel = getStatusLabelForCategory(i.status, i.category);
   $('detailStatus').textContent = detStLabel + (i.fav ? ' · ❤ Любимое' : '');
   $('detailStatus').dataset.s = i.status;
-  const addDateStr = formatAddedDateRu(i);
-  const compDateStr = (addDateStr ? ` • Добавлено в «${detStLabel}»: ${addDateStr}` : '') + (i.completedAt ? ' • Завершено ' + new Date(i.completedAt).toLocaleDateString('ru-RU') : '');
-  const detRelState = getItemReleaseState(i);
-  const detRelText = detRelState === 'ongoing' ? ' • ● Онгоинг' : detRelState === 'upcoming' ? ' • Анонс' : ' • Завершён';
   const buildDetailMetaText = () => {
-    const ongSummary = (detRelState === 'ongoing' && typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary)
+    const curStLbl = getStatusLabelForCategory(i.status, i.category);
+    const addStr = formatAddedDateRu(i);
+    const compStr = (addStr ? ` • Добавлено в «${curStLbl}»: ${addStr}` : '') + (i.completedAt ? ' • Завершено ' + new Date(i.completedAt).toLocaleDateString('ru-RU') : '');
+    const curRelState = getItemReleaseState(i);
+    const curRelText = curRelState === 'ongoing' ? ' • ● Онгоинг' : curRelState === 'upcoming' ? ' • Анонс' : ' • Завершён';
+    const ongSummary = (curRelState === 'ongoing' && typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary)
       ? KirokuEngine.formatOngoingDurationSummary(i)
       : null;
     const ongNote = ongSummary && ongSummary.shortBadge ? ` • ${ongSummary.shortBadge}` : '';
-    return `${catLabel(i)} • ${i.year || 'Год не указан'}${detRelText}${compDateStr}${i.seasons > 1 ? ' • ' + i.seasons + ' ' + pluralRu(i.seasons, 'сезон', 'сезона', 'сезонов') : ''}${i.eps ? ' • ' + i.eps + (i.category === 'Манга' || i.category === 'Ранобэ' ? ' гл.' : ' эп.') : ''}${i.vols ? ' • ' + i.vols + ' ' + pluralRu(i.vols, 'том', 'тома', 'томов') : ''}${i.dur ? ' • ' + i.dur + ' мин' : ''}${ongNote}`;
+    return `${catLabel(i)} • ${i.year || 'Год не указан'}${curRelText}${compStr}${i.seasons > 1 ? ' • ' + i.seasons + ' ' + pluralRu(i.seasons, 'сезон', 'сезона', 'сезонов') : ''}${i.eps ? ' • ' + i.eps + (i.category === 'Манга' || i.category === 'Ранобэ' ? ' гл.' : ' эп.') : ''}${i.vols ? ' • ' + i.vols + ' ' + pluralRu(i.vols, 'том', 'тома', 'томов') : ''}${i.dur ? ' • ' + i.dur + ' мин' : ''}${ongNote}`;
   };
   $('detailMeta').textContent = buildDetailMetaText();
   const detNamesUniq = [...new Set([i.titleEn, i.romaji, i.titleOrig, i.alt].map(x => String(x || '').trim()).filter(Boolean))];
@@ -8130,20 +8140,43 @@ function openDetail(id) {
   };
 
   renderEpisodeProgressControl($('detailProgressWrap'), i);
-  // Ленивая подгрузка точного расклада сезонов/серий для сериалов из TMDB, если сезоны ещё не сохранены
-  if (i.tmdb && String(i.tmdb).startsWith('tv/') && (!Array.isArray(i.seasonsMeta) || !i.seasonsMeta.length) && typeof tmdbInfo === 'function') {
+  // Ленивая подгрузка и авто-починка метаданных для сериалов из TMDB (тип, статус, сезоны, серии, длительность одной серии)
+  const needsTmdbTvRepair = Boolean(
+    i.tmdb && String(i.tmdb).startsWith('tv/') && typeof tmdbInfo === 'function' && (
+      !Array.isArray(i.seasonsMeta) || !i.seasonsMeta.length
+      || (i.category !== 'Сериал' && i.category !== 'Аниме')
+      || num(i.eps) <= 1
+      || num(i.dur) === 105
+      || num(i.dur) >= 85
+      || !i.releaseStatus
+    )
+  );
+  if (needsTmdbTvRepair) {
     tmdbInfo(i).then(info => {
+      if (!info || typeof info !== 'object') return;
       let changed = false;
-      if (Array.isArray(info?.seasonsMeta) && info.seasonsMeta.length) { i.seasonsMeta = info.seasonsMeta; changed = true; }
-      if (info?.seasons && !i.seasons) { i.seasons = info.seasons; changed = true; }
-      if (info?.eps && !i.eps) { i.eps = info.eps; changed = true; }
-      if (info?.dur && !i.dur) { i.dur = info.dur; changed = true; }
+      if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.reconcileTvSeriesItemMetadata === 'function') {
+        const rec = KirokuEngine.reconcileTvSeriesItemMetadata(i, info, { mutate: true });
+        if (rec && rec.changed) changed = true;
+      } else {
+        if (Array.isArray(info.seasonsMeta) && info.seasonsMeta.length) { i.seasonsMeta = info.seasonsMeta; changed = true; }
+        if (info.seasons && !i.seasons) { i.seasons = info.seasons; changed = true; }
+        if (info.eps && num(i.eps) <= 1) { i.eps = info.eps; changed = true; }
+        if (info.dur && (!num(i.dur) || num(i.dur) === 105)) { i.dur = info.dur; changed = true; }
+      }
+      if (Array.isArray(info.tags) && info.tags.length && (!Array.isArray(i.tags) || !i.tags.length)) {
+        i.tags = [...info.tags];
+        changed = true;
+      }
       if (changed) {
+        fix(i);
         saveLocalItems();
+        if (typeof cloudSave === 'function') cloudSave(i);
         if (String(curId) === String(id)) {
           $('detailMeta').textContent = buildDetailMetaText();
           renderEpisodeProgressControl($('detailProgressWrap'), i);
         }
+        updateSingleItemCardInDOM(i.id);
       }
     }).catch(() => {});
   }
@@ -8156,13 +8189,7 @@ function openDetail(id) {
     $('detailStatus').textContent = lbl + (i.fav ? ' · ❤ Любимое' : '');
     $('detailStatus').dataset.s = i.status;
     if (ds) ds.value = STATS.includes(i.status) ? i.status : 'Просмотрено/Прочитано';
-    const addStr = formatAddedDateRu(i);
-    const compStr = (addStr ? ` • Добавлено в «${lbl}»: ${addStr}` : '') + (i.completedAt ? ' • Завершено ' + new Date(i.completedAt).toLocaleDateString('ru-RU') : '');
-    const ongSummary = (detRelState === 'ongoing' && typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary)
-      ? KirokuEngine.formatOngoingDurationSummary(i)
-      : null;
-    const ongNote = ongSummary && ongSummary.shortBadge ? ` • ${ongSummary.shortBadge}` : '';
-    $('detailMeta').textContent = `${catLabel(i)} • ${i.year || 'Год не указан'}${detRelText}${compStr}${i.seasons > 1 ? ' • ' + i.seasons + ' ' + pluralRu(i.seasons, 'сезон', 'сезона', 'сезонов') : ''}${i.eps ? ' • ' + i.eps + (i.category === 'Манга' || i.category === 'Ранобэ' ? ' гл.' : ' эп.') : ''}${i.vols ? ' • ' + i.vols + ' ' + pluralRu(i.vols, 'том', 'тома', 'томов') : ''}${i.dur ? ' • ' + i.dur + ' мин' : ''}${ongNote}`;
+    $('detailMeta').textContent = buildDetailMetaText();
     const isReadItem = isReadCategory(i.category);
     if (favB) favB.textContent = i.fav ? '❤ В любимом' : '🤍 В любимое';
     if (rewB) rewB.textContent = `🔁 ${isReadItem ? 'Перечитано' : 'Пересмотрено'}: ${num(i.rewatchCount)} раз (+1)`;

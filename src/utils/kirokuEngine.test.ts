@@ -3514,3 +3514,215 @@ test('A4: computePendingAutoRetryPlan schedules bounded exponential retries only
   );
 });
 
+test('Step 1: normalizeTmdbSeriesMetadata & reconcileTvSeriesItemMetadata repair Rick & Morty (tv/60625) contradictory metadata', () => {
+  const rawRickAndMorty = {
+    id: 60625,
+    name: 'Рик и Морти',
+    original_name: 'Rick and Morty',
+    first_air_date: '2013-12-02',
+    status: 'Returning Series',
+    number_of_seasons: 9,
+    number_of_episodes: 81,
+    episode_run_time: [22, 23],
+    last_episode_to_air: { runtime: 23 },
+    genres: [{ id: 16, name: 'Мультфильм' }, { id: 35, name: 'Комедия' }, { id: 10765, name: 'НФ и Фэнтези' }],
+    original_language: 'en',
+    origin_country: ['US'],
+    seasons: [
+      { season_number: 0, episode_count: 15 },
+      { season_number: 1, episode_count: 11 },
+      { season_number: 2, episode_count: 10 },
+      { season_number: 3, episode_count: 10 },
+      { season_number: 4, episode_count: 10 },
+      { season_number: 5, episode_count: 10 },
+      { season_number: 6, episode_count: 10 },
+      { season_number: 7, episode_count: 10 },
+      { season_number: 8, episode_count: 10 }
+    ]
+  };
+
+  const norm = KirokuEngine.normalizeTmdbSeriesMetadata(rawRickAndMorty, 'tv');
+  assert.equal(norm.mediaType, 'tv');
+  assert.equal(norm.category, 'Сериал');
+  assert.equal(norm.format, 'TV');
+  assert.equal(norm.ongoing, true);
+  assert.equal(norm.releaseStatus, 'RELEASING');
+  assert.equal(norm.seasons, 9);
+  assert.equal(norm.eps, 81);
+  assert.equal(norm.dur, 23);
+  assert.equal(norm.isAnimatedSeries, true);
+  assert.equal(norm.isTmdbAnime, false);
+  assert.equal(norm.seasonsMeta.length, 8);
+
+  // Corrupted saved item: «Фильм • 2013 • Завершён • 9 сезонов • 1 эп. • 105 мин»
+  const brokenItem: Record<string, any> = {
+    id: 'rm_1',
+    title: 'Рик и Морти',
+    tmdb: 'tv/60625',
+    category: 'Фильм',
+    format: 'MOVIE',
+    year: '2013',
+    ongoing: false,
+    releaseStatus: 'FINISHED',
+    seasons: 9,
+    eps: 1,
+    dur: 105
+  };
+
+  const rec = KirokuEngine.reconcileTvSeriesItemMetadata(brokenItem, norm, { mutate: true });
+  assert.equal(rec.changed, true);
+  assert.equal(brokenItem.category, 'Сериал');
+  assert.equal(brokenItem.format, 'TV');
+  assert.equal(brokenItem.ongoing, true);
+  assert.equal(brokenItem.releaseStatus, 'RELEASING');
+  assert.equal(brokenItem.seasons, 9);
+  assert.equal(brokenItem.eps, 81);
+  assert.equal(brokenItem.dur, 23);
+  assert.equal(brokenItem.isAnimatedSeries, true);
+  assert.equal(KirokuEngine.isAnimatedTvSeries(brokenItem), true);
+  assert.equal(KirokuEngine.resolveDisplayFormatLabel(brokenItem, { TV: 'TV-сериал', MOVIE: 'Фильм' }), 'Мультсериал');
+
+  // Re-running reconcile on already repaired item is an idempotent no-op
+  const rec2 = KirokuEngine.reconcileTvSeriesItemMetadata(brokenItem, norm, { mutate: true });
+  assert.equal(rec2.changed, false);
+
+  // Japanese anime TV series is NOT misclassified as non-anime Мультсериал
+  const jpAnimeTv = { category: 'Аниме', tmdb: 'tv/1429', tmdbGenreIds: [16], origLang: 'ja', originCountry: ['JP'] };
+  assert.equal(KirokuEngine.isAnimatedTvSeries(jpAnimeTv), false);
+});
+
+test('Step 1: scoreAndClassifyImportCatalogMatch blocks wrong Kinopoisk/import auto-links (Yosuga no Sora, Game of Thrones, Kishibe Rohan)', () => {
+  // Case 1: «Связанные» (Yosuga no Sora, 2010 anime) vs Chinese film «Связанные» (2016)
+  const yosugaItem = {
+    title: 'Связанные',
+    titleOrig: 'Yosuga no Sora',
+    year: '2010',
+    category: 'Фильм',
+    eps: 12
+  };
+  const chinese2016 = {
+    title: 'Связанные',
+    orig: 'Lian Ai Zhong De Cheng Shi',
+    year: '2016',
+    category: 'Фильм',
+    format: 'MOVIE',
+    tmdb: 'movie/99999'
+  };
+  const yosugaAnime = {
+    title: 'Связанные',
+    en: 'Yosuga no Sora',
+    orig: 'ヨスガノソラ',
+    year: '2010',
+    category: 'Аниме',
+    format: 'TV',
+    eps: 12,
+    mal: 8861
+  };
+  // Without Yosuga no Sora present -> MUST NOT auto-link Chinese 2016 film!
+  const onlyWrongYosuga = KirokuEngine.scoreAndClassifyImportCatalogMatch(yosugaItem, [chinese2016], { allowCrossFilmToTv: true });
+  assert.equal(onlyWrongYosuga.confident, false);
+  assert.equal(onlyWrongYosuga.match, null);
+  assert.ok(onlyWrongYosuga.candidates[0]._matchReason.includes('другой год'));
+  assert.ok(onlyWrongYosuga.candidates[0]._matchReason.includes('другой оригинал'));
+
+  // With both candidates present -> confidently picks Yosuga no Sora (2010)
+  const bothYosuga = KirokuEngine.scoreAndClassifyImportCatalogMatch(yosugaItem, [chinese2016, yosugaAnime], { allowCrossFilmToTv: true });
+  assert.equal(bothYosuga.confident, true);
+  assert.equal(bothYosuga.match.mal, 8861);
+
+  // Case 2: «Игра престолов» (2011, Kinopoisk default category 'Фильм') vs «Дом дракона» (2022) & «Дом» (2015)
+  const gotItem = {
+    title: 'Игра престолов',
+    titleOrig: 'Game of Thrones',
+    year: '2011',
+    category: 'Фильм'
+  };
+  const house2015 = { title: 'Дом', orig: 'Home', year: '2015', category: 'Фильм', format: 'MOVIE', tmdb: 'movie/228161' };
+  const hotd2022 = { title: 'Дом дракона', orig: 'House of the Dragon', year: '2022', category: 'Сериал', format: 'TV', tmdb: 'tv/94997' };
+  const gotTv = { title: 'Игра престолов', orig: 'Game of Thrones', year: '2011', category: 'Сериал', format: 'TV', tmdb: 'tv/1399' };
+
+  const gotWrongOnly = KirokuEngine.scoreAndClassifyImportCatalogMatch(gotItem, [house2015, hotd2022], { allowCrossFilmToTv: true });
+  assert.equal(gotWrongOnly.confident, false);
+  assert.equal(gotWrongOnly.match, null);
+
+  const gotFull = KirokuEngine.scoreAndClassifyImportCatalogMatch(gotItem, [house2015, hotd2022, gotTv], { allowCrossFilmToTv: true });
+  assert.equal(gotFull.confident, true);
+  assert.equal(gotFull.match.tmdb, 'tv/1399');
+
+  // Case 3: «Так говорил Рохан Кисибэ» vs «Озорная Такаги» -> NEVER auto-links unrelated poster/title
+  const rohanItem = {
+    title: 'Так говорил Рохан Кисибэ',
+    titleOrig: 'Kishibe Rohan wa Ugokanai',
+    year: '2017',
+    category: 'Аниме'
+  };
+  const takagiWrong = {
+    title: 'Озорная Такаги',
+    en: 'Karakai Jouzu no Takagi-san',
+    orig: 'からかい上手の高木さん',
+    year: '2018',
+    category: 'Аниме',
+    mal: 35860
+  };
+  const rohanRes = KirokuEngine.scoreAndClassifyImportCatalogMatch(rohanItem, [takagiWrong], { allowCrossFilmToTv: false });
+  assert.equal(rohanRes.confident, false);
+  assert.equal(rohanRes.match, null);
+
+  // Case 4: Ambiguous single-word Russian title without year or original -> routed to user picker (never auto-linked!)
+  const ambiguousOneWord = { title: 'Связанные', category: 'Фильм' };
+  const singleWordRes = KirokuEngine.scoreAndClassifyImportCatalogMatch(ambiguousOneWord, [chinese2016], { allowCrossFilmToTv: true });
+  assert.equal(singleWordRes.confident, false);
+  assert.equal(singleWordRes.match, null);
+});
+
+test('Step 1: clusterDuplicateItemGroups & planDuplicateMerge merge Monogatari duplicates idempotently without bridging distinct seasons', () => {
+  const bake1 = { id: 'm1', title: 'Истории монстров', titleEn: 'Bakemonogatari', year: '2009', category: 'Аниме', format: 'TV', eps: 15, mal: 5081, status: 'Просмотрено/Прочитано', rating: 9, updatedAt: 100 };
+  const bake2 = { id: 'm2', title: 'Истории монстров', titleOrig: '化物語', year: '2009', category: 'Аниме', format: 'TV', eps: 15, status: 'В планах', updatedAt: 90 };
+  // 3rd duplicate shares CJK orig with bake2 (transitive link)
+  const bake3 = { id: 'm3', title: 'Бакемоногатари', titleOrig: '化物語', year: '2009', category: 'Аниме', format: 'TV', eps: 15, status: 'В планах', updatedAt: 80 };
+  // Distinct franchise entries MUST NOT be merged into Bakemonogatari!
+  const nise = { id: 'm4', title: 'Истории подделок', titleEn: 'Nisemonogatari', year: '2012', category: 'Аниме', format: 'TV', eps: 11, mal: 11597, status: 'Просмотрено/Прочитано', updatedAt: 100 };
+  const bakeS2 = { id: 'm5', title: 'Истории монстров 2 сезон', titleEn: 'Monogatari Series: Second Season', year: '2013', category: 'Аниме', format: 'TV', eps: 26, mal: 17074, status: 'Просмотрено/Прочитано', updatedAt: 100 };
+
+  const list = [bake1, bake2, bake3, nise, bakeS2];
+  const areSameTest = (a: any, b: any) => {
+    if (a.mal && b.mal && a.mal === b.mal) return true;
+    if (a.title === b.title) return true;
+    if (a.titleOrig && b.titleOrig && a.titleOrig === b.titleOrig) return true;
+    return false;
+  };
+  const scoreFn = (x: any) => (x.mal ? 50 : 0) + (x.rating ? 10 : 0);
+  const mergeFn = (w: any, o: any) => ({
+    ...w,
+    titleOrig: w.titleOrig || o.titleOrig,
+    alt: [w.alt, o.title].filter(Boolean).join(', ')
+  });
+
+  const groupsPass1 = KirokuEngine.clusterDuplicateItemGroups(list, areSameTest);
+  assert.equal(groupsPass1.length, 1);
+  assert.equal(groupsPass1[0].length, 3); // bake1 + bake2 + bake3 transitively clustered together, nise & bakeS2 untouched!
+
+  const plan = KirokuEngine.planDuplicateMerge(list, groupsPass1, scoreFn, mergeFn, { uid: 'u1', nowTs: 5000 });
+  assert.equal(plan.nextItems.length, 3);
+  assert.equal(plan.winners.length, 1);
+  assert.equal(plan.winners[0].id, 'm1');
+  assert.equal(plan.winners[0].titleOrig, '化物語');
+  assert.equal(plan.winners[0].updatedAt, 5000);
+  assert.deepEqual(plan.removedRawIds.sort(), ['m2', 'm3']);
+  assert.deepEqual(plan.removedDocIds.sort(), ['u1_m2', 'u1_m3']);
+
+  // Second pass on merged collection MUST find 0 duplicate groups (strict idempotence!)
+  const groupsPass2 = KirokuEngine.clusterDuplicateItemGroups(plan.nextItems, areSameTest);
+  assert.equal(groupsPass2.length, 0);
+
+  // Even when two duplicates share an identical raw id, winner is NEVER dropped
+  const sameIdDup1 = { id: 'dup_same', title: 'Истории монстров', category: 'Аниме', rating: 10 };
+  const sameIdDup2 = { id: 'dup_same', title: 'Истории монстров', category: 'Аниме', rating: 0 };
+  const sameIdGroups = KirokuEngine.clusterDuplicateItemGroups([sameIdDup1, sameIdDup2], areSameTest);
+  const sameIdPlan = KirokuEngine.planDuplicateMerge([sameIdDup1, sameIdDup2], sameIdGroups, scoreFn, mergeFn, { uid: 'u1', nowTs: 6000 });
+  assert.equal(sameIdPlan.nextItems.length, 1);
+  assert.equal(sameIdPlan.nextItems[0].rating, 10);
+  assert.equal(sameIdPlan.removedRawIds.length, 0);
+});
+
+

@@ -1387,6 +1387,7 @@ async function _tmdbRaw(search, path, media, page = 1) {
     const originCountry = Array.isArray(x.origin_country) ? x.origin_country : [];
     const origLang = x.original_language || '';
     const isTmdbAnime = ids.includes(16) && (origLang === 'ja' || originCountry.includes('JP'));
+    const isAnimatedSeries = x.media_type === 'tv' && ids.includes(16) && !isTmdbAnime;
     return {
       title: x.title || x.name, en: origLang === 'en' ? orig : '', orig, alt: '',
       isAdult: Boolean(x.adult),
@@ -1402,6 +1403,8 @@ async function _tmdbRaw(search, path, media, page = 1) {
       origLang,
       originCountry,
       isTmdbAnime,
+      isAnimatedSeries,
+      format: x.media_type === 'tv' ? 'TV' : 'MOVIE',
       tmdb: x.media_type + '/' + x.id, src: 'TMDB', url: 'https://www.themoviedb.org/' + x.media_type + '/' + x.id, desc: x.overview || '',
       category: x.media_type === 'tv' ? 'Сериал' : 'Фильм'
     };
@@ -1438,34 +1441,45 @@ async function tmdbInfo(r) {
     || vids.find(v => v.type === 'Trailer')
     || vids[0];
   const trailerId = cleanYoutubeId(pickedVid?.key);
-  const seasonsMeta = Array.isArray(d.seasons)
+  const explicitType = String(r.tmdb).split('/')[0];
+  const normMeta = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeTmdbSeriesMetadata === 'function')
+    ? KirokuEngine.normalizeTmdbSeriesMetadata(d, explicitType)
+    : null;
+  const seasonsMeta = normMeta?.seasonsMeta || (Array.isArray(d.seasons)
     ? d.seasons
         .filter(s => Number(s.season_number) > 0 && Number(s.episode_count) > 0)
         .map(s => ({ n: Number(s.season_number), eps: Number(s.episode_count) }))
         .sort((a, b) => a.n - b.n)
-    : [];
-  const originCountry = Array.isArray(d.origin_country) ? d.origin_country : [];
-  const origLang = d.original_language || '';
-  const genreIds = Array.isArray(d.genres) ? d.genres.map(g => Number(g.id)).filter(Boolean) : [];
-  const isTmdbAnime = genreIds.includes(16) && (origLang === 'ja' || originCountry.includes('JP'));
+    : []);
+  const originCountry = normMeta?.originCountry || (Array.isArray(d.origin_country) ? d.origin_country : []);
+  const origLang = normMeta?.origLang ?? (d.original_language || '');
+  const genreIds = normMeta?.tmdbGenreIds || (Array.isArray(d.genres) ? d.genres.map(g => Number(g.id)).filter(Boolean) : []);
+  const isTmdbAnime = normMeta ? normMeta.isTmdbAnime : (genreIds.includes(16) && (origLang === 'ja' || originCountry.includes('JP')));
+  const isAnimatedSeries = normMeta ? normMeta.isAnimatedSeries : (explicitType === 'tv' && genreIds.includes(16) && !isTmdbAnime);
   const out = {
+    mediaType: normMeta ? normMeta.mediaType : (explicitType === 'tv' ? 'tv' : 'movie'),
+    category: normMeta ? normMeta.category : (explicitType === 'tv' ? 'Сериал' : 'Фильм'),
+    format: normMeta ? normMeta.format : (explicitType === 'tv' ? 'TV' : 'MOVIE'),
     author: [...new Set([...by, ...dir])].slice(0, 2).join(', '),
     studio: (d.production_companies || []).slice(0, 2).map(c => c.name).join(', '),
     cast: castNames,
     countries: (d.production_countries || []).map(c => c.name).filter(Boolean).slice(0, 3).join(', '),
-    ongoing: d.status === 'Returning Series' || d.status === 'In Production',
-    dur: d.runtime || (d.episode_run_time || [])[0] || (d.last_episode_to_air?.runtime || 0) || 0,
-    eps: d.number_of_episodes || (seasonsMeta.length ? seasonsMeta.reduce((s, x) => s + x.eps, 0) : 0),
-    seasons: d.number_of_seasons || seasonsMeta.length || 0,
+    ongoing: normMeta ? normMeta.ongoing : (d.status === 'Returning Series' || d.status === 'In Production'),
+    upcoming: normMeta ? normMeta.upcoming : (d.status === 'Planned' || d.status === 'Post Production' || d.status === 'Rumored'),
+    releaseStatus: normMeta ? normMeta.releaseStatus : '',
+    dur: normMeta ? normMeta.dur : (explicitType === 'tv' ? ((d.episode_run_time || [])[0] || d.last_episode_to_air?.runtime || 0) : (d.runtime || 0)),
+    eps: normMeta ? normMeta.eps : (d.number_of_episodes || (seasonsMeta.length ? seasonsMeta.reduce((s, x) => s + x.eps, 0) : 0)),
+    seasons: normMeta ? normMeta.seasons : (d.number_of_seasons || seasonsMeta.length || 0),
     seasonsMeta: seasonsMeta.length ? seasonsMeta : undefined,
     tmdbGenreIds: genreIds.length ? genreIds : undefined,
     origLang,
     originCountry: originCountry.length ? originCountry : undefined,
     isTmdbAnime,
+    isAnimatedSeries,
     trailerId,
     imdbId: d.external_ids?.imdb_id || '',
-    endDate: d.last_air_date || '',
-    endYear: d.last_air_date ? String(d.last_air_date).slice(0, 4) : '',
+    endDate: normMeta ? normMeta.endDate : (d.last_air_date || ''),
+    endYear: normMeta ? normMeta.endYear : (d.last_air_date ? String(d.last_air_date).slice(0, 4) : ''),
     banner: d.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : ''
   };
   if (d.overview && (!r.desc || !hasRu(r.desc))) out.desc = d.overview;

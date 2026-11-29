@@ -1469,62 +1469,72 @@ function mergeTwoDuplicateItems(best, other) {
 
 async function findAndMergeDuplicatesModal() {
   hideModalElement('dataModal');
-  const visited = new Set();
-  const groups = [];
 
-  const buckets = new Map();
-  const pushToBucket = (key, it) => {
+  const indexBuckets = new Map();
+  const pushIdx = (key, idx) => {
     if (!key) return;
-    let b = buckets.get(key);
-    if (!b) { b = []; buckets.set(key, b); }
-    b.push(it);
+    let b = indexBuckets.get(key);
+    if (!b) { b = []; indexBuckets.set(key, b); }
+    b.push(idx);
   };
   const getCjkBucketKey = it => {
     if (typeof KirokuEngine === 'undefined' || typeof KirokuEngine.extractCjkCore !== 'function') return '';
     const c = KirokuEngine.extractCjkCore(it.titleOrig || it.orig || it.title || '');
     return c && c.length >= 2 ? ('cjk:' + c) : '';
   };
-  items.forEach(it => {
-    if (!it) return;
-    if (it.tmdb) pushToBucket('tmdb:' + it.tmdb, it);
-    if (it.imdbId) pushToBucket('imdb:' + it.imdbId, it);
-    if (Number(it.aniId) > 0) pushToBucket('ani:' + it.aniId, it);
+  const collectKeysForItem = it => {
+    const keys = [];
+    if (!it) return keys;
+    if (it.tmdb) keys.push('tmdb:' + it.tmdb);
+    if (it.imdbId) keys.push('imdb:' + it.imdbId);
+    if (Number(it.aniId) > 0) keys.push('ani:' + it.aniId);
     const malKey = Number(it.mal) || Number(it.shikiId) || 0;
-    if (malKey > 0) pushToBucket('mal:' + malKey, it);
-    if (Number(it.shikiId) > 0) pushToBucket('mal:' + it.shikiId, it);
-    if (it.mdId) pushToBucket('md:' + it.mdId, it);
+    if (malKey > 0) keys.push('mal:' + malKey);
+    if (Number(it.shikiId) > 0 && Number(it.shikiId) !== malKey) keys.push('mal:' + it.shikiId);
+    if (it.mdId) keys.push('md:' + it.mdId);
     const meta = getCachedItemNormMeta(it);
-    [...new Set([...(meta.primary || []), ...(meta.all || [])])].forEach(nt => pushToBucket('t:' + nt, it));
+    [...new Set([...(meta.primary || []), ...(meta.all || [])])].forEach(nt => keys.push('t:' + nt));
     const cjkK = getCjkBucketKey(it);
-    if (cjkK) pushToBucket(cjkK, it);
+    if (cjkK) keys.push(cjkK);
+    return keys;
+  };
+  const itemKeysCache = items.map((it, idx) => {
+    const ks = collectKeysForItem(it);
+    ks.forEach(k => pushIdx(k, idx));
+    return ks;
   });
 
-  for (let i = 0; i < items.length; i++) {
-    const a = items[i];
-    if (!a || visited.has(a.id)) continue;
-    const candidatePeers = new Set();
-    if (a.tmdb) (buckets.get('tmdb:' + a.tmdb) || []).forEach(x => candidatePeers.add(x));
-    if (a.imdbId) (buckets.get('imdb:' + a.imdbId) || []).forEach(x => candidatePeers.add(x));
-    if (Number(a.aniId) > 0) (buckets.get('ani:' + a.aniId) || []).forEach(x => candidatePeers.add(x));
-    const malKeyA = Number(a.mal) || Number(a.shikiId) || 0;
-    if (malKeyA > 0) (buckets.get('mal:' + malKeyA) || []).forEach(x => candidatePeers.add(x));
-    if (Number(a.shikiId) > 0) (buckets.get('mal:' + a.shikiId) || []).forEach(x => candidatePeers.add(x));
-    if (a.mdId) (buckets.get('md:' + a.mdId) || []).forEach(x => candidatePeers.add(x));
-    const metaA = getCachedItemNormMeta(a);
-    [...new Set([...(metaA.primary || []), ...(metaA.all || [])])].forEach(nt => (buckets.get('t:' + nt) || []).forEach(x => candidatePeers.add(x)));
-    const cjkKA = getCjkBucketKey(a);
-    if (cjkKA) (buckets.get(cjkKA) || []).forEach(x => candidatePeers.add(x));
-
-    const grp = [a];
-    visited.add(a.id);
-    for (const b of candidatePeers) {
-      if (!b || visited.has(b.id)) continue;
-      if (same(a, b)) {
-        grp.push(b);
-        visited.add(b.id);
+  const getPeerIndices = idx => {
+    const out = new Set();
+    const ks = itemKeysCache[idx] || [];
+    for (const k of ks) {
+      const bucket = indexBuckets.get(k);
+      if (bucket) {
+        for (const peerIdx of bucket) out.add(peerIdx);
       }
     }
-    if (grp.length > 1) groups.push(grp);
+    return out;
+  };
+
+  let groups = [];
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.clusterDuplicateItemGroups === 'function') {
+    groups = KirokuEngine.clusterDuplicateItemGroups(items, same, getPeerIndices);
+  } else {
+    const visitedIdx = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const a = items[i];
+      if (!a || visitedIdx.has(i)) continue;
+      const grp = [a];
+      visitedIdx.add(i);
+      for (const j of getPeerIndices(i)) {
+        if (visitedIdx.has(j) || !items[j]) continue;
+        if (same(a, items[j])) {
+          grp.push(items[j]);
+          visitedIdx.add(j);
+        }
+      }
+      if (grp.length > 1) groups.push(grp);
+    }
   }
 
   if (!groups.length) {
@@ -1555,40 +1565,85 @@ async function findAndMergeDuplicatesModal() {
 
   window.exportData();
   const snapshotBeforeMerge = items.map(x => ({ ...x }));
-  const toUpdate = [];
-  const toDelete = [];
+  const mergePlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planDuplicateMerge === 'function')
+    ? KirokuEngine.planDuplicateMerge(items, groups, itemCompletenessScore, mergeTwoDuplicateItems, {
+        uid: user?.uid || '',
+        getDocIdFn: getCloudDocId
+      })
+    : (() => {
+        const winners = [];
+        const removedItems = [];
+        const removedRefs = new Set();
+        const winnerByRef = new Map();
+        const removedDocIdsSet = new Set();
+        const removedRawIdsSet = new Set();
+        groups.forEach(grp => {
+          const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
+          const baseRef = sorted[0];
+          let winner = { ...baseRef };
+          for (let k = 1; k < sorted.length; k++) {
+            const dupRef = sorted[k];
+            winner = mergeTwoDuplicateItems(winner, dupRef);
+            removedRefs.add(dupRef);
+            removedItems.push(dupRef);
+            if (String(dupRef.id) !== String(winner.id)) removedRawIdsSet.add(String(dupRef.id));
+            const pId = getCloudDocId(dupRef);
+            const wId = getCloudDocId(winner);
+            if (pId && pId !== wId) removedDocIdsSet.add(String(pId));
+            if (dupRef._docId && String(dupRef._docId) !== wId) removedDocIdsSet.add(String(dupRef._docId));
+          }
+          winner.updatedAt = Math.max(Number(winner.updatedAt || 0) + 1, Date.now());
+          winnerByRef.set(baseRef, winner);
+          winners.push(winner);
+        });
+        const nextItems = items.filter(x => !removedRefs.has(x)).map(x => winnerByRef.get(x) || x);
+        return {
+          nextItems,
+          winners,
+          removedItems,
+          removedDocIds: [...removedDocIdsSet],
+          removedRawIds: [...removedRawIdsSet]
+        };
+      })();
 
-  groups.forEach(grp => {
-    const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
-    let winner = { ...sorted[0] };
-    for (let k = 1; k < sorted.length; k++) {
-      winner = mergeTwoDuplicateItems(winner, sorted[k]);
-      toDelete.push(sorted[k]);
+  const toUpdate = mergePlan.winners;
+  const toDelete = mergePlan.removedItems;
+  const removedDocIds = mergePlan.removedDocIds;
+  const removedRawIds = mergePlan.removedRawIds;
+  const nextMergedItems = deduplicateListByIdAndCleanupCloud(mergePlan.nextItems, false);
+
+  // Критический порядок фиксации (предотвращает гонку с saveCollectionChunksToCloud -> hasUncommittedCollectionMutations):
+  // 1) Сразу регистрируем удаляемые дубликаты в _recentlyDeletedIds и pendingDeletes (write-ahead),
+  // 2) Очищаем uncertainMatchesQueue от удалённых ID,
+  // 3) Обновляем live `items = nextMergedItems` и сбрасываем локальный кэш ДО запуска облачной записи чанков!
+  window._recentlyDeletedIds = window._recentlyDeletedIds || new Set();
+  removedRawIds.forEach(id => window._recentlyDeletedIds.add(String(id)));
+  removedDocIds.forEach(dId => window._recentlyDeletedIds.add(String(dId)));
+  if (user && !user.isLocal && removedDocIds.length && typeof addPendingDeletes === 'function') {
+    addPendingDeletes(removedDocIds, user.uid);
+  }
+  const removedRawSet = new Set(removedRawIds.map(String));
+  if (removedRawSet.size && Array.isArray(uncertainMatchesQueue) && uncertainMatchesQueue.length) {
+    let qChanged = false;
+    for (let qi = uncertainMatchesQueue.length - 1; qi >= 0; qi--) {
+      if (removedRawSet.has(String(uncertainMatchesQueue[qi]?.item?.id))) {
+        uncertainMatchesQueue.splice(qi, 1);
+        qChanged = true;
+      }
     }
-    toUpdate.push(winner);
-  });
+    if (qChanged) saveUncertainMatchesCache();
+  }
 
-  const delIdSet = new Set(toDelete.map(x => String(x.id)));
-  const winnerById = new Map(toUpdate.map(w => [String(w.id), w]));
-  const nextMergedItems = deduplicateListByIdAndCleanupCloud(
-    items
-      .filter(i => !delIdSet.has(String(i.id)))
-      .map(i => winnerById.get(String(i.id)) || i),
-    false
-  );
-  const removedDocIds = [];
-  toDelete.forEach(it => {
-    const pId = getCloudDocId(it);
-    if (pId) removedDocIds.push(pId);
-    if (it._docId && String(it._docId) !== pId) removedDocIds.push(String(it._docId));
-  });
+  window._userInitiatedDelete = true;
+  items = nextMergedItems;
+  flushLocalItemsNow(false);
 
   // Единое сохранение объединённой коллекции через чанки (или legacy-батчи, если чанки отключены)
   if (user && !user.isLocal && auth.currentUser) {
     if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
       toUpdate.forEach(w => { w.dirty = true; });
-      if (typeof addPendingDeletes === 'function') addPendingDeletes(removedDocIds, user.uid);
       try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+      flushLocalItemsNow(false);
       setSync();
     } else {
       try {
@@ -1598,11 +1653,14 @@ async function findAndMergeDuplicatesModal() {
           const ok = await chunkWriter(user.uid, nextMergedItems, { throwOnError: false });
           if (ok) {
             savedViaChunks = true;
+            if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+              removePendingDeletes(removedDocIds, user.uid);
+            }
           } else if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
             // Отложено (например, до завершения первичной синхронизации)
             toUpdate.forEach(w => { w.dirty = true; });
-            if (typeof addPendingDeletes === 'function') addPendingDeletes(removedDocIds, user.uid);
             try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+            flushLocalItemsNow(false);
             setSync();
             savedViaChunks = true;
           }
@@ -1624,12 +1682,21 @@ async function findAndMergeDuplicatesModal() {
             });
             await track(b.commit());
           }
+          if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+            removePendingDeletes(removedDocIds, user.uid);
+          }
           if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
         }
       } catch (cloudErr) {
         if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
+        removedRawIds.forEach(id => window._recentlyDeletedIds.delete(String(id)));
+        removedDocIds.forEach(dId => window._recentlyDeletedIds.delete(String(dId)));
+        if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+          removePendingDeletes(removedDocIds, user.uid);
+        }
         items = snapshotBeforeMerge;
-        saveLocalItems();
+        flushLocalItemsNow(false);
+        window._userInitiatedDelete = false;
         refresh();
         toast('Объединение повторов отменено — ошибка облака: ' + (cloudErr.code || cloudErr.message), true);
         return;
@@ -1637,9 +1704,6 @@ async function findAndMergeDuplicatesModal() {
     }
   }
 
-  window._userInitiatedDelete = true;
-  items = nextMergedItems;
-  flushLocalItemsNow(false);
   setTimeout(() => { window._userInitiatedDelete = false; }, 1500);
   refresh();
 
@@ -1647,9 +1711,14 @@ async function findAndMergeDuplicatesModal() {
     label: '↩ Отменить объединение',
     fn: async () => {
       try {
-        await batchSaveItems(snapshotBeforeMerge);
+        removedRawIds.forEach(id => window._recentlyDeletedIds?.delete(String(id)));
+        removedDocIds.forEach(dId => window._recentlyDeletedIds?.delete(String(dId)));
+        if (user && !user.isLocal && removedDocIds.length && typeof removePendingDeletes === 'function') {
+          removePendingDeletes(removedDocIds, user.uid);
+        }
         items = snapshotBeforeMerge.map(fix);
-        saveLocalItems();
+        flushLocalItemsNow(false);
+        await batchSaveItems(items);
         refresh();
         toast('Объединение повторов отменено — все записи возвращены.');
       } catch (e) {
@@ -1717,7 +1786,7 @@ async function restoreUncertainMatchesFromStorage() {
   } catch (e) {}
 }
 
-// Этап 1 п.11: НЕ перезаписываем уже существующие aniId, mal и tmdb, и не допускаем смешивания формата/названий (ТВ vs Фильм/OVA/Спешл)
+// Этап 1 п.11 + Шаг 1: аккуратная привязка с защитой от перезаписи чужого контента и авто-починкой сериалов TMDB
 function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceManual = false) {
   if (!it || !match) return;
   const itHasId = hasExternalCatalogId(it);
@@ -1730,44 +1799,80 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
     || (it.tmdb && match.tmdb && String(it.tmdb) === String(match.tmdb))
     || (it.imdbId && match.imdbId && String(it.imdbId) === String(match.imdbId))
   );
-  const formatsCompatible = typeof areItemsFormatAndEpsCompatible === 'function'
+  const isTvMatch = Boolean(String(match.tmdb || '').startsWith('tv/') || match.category === 'Сериал');
+  const isDefaultFilmToTvUpgrade = Boolean(it.category === 'Фильм' && isTvMatch && String(it.format || '').toUpperCase() !== 'MOVIE');
+  const isDefaultKinoToAnimeUpgrade = Boolean((it.category === 'Фильм' || it.category === 'Сериал') && match.category === 'Аниме' && !itHasId);
+  const formatsCompatible = (typeof areItemsFormatAndEpsCompatible === 'function'
     ? areItemsFormatAndEpsCompatible(it, match)
-    : true;
+    : true) || isDefaultFilmToTvUpgrade || isDefaultKinoToAnimeUpgrade;
 
-  // Защита: если привязка не по точному совпадающему ID и не ручной выбор, а форматы/серии несовместимы (напр. ТВ-сериал против фильма/OVA/спешла) — не привязываем!
+  // Защита: если привязка не по точному совпадающему ID и не ручной выбор, а форматы/серии несовместимы — не привязываем!
   if (!forceManual && !sameExternalId && !formatsCompatible) return;
 
   if (allowFillMissingIds) {
-    if (match.aniId && !Number(it.aniId)) it.aniId = match.aniId;
-    if (match.mal && !Number(it.mal)) it.mal = match.mal;
-    if (match.shikiId && !Number(it.shikiId)) it.shikiId = Number(match.shikiId);
-    if (match.mdId && !it.mdId) it.mdId = String(match.mdId);
-    if (match.tmdb && !it.tmdb) it.tmdb = match.tmdb;
-    if (match.imdbId && !it.imdbId) it.imdbId = match.imdbId;
+    if (forceManual) {
+      if (match.aniId) it.aniId = Number(match.aniId);
+      if (match.mal) it.mal = Number(match.mal);
+      if (match.shikiId) it.shikiId = Number(match.shikiId);
+      if (match.mdId) it.mdId = String(match.mdId);
+      if (match.tmdb) it.tmdb = String(match.tmdb);
+      if (match.imdbId) it.imdbId = String(match.imdbId);
+      // Если пользователь вручную перепривязал тайтл на другой источник (напр., с чужого TMDB на аниме) — убираем старый несовместимый ID
+      if (match.category === 'Аниме' && !match.tmdb && it.tmdb) delete it.tmdb;
+      if ((match.category === 'Фильм' || match.category === 'Сериал') && match.tmdb && !match.mal && !match.aniId) {
+        delete it.aniId;
+        delete it.mal;
+        delete it.shikiId;
+      }
+    } else {
+      if (match.aniId && !Number(it.aniId)) it.aniId = Number(match.aniId);
+      if (match.mal && !Number(it.mal)) it.mal = Number(match.mal);
+      if (match.shikiId && !Number(it.shikiId)) it.shikiId = Number(match.shikiId);
+      if (match.mdId && !it.mdId) it.mdId = String(match.mdId);
+      if (match.tmdb && !it.tmdb) it.tmdb = String(match.tmdb);
+      if (match.imdbId && !it.imdbId) it.imdbId = String(match.imdbId);
+    }
   }
-  if (match.format && (!it.format || (forceManual && !formatsCompatible))) it.format = match.format;
+
+  // Корректируем категорию при точном совпадении или ручном выборе (например, дефолтный «Фильм» из Кинопоиска -> «Сериал» или «Аниме»)
+  if (match.category) {
+    if (forceManual) {
+      it.category = match.category;
+    } else if (isDefaultFilmToTvUpgrade) {
+      it.category = 'Сериал';
+    } else if (isDefaultKinoToAnimeUpgrade) {
+      it.category = 'Аниме';
+    }
+  }
+  if (match.format && (!it.format || forceManual || isDefaultFilmToTvUpgrade)) it.format = match.format;
   if (match.isAdult) it.isAdult = true;
-  if (match.subKind && it.category === 'Манга' && (!it.subKind || it.subKind === 'Манга')) it.subKind = match.subKind;
+  if (match.subKind && it.category === 'Манга' && (!it.subKind || it.subKind === 'Манга' || forceManual)) it.subKind = match.subKind;
 
   const fbPosters = [];
   const pushP = u => {
     if (isValidPosterUrl(u) && !fbPosters.includes(String(u).trim())) fbPosters.push(String(u).trim());
   };
-  pushP(it.poster);
-  (it.posterFallbacks || []).forEach(pushP);
-  pushP(match.poster);
-  (match.posterFallbacks || []).forEach(pushP);
-  if (fbPosters.length) {
-    if (!isValidPosterUrl(it.poster)) it.poster = fbPosters[0];
+  if (forceManual && isValidPosterUrl(match.poster)) {
+    pushP(match.poster);
+    (match.posterFallbacks || []).forEach(pushP);
+    pushP(it.poster);
+    (it.posterFallbacks || []).forEach(pushP);
+    it.poster = fbPosters[0];
     it.posterFallbacks = fbPosters.slice(0, 6);
+  } else {
+    pushP(it.poster);
+    (it.posterFallbacks || []).forEach(pushP);
+    pushP(match.poster);
+    (match.posterFallbacks || []).forEach(pushP);
+    if (fbPosters.length) {
+      if (!isValidPosterUrl(it.poster)) it.poster = fbPosters[0];
+      it.posterFallbacks = fbPosters.slice(0, 6);
+    }
   }
 
   const cleanedTrailer = cleanYoutubeId(match.trailerId);
-  if (cleanedTrailer && !cleanYoutubeId(it.trailerId)) it.trailerId = cleanedTrailer;
+  if (cleanedTrailer && (!cleanYoutubeId(it.trailerId) || forceManual)) it.trailerId = cleanedTrailer;
 
-  // Защита title / titleEn:
-  // 1) Если у записи уже есть привязанный ID и корректное число серий — не позволяем кандидату без ID или с другим форматом/названием перетирать title/titleEn.
-  // 2) Если привязка по ID/каталогу выявила, что локальные title/titleEn содержали ошибочный маркер фильма/спешла при совпавшем ТВ-сериале (или наоборот), приводим title/titleEn в соответствие с match.
   const itProtected = !forceManual && itHasId && num(it.eps) > 0 && (!matchHasId || !sameExternalId);
   const titleFmtHint = (typeof KirokuEngine !== 'undefined' && KirokuEngine.inferNormalizedFormat)
     ? KirokuEngine.inferNormalizedFormat({ title: it.title, titleEn: it.titleEn })
@@ -1782,7 +1887,13 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   );
 
   if (!itProtected) {
-    if (staleTitleFormatConflict) {
+    if (forceManual) {
+      if (match.title) it.title = match.title;
+      if (match.en) it.titleEn = match.en;
+      if (match.romaji) it.romaji = match.romaji;
+      if (match.orig) it.titleOrig = match.orig;
+      if (match.year) it.year = String(match.year);
+    } else if (staleTitleFormatConflict) {
       if (match.title && (hasRu(match.title) || !hasRu(it.title))) it.title = match.title;
       if (match.en) it.titleEn = match.en;
     } else {
@@ -1799,17 +1910,34 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   if (match.year && !it.year) it.year = String(match.year);
   if (match.endYear && !it.endYear) it.endYear = String(match.endYear);
   if (match.endDate && !it.endDate) it.endDate = String(match.endDate);
-  if (match.ext && !it.extRating) { it.extRating = String(match.ext); it.extSrc = match.src || ''; }
-  if (match.desc && (!it.description || (hasRu(match.desc) && !hasRu(it.description)))) it.description = match.desc;
-  if (match.author && !it.author) it.author = match.author;
-  if (match.studio && !it.studio) it.studio = match.studio;
-  if (match.cast && !it.cast) it.cast = match.cast;
-  if (match.source && !it.source) it.source = match.source;
-  if (match.eps && !num(it.eps)) it.eps = match.eps;
-  if (match.vols && !num(it.vols)) it.vols = match.vols;
-  if (match.dur && !num(it.dur)) it.dur = match.dur;
+  if (match.ext && (!it.extRating || forceManual)) { it.extRating = String(match.ext); it.extSrc = match.src || ''; }
+  if (match.desc && (!it.description || forceManual || (hasRu(match.desc) && !hasRu(it.description)))) it.description = match.desc;
+  if (match.author && (!it.author || forceManual)) it.author = match.author;
+  if (match.studio && (!it.studio || forceManual)) it.studio = match.studio;
+  if (match.cast && (!it.cast || forceManual)) it.cast = match.cast;
+  if (match.source && (!it.source || forceManual)) it.source = match.source;
+
+  // Авто-починка метаданных сериалов (TMDB tv/*): тип, статус онгоинга, сезоны, серии и длительность одной серии
+  if (isTvMatch && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.reconcileTvSeriesItemMetadata === 'function') {
+    KirokuEngine.reconcileTvSeriesItemMetadata(it, match, { mutate: true });
+  } else {
+    if (match.eps && (!num(it.eps) || forceManual)) it.eps = match.eps;
+    if (match.vols && (!num(it.vols) || forceManual)) it.vols = match.vols;
+    if (match.dur && (!num(it.dur) || forceManual)) it.dur = match.dur;
+    if (typeof match.ongoing === 'boolean' && (forceManual || match.ongoing)) it.ongoing = match.ongoing;
+    if (typeof match.upcoming === 'boolean' && (forceManual || match.upcoming)) it.upcoming = match.upcoming;
+    if (match.releaseStatus && (!it.releaseStatus || forceManual)) it.releaseStatus = match.releaseStatus;
+    if (match.seasons && (!num(it.seasons) || forceManual)) it.seasons = match.seasons;
+    if (Array.isArray(match.seasonsMeta) && match.seasonsMeta.length) it.seasonsMeta = match.seasonsMeta;
+  }
+  if (Array.isArray(match.tmdbGenreIds) && match.tmdbGenreIds.length) it.tmdbGenreIds = [...match.tmdbGenreIds];
+  if (match.origLang) it.origLang = match.origLang;
+  if (Array.isArray(match.originCountry) && match.originCountry.length) it.originCountry = [...match.originCountry];
+  if (match.isTmdbAnime) it.isTmdbAnime = true;
+  if (match.isAnimatedSeries) it.isAnimatedSeries = true;
+
   if (Array.isArray(match.tags) && match.tags.length) {
-    if (!it.tags || !it.tags.length) {
+    if (!it.tags || !it.tags.length || forceManual) {
       it.tags = [...match.tags];
     } else {
       const seenTags = new Set(it.tags.map(t => String(t).toLowerCase()));
@@ -1826,9 +1954,42 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   fix(it);
 }
 
-// Этап 1 п.11: Если у тайтла УЖЕ есть aniId, mal, mdId или tmdb — запрашиваем каталог строго по этому ID, а не ищем по названию!
+function dedupImportCandidatesList(lists) {
+  const seen = new Set();
+  const out = [];
+  for (const list of (lists || [])) {
+    if (!Array.isArray(list)) continue;
+    for (const c of list) {
+      if (!c) continue;
+      const key = c.tmdb
+        ? ('tmdb:' + c.tmdb)
+        : Number(c.aniId) > 0
+          ? ('ani:' + c.aniId)
+          : Number(c.mal) > 0
+            ? ('mal:' + c.mal)
+            : Number(c.shikiId) > 0
+              ? ('shiki:' + c.shikiId)
+              : c.mdId
+                ? ('md:' + c.mdId)
+                : (`t:${normTitleStr(c.title || c.en || c.orig)}|${c.year || ''}|${c.category || ''}`);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+// Этап 1 п.11 + Шаг 1: строгий поиск с учётом оригинального названия, года, формата/типа и классификацией спорных позиций
 async function findCatalogMatchForItem(it) {
   const isAni = ['Аниме', 'Манга', 'Ранобэ'].includes(it.category);
+  const cleanSearchQuery = s => String(s || '')
+    .replace(/\[(?:тв|tv|ova|ona|фильм|movie)[^\]]*\]/gi, ' ')
+    .replace(/\((?:тв-?1|tv-?1|тв|tv|сериал|мини-сериал|\d{4})\)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const isRateLimitErr = e => Boolean(e && (e.isRateLimit || e.status === 429 || /\b429\b/.test(e.message || '')));
+
   if (isAni) {
     const mType = it.category === 'Аниме' ? 'ANIME' : 'MANGA';
     // 1. Если уже есть aniId — запрашиваем строго по id (если AniList доступен)
@@ -1857,98 +2018,68 @@ async function findCatalogMatchForItem(it) {
         }
       } catch (e) {}
     }
-    // 3. Быстрый и точный поиск по названию (Shikimori GraphQL -> AniList -> Jikan / MangaDex)
-    const cleanAnixSearch = s => String(s || '')
-      .replace(/\[(?:тв|tv|ova|ona|фильм|movie)[^\]]*\]/gi, ' ')
-      .replace(/\((?:тв-?1|tv-?1|тв|tv|сериал)\)/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    const qStr = cleanAnixSearch(it.title || it.titleEn || it.titleOrig);
-    if (!qStr) return { confident: false, match: null, candidates: [] };
 
-    const itemNames = nset(it);
-    const itemYear = parseInt(it.year) || 0;
-    const itemMarker = getItemMarkers(it);
+    const qMain = cleanSearchQuery(it.title || it.titleEn || it.titleOrig);
+    const qOrig = cleanSearchQuery(it.titleOrig || it.titleEn || it.romaji || '');
+    if (!qMain && !qOrig) return { confident: false, match: null, candidates: [] };
 
-    const calcWordOverlap = (aStr, bStr) => {
-      const wa = normTitleStr(aStr).split(' ').filter(w => w.length >= 2);
-      const wb = normTitleStr(bStr).split(' ').filter(w => w.length >= 2);
-      if (!wa.length || !wb.length) return 0;
-      const setB = new Set(wb);
-      const common = wa.filter(w => setB.has(w)).length;
-      return common / Math.max(wa.length, wb.length, 1);
+    const evalAniCandidates = cands => {
+      if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.scoreAndClassifyImportCatalogMatch === 'function') {
+        return KirokuEngine.scoreAndClassifyImportCatalogMatch(it, cands, { allowCrossFilmToTv: false });
+      }
+      return { confident: false, match: null, candidates: cands };
     };
 
-    const isConfidentTitleOrYearMatch = c => {
-      if (!c) return false;
-      const fmtAndEpsOk = typeof areItemsFormatAndEpsCompatible === 'function'
-        ? areItemsFormatAndEpsCompatible(it, c)
-        : true;
-      if (!fmtAndEpsOk) return false;
-      const candNames = nset(c);
-      const exactTitle = itemNames.some(n => candNames.includes(n));
-      const overlap = Math.max(calcWordOverlap(it.title, c.title), calcWordOverlap(it.titleEn || it.title, c.en));
-      const cYear = parseInt(c.year) || 0;
-      const hasBothYears = Boolean(itemYear > 0 && cYear > 0);
-      const yearDiffLimit = (it.category === 'Манга' || it.category === 'Ранобэ') ? 2 : 1;
-      const yearMatch = hasBothYears && Math.abs(itemYear - cYear) <= yearDiffLimit;
-      const yearCompatible = !hasBothYears || Math.abs(itemYear - cYear) <= yearDiffLimit;
-      const candMarker = getItemMarkers(c);
-      const markerOk = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.areSeasonMarkersCompatible === 'function')
-        ? KirokuEngine.areSeasonMarkersCompatible(itemMarker, candMarker)
-        : (candMarker === itemMarker);
-      if (!markerOk) return false;
-      return (exactTitle && yearCompatible) || (yearMatch && overlap >= 0.85);
-    };
-
-    const isRateLimitErr = e => Boolean(e && (e.isRateLimit || e.status === 429 || /\b429\b/.test(e.message || '')));
-
-    // Шаг 3А: Прямой поиск через Shikimori GraphQL (встроенный фоллбэк на Jikan / MangaDex при ошибке)
-    let shCandidates = [];
+    const collected = [];
+    // Шаг 3А: Shikimori GraphQL (сначала по основному, при отличии — также по оригинальному названию)
     try {
-      shCandidates = await _shikiCatalogFallback(qStr, mType, {
-        per: 6,
-        format: it.category === 'Ранобэ' ? 'NOVEL' : undefined
-      });
-      if (Array.isArray(shCandidates) && shCandidates.length) {
-        for (const c of shCandidates) {
-          if (isConfidentTitleOrYearMatch(c)) {
-            return { confident: true, match: c, candidates: shCandidates, needsFullEnrich: !isAniListBlockedNow() };
-          }
+      const shMain = qMain ? await _shikiCatalogFallback(qMain, mType, { per: 6, format: it.category === 'Ранобэ' ? 'NOVEL' : undefined }) : [];
+      if (Array.isArray(shMain) && shMain.length) collected.push(shMain);
+      let curMerged = dedupImportCandidatesList(collected);
+      let res = evalAniCandidates(curMerged);
+      if (res.confident && res.match) {
+        return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5), needsFullEnrich: !isAniListBlockedNow() };
+      }
+      if (qOrig && normTitleStr(qOrig) !== normTitleStr(qMain)) {
+        const shOrig = await _shikiCatalogFallback(qOrig, mType, { per: 6, format: it.category === 'Ранобэ' ? 'NOVEL' : undefined });
+        if (Array.isArray(shOrig) && shOrig.length) collected.push(shOrig);
+        curMerged = dedupImportCandidatesList(collected);
+        res = evalAniCandidates(curMerged);
+        if (res.confident && res.match) {
+          return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5), needsFullEnrich: !isAniListBlockedNow() };
         }
       }
     } catch (e) {
       if (isRateLimitErr(e)) throw e;
     }
 
-    // Шаг 3Б: Поиск через AniList GraphQL (если доступен)
-    const searchEn = it.titleEn || qStr;
-    if (!isAniListBlockedNow()) {
-      const candidates = await anilist(searchEn, mType, { per: 6 }).catch(e => {
+    // Шаг 3Б: AniList GraphQL (предпочитаем латиницу / оригинал, если есть)
+    const searchEn = qOrig || qMain;
+    if (!isAniListBlockedNow() && searchEn) {
+      const aniCands = await anilist(searchEn, mType, { per: 6 }).catch(e => {
         if (isRateLimitErr(e)) throw e;
         return [];
       });
-      if (candidates.length) {
-        try { await ruFull(candidates[0]); } catch (e) {}
-        for (const c of candidates) {
-          if (isConfidentTitleOrYearMatch(c)) {
-            try { await ruFull(c); } catch (e) {}
-            return { confident: true, match: c, candidates };
-          }
+      if (Array.isArray(aniCands) && aniCands.length) {
+        collected.push(aniCands);
+        const curMerged = dedupImportCandidatesList(collected);
+        const res = evalAniCandidates(curMerged);
+        if (res.confident && res.match) {
+          try { await ruFull(res.match); } catch (e) {}
+          return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5) };
         }
-        return { confident: false, match: candidates[0], candidates };
       }
     }
 
-    // Шаг 3В: Дополнительный фоллбэк Jikan v4 (+ MangaDex для манги/ранобэ), если Shikimori/AniList не дали точного совпадения
+    // Шаг 3В: Jikan v4 (+ MangaDex для манги/ранобэ)
     const extraTasks = [];
-    if (typeof _jikanCatalogRaw === 'function') {
+    if (typeof _jikanCatalogRaw === 'function' && searchEn) {
       extraTasks.push(_jikanCatalogRaw(searchEn, mType, { per: 6, format: it.category === 'Ранобэ' ? 'NOVEL' : undefined }).catch(e => {
         if (isRateLimitErr(e)) throw e;
         return [];
       }));
     }
-    if (mType === 'MANGA' && typeof _mangadexCatalogRaw === 'function') {
+    if (mType === 'MANGA' && typeof _mangadexCatalogRaw === 'function' && searchEn) {
       extraTasks.push(_mangadexCatalogRaw(searchEn, { per: 6, format: it.category === 'Ранобэ' ? 'NOVEL' : undefined }).catch(e => {
         if (isRateLimitErr(e)) throw e;
         return [];
@@ -1956,24 +2087,19 @@ async function findCatalogMatchForItem(it) {
     }
     if (extraTasks.length) {
       const extraLists = await Promise.all(extraTasks);
-      const extraMerged = interleaveAndDedupCatalogLists([shCandidates, ...extraLists]);
-      for (const c of extraMerged) {
-        if (isConfidentTitleOrYearMatch(c)) {
-          try { await ruFull(c); } catch (e) {}
-          return { confident: true, match: c, candidates: extraMerged.slice(0, 6) };
-        }
-      }
-      if (extraMerged.length) {
-        return { confident: false, match: extraMerged[0], candidates: extraMerged.slice(0, 6) };
-      }
+      extraLists.forEach(l => { if (Array.isArray(l) && l.length) collected.push(l); });
     }
 
-    return shCandidates.length
-      ? { confident: false, match: shCandidates[0], candidates: shCandidates }
-      : { confident: false, match: null, candidates: [] };
+    const finalMerged = dedupImportCandidatesList(collected);
+    const finalRes = evalAniCandidates(finalMerged);
+    if (finalRes.confident && finalRes.match) {
+      try { await ruFull(finalRes.match); } catch (e) {}
+      return { confident: true, match: finalRes.match, candidates: finalRes.candidates.slice(0, 5) };
+    }
+    return { confident: false, match: null, candidates: finalRes.candidates.slice(0, 5) };
   } else {
     const k = getActiveTmdbKey();
-    // 1. Если у тайтла УЖЕ есть tmdb ('movie/123' или 'tv/123') — запрашиваем TMDB напрямую по этому ID с трейлерами, актёрами и external_ids!
+    // 1. Если у тайтла УЖЕ есть tmdb ('movie/123' или 'tv/123') — запрашиваем TMDB напрямую по этому ID
     if (it.tmdb && /^(movie|tv)\/\d+$/i.test(String(it.tmdb))) {
       try {
         const [mType, rawId] = String(it.tmdb).split('/');
@@ -1990,23 +2116,40 @@ async function findCatalogMatchForItem(it) {
             || vids[0];
           const p342 = d.poster_path ? 'https://image.tmdb.org/t/p/w342' + d.poster_path : '';
           const p500 = d.poster_path ? 'https://image.tmdb.org/t/p/w500' + d.poster_path : '';
+          const normMeta = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeTmdbSeriesMetadata === 'function')
+            ? KirokuEngine.normalizeTmdbSeriesMetadata(d, mType)
+            : null;
           const matchObj = {
             title: d.title || d.name, en: orig, orig, alt: '',
             poster: p342,
             posterFallbacks: [p342, p500].filter(Boolean),
             banner: d.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : '',
-            year: (d.release_date || d.first_air_date || '').slice(0, 4),
+            year: normMeta?.year || (d.release_date || d.first_air_date || '').slice(0, 4),
             ext: d.vote_count ? d.vote_average.toFixed(1) : '',
             tags: (d.genres || []).map(g => g.name || TG[g.id]).filter(Boolean),
             tmdb: mType + '/' + d.id, src: 'TMDB', desc: d.overview || '',
-            category: mType === 'tv' ? 'Сериал' : 'Фильм',
+            mediaType: normMeta ? normMeta.mediaType : (mType === 'tv' ? 'tv' : 'movie'),
+            category: normMeta ? normMeta.category : (mType === 'tv' ? 'Сериал' : 'Фильм'),
+            format: normMeta ? normMeta.format : (mType === 'tv' ? 'TV' : 'MOVIE'),
             author: [...new Set([...by, ...dir])].slice(0, 2).join(', '),
             studio: (d.production_companies || []).slice(0, 2).map(c => c.name).join(', '),
             cast: castNames,
             trailerId: cleanYoutubeId(pickedVid?.key),
             imdbId: d.external_ids?.imdb_id || '',
-            dur: d.runtime || (d.episode_run_time || [])[0] || 0,
-            eps: d.number_of_episodes || 0
+            dur: normMeta ? normMeta.dur : (mType === 'tv' ? ((d.episode_run_time || [])[0] || d.last_episode_to_air?.runtime || 0) : (d.runtime || 0)),
+            eps: normMeta ? normMeta.eps : (d.number_of_episodes || 0),
+            seasons: normMeta ? normMeta.seasons : (d.number_of_seasons || 0),
+            seasonsMeta: normMeta?.seasonsMeta,
+            ongoing: normMeta ? normMeta.ongoing : (d.status === 'Returning Series' || d.status === 'In Production'),
+            upcoming: normMeta ? normMeta.upcoming : false,
+            releaseStatus: normMeta ? normMeta.releaseStatus : '',
+            endDate: normMeta ? normMeta.endDate : (d.last_air_date || ''),
+            endYear: normMeta ? normMeta.endYear : '',
+            tmdbGenreIds: normMeta?.tmdbGenreIds,
+            origLang: normMeta?.origLang || d.original_language || '',
+            originCountry: normMeta?.originCountry,
+            isTmdbAnime: Boolean(normMeta?.isTmdbAnime),
+            isAnimatedSeries: Boolean(normMeta?.isAnimatedSeries)
           };
           return { confident: true, match: matchObj, candidates: [matchObj] };
         }
@@ -2033,7 +2176,8 @@ async function findCatalogMatchForItem(it) {
             ext: x.vote_count ? x.vote_average.toFixed(1) : '',
             tags: (x.genre_ids || []).map(g => TG[g]).filter(Boolean),
             tmdb: mType + '/' + x.id, src: 'TMDB', desc: x.overview || '',
-            category: mType === 'tv' ? 'Сериал' : 'Фильм'
+            category: mType === 'tv' ? 'Сериал' : 'Фильм',
+            format: mType === 'tv' ? 'TV' : 'MOVIE'
           };
           try { Object.assign(matchObj, await tmdbInfo(matchObj)); } catch (e) {}
           return { confident: true, match: matchObj, candidates: [matchObj] };
@@ -2041,26 +2185,49 @@ async function findCatalogMatchForItem(it) {
       } catch (e) {}
     }
 
-    // 3. Поиск по названию и году
-    const qStr = it.title || it.titleEn || it.titleOrig;
-    if (!qStr) return { confident: false, match: null, candidates: [] };
-    const candidates = await tmdb(qStr).catch(() => []);
-    if (!candidates.length) return { confident: false, match: null, candidates: [] };
-    const itemNames = nset(it);
-    const itemYear = parseInt(it.year) || 0;
+    // 3. Поиск по русскому + оригинальному названию, с проверкой аниме-источников для импортов Кинопоиска
+    const qMain = cleanSearchQuery(it.title || it.titleEn || it.titleOrig);
+    const qOrig = cleanSearchQuery(it.titleOrig || it.titleEn || it.romaji || '');
+    if (!qMain && !qOrig) return { confident: false, match: null, candidates: [] };
 
-    for (const c of candidates) {
-      const candNames = nset(c);
-      const exactTitle = itemNames.some(n => candNames.includes(n));
-      const cYear = parseInt(c.year) || 0;
-      const hasBothYears = Boolean(itemYear > 0 && cYear > 0);
-      const yearCompatible = !hasBothYears || Math.abs(itemYear - cYear) <= 1;
-      if (exactTitle && yearCompatible && sameCat(c.category, it.category)) {
-        try { Object.assign(c, await tmdbInfo(c)); } catch (e) {}
-        return { confident: true, match: c, candidates };
-      }
+    const tmdbLists = [];
+    if (qMain) tmdbLists.push(await tmdb(qMain).catch(() => []));
+    if (qOrig && normTitleStr(qOrig) !== normTitleStr(qMain)) {
+      tmdbLists.push(await tmdb(qOrig).catch(() => []));
     }
-    return { confident: false, match: candidates[0], candidates };
+    let mergedCands = dedupImportCandidatesList(tmdbLists);
+
+    const evalKino = list => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.scoreAndClassifyImportCatalogMatch === 'function')
+      ? KirokuEngine.scoreAndClassifyImportCatalogMatch(it, list, { allowCrossFilmToTv: true })
+      : { confident: false, match: null, candidates: list };
+
+    let res = evalKino(mergedCands);
+
+    // Если это потенциально аниме из файла Кинопоиска (ромадзи/CJK в оригинале, или в выдаче TMDB есть японская анимация, или нет уверенного TMDB-совпадения) — дотягиваем кандидатов из Shikimori
+    const looksLikeAnimeImport = Boolean(
+      /[\u3040-\u30ff\u4e00-\u9fff]/.test(qOrig)
+      || /\b(?:no|wa|ga|wo|san|kun|chan|sama|monogatari|kishibe|yosuga|sora)\b/i.test(qOrig)
+      || mergedCands.some(c => c && c.isTmdbAnime)
+    );
+    if ((!res.confident || looksLikeAnimeImport) && typeof _shikiCatalogFallback === 'function') {
+      try {
+        const aniQ = qOrig || qMain;
+        const shList = await _shikiCatalogFallback(aniQ, 'ANIME', { per: 5 }).catch(() => []);
+        if (Array.isArray(shList) && shList.length) {
+          mergedCands = dedupImportCandidatesList([mergedCands, shList]);
+          res = evalKino(mergedCands);
+        }
+      } catch (e) {}
+    }
+
+    if (res.confident && res.match) {
+      if (res.match.tmdb) {
+        try { Object.assign(res.match, await tmdbInfo(res.match)); } catch (e) {}
+        return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5) };
+      }
+      return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5), needsFullEnrich: !isAniListBlockedNow() };
+    }
+    return { confident: false, match: null, candidates: res.candidates.slice(0, 5) };
   }
 }
 
@@ -2161,9 +2328,13 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false) {
   const now = Date.now();
   const queue = (targetList || []).filter(i => {
     if (!i) return false;
-    if (hasExternalCatalogId(i) && i.poster && i.description && (i.tags || []).length && num(i.eps || i.dur)) return false;
+    const isBrokenTv = Boolean(
+      String(i.tmdb || '').startsWith('tv/')
+      && ((i.category !== 'Сериал' && i.category !== 'Аниме') || num(i.eps) <= 1 || num(i.dur) === 105 || !i.releaseStatus)
+    );
+    if (!isBrokenTv && hasExternalCatalogId(i) && i.poster && i.description && (i.tags || []).length && num(i.eps || i.dur)) return false;
     const lastTry = getItemLastLinkAttempt(i);
-    if (!manualTrigger && lastTry && (now - lastTry) < 86400000) return false;
+    if (!manualTrigger && !isBrokenTv && lastTry && (now - lastTry) < 86400000) return false;
     return true;
   });
 
@@ -2258,8 +2429,8 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false) {
           updateSingleItemCardInDOM(it.id);
         } else if (res.candidates && res.candidates.length) {
           const existingQ = uncertainMatchesQueue.findIndex(u => String(u.item.id) === String(it.id));
-          if (existingQ > -1) uncertainMatchesQueue[existingQ] = { item: it, candidates: res.candidates.slice(0, 4) };
-          else uncertainMatchesQueue.push({ item: it, candidates: res.candidates.slice(0, 4) });
+          if (existingQ > -1) uncertainMatchesQueue[existingQ] = { item: it, candidates: res.candidates.slice(0, 5) };
+          else uncertainMatchesQueue.push({ item: it, candidates: res.candidates.slice(0, 5) });
         }
       } catch (e) {
         if (e && (e.isRateLimit || e.status === 429 || /429/.test(e.message || ''))) {
@@ -2335,39 +2506,262 @@ if ($('catalogLinkReviewBtn')) {
   $('catalogLinkReviewBtn').onclick = () => openUncertainMatchesConfirmDialog();
 }
 
+async function searchManualCandidatesForItem(queryStr, item) {
+  const q = String(queryStr || '').trim();
+  if (!q) return [];
+  const tasks = [];
+  const catName = String(item?.category || '');
+  const isReading = catName === 'Манга' || catName === 'Ранобэ';
+  if (isReading) {
+    if (typeof _shikiCatalogFallback === 'function') {
+      tasks.push(_shikiCatalogFallback(q, 'MANGA', { per: 6, format: catName === 'Ранобэ' ? 'NOVEL' : undefined }).catch(() => []));
+    }
+    if (!isAniListBlockedNow()) {
+      tasks.push(anilist(q, 'MANGA', { per: 6 }).catch(() => []));
+    }
+    if (typeof _mangadexCatalogRaw === 'function') {
+      tasks.push(_mangadexCatalogRaw(q, { per: 6, format: catName === 'Ранобэ' ? 'NOVEL' : undefined }).catch(() => []));
+    }
+  } else {
+    tasks.push(tmdb(q).catch(() => []));
+    if (typeof _shikiCatalogFallback === 'function') {
+      tasks.push(_shikiCatalogFallback(q, 'ANIME', { per: 6 }).catch(() => []));
+    }
+    if (!isAniListBlockedNow() && catName === 'Аниме') {
+      tasks.push(anilist(q, 'ANIME', { per: 6 }).catch(() => []));
+    }
+  }
+  const lists = await Promise.all(tasks);
+  const merged = dedupImportCandidatesList(lists);
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.scoreAndClassifyImportCatalogMatch === 'function') {
+    const res = KirokuEngine.scoreAndClassifyImportCatalogMatch(item || { title: q }, merged, { allowCrossFilmToTv: true });
+    return res.candidates.slice(0, 8);
+  }
+  return merged.slice(0, 8);
+}
+
+function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
+  const { onPicked, onSkip } = opts;
+  const box = el('div');
+  box.style.cssText = 'padding:10px;border-radius:12px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
+
+  const topRow = el('div', 'row');
+  topRow.style.cssText = 'justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap';
+  const titleWrap = el('div');
+  titleWrap.style.flex = '1';
+  const origPart = [item.titleOrig, item.titleEn].filter(Boolean).filter((v, idx, arr) => v !== item.title && arr.indexOf(v) === idx).join(' / ');
+  titleWrap.append(el('b', null, `В коллекции: «${item.title}» (${item.year || 'год не указан'}, ${catLabel(item)}${num(item.eps) ? ', ' + item.eps + ' эп.' : ''})`));
+  if (origPart) {
+    const sub = el('div', 'meta', `Оригинал: ${origPart}`);
+    sub.style.marginTop = '2px';
+    titleWrap.append(sub);
+  }
+  topRow.append(titleWrap);
+  if (typeof onSkip === 'function') {
+    const skipB = el('button', 'btn btn-s', 'Пропустить');
+    skipB.type = 'button';
+    skipB.style.cssText = 'padding:4px 9px;font-size:11.5px';
+    skipB.onclick = () => onSkip(box);
+    topRow.append(skipB);
+  }
+  box.append(topRow);
+
+  // Встроенный ручной поиск варианта прямо внутри карточки спорного совпадения
+  const searchRow = el('div', 'row');
+  searchRow.style.cssText = 'gap:6px;margin-top:8px';
+  const searchInp = el('input');
+  searchInp.type = 'search';
+  searchInp.value = item.titleOrig || item.titleEn || item.title || '';
+  searchInp.placeholder = 'Уточни название или оригинал для поиска…';
+  searchInp.setAttribute('aria-label', `Поиск варианта для «${item.title}»`);
+  searchInp.style.cssText = 'flex:1;min-width:140px;padding:6px 10px;font-size:12.5px';
+  const searchBtn = el('button', 'btn btn-s', '🔍 Найти');
+  searchBtn.type = 'button';
+  searchBtn.style.cssText = 'padding:6px 10px;font-size:12px;white-space:nowrap';
+  searchRow.append(searchInp, searchBtn);
+  box.append(searchRow);
+
+  const cList = el('div');
+  cList.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:8px';
+  box.append(cList);
+
+  const renderCandidates = list => {
+    cList.replaceChildren();
+    if (!Array.isArray(list) || !list.length) {
+      cList.append(el('div', 'meta', 'Подходящих вариантов не найдено — введи оригинальное или английское название выше и нажми «Найти».'));
+      return;
+    }
+    list.forEach(cand => {
+      const r = el('div', 'u-res-row');
+      r.style.cssText = 'padding:6px 8px;background:rgba(0,0,0,.25);gap:8px;align-items:center';
+      const im = el('img');
+      im.src = safePosterUrl(cand.poster);
+      im.alt = cand.title || '';
+      im.style.borderRadius = '6px';
+      const inf = el('div');
+      inf.style.cssText = 'flex:1;min-width:0';
+      const candOrig = cand.orig || cand.en || cand.romaji || '';
+      const candEpsTxt = num(cand.eps) ? ` · ${cand.eps} эп.` : '';
+      const candSrcTxt = cand.src ? ` · ${cand.src}` : '';
+      inf.append(el('b', null, cand.title || candOrig || 'Без названия'));
+      if (candOrig && candOrig !== cand.title) {
+        const origLine = el('div', 'meta', candOrig);
+        origLine.style.fontSize = '11.5px';
+        inf.append(origLine);
+      }
+      const metaRow = el('div', 'meta', `${catLabel(cand)} · ${cand.year || '?'}${candEpsTxt} · ★ ${cand.ext || '—'}${candSrcTxt}`);
+      inf.append(metaRow);
+      if (cand._matchReason) {
+        const isWarn = /другой год|другой оригинал|другой тип|другой формат/i.test(String(cand._matchReason));
+        const badge = el('span', 'chip', cand._matchReason);
+        badge.style.cssText = `margin-top:4px;font-size:11px;display:inline-block;${isWarn ? 'border-color:rgba(248,113,113,.45);color:#fca5a5' : 'border-color:rgba(74,222,128,.4);color:#86efac'}`;
+        inf.append(badge);
+      }
+      const pickB = el('button', 'btn', 'Выбрать');
+      pickB.type = 'button';
+      pickB.style.cssText = 'padding:5px 10px;font-size:12px;white-space:nowrap';
+      pickB.onclick = async () => {
+        pickB.disabled = true;
+        pickB.textContent = '⏳…';
+        try {
+          let enrichedCand = { ...cand };
+          if (enrichedCand.tmdb && typeof tmdbInfo === 'function') {
+            try { Object.assign(enrichedCand, await tmdbInfo(enrichedCand)); } catch (e) {}
+          }
+          applyCatalogMatchToItem(item, enrichedCand, true, true);
+          item.needsReview = false;
+          if (Number(item.mal) > 0 && (!item.description || !(item.tags || []).length)) {
+            await enrichItemsByMalIdsBatch([item]);
+          }
+          await cloudSave(item);
+          if (typeof onPicked === 'function') onPicked(enrichedCand, box);
+        } catch (err) {
+          pickB.disabled = false;
+          pickB.textContent = 'Выбрать';
+          toast('Не удалось привязать: ' + (err?.message || 'ошибка'), true);
+        }
+      };
+      r.append(im, inf, pickB);
+      cList.append(r);
+    });
+  };
+
+  const runManualSearch = async () => {
+    const q = searchInp.value.trim();
+    if (!q) return;
+    searchBtn.disabled = true;
+    searchBtn.textContent = '⏳…';
+    cList.replaceChildren(el('div', 'meta', `Ищу «${q}» в TMDB / Shikimori / AniList…`));
+    try {
+      const found = await searchManualCandidatesForItem(q, item);
+      renderCandidates(found);
+    } catch (e) {
+      cList.replaceChildren(el('div', 'meta', 'Ошибка поиска — попробуй ещё раз.'));
+    } finally {
+      searchBtn.disabled = false;
+      searchBtn.textContent = '🔍 Найти';
+    }
+  };
+  searchBtn.onclick = runManualSearch;
+  searchInp.onkeydown = e => {
+    if (e.key === 'Enter') { e.preventDefault(); runManualSearch(); }
+  };
+
+  renderCandidates(initialCandidates || []);
+  return box;
+}
+
+async function openSingleItemMatchPickerModal(it, initialCandidates = null, onResolved = null) {
+  if (!it) return;
+  let cands = Array.isArray(initialCandidates) ? initialCandidates : null;
+  if (!cands) {
+    toast(`Ищу варианты для «${it.title}»…`);
+    try {
+      const res = await findCatalogMatchForItem(it);
+      cands = res.candidates || [];
+    } catch (e) {
+      cands = [];
+    }
+  }
+  dlgOpen(() => {
+    $('dlgTitle').textContent = `🎯 Подбор совпадения: ${it.title}`;
+    $('dlgText').textContent = 'Выбери подходящий вариант из списка или уточни запрос (например, оригинальное название):';
+    const body = $('dlgBody');
+    body.replaceChildren();
+    const card = buildMatchCandidatePickerCard(it, cands, {
+      onPicked: () => {
+        const qIdx = uncertainMatchesQueue.findIndex(u => String(u?.item?.id) === String(it.id));
+        if (qIdx > -1) {
+          uncertainMatchesQueue.splice(qIdx, 1);
+          saveUncertainMatchesCache();
+        }
+        if (dlgDone) dlgDone(true);
+        refresh();
+        if (typeof onResolved === 'function') onResolved(it);
+        toast(`Связано: ${it.title}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+      }
+    });
+    body.append(card);
+  }, 'Закрыть', false, () => true);
+}
+
 async function openUncertainMatchesConfirmDialog() {
   await restoreUncertainMatchesFromStorage();
   if (!uncertainMatchesQueue.length) return toast('Нет спорных совпадений для подтверждения');
   dlgOpen(() => {
-    $('dlgTitle').textContent = `📋 Подтверждение совпадений с каталогом (${uncertainMatchesQueue.length})`;
-    $('dlgText').textContent = 'Можно привязать лучший вариант для всех сразу одной кнопкой или выбрать вручную:';
+    const syncDialogHeader = () => {
+      $('dlgTitle').textContent = `📋 Подтверждение спорных совпадений (${uncertainMatchesQueue.length})`;
+      updateCatalogLinkProgressUI(
+        uncertainMatchesQueue.length ? `📋 Спорные совпадения для проверки: ${uncertainMatchesQueue.length} шт.` : '',
+        false
+      );
+    };
+    syncDialogHeader();
+    $('dlgText').textContent = 'Алгоритм отложил неоднозначные позиции, чтобы не подтянуть чужие фильмы или постеры. Выбери нужный вариант из списка или уточни поиск прямо в карточке:';
     const body = $('dlgBody'); body.replaceChildren();
 
-    const bulkRow = el('div', 'row');
-    bulkRow.style.cssText = 'gap:8px;margin-bottom:6px';
-    const acceptAllBtn = el('button', 'btn', `✨ Принять первый вариант для всех (${uncertainMatchesQueue.length})`);
-    acceptAllBtn.type = 'button';
-    acceptAllBtn.style.cssText = 'flex:1;padding:8px 12px;font-size:12.5px';
-    acceptAllBtn.onclick = async () => {
-      acceptAllBtn.disabled = true;
-      acceptAllBtn.textContent = '⏳ Привязываю все записи…';
-      const modified = [];
-      while (uncertainMatchesQueue.length) {
-        const entry = uncertainMatchesQueue.shift();
-        if (entry && entry.item && entry.candidates && entry.candidates[0]) {
-          applyCatalogMatchToItem(entry.item, entry.candidates[0], true);
-          entry.item.needsReview = false;
-          modified.push(entry.item);
-        }
-      }
-      saveUncertainMatchesCache();
-      saveLocalItems();
-      if (modified.length) await batchSaveItems(modified);
-      updateCatalogLinkProgressUI('', false);
-      if (dlgDone) dlgDone(true);
-      refresh();
-      toast(`Связано записей: ${modified.length} шт.!`, false, { label: '🧹 Объединить дубликаты', fn: () => findAndMergeDuplicatesModal() });
+    const isSafeBulkCandidate = entry => {
+      const top = entry?.candidates?.[0];
+      if (!top) return false;
+      const sc = Number(top._matchScore || 0);
+      const rsn = String(top._matchReason || '');
+      return sc >= 55 && !/другой год|другой оригинал|другой тип|другой формат/i.test(rsn);
     };
+    const safeBulkCount = uncertainMatchesQueue.filter(isSafeBulkCandidate).length;
+
+    const bulkRow = el('div', 'row');
+    bulkRow.style.cssText = 'gap:8px;margin-bottom:8px;flex-wrap:wrap';
+    if (safeBulkCount > 0) {
+      const acceptSafeBtn = el('button', 'btn', `✨ Принять наиболее вероятные (${safeBulkCount})`);
+      acceptSafeBtn.type = 'button';
+      acceptSafeBtn.style.cssText = 'flex:1;padding:8px 12px;font-size:12.5px';
+      acceptSafeBtn.onclick = async () => {
+        acceptSafeBtn.disabled = true;
+        acceptSafeBtn.textContent = '⏳ Привязываю проверенные записи…';
+        const modified = [];
+        for (let idx = uncertainMatchesQueue.length - 1; idx >= 0; idx--) {
+          const entry = uncertainMatchesQueue[idx];
+          if (isSafeBulkCandidate(entry)) {
+            let cand = { ...entry.candidates[0] };
+            if (cand.tmdb && typeof tmdbInfo === 'function') {
+              try { Object.assign(cand, await tmdbInfo(cand)); } catch (e) {}
+            }
+            applyCatalogMatchToItem(entry.item, cand, true, true);
+            entry.item.needsReview = false;
+            modified.push(entry.item);
+            uncertainMatchesQueue.splice(idx, 1);
+          }
+        }
+        saveUncertainMatchesCache();
+        saveLocalItems();
+        if (modified.length) await batchSaveItems(modified);
+        syncDialogHeader();
+        if (dlgDone) dlgDone(true);
+        refresh();
+        toast(`Связано записей: ${modified.length} шт.!`, false, { label: '🧹 Объединить дубликаты', fn: () => findAndMergeDuplicatesModal() });
+      };
+      bulkRow.append(acceptSafeBtn);
+    }
 
     const dismissAllBtn = el('button', 'btn btn-s', '✕ Скрыть список');
     dismissAllBtn.type = 'button';
@@ -2379,43 +2773,54 @@ async function openUncertainMatchesConfirmDialog() {
       if (dlgDone) dlgDone(true);
       toast('Список спорных совпадений скрыт');
     };
-    bulkRow.append(acceptAllBtn, dismissAllBtn);
+    bulkRow.append(dismissAllBtn);
     body.append(bulkRow);
 
     const wrap = el('div');
-    wrap.style.cssText = 'max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:10px';
-    uncertainMatchesQueue.slice(0, 20).forEach(entry => {
-      const box = el('div');
-      box.style.cssText = 'padding:10px;border-radius:12px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
-      box.append(el('b', null, `В коллекции: «${entry.item.title}» (${entry.item.year || 'год не указан'}, ${catLabel(entry.item)})`));
-      const cList = el('div'); cList.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:6px';
-      entry.candidates.forEach(cand => {
-        const r = el('div', 'u-res-row'); r.style.padding = '6px 8px'; r.style.background = 'rgba(0,0,0,.25)';
-        const im = el('img'); im.src = safePosterUrl(cand.poster); im.style.borderRadius = '6px';
-        const inf = el('div'); inf.style.flex = '1';
-        inf.append(el('b', null, cand.title), el('div', 'meta', `${catLabel(cand)} · ${cand.year || '?'} · ★ ${cand.ext || '—'}`));
-        const pickB = el('button', 'btn', 'Выбрать'); pickB.type = 'button'; pickB.style.padding = '5px 10px'; pickB.style.fontSize = '12px';
-        pickB.onclick = async () => {
-          applyCatalogMatchToItem(entry.item, cand, true, true);
-          entry.item.needsReview = false;
-          if (Number(entry.item.mal) > 0 && (!entry.item.description || !(entry.item.tags || []).length)) {
-            await enrichItemsByMalIdsBatch([entry.item]);
+    wrap.style.cssText = 'max-height:400px;overflow-y:auto;display:flex;flex-direction:column;gap:10px';
+    let shownLimit = 20;
+    const moreBtn = el('button', 'btn btn-s', '');
+    moreBtn.type = 'button';
+    moreBtn.style.cssText = 'width:100%;margin-top:8px;padding:8px 12px;font-size:12.5px';
+
+    const renderQueueCards = () => {
+      wrap.replaceChildren();
+      const slice = uncertainMatchesQueue.slice(0, shownLimit);
+      slice.forEach(entry => {
+        const card = buildMatchCandidatePickerCard(entry.item, entry.candidates, {
+          onPicked: (_cand, cardEl) => {
+            const qIdx = uncertainMatchesQueue.indexOf(entry);
+            if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
+            saveUncertainMatchesCache();
+            cardEl.remove();
+            syncDialogHeader();
+            refresh();
+            toast(`Связано: ${entry.item.title}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+          },
+          onSkip: cardEl => {
+            const qIdx = uncertainMatchesQueue.indexOf(entry);
+            if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
+            saveUncertainMatchesCache();
+            cardEl.remove();
+            syncDialogHeader();
           }
-          await cloudSave(entry.item);
-          const qIdx = uncertainMatchesQueue.indexOf(entry);
-          if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
-          saveUncertainMatchesCache();
-          box.remove();
-          refresh();
-          toast(`Связано: ${entry.item.title}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
-        };
-        r.append(im, inf, pickB);
-        cList.append(r);
+        });
+        wrap.append(card);
       });
-      box.append(cList);
-      wrap.append(box);
-    });
-    body.append(wrap);
+      const leftCount = Math.max(0, uncertainMatchesQueue.length - shownLimit);
+      if (leftCount > 0) {
+        moreBtn.style.display = '';
+        moreBtn.textContent = `Показать ещё (${Math.min(20, leftCount)} из оставшихся ${leftCount})`;
+      } else {
+        moreBtn.style.display = 'none';
+      }
+    };
+    moreBtn.onclick = () => {
+      shownLimit += 20;
+      renderQueueCards();
+    };
+    renderQueueCards();
+    body.append(wrap, moreBtn);
   }, 'Готово', false, () => true);
 }
 
@@ -2495,21 +2900,19 @@ function renderReviewItemsTab() {
     const im = el('img'); im.src = safePosterUrl(it.poster); im.style.borderRadius = '8px';
     const inf = el('div'); inf.style.flex = '1';
     const linkedTxt = hasExternalCatalogId(it) ? '✓ ID привязан' : '⚠ Без ID каталога';
+    const origNote = it.titleOrig && it.titleOrig !== it.title ? ` · ${it.titleOrig}` : '';
     inf.append(
       el('b', null, `${it.title} (${it.year || '—'}, ${catLabel(it)})`),
-      el('div', 'meta', `${linkedTxt} · Текущий статус: ${it.status}${it.importSource ? ' · Импорт: ' + it.importSource : ''}`)
+      el('div', 'meta', `${linkedTxt}${origNote} · Текущий статус: ${it.status}${it.importSource ? ' · Импорт: ' + it.importSource : ''}`)
     );
-    const oneLinkB = el('button', 'btn btn-s', '🔗 Найти в каталоге'); oneLinkB.type = 'button';
-    oneLinkB.onclick = () => {
-      closeAll();
-      applyMainTabView('catalog');
-      $('cgSearch').value = it.titleEn || it.title;
-      $('cgClear').style.display = 'grid';
-      cgGo();
+    const pickMatchB = el('button', 'btn btn-s', '🎯 Подобрать совпадение'); pickMatchB.type = 'button';
+    pickMatchB.onclick = () => {
+      const queued = uncertainMatchesQueue.find(u => String(u?.item?.id) === String(it.id));
+      openSingleItemMatchPickerModal(it, queued ? queued.candidates : null, () => renderReviewItemsTab());
     };
     const okB = el('button', 'btn', '✓ ОК'); okB.type = 'button';
     okB.onclick = async () => { it.needsReview = false; await cloudSave(it); refresh(); renderReviewItemsTab(); };
-    row.append(cb, im, inf, oneLinkB, okB);
+    row.append(cb, im, inf, pickMatchB, okB);
     listWrap.append(row);
   });
   box.append(listWrap);
@@ -3224,10 +3627,14 @@ class CharacterSeiyuuManager {
             .filter(s => Number(s.season_number) > 0 && Number(s.episode_count) > 0)
             .sort((a, b) => Number(a.season_number) - Number(b.season_number))
         : [];
-      const seasonsMeta = validSeasons.map(s => ({ n: Number(s.season_number), eps: Number(s.episode_count) }));
-      const tmdbDur = Number(d?.runtime || (d?.episode_run_time || [])[0] || d?.last_episode_to_air?.runtime || 0);
-      const tmdbEps = Number(d?.number_of_episodes || (seasonsMeta.length ? seasonsMeta.reduce((sum, x) => sum + x.eps, 0) : 0));
-      const tmdbSeasons = Number(d?.number_of_seasons || seasonsMeta.length || 0);
+      const tmdbTypeStr = String(item.tmdb || '').startsWith('tv/') ? 'tv' : 'movie';
+      const normTmdb = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeTmdbSeriesMetadata === 'function')
+        ? KirokuEngine.normalizeTmdbSeriesMetadata(d, tmdbTypeStr)
+        : null;
+      const seasonsMeta = normTmdb?.seasonsMeta || validSeasons.map(s => ({ n: Number(s.season_number), eps: Number(s.episode_count) }));
+      const tmdbDur = normTmdb ? normTmdb.dur : Number(tmdbTypeStr === 'tv' ? ((d?.episode_run_time || [])[0] || d?.last_episode_to_air?.runtime || 0) : (d?.runtime || 0));
+      const tmdbEps = normTmdb ? normTmdb.eps : Number(d?.number_of_episodes || (seasonsMeta.length ? seasonsMeta.reduce((sum, x) => sum + x.eps, 0) : 0));
+      const tmdbSeasons = normTmdb ? normTmdb.seasons : Number(d?.number_of_seasons || seasonsMeta.length || 0);
       const tmdbCountries = (d?.production_countries || []).map(c => c.name).filter(Boolean).slice(0, 3).join(', ');
       const tmdbTags = Array.isArray(d?.genres) ? d.genres.map(g => g.name || (typeof TG !== 'undefined' && TG[g.id]) || '').filter(Boolean) : [];
 
@@ -3291,14 +3698,27 @@ class CharacterSeiyuuManager {
         mediaMeta: {
           bannerImage: d?.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : '',
           description: d?.overview || '',
-          status: (d?.status === 'Returning Series' || d?.status === 'In Production')
+          mediaType: normTmdb ? normTmdb.mediaType : tmdbTypeStr,
+          category: normTmdb ? normTmdb.category : (tmdbTypeStr === 'tv' ? 'Сериал' : 'Фильм'),
+          format: normTmdb ? normTmdb.format : (tmdbTypeStr === 'tv' ? 'TV' : 'MOVIE'),
+          ongoing: normTmdb ? normTmdb.ongoing : (d?.status === 'Returning Series' || d?.status === 'In Production'),
+          upcoming: normTmdb ? normTmdb.upcoming : (d?.status === 'Planned' || d?.status === 'Post Production' || d?.status === 'Rumored'),
+          releaseStatus: normTmdb ? normTmdb.releaseStatus : '',
+          status: normTmdb?.releaseStatus || ((d?.status === 'Returning Series' || d?.status === 'In Production')
             ? 'RELEASING'
             : (d?.status === 'Planned' || d?.status === 'Post Production' || d?.status === 'Rumored')
               ? 'NOT_YET_RELEASED'
-              : (d?.status ? 'FINISHED' : ''),
-          isOngoingTmdb: d?.status === 'Returning Series' || d?.status === 'In Production',
+              : (d?.status ? 'FINISHED' : '')),
+          isOngoingTmdb: normTmdb ? normTmdb.ongoing : (d?.status === 'Returning Series' || d?.status === 'In Production'),
+          isAnimatedSeries: Boolean(normTmdb?.isAnimatedSeries),
+          isTmdbAnime: Boolean(normTmdb?.isTmdbAnime),
+          tmdbGenreIds: normTmdb?.tmdbGenreIds,
+          origLang: normTmdb?.origLang || d?.original_language || '',
+          originCountry: normTmdb?.originCountry,
           nextEpAirDate: d?.next_episode_to_air?.air_date || d?.last_air_date || d?.first_air_date || '',
           endDateStr: d?.last_air_date || '',
+          endDate: normTmdb?.endDate || d?.last_air_date || '',
+          endYear: normTmdb?.endYear || '',
           nextEpNum: d?.next_episode_to_air?.episode_number || 0,
           trailer: ytKey ? { site: 'youtube', id: ytKey } : null,
           author: [...new Set([...by, ...dir])].slice(0, 2).join(', '),
@@ -3307,7 +3727,9 @@ class CharacterSeiyuuManager {
           castNames: cast.slice(0, 6).map(c => c.name).filter(Boolean).join(', '),
           imdbId: d?.external_ids?.imdb_id || '',
           duration: tmdbDur,
+          dur: tmdbDur,
           episodes: tmdbEps,
+          eps: tmdbEps,
           seasons: tmdbSeasons,
           seasonsMeta: seasonsMeta.length ? seasonsMeta : undefined,
           tmdbTags,
@@ -3464,8 +3886,11 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const stPill = el('span', 'status', activeItem.status ? getStatusLabelForCategory(activeItem.status, activeItem.category) : 'В каталоге'); stPill.dataset.s = activeItem.status || 'В планах';
   badgesRow.append(stPill);
   if (activeItem.fav) badgesRow.append(el('span', 'chip', '❤ Любимое'));
-  if (activeItem.ongoing) badgesRow.append(el('span', 'ong', 'ОНГОИНГ'));
-  badgesRow.append(el('span', 'chip', catLabel(activeItem)));
+  const ongBadgeEl = el('span', 'ong', 'ОНГОИНГ');
+  if (!activeItem.ongoing) ongBadgeEl.style.display = 'none';
+  badgesRow.append(ongBadgeEl);
+  const catBadgeEl = el('span', 'chip', catLabel(activeItem));
+  badgesRow.append(catBadgeEl);
 
   const titleH1 = el('h1', null, activeItem.title); titleH1.style.cssText = 'margin:0 0 6px;font-size:26px';
   const subNames = el('div', 'meta tp-subnames', [activeItem.titleEn || activeItem.en, activeItem.titleOrig || activeItem.orig].filter(Boolean).join(' / '));
@@ -3541,7 +3966,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   };
   const releaseSpecBox = addSpec('Годы / Дата выхода', formatReleasePeriodText(activeItem, null), 'release');
   const releaseStatusSpecBox = addSpec('Статус релиза', formatReleaseStatusLabel(activeItem, null), 'status');
-  addSpec('Тип произведения', displayFormatLabel(activeItem), 'format');
+  const formatSpecBox = addSpec('Тип произведения', displayFormatLabel(activeItem), 'format');
   const isKinoCategory = activeItem.category === 'Фильм' || activeItem.category === 'Сериал';
   const sourceSpecBox = addSpec(
     isKinoCategory && !activeItem.source ? 'Страна' : 'Первоисточник',
@@ -3962,28 +4387,60 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const foundVols = num(mediaMeta?.volumes);
     const foundSeasons = num(mediaMeta?.seasons);
     const foundSeasonsMeta = Array.isArray(mediaMeta?.seasonsMeta) && mediaMeta.seasonsMeta.length ? mediaMeta.seasonsMeta : null;
-    if (foundDur > 0 && !num(activeItem.dur)) {
-      activeItem.dur = foundDur;
-      if (inCol && !num(inCol.dur)) { inCol.dur = foundDur; metaPatchedLocal = true; }
-    }
-    if (foundEps > 0 && !num(activeItem.eps)) {
-      activeItem.eps = foundEps;
-      if (inCol && !num(inCol.eps)) { inCol.eps = foundEps; metaPatchedLocal = true; }
+
+    if (mediaMeta && (String(activeItem.tmdb || '').startsWith('tv/') || mediaMeta.mediaType === 'tv') && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.reconcileTvSeriesItemMetadata === 'function') {
+      const recActive = KirokuEngine.reconcileTvSeriesItemMetadata(activeItem, mediaMeta, { mutate: true });
+      if (inCol && inCol !== activeItem) {
+        const recCol = KirokuEngine.reconcileTvSeriesItemMetadata(inCol, mediaMeta, { mutate: true });
+        if (recCol.changed) metaPatchedLocal = true;
+      } else if (inCol && recActive.changed) {
+        metaPatchedLocal = true;
+      }
+      if (recActive.changed || metaPatchedLocal) {
+        fix(inCol || activeItem);
+        if (catBadgeEl) catBadgeEl.textContent = catLabel(inCol || activeItem);
+        if (ongBadgeEl) ongBadgeEl.style.display = (inCol || activeItem).ongoing ? '' : 'none';
+        if (formatSpecBox) {
+          const bEl = formatSpecBox.querySelector('b');
+          if (bEl) bEl.textContent = displayFormatLabel(inCol || activeItem);
+        }
+        if (releaseSpecBox) {
+          const bEl = releaseSpecBox.querySelector('b');
+          if (bEl) bEl.textContent = formatReleasePeriodText(inCol || activeItem, mediaMeta);
+        }
+        if (releaseStatusSpecBox) {
+          const bEl = releaseStatusSpecBox.querySelector('b');
+          if (bEl) bEl.textContent = formatReleaseStatusLabel(inCol || activeItem, mediaMeta);
+        }
+      }
+    } else {
+      if (foundDur > 0 && !num(activeItem.dur)) {
+        activeItem.dur = foundDur;
+        if (inCol && !num(inCol.dur)) { inCol.dur = foundDur; metaPatchedLocal = true; }
+      }
+      if (foundEps > 0 && !num(activeItem.eps)) {
+        activeItem.eps = foundEps;
+        if (inCol && !num(inCol.eps)) { inCol.eps = foundEps; metaPatchedLocal = true; }
+      }
+      if (foundVols > 0 && !num(activeItem.vols)) {
+        activeItem.vols = foundVols;
+        if (inCol && !num(inCol.vols)) { inCol.vols = foundVols; metaPatchedLocal = true; }
+      }
+      if (foundSeasons > 0 && !num(activeItem.seasons)) {
+        activeItem.seasons = foundSeasons;
+        if (inCol && !num(inCol.seasons)) { inCol.seasons = foundSeasons; metaPatchedLocal = true; }
+      }
+      if (foundSeasonsMeta && (!Array.isArray(activeItem.seasonsMeta) || !activeItem.seasonsMeta.length)) {
+        activeItem.seasonsMeta = foundSeasonsMeta;
+        if (inCol && (!Array.isArray(inCol.seasonsMeta) || !inCol.seasonsMeta.length)) {
+          inCol.seasonsMeta = foundSeasonsMeta;
+          metaPatchedLocal = true;
+        }
+      }
     }
     if (foundVols > 0 && !num(activeItem.vols)) {
       activeItem.vols = foundVols;
       if (inCol && !num(inCol.vols)) { inCol.vols = foundVols; metaPatchedLocal = true; }
-    }
-    if (foundSeasons > 0 && !num(activeItem.seasons)) {
-      activeItem.seasons = foundSeasons;
-      if (inCol && !num(inCol.seasons)) { inCol.seasons = foundSeasons; metaPatchedLocal = true; }
-    }
-    if (foundSeasonsMeta && (!Array.isArray(activeItem.seasonsMeta) || !activeItem.seasonsMeta.length)) {
-      activeItem.seasonsMeta = foundSeasonsMeta;
-      if (inCol && (!Array.isArray(inCol.seasonsMeta) || !inCol.seasonsMeta.length)) {
-        inCol.seasonsMeta = foundSeasonsMeta;
-        metaPatchedLocal = true;
-      }
     }
     latestMediaMeta = mediaMeta || null;
     if (mediaMeta) {
@@ -4062,7 +4519,11 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       renderFullPageTagChips(cleanFreshTags);
     }
     syncFullPageProgress(curMatch);
-    if (metaPatchedLocal) saveLocalItems();
+    if (metaPatchedLocal) {
+      saveLocalItems();
+      if (inCol && typeof cloudSave === 'function') cloudSave(inCol);
+      if (inCol) updateSingleItemCardInDOM(inCol.id);
+    }
   }
   if (mediaMeta?.castNames && !activeItem.cast) {
     activeItem.cast = mediaMeta.castNames;

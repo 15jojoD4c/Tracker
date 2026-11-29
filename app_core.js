@@ -4857,6 +4857,7 @@ function syncHybridStatusTabsUI() {
   };
   const revOpen = $('reviewItemsBox')?.style.display !== 'none';
   const favCharsOpen = $('favCharsViewBox')?.style.display !== 'none';
+  const specialOpen = revOpen || favCharsOpen;
   const inFavSection = !revOpen && (curSt === 'Любимое' || favCharsOpen);
   const favCharsCount = Array.isArray(prof.favChars) ? prof.favChars.length : 0;
   const favTitlesCount = counts['Любимое'] || 0;
@@ -5912,33 +5913,7 @@ function render(appendMore = false) {
     $('colMoreBtn').classList.toggle('has-filter', _moreFilterCount > 0);
     $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Дополнительно (${_moreFilterCount}) ▾` : 'Дополнительно ▾';
   }
-  function syncColSearchClearBtn() {
-  const clr = $('colSearchClear');
-  if (clr) clr.style.display = ($('searchInput')?.value || '').trim() ? 'grid' : 'none';
-}
-if ($('searchInput')) {
-  $('searchInput').addEventListener('input', syncColSearchClearBtn);
-  $('searchInput').addEventListener('keydown', e => {
-    if (e.key === 'Escape' && $('searchInput').value) {
-      e.preventDefault();
-      e.stopPropagation();
-      $('searchInput').value = '';
-      syncColSearchClearBtn();
-      render(false);
-    }
-  });
-}
-if ($('colSearchClear')) {
-  $('colSearchClear').onclick = () => {
-    if ($('searchInput')) {
-      $('searchInput').value = '';
-      $('searchInput').focus();
-    }
-    syncColSearchClearBtn();
-    render(false);
-  };
-}
-if ($('colMoreResetBtn')) {
+  if ($('colMoreResetBtn')) {
     $('colMoreResetBtn').style.display = _moreFilterCount > 0 ? '' : 'none';
   }
   const visItems = getVisibleItems();
@@ -6359,6 +6334,32 @@ function resetAllCollectionFilters(silent = false) {
   if (!silent) toast('Фильтры сброшены');
 }
 
+function syncColSearchClearBtn() {
+  const clr = $('colSearchClear');
+  if (clr) clr.style.display = ($('searchInput')?.value || '').trim() ? 'grid' : 'none';
+}
+if ($('searchInput')) {
+  $('searchInput').addEventListener('input', syncColSearchClearBtn);
+  $('searchInput').addEventListener('keydown', e => {
+    if (e.key === 'Escape' && $('searchInput').value) {
+      e.preventDefault();
+      e.stopPropagation();
+      $('searchInput').value = '';
+      syncColSearchClearBtn();
+      render(false);
+    }
+  });
+}
+if ($('colSearchClear')) {
+  $('colSearchClear').onclick = () => {
+    if ($('searchInput')) {
+      $('searchInput').value = '';
+      $('searchInput').focus();
+    }
+    syncColSearchClearBtn();
+    render(false);
+  };
+}
 if ($('colMoreResetBtn')) {
   $('colMoreResetBtn').onclick = () => {
     resetAllCollectionFilters(false);

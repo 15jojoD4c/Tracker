@@ -207,7 +207,7 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 .stats-grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin:8px 0}
 .stats-donut-card{background:var(--inp);border:1px solid var(--bd);border-radius:var(--rad);padding:12px;display:flex;flex-direction:column;gap:10px}
 .stats-donut-card h4{margin:0;font-size:13.5px;font-weight:700}
-.stats-kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:8px}
+.stats-kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:8px;margin-bottom:8px}
 .stats-kpi-box{background:var(--inp);border:1px solid var(--bd);border-radius:var(--rad-sm);padding:9px 11px;display:flex;flex-direction:column;gap:2px}
 .stats-kpi-box b{font-size:16px;color:#fff}
 .stats-kpi-box span{font-size:11.5px;color:var(--mu)}
@@ -2548,6 +2548,214 @@ html[data-theme=white] .alt-name-val {
 }
 html[data-theme=white] .alt-name-copy:hover {
   background: rgba(0, 0, 0, 0.05);
+}
+
+/* Шаг 5: Карточки франшиз, модалка состава франшизы и ссылка на GitHub в футере */
+.card.is-franchise {
+  position: relative;
+}
+.card.is-franchise .pc {
+  box-shadow: 0 -3px 0 -1px rgba(124, 92, 255, 0.34), 0 -6px 0 -3px rgba(124, 92, 255, 0.16);
+  border-color: rgba(124, 92, 255, 0.42);
+}
+.card.is-franchise:hover .pc {
+  border-color: rgba(124, 92, 255, 0.72);
+}
+.fr-count-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: var(--rad-sm);
+  background: rgba(18, 20, 32, 0.9);
+  border: 1px solid rgba(139, 92, 246, 0.52);
+  color: #e9e4ff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  max-width: calc(100% - 70px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fr-sub-meta {
+  font-size: 11.5px;
+  color: var(--mu);
+  line-height: 1.35;
+  margin-top: 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.grid.list .card.is-franchise .pc {
+  box-shadow: 0 -2px 0 -1px rgba(124, 92, 255, 0.34);
+}
+.fr-modal-kicker {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ach, #b39dff);
+}
+.fr-modal-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.fr-sum-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--rad-sm);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+  color: var(--tx);
+}
+.fr-parts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(56vh, 520px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.fr-part-row {
+  display: grid;
+  grid-template-columns: 50px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: var(--rad);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--bd);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.fr-part-row:hover {
+  background: rgba(124, 92, 255, 0.09);
+  border-color: rgba(124, 92, 255, 0.4);
+}
+.fr-part-poster {
+  width: 50px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 7px;
+  background: #1c2029;
+  display: block;
+}
+.fr-part-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fr-part-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tx);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.fr-part-meta {
+  font-size: 12px;
+  color: var(--mu);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fr-part-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.fr-part-right .status {
+  position: static;
+  margin: 0;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+.fr-part-act-btn {
+  padding: 5px 9px;
+  font-size: 12px;
+  border-radius: var(--rad-sm);
+  border: 1px solid var(--bd);
+  background: var(--card);
+  color: var(--tx);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.fr-part-act-btn:hover {
+  border-color: var(--ac);
+  background: rgba(124, 92, 255, 0.14);
+}
+
+.site-footer {
+  margin: 34px 0 18px;
+  padding: 14px 4px 6px;
+  border-top: 1px solid var(--bd);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--mu);
+}
+.site-footer-brand {
+  font-weight: 700;
+  color: var(--tx);
+}
+.site-footer-dot {
+  opacity: 0.55;
+}
+.site-footer-link {
+  background: none;
+  border: 0;
+  padding: 2px 4px;
+  font: inherit;
+  color: var(--ach, #b39dff);
+  text-decoration: none;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.site-footer-link:hover {
+  text-decoration: underline;
+  background: rgba(124, 92, 255, 0.1);
+}
+
+html[data-theme=white] .fr-count-badge {
+  background: rgba(24, 28, 44, 0.9);
+  color: #f4f2ff;
+}
+html[data-theme=white] .fr-sum-chip {
+  background: #f3f5fb;
+  border-color: rgba(0, 0, 0, 0.1);
+}
+html[data-theme=white] .fr-part-row {
+  background: #f8f9fd;
+  border-color: rgba(0, 0, 0, 0.08);
+}
+html[data-theme=white] .fr-part-row:hover {
+  background: rgba(92, 106, 196, 0.09);
+  border-color: rgba(92, 106, 196, 0.36);
+}
+html[data-theme=white] .site-footer-link {
+  color: #4f46e5;
 }
 
 

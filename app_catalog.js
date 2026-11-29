@@ -1817,8 +1817,14 @@ function buildStats(b) {
   const doneCount = vis.filter(isCompletedItem).length;
   const totalRewatches = vis.reduce((s, i) => s + num(i.rewatchCount), 0);
   const totalWatchTime = formatWatchTimeRu(vis.filter(isCompletedItem).reduce((s, i) => s + getItemMinutes(i), 0));
-  addKpi(`${total} шт.`, 'Всего в коллекции');
-  addKpi(`${doneCount} шт. (${pctStr(doneCount)})`, 'Завершено');
+  const frStats = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeFranchiseStats === 'function')
+    ? KirokuEngine.computeFranchiseStats(vis)
+    : { totalFranchises: total, completedFranchises: doneCount };
+  const frTotLbl = `${frStats.totalFranchises} ${pluralRu(frStats.totalFranchises, 'франшиза', 'франшизы', 'франшиз')}`;
+  const frDoneLbl = `${frStats.completedFranchises} ${pluralRu(frStats.completedFranchises, 'франшиза', 'франшизы', 'франшиз')}`;
+  addKpi(`${total} шт.`, `Всего в коллекции (${frTotLbl})`);
+  addKpi(`${doneCount} шт. (${pctStr(doneCount)})`, `Завершено (${frDoneLbl})`);
+  addKpi(`${frStats.totalFranchises}`, pluralRu(frStats.totalFranchises, 'Уникальная франшиза', 'Уникальные франшизы', 'Уникальных франшиз'));
   addKpi(avgMine(vis), 'Средняя оценка');
   addKpi(totalWatchTime, 'Время просмотра');
   if (totalRewatches > 0) addKpi(`${totalRewatches} раз`, 'Всего пересмотров');
@@ -2439,7 +2445,18 @@ $('manageListBtn').onclick = async () => {
 // ---------- Каталог (AniList и TMDB) с кликабельной панелью жанров/тегов, полосой подкатегорий и живой подборкой ----------
 // Часть 1 п.4: Убрана кнопка «✕ Не показывать в каталоге» (.hid / cgHid)
 // Часть 1 п.5: Не восстанавливаем старые жанровые фильтры из localStorage при перезагрузке страницы, чтобы выдача не оказывалась скрыто урезанной на телефоне
-const cg = {g: 'Аниме', page: 1, q: '', t: 0, hide: false, ongOnly: false, finOnly: false, min: 0, feedSeedPage: 1}, cgGrid = $('cgGrid');
+const cg = {
+  g: 'Аниме',
+  page: 1,
+  q: '',
+  t: 0,
+  hide: false,
+  ongOnly: false,
+  finOnly: false,
+  groupFranchises: (() => { try { return localStorage.getItem('cgGroupFranchises') === '1'; } catch (e) { return false; } })(),
+  min: 0,
+  feedSeedPage: 1
+}, cgGrid = $('cgGrid');
 let _cgLookupIdx = null;
 let _cgLookupCount = -1;
 function getCatalogLookupIndex(forceRebuild = false) {
@@ -2825,6 +2842,13 @@ function renderCatalogActiveChipsBar() {
   if ($('cgAge')?.value && cg.g !== 'Кино и сериалы') addChip(`${$('cgAge').selectedOptions[0]?.textContent}`, () => { $('cgAge').value = ''; cgGenres(); cgLoad(true); });
   if (cg.min > 0) addChip(`★ от ${cg.min}+`, () => { cg.min = 0; $('cgMin').value = '0'; cgLoad(true); });
   if (cg.hide) addChip('👁 Скрыто добавленное', () => { cg.hide = false; $('cgHide').classList.remove('on'); cgLoad(true); });
+  if (cg.groupFranchises) addChip('📚 По франшизам', () => {
+    cg.groupFranchises = false;
+    try { localStorage.setItem('cgGroupFranchises', '0'); } catch (e) {}
+    if ($('cgFranchiseBtn')) { $('cgFranchiseBtn').classList.remove('on'); $('cgFranchiseBtn').setAttribute('aria-pressed', 'false'); }
+    updateActiveFiltersCounterUI();
+    rerenderCatalogGridFromSeen();
+  });
 
   const allAniPairs = [...CLASSIC_GENRES, ...ROMANCE_REL_TAGS, ...THEME_PLOT_TAGS, ...EXTRA_SENSITIVE_TAGS];
   cgTagState.forEach((st, k) => {
@@ -2898,6 +2922,7 @@ function updateActiveFiltersCounterUI() {
   if (cg.ongOnly) totalActive++;
   if (cg.finOnly) totalActive++;
   if (cg.hide) totalActive++;
+  if (cg.groupFranchises) totalActive++;
   if (cg.min > 0) totalActive++;
   if ($('cgKind')?.value && cg.g === 'Манга') totalActive++;
   if ($('cgAnimeKind')?.value && cg.g === 'Аниме') totalActive++;
@@ -4576,6 +4601,22 @@ function removeItem(id, undo) {
 function cgMarks() {
   const idx = getCatalogLookupIndex(true);
   [...cgGrid.children].forEach(c => {
+    if (c._franchiseGroup) {
+      const grp = c._franchiseGroup;
+      const pc = c.querySelector('.pc');
+      const inCol = (grp.items || []).filter(p => Boolean(findInCollectionWithIndex(p, idx))).length;
+      let st = pc?.querySelector('.status');
+      if (inCol > 0) {
+        if (!st && pc) { st = el('span', 'status'); pc.append(st); }
+        if (st) {
+          st.dataset.s = inCol === grp.count ? 'Просмотрено/Прочитано' : 'Смотрю/Читаю';
+          st.textContent = `В колл.: ${inCol}/${grp.count}`;
+        }
+      } else if (st) {
+        st.remove();
+      }
+      return;
+    }
     if (!c._r) return;
     const b = c.querySelector('.qa'), m = findInCollectionWithIndex(c._r, idx), pc = c.querySelector('.pc');
     let st = pc.querySelector('.status');
@@ -4601,6 +4642,7 @@ function cgMarks() {
       st.remove();
     }
   });
+  if (typeof refreshOpenFranchiseModal === 'function') refreshOpenFranchiseModal();
 }
 
 function createCatalogCardSkeleton() {
@@ -4749,6 +4791,85 @@ function cgCard(r, idx = 0) {
   cgGrid.append(card);
 }
 
+function cgFranchiseCard(group, idx = 0) {
+  const rep = group.representative || group.items[0];
+  const card = el('div', 'card is-franchise');
+  card._franchiseGroup = group;
+  const cardPos = cgGrid.children.length;
+  const imgStrategy = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getCardImageLoadingStrategy === 'function')
+    ? KirokuEngine.getCardImageLoadingStrategy(cardPos, { isAppend: cardPos >= 24, isMobile: window.innerWidth <= 768 })
+    : { loading: 'lazy', decoding: 'async', fetchPriority: 'auto', animateEntrance: cardPos < 12 };
+  if (imgStrategy.animateEntrance) card.style.setProperty('--card-i', String(Number.isFinite(idx) ? idx : cardPos));
+  else card.classList.add('card-no-anim');
+
+  const pc = el('div', 'pc');
+  const img = el('img');
+  img.loading = imgStrategy.loading;
+  img.decoding = imgStrategy.decoding;
+  if ('fetchPriority' in img) img.fetchPriority = imgStrategy.fetchPriority;
+  applyPosterImg(img, group.poster || rep?.poster, rep);
+
+  const ov = el('div', 'ov');
+  const previewNames = group.items.slice(0, 4).map(p => p.title).join(' · ') + (group.count > 4 ? ` и ещё ${group.count - 4}` : '');
+  ov.append(el('p', null, previewNames || rep?.desc || 'Нажмите, чтобы открыть все части франшизы.'));
+
+  const partsLbl = `${group.count} ${pluralRu(group.count, 'часть', 'части', 'частей')}`;
+  const badge = el('div', 'fr-count-badge', `📚 ${partsLbl}`);
+  badge.title = `Во франшизе ${partsLbl}`;
+  pc.append(img, ov, badge);
+
+  const rightBadges = el('div', 'pc-badges-right');
+  if (group.ongoing) rightBadges.append(el('div', 'ong', 'ОНГОИНГ'));
+  else if (group.upcoming) rightBadges.append(el('div', 'anon-badge', 'АНОНС'));
+  if (rightBadges.children.length) pc.append(rightBadges);
+
+  const info = el('div', 'ci');
+  const row = el('div', 'cm');
+  const yearSpan = group.yearMin && group.yearMax && group.yearMin !== group.yearMax
+    ? `${group.yearMin}–${group.yearMax}`
+    : (group.yearMin ? String(group.yearMin) : '');
+  const metaLine = [yearSpan, group.category || '', partsLbl].filter(Boolean).join(' • ');
+  const extScoreEl = Object.assign(
+    el('span', 'star', group.maxExtRating ? '★ ' + group.maxExtRating : ''),
+    { title: group.extSrc ? 'Рейтинг сообщества: ' + group.extSrc : 'Рейтинг сообщества' }
+  );
+  if (!group.maxExtRating) extScoreEl.style.display = 'none';
+  row.append(el('span', null, metaLine), extScoreEl);
+
+  info.append(
+    Object.assign(el('h3', 'title', group.title), { title: `${group.title} (${partsLbl})` }),
+    row,
+    el('div', 'tg', (group.tags || []).slice(0, 3).join(', '))
+  );
+  card.append(pc, info);
+  card.tabIndex = 0;
+  card.onclick = () => {
+    if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
+    if (typeof openFranchiseModal === 'function') openFranchiseModal(group, 'catalog');
+  };
+  card.onkeydown = e => {
+    if (e.key === 'Enter' && typeof openFranchiseModal === 'function') openFranchiseModal(group, 'catalog');
+  };
+  card.style.setProperty('--card-i', String(cgGrid.children.length));
+  cgGrid.append(card);
+}
+
+function rerenderCatalogGridFromSeen() {
+  if (!cgGrid || !Array.isArray(cgSeenItems) || !cgSeenItems.length) return;
+  cgGrid.replaceChildren();
+  if (cg.groupFranchises && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
+    const grouped = KirokuEngine.groupItemsByFranchise(cgSeenItems);
+    grouped.groups.forEach((g, idx) => {
+      if (g.isFranchise) cgFranchiseCard(g, idx);
+      else cgCard(g.items[0], idx);
+    });
+  } else {
+    cgSeenItems.forEach((r, idx) => cgCard(r, idx));
+  }
+  cgMarks();
+}
+window.rerenderCatalogGridFromSeen = rerenderCatalogGridFromSeen;
+
 const cgSeenKeys = new Set();
 let cgSeenItems = [];
 let _cgBusy = false;
@@ -4803,7 +4924,12 @@ async function cgLoad(reset) {
         cleared = true;
       }
       if (!firstBatchVis.length && vis.length) firstBatchVis = vis;
-      vis.forEach(cgCard); shown += vis.length; cg.page++; more = res.length > 0;
+      if (cg.groupFranchises) {
+        if (vis.length > 0) rerenderCatalogGridFromSeen();
+      } else {
+        vis.forEach(cgCard);
+      }
+      shown += vis.length; cg.page++; more = res.length > 0;
       if (!more || shown >= 8 || !(cg.hide || cg.min)) break;
     }
     syncCatalogSourceCaption(firstBatchVis);
@@ -4924,6 +5050,18 @@ if ($('cgFinBtn')) {
   };
 }
 $('cgHide').onclick = e => { cg.hide = !cg.hide; e.currentTarget.classList.toggle('on', cg.hide); updateActiveFiltersCounterUI(); cgLoad(true); };
+if ($('cgFranchiseBtn')) {
+  $('cgFranchiseBtn').classList.toggle('on', Boolean(cg.groupFranchises));
+  $('cgFranchiseBtn').setAttribute('aria-pressed', cg.groupFranchises ? 'true' : 'false');
+  $('cgFranchiseBtn').onclick = e => {
+    cg.groupFranchises = !cg.groupFranchises;
+    try { localStorage.setItem('cgGroupFranchises', cg.groupFranchises ? '1' : '0'); } catch (err) {}
+    e.currentTarget.classList.toggle('on', cg.groupFranchises);
+    e.currentTarget.setAttribute('aria-pressed', cg.groupFranchises ? 'true' : 'false');
+    updateActiveFiltersCounterUI();
+    rerenderCatalogGridFromSeen();
+  };
+}
 let cgY;
 ['cgYear', 'cgYear2'].forEach(id => {
   if ($(id)) $(id).oninput = () => {
@@ -5142,10 +5280,15 @@ $('cgReset').onclick = () => {
   renderCatalogCreatorMatches([]);
   if ($('cgAnimeKind')) $('cgAnimeKind').value = '';
   if ($('cgVideoKind')) $('cgVideoKind').value = 'all';
-  cg.hide = false; cg.ongOnly = false; cg.finOnly = false; cg.min = 0; cg.feedSeedPage = 1; $('cgMin').value = '0'; $('cgClear').style.display = 'none';
+  cg.hide = false; cg.ongOnly = false; cg.finOnly = false; cg.groupFranchises = false; cg.min = 0; cg.feedSeedPage = 1; $('cgMin').value = '0'; $('cgClear').style.display = 'none';
+  try { localStorage.setItem('cgGroupFranchises', '0'); } catch (e) {}
   $('cgHide').classList.remove('on');
   $('cgOngBtn')?.classList.remove('on');
   $('cgFinBtn')?.classList.remove('on');
+  if ($('cgFranchiseBtn')) {
+    $('cgFranchiseBtn').classList.remove('on');
+    $('cgFranchiseBtn').setAttribute('aria-pressed', 'false');
+  }
   if ($('cgHeroWrap')) $('cgHeroWrap').style.display = '';
   cgGenres(); cgLoad(true);
 };

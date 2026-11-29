@@ -23,12 +23,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261238" as="script">
-<link rel="preload" href="./app_core.js?v=20261238" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261238" as="script">
-<link rel="preload" href="./app.js?v=20261238" as="script">
-<link rel="stylesheet" href="./style.css?v=20261238">
-<link rel="stylesheet" href="./mobile.css?v=20261238" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261239" as="script">
+<link rel="preload" href="./app_core.js?v=20261239" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261239" as="script">
+<link rel="preload" href="./app.js?v=20261239" as="script">
+<link rel="stylesheet" href="./style.css?v=20261239">
+<link rel="stylesheet" href="./mobile.css?v=20261239" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -167,6 +167,7 @@
               <button class="tb" id="cgOngBtn" type="button">Онгоинг</button>
               <button class="tb" id="cgFinBtn" type="button">Завершено</button>
               <button class="tb" id="cgHide" type="button">Скрыть добавленные</button>
+              <button class="tb" id="cgFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">📚 По франшизам</button>
               <select id="cgMin" title="Минимальная внешняя оценка"><option value="0">Любой рейтинг</option><option value="6">★ 6+</option><option value="7">★ 7+</option><option value="8">★ 8+</option></select>
               <div class="row cg-year-pair" style="gap:4px;background:var(--inp);padding:2px 8px;border-radius:var(--rad-sm);border:1px solid var(--bd)">
                 <input type="number" id="cgYear" placeholder="Год от" aria-label="Год от" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
@@ -422,6 +423,7 @@
               <button class="kb" data-k="Комикс" type="button">Комикс</button>
             </div>
           </div>
+          <button class="tb" id="colFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">📚 По франшизам</button>
           <button class="tb on" id="xfBtn" type="button" style="display:none"></button>
           <div id="chips" class="chips"></div>
           <span id="countInfo" style="margin-left:auto;font-size:12px;color:var(--mu)"></span>
@@ -434,8 +436,32 @@
 
     <!-- Внутренняя полная страница тайтла (с деревом франшизы, трейлером YouTube и OP/ED AnimeThemes) -->
     <div id="titlePageView" style="display:none"></div>
+
+    <footer class="site-footer" id="siteFooter">
+      <span class="site-footer-brand">Kirokucho</span>
+      <span class="site-footer-dot" aria-hidden="true">·</span>
+      <button type="button" class="site-footer-link" id="footerAboutBtn">О сайте</button>
+      <span class="site-footer-dot" aria-hidden="true">·</span>
+      <a class="site-footer-link" id="footerGithubLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">Исходный код на GitHub ↗</a>
+    </footer>
   </div>
 </div>
+
+<!-- Модальное окно: Состав франшизы (все сезоны, фильмы и OVA одной серии) -->
+<div class="modal" id="franchiseModal" style="z-index:995"><div class="mc franchise-modal-mc" style="max-width:680px">
+  <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap;gap:12px">
+    <div style="min-width:0">
+      <div class="fr-modal-kicker">📚 Франшиза</div>
+      <h2 id="franchiseModalTitle" style="margin:2px 0 0;font-size:20px;line-height:1.25"></h2>
+    </div>
+    <button class="btn btn-s" id="closeFranchiseTopBtn" type="button" aria-label="Закрыть" style="flex-shrink:0">✕</button>
+  </div>
+  <div id="franchiseModalSummary" class="fr-modal-summary"></div>
+  <div id="franchiseModalList" class="fr-parts-list"></div>
+  <div class="mb" style="justify-content:flex-end;margin-top:4px">
+    <button class="btn btn-s" id="closeFranchiseBtn" type="button">Закрыть</button>
+  </div>
+</div></div>
 
 <!-- Модальное окно: Добавление / редактирование тайтла -->
 <div class="modal" id="addModal"><div class="mc">
@@ -811,6 +837,20 @@
       </div>
     </div>
   </div>
+  <div class="about-card">
+    <div class="about-card-title">Исходный код на GitHub</div>
+    <p class="about-card-sub">Исходники сайта открыты — можно посмотреть файлы проекта, скачать себе локальную копию или предложить доработки:</p>
+    <div class="about-row">
+      <div class="about-row-info">
+        <span class="about-row-lbl">Репозиторий</span>
+        <a class="about-link" id="aboutGithubLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">github.com/Ueste/Kirokucho ↗</a>
+      </div>
+      <div class="about-row-btns">
+        <a class="btn" id="aboutGithubOpenBtn" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer" style="text-decoration:none;padding:7px 12px;font-size:12.5px">Открыть</a>
+        <button class="btn btn-s" id="copyAboutGhBtn" type="button" style="padding:7px 10px;font-size:12.5px">Копировать</button>
+      </div>
+    </div>
+  </div>
   <div class="mb" style="justify-content:flex-end;margin-top:4px">
     <button class="btn btn-s" id="doneAboutSiteBtn" type="button">Закрыть</button>
   </div>
@@ -867,7 +907,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261238";
+const APP_VER = "20261239";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

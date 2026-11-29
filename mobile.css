@@ -2267,5 +2267,43 @@ html[data-grid-size="lg"] .grid:not(.list) > .card:not(.sk-card) {
   justify-content: center;
 }
 
+/* Шаг 5: Адаптив карточек франшиз, модалки состава франшизы и футера */
+.fr-count-badge {
+  top: 6px !important;
+  left: 6px !important;
+  font-size: 9.5px !important;
+  padding: 2px 6px !important;
+  max-width: calc(100% - 54px) !important;
+}
+html[data-grid-size="sm"] .fr-count-badge {
+  top: 4px !important;
+  left: 4px !important;
+  font-size: 8.5px !important;
+  padding: 1px 5px !important;
+}
+.fr-part-row {
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 8px 10px;
+  padding: 8px;
+}
+.fr-part-poster {
+  width: 44px;
+  height: 64px;
+  grid-row: span 2;
+}
+.fr-part-right {
+  grid-column: 2;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+.fr-parts-list {
+  max-height: 52vh;
+}
+.site-footer {
+  margin: 24px 0 82px;
+  padding: 12px 8px 8px;
+  font-size: 12px;
+}
+
 
 

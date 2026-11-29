@@ -5449,7 +5449,308 @@ function itemMatchesCurrentCollectionFilter(i) {
     itemMatchesCollectionListFilter(i, lf);
 }
 
+let colGroupFranchises = (() => {
+  try { return localStorage.getItem('colGroupFranchises') === '1'; } catch (e) { return false; }
+})();
+let lastGroupedList = [];
+let _activeFranchiseModalState = null;
+
+function syncColFranchiseBtnUI() {
+  const btn = $('colFranchiseBtn');
+  if (!btn) return;
+  btn.classList.toggle('on', Boolean(colGroupFranchises));
+  btn.setAttribute('aria-pressed', colGroupFranchises ? 'true' : 'false');
+}
+
+function setColGroupFranchises(enabled, shouldRender = true) {
+  colGroupFranchises = Boolean(enabled);
+  try { localStorage.setItem('colGroupFranchises', colGroupFranchises ? '1' : '0'); } catch (e) {}
+  syncColFranchiseBtnUI();
+  if (shouldRender) render(false);
+}
+window.setColGroupFranchises = setColGroupFranchises;
+
+if ($('colFranchiseBtn')) {
+  syncColFranchiseBtnUI();
+  $('colFranchiseBtn').onclick = () => {
+    setColGroupFranchises(!colGroupFranchises, true);
+  };
+}
+
+function formatFranchisePartsCountRu(n) {
+  const v = Math.max(0, Number(n) || 0);
+  return `${v} ${pluralRu(v, 'часть', 'части', 'частей')}`;
+}
+
+function formatFranchiseStatusSummary(group) {
+  if (!group) return '';
+  const sc = group.statusCounts || {};
+  const bits = [];
+  if (sc.completed > 0) bits.push(`${sc.completed} просм.`);
+  if (sc.watching > 0) bits.push(`${sc.watching} смотрю`);
+  if (sc.planned > 0) bits.push(`${sc.planned} в планах`);
+  if (sc.onHold > 0) bits.push(`${sc.onHold} отлож.`);
+  if (sc.dropped > 0) bits.push(`${sc.dropped} брош.`);
+  return bits.join(' · ');
+}
+
+function createFranchiseCollectionCardNode(group, renderMeta = null) {
+  const rep = group.representative || group.items[0];
+  const card = el('div', 'card is-franchise');
+  card.dataset.franchiseKey = String(group.key || '');
+  card._franchiseGroup = group;
+
+  const pc = el('div', 'pc');
+  const img = el('img');
+  const imgStrategy = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getCardImageLoadingStrategy === 'function')
+    ? KirokuEngine.getCardImageLoadingStrategy(renderMeta?.index || 0, {
+        isAppend: Boolean(renderMeta?.isAppend),
+        isMobile: Boolean(renderMeta?.isMobile)
+      })
+    : { loading: 'lazy', decoding: 'async', fetchPriority: 'auto', animateEntrance: !renderMeta?.isAppend };
+  img.loading = imgStrategy.loading;
+  img.decoding = imgStrategy.decoding;
+  if ('fetchPriority' in img) img.fetchPriority = imgStrategy.fetchPriority;
+  if (!imgStrategy.animateEntrance) card.classList.add('card-no-anim');
+  applyPosterImg(img, group.poster || rep?.poster, rep);
+
+  const ov = el('div', 'ov');
+  const partsPreview = group.items.slice(0, 4).map(p => p.title).join(' · ') + (group.count > 4 ? ` и ещё ${group.count - 4}` : '');
+  ov.append(el('p', null, partsPreview || rep?.description || 'Нажмите, чтобы открыть все части франшизы.'));
+
+  const countBadge = el('div', 'fr-count-badge', `📚 ${formatFranchisePartsCountRu(group.count)}`);
+  countBadge.title = `Во франшизе ${formatFranchisePartsCountRu(group.count)}`;
+
+  const domStatus = group.dominantStatus || rep?.status || 'В планах';
+  const stShort = group.completedCount === group.count
+    ? `${getStatusLabelForCategory('Просмотрено/Прочитано', group.category)} (${group.count}/${group.count})`
+    : (group.completedCount > 0
+        ? `${group.completedCount}/${group.count} просм.`
+        : getStatusLabelForCategory(domStatus, group.category));
+  const stEl = el('div', 'status', stShort);
+  stEl.dataset.s = domStatus;
+
+  pc.append(img, ov, countBadge, stEl);
+
+  const rightBadges = el('div', 'pc-badges-right');
+  if (group.ongoing) rightBadges.append(el('div', 'ong', 'ОНГОИНГ'));
+  else if (group.upcoming) rightBadges.append(el('div', 'anon-badge', 'АНОНС'));
+  if (group.favCount > 0) {
+    const hb = el('div', 'fav-heart-badge', '❤');
+    hb.title = `В любимом: ${group.favCount}`;
+    rightBadges.append(hb);
+  }
+  if (group.pin) {
+    const pb = el('div', 'pin-badge', '📌');
+    pb.title = 'Закреплено';
+    rightBadges.append(pb);
+  }
+  if (rightBadges.children.length) pc.append(rightBadges);
+
+  const info = el('div', 'ci');
+  const row = el('div', 'cm');
+  const yearSpan = group.yearMin && group.yearMax && group.yearMin !== group.yearMax
+    ? `${group.yearMin}–${group.yearMax}`
+    : (group.yearMin ? String(group.yearMin) : '');
+  const metaParts = [yearSpan, group.category || '', formatFranchisePartsCountRu(group.count)].filter(Boolean).join(' • ');
+  const scoreVal = group.avgMyRating > 0
+    ? `★ ${group.avgMyRating}`
+    : (group.maxExtRating > 0 ? `★ ${group.maxExtRating}` : '');
+  const scoreEl = el('span', 'star', scoreVal);
+  if (scoreVal) {
+    scoreEl.title = group.avgMyRating > 0
+      ? `Средняя моя оценка по франшизе: ${group.avgMyRating}/10`
+      : (group.extSrc ? `Рейтинг сообщества: ${group.extSrc}` : 'Рейтинг сообщества');
+  } else {
+    scoreEl.style.display = 'none';
+  }
+  row.append(el('span', null, metaParts), scoreEl);
+
+  const summaryTxt = formatFranchiseStatusSummary(group);
+  const subMeta = el('div', 'fr-sub-meta', summaryTxt || (group.tags || []).slice(0, 3).join(', '));
+  const descSnip = el('div', 'list-desc-snip', partsPreview);
+  const bd = el('div', 'bd2');
+  const st2 = el('div', 'status', stShort);
+  st2.dataset.s = domStatus;
+  bd.append(st2, el('span', 'chip', `📚 ${formatFranchisePartsCountRu(group.count)}`));
+  if (group.favCount > 0) bd.append(el('span', 'chip', `❤ ${group.favCount}`));
+
+  info.append(
+    Object.assign(el('h3', 'title', group.title), { title: `${group.title} (${formatFranchisePartsCountRu(group.count)})` }),
+    row,
+    subMeta,
+    descSnip,
+    el('div', 'tg', (group.tags || []).slice(0, 3).join(', ')),
+    bd
+  );
+  card.append(pc, info);
+  card.tabIndex = 0;
+  card.onclick = () => {
+    if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
+    openFranchiseModal(group, 'collection');
+  };
+  card.onkeydown = e => {
+    if (e.key === 'Enter') openFranchiseModal(group, 'collection');
+  };
+  return card;
+}
+
+function renderFranchiseModalContent(group, mode = 'collection') {
+  const titleEl = $('franchiseModalTitle');
+  const sumEl = $('franchiseModalSummary');
+  const listEl = $('franchiseModalList');
+  if (!titleEl || !sumEl || !listEl || !group) return;
+
+  titleEl.textContent = group.title || 'Франшиза';
+  sumEl.replaceChildren();
+  const addChip = txt => sumEl.append(el('span', 'fr-sum-chip', txt));
+  addChip(`📚 ${formatFranchisePartsCountRu(group.items.length)}`);
+  if (group.yearMin && group.yearMax && group.yearMin !== group.yearMax) {
+    addChip(`📅 ${group.yearMin}–${group.yearMax}`);
+  } else if (group.yearMin) {
+    addChip(`📅 ${group.yearMin}`);
+  }
+  if (mode === 'collection') {
+    const sc = group.statusCounts || {};
+    if (sc.completed > 0) addChip(`✓ Просмотрено: ${sc.completed}`);
+    if (sc.watching > 0) addChip(`▶ В процессе: ${sc.watching}`);
+    if (sc.planned > 0) addChip(`📌 В планах: ${sc.planned}`);
+    if (group.avgMyRating > 0) addChip(`★ Моя ср.: ${group.avgMyRating}`);
+  } else {
+    const idx = typeof getCatalogLookupIndex === 'function' ? getCatalogLookupIndex(true) : null;
+    const inColCount = idx && typeof findInCollectionWithIndex === 'function'
+      ? group.items.filter(p => Boolean(findInCollectionWithIndex(p, idx))).length
+      : 0;
+    if (inColCount > 0) addChip(`✓ В коллекции: ${inColCount} из ${group.items.length}`);
+    if (group.maxExtRating > 0) addChip(`★ До ${group.maxExtRating}`);
+  }
+
+  listEl.replaceChildren();
+  const catIdx = mode === 'catalog' && typeof getCatalogLookupIndex === 'function' ? getCatalogLookupIndex(true) : null;
+
+  group.items.forEach((rawPart, partIdx) => {
+    const livePart = mode === 'collection'
+      ? (getVisibleItems().find(x => String(x.id) === String(rawPart.id)) || rawPart)
+      : rawPart;
+    const colMatch = mode === 'catalog' && catIdx && typeof findInCollectionWithIndex === 'function'
+      ? findInCollectionWithIndex(livePart, catIdx)
+      : null;
+
+    const row = el('div', 'fr-part-row');
+    row.tabIndex = 0;
+    const pImg = el('img', 'fr-part-poster');
+    pImg.loading = 'lazy';
+    applyPosterImg(pImg, livePart.poster, livePart);
+
+    const body = el('div', 'fr-part-body');
+    const titleNode = el('div', 'fr-part-title', `${partIdx + 1}. ${livePart.title}`);
+    const fmtStr = typeof displayFormatLabel === 'function' ? displayFormatLabel(livePart) : (livePart.format || livePart.category || '');
+    const metaLine = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatMiniCardMetaLine === 'function')
+      ? KirokuEngine.formatMiniCardMetaLine(livePart, fmtStr, { includeProgress: mode === 'collection' })
+      : [livePart.year, fmtStr].filter(Boolean).join(' • ');
+    const metaRow = el('div', 'fr-part-meta');
+    if (metaLine) metaRow.append(el('span', null, metaLine));
+
+    const rInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveTitleRatingDisplay === 'function')
+      ? KirokuEngine.resolveTitleRatingDisplay(livePart)
+      : { hasMyRating: num(livePart.rating) > 0, myRating: String(livePart.rating || ''), hasExtRating: num(livePart.extRating || livePart.ext) > 0, extRating: String(livePart.extRating || livePart.ext || '') };
+    if (mode === 'collection' && rInfo.hasMyRating) {
+      metaRow.append(el('span', 'star', `★ ${rInfo.myRating} (моя)`));
+    } else if (rInfo.hasExtRating) {
+      metaRow.append(el('span', 'star', `★ ${rInfo.extRating}`));
+    }
+    body.append(titleNode, metaRow);
+
+    const right = el('div', 'fr-part-right');
+    if (mode === 'collection') {
+      const stBadge = el('span', 'status', getStatusLabelForCategory(livePart.status, livePart.category) + (livePart.fav ? ' ❤' : ''));
+      stBadge.dataset.s = livePart.status;
+      const actBtn = el('button', 'fr-part-act-btn qa-trigger', '⋮');
+      actBtn.type = 'button';
+      actBtn.title = 'Сменить статус';
+      actBtn.onclick = e => {
+        e.stopPropagation();
+        if (typeof openQuickAddStatusMenu === 'function') openQuickAddStatusMenu(actBtn, livePart, null);
+      };
+      right.append(stBadge, actBtn);
+    } else {
+      if (colMatch) {
+        const stBadge = el('span', 'status', getStatusLabelForCategory(colMatch.status, colMatch.category) + (colMatch.fav ? ' ❤' : ''));
+        stBadge.dataset.s = colMatch.status;
+        right.append(stBadge);
+      }
+      const qaBtn = el('button', 'fr-part-act-btn qa-trigger', colMatch ? '⋮' : '＋ Добавить');
+      qaBtn.type = 'button';
+      qaBtn.title = colMatch ? 'Сменить статус в коллекции' : 'Добавить в коллекцию';
+      qaBtn.onclick = e => {
+        e.stopPropagation();
+        if (typeof openQuickAddStatusMenu === 'function') openQuickAddStatusMenu(qaBtn, livePart, null);
+      };
+      right.append(qaBtn);
+    }
+
+    row.append(pImg, body, right);
+    row.onclick = () => {
+      if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
+      if (mode === 'collection') {
+        openDetail(livePart.id);
+      } else if (typeof showPreview === 'function') {
+        showPreview(livePart, false);
+      }
+    };
+    row.onkeydown = e => {
+      if (e.key === 'Enter') row.click();
+    };
+    listEl.append(row);
+  });
+}
+
+function openFranchiseModal(group, mode = 'collection') {
+  if (!group || !Array.isArray(group.items) || !group.items.length) return;
+  _activeFranchiseModalState = {
+    mode,
+    key: group.key,
+    title: group.title,
+    group,
+    itemIds: group.items.map(x => String(x.id || ''))
+  };
+  renderFranchiseModalContent(group, mode);
+  if ($('franchiseModal')) $('franchiseModal').style.display = 'flex';
+}
+window.openFranchiseModal = openFranchiseModal;
+
+function refreshOpenFranchiseModal() {
+  const modal = $('franchiseModal');
+  if (!modal || modal.style.display === 'none' || !_activeFranchiseModalState) return;
+  const st = _activeFranchiseModalState;
+  if (st.mode === 'collection') {
+    const liveVis = getVisibleItems();
+    const idSet = new Set(st.itemIds);
+    const liveParts = liveVis.filter(x => idSet.has(String(x.id)));
+    if (!liveParts.length) {
+      hideModalElement(modal, false);
+      return;
+    }
+    const regrouped = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function')
+      ? KirokuEngine.groupItemsByFranchise(liveParts, { separateByMediaFamily: false })
+      : null;
+    const nextGroup = regrouped && regrouped.groups.length === 1
+      ? regrouped.groups[0]
+      : { ...st.group, items: liveParts, count: liveParts.length };
+    st.group = nextGroup;
+    renderFranchiseModalContent(nextGroup, 'collection');
+  } else {
+    renderFranchiseModalContent(st.group, 'catalog');
+  }
+}
+window.refreshOpenFranchiseModal = refreshOpenFranchiseModal;
+
 function updateSingleItemCardInDOM(itemId) {
+  if (colGroupFranchises) {
+    render(false);
+    refreshOpenFranchiseModal();
+    return true;
+  }
   const it = getVisibleItems().find(x => String(x.id) === String(itemId));
   const existingNode = grid.querySelector(`.card[data-id="${CSS.escape(String(itemId))}"]`);
   const matches = it ? itemMatchesCurrentCollectionFilter(it) : false;
@@ -5457,6 +5758,7 @@ function updateSingleItemCardInDOM(itemId) {
     patchCollectionCardNode(existingNode, it);
     const lIdx = lastList.findIndex(x => String(x.id) === String(itemId));
     if (lIdx > -1) lastList[lIdx] = it;
+    refreshOpenFranchiseModal();
     return true;
   }
   if (existingNode && !matches) {
@@ -5465,10 +5767,12 @@ function updateSingleItemCardInDOM(itemId) {
     const visLen = getVisibleItems().length;
     $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, lastList.length)} из ${lastList.length} (всего: ${visLen})`;
     if (!lastList.length) render(false);
+    refreshOpenFranchiseModal();
     return true;
   }
   if (!existingNode && matches) {
     render(false);
+    refreshOpenFranchiseModal();
     return true;
   }
   return false;
@@ -5604,16 +5908,46 @@ function render(appendMore = false) {
     return (actTs(b) - actTs(a)) || (b.id - a.id);
   });
   lastList = list;
+  syncColFranchiseBtnUI();
   renderChips();
   setTimeout(selPaint, 0);
-  $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, list.length)} из ${list.length} (всего: ${visItems.length})`;
+
+  const canGroupFranchises = Boolean(
+    colGroupFranchises
+    && typeof KirokuEngine !== 'undefined'
+    && typeof KirokuEngine.groupItemsByFranchise === 'function'
+  );
+  let renderEntries = list;
+  if (canGroupFranchises) {
+    const grouped = KirokuEngine.groupItemsByFranchise(list);
+    const sortedGroups = grouped.groups.slice().sort((a, b) => {
+      if (typeof KirokuEngine.compareCollectionItems === 'function') {
+        return KirokuEngine.compareCollectionItems(a, b, so);
+      }
+      return (Number(b.lastActionAt) || 0) - (Number(a.lastActionAt) || 0);
+    });
+    lastGroupedList = sortedGroups;
+    renderEntries = sortedGroups;
+    const shownG = Math.min(currentRenderLimit, sortedGroups.length);
+    const frWord = pluralRu(sortedGroups.length, 'франшиза', 'франшизы', 'франшиз');
+    const titWord = pluralRu(list.length, 'тайтл', 'тайтла', 'тайтлов');
+    $('countInfo').textContent = `Показано: ${shownG} из ${sortedGroups.length} ${frWord} (${list.length} ${titWord}${list.length !== visItems.length ? `, всего: ${visItems.length}` : ''})`;
+  } else {
+    lastGroupedList = [];
+    const visFrCount = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function' && visItems.length > 0)
+      ? KirokuEngine.groupItemsByFranchise(visItems).totalFranchises
+      : 0;
+    const frHint = visFrCount > 0 && visFrCount < visItems.length ? `, франшиз: ${visFrCount}` : '';
+    $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, list.length)} из ${list.length} (всего: ${visItems.length}${frHint})`;
+  }
+
   const xb = $('xfBtn');
   if (xb) {
     // xf теперь отображается в общей полосе чипов #chips вместе с быстрым сбросом всех фильтров
     xb.style.display = 'none';
   }
   renderStatusAndCategoryBanner();
-  if (!list.length) {
+  if (!renderEntries.length) {
     const emptyBox = el('div', 'msg col-empty-filtered');
     emptyBox.append(el('div', null, 'Ничего не найдено по выбранным фильтрам.'));
     const hasActiveFilters = Boolean(
@@ -5630,20 +5964,22 @@ function render(appendMore = false) {
   }
 
   const startIdx = isAppend ? Math.max(0, currentRenderLimit - pageSize) : 0;
-  const slice = list.slice(startIdx, currentRenderLimit);
+  const slice = renderEntries.slice(startIdx, currentRenderLimit);
   const isMobileVp = window.innerWidth <= 768;
   const frag = document.createDocumentFragment();
-  slice.forEach((i, idx) => {
-    const node = createCollectionCardNode(i, { index: idx, isAppend, isMobile: isMobileVp });
+  slice.forEach((entry, idx) => {
+    const node = (canGroupFranchises && entry && entry.isFranchise)
+      ? createFranchiseCollectionCardNode(entry, { index: idx, isAppend, isMobile: isMobileVp })
+      : createCollectionCardNode(canGroupFranchises ? entry.items[0] : entry, { index: idx, isAppend, isMobile: isMobileVp });
     if (!isAppend && idx < 12) node.style.setProperty('--card-i', String(idx));
     frag.append(node);
   });
   grid.append(frag);
 
   if (moreBtn) {
-    if (list.length > currentRenderLimit) {
+    if (renderEntries.length > currentRenderLimit) {
       moreBtn.style.display = 'inline-flex';
-      moreBtn.textContent = `Показать ещё (${Math.min(pageSize, list.length - currentRenderLimit)} из ${list.length - currentRenderLimit} оставшихся)`;
+      moreBtn.textContent = `Показать ещё (${Math.min(pageSize, renderEntries.length - currentRenderLimit)} из ${renderEntries.length - currentRenderLimit} оставшихся)`;
     } else {
       moreBtn.style.display = 'none';
     }
@@ -5657,7 +5993,8 @@ if ($('colLoadMoreBtn')) {
   };
   if ('IntersectionObserver' in window) {
     const io = new IntersectionObserver(entries => {
-      if (entries[0]?.isIntersecting && lastList.length > currentRenderLimit) {
+      const totalAvail = colGroupFranchises ? lastGroupedList.length : lastList.length;
+      if (entries[0]?.isIntersecting && totalAvail > currentRenderLimit) {
         currentRenderLimit += getActiveRenderPageSize();
         render(true);
       }
@@ -5884,7 +6221,7 @@ $('sizeSel').onchange = e => setSize(e.target.value, false, true);
 let cropDone = null;
 
 // Приоритет модальных окон от самого верхнего к нижнему (по z-index)
-const MODAL_STACK_ORDER = ['cropModal', 'dlgModal', 'charPopupModal', 'aboutSiteModal', 'themeModal', 'dataModal', 'profModal', 'sequelsModal', 'statsModal', 'addModal', 'detailModal', 'rndModal'];
+const MODAL_STACK_ORDER = ['cropModal', 'dlgModal', 'charPopupModal', 'aboutSiteModal', 'themeModal', 'dataModal', 'profModal', 'sequelsModal', 'statsModal', 'addModal', 'detailModal', 'rndModal', 'franchiseModal'];
 
 function getOpenModalsInStackOrder() {
   return MODAL_STACK_ORDER.map(id => $(id)).filter(m => m && m.style.display && m.style.display !== 'none');
@@ -5941,16 +6278,37 @@ const closeAll = (fromPopState = false) => {
   }
 };
 
-['closeAddBtn', 'closeDetailBtn', 'closeStatsBtn', 'closeStatsTopBtn', 'closeSequelsBtn', 'closeSequelsTopBtn', 'rndClose', 'closeAboutSiteBtn', 'doneAboutSiteBtn'].forEach(id => {
+['closeAddBtn', 'closeDetailBtn', 'closeStatsBtn', 'closeStatsTopBtn', 'closeSequelsBtn', 'closeSequelsTopBtn', 'rndClose', 'closeAboutSiteBtn', 'doneAboutSiteBtn', 'closeFranchiseBtn', 'closeFranchiseTopBtn'].forEach(id => {
   if ($(id)) $(id).onclick = () => closeTopModal(false);
 });
 
+const getSiteGithubRepoUrl = () => {
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveGithubRepoUrl === 'function') {
+    return KirokuEngine.resolveGithubRepoUrl(window.location, 'https://github.com/Ueste/Kirokucho');
+  }
+  return 'https://github.com/Ueste/Kirokucho';
+};
+
+function syncGithubRepoLinks() {
+  const url = getSiteGithubRepoUrl();
+  const shortText = url.replace(/^https?:\/\//i, '');
+  if ($('aboutGithubLink')) {
+    $('aboutGithubLink').href = url;
+    $('aboutGithubLink').textContent = `${shortText} ↗`;
+  }
+  if ($('aboutGithubOpenBtn')) $('aboutGithubOpenBtn').href = url;
+  if ($('footerGithubLink')) $('footerGithubLink').href = url;
+}
+syncGithubRepoLinks();
+
 const openAboutSiteModal = () => {
+  syncGithubRepoLinks();
   $('accMenu')?.classList.remove('open');
   if ($('aboutSiteModal')) $('aboutSiteModal').style.display = 'flex';
 };
 if ($('aboutSiteBtn')) $('aboutSiteBtn').onclick = openAboutSiteModal;
 if ($('accAboutBtn')) $('accAboutBtn').onclick = openAboutSiteModal;
+if ($('footerAboutBtn')) $('footerAboutBtn').onclick = openAboutSiteModal;
 if ($('copyAboutTgBtn')) {
   $('copyAboutTgBtn').onclick = async () => {
     const handle = '@Ueste';
@@ -5969,6 +6327,27 @@ if ($('copyAboutTgBtn')) {
       toast('Telegram @Ueste скопирован');
     } catch (e) {
       toast('Telegram: @Ueste');
+    }
+  };
+}
+if ($('copyAboutGhBtn')) {
+  $('copyAboutGhBtn').onclick = async () => {
+    const url = getSiteGithubRepoUrl();
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.style.cssText = 'position:fixed;opacity:0';
+        document.body.append(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast('Ссылка на GitHub скопирована');
+    } catch (e) {
+      toast(url);
     }
   };
 }

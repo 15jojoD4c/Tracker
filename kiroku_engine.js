@@ -5442,6 +5442,514 @@
     };
   }
 
+  // --- Шаг 5: Группировка по франшизам и ссылка на GitHub ---
+
+  const FRANCHISE_GENERIC_PREFIXES = new Set([
+    'дом', 'мир', 'жизнь', 'история', 'истории', 'тайна', 'тайны', 'любовь', 'город',
+    'время', 'ночь', 'день', 'путь', 'легенда', 'легенды', 'хроники', 'приключения',
+    'новый', 'новая', 'новое', 'последний', 'последняя', 'великий', 'великая',
+    'король', 'королева', 'принц', 'принцесса', 'герой', 'герои', 'девушка', 'девочка',
+    'мальчик', 'человек', 'люди', 'война', 'игра', 'игры', 'книга', 'тень', 'свет',
+    'огонь', 'вода', 'небо', 'земля', 'сердце', 'душа', 'кровь', 'смерть', 'страх',
+    'the', 'my', 'new', 'last', 'final', 'dark', 'black', 'white', 'red', 'blue',
+    'love', 'life', 'world', 'story', 'stories', 'secret', 'secrets', 'legend', 'legends',
+    'chronicles', 'adventures', 'city', 'time', 'night', 'day', 'way', 'king', 'queen',
+    'house', 'home', 'hero', 'heroes', 'man', 'men', 'woman', 'girl', 'boy', 'war',
+    'game', 'games', 'book', 'shadow', 'light', 'fire', 'sky', 'heart', 'soul', 'blood',
+    'dead', 'death', 'project', 'super', 'ultra', 'mega', 'star', 'stars'
+  ]);
+
+  // Высокоточная таблица канонических франшиз для сериалов/аниме/кино с нетривиальными сиквелами
+  const FRANCHISE_CANONICAL_RULES = [
+    { key: 'naruto', ru: 'Наруто', en: 'Naruto', rx: /^(?:наруто|боруто|naruto|boruto)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'monogatari', ru: 'Истории (Monogatari)', en: 'Monogatari Series', rx: /^(?:истории\s+(?:монстров|подделок|кошки|ран|финала|цветов|одержимости|коёми|коеми)|bakemonogatari|nisemonogatari|nekomonogatari|monogatari\s+series|hanamonogatari|tsukimonogatari|owarimonogatari|koyomimonogatari|kizumonogatari|zoku\s+owarimonogatari|off\s*&\s*monster\s*season)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'aot', ru: 'Атака титанов', en: 'Attack on Titan', rx: /^(?:атака\s+титанов|вторжение\s+гигантов|attack\s+on\s+titan|shingeki\s+no\s+kyojin)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'hxh', ru: 'Охотник х Охотник', en: 'Hunter x Hunter', rx: /^(?:охотник\s*[xх×]\s*охотник|hunter\s*[xх×]\s*hunter)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'fate', ru: 'Судьба (Fate)', en: 'Fate Series', rx: /^(?:fate\s*[/\\:–—\-]|судьба\s*[/\\:]\s*(?:ночь|начало|великий|апокриф|линия|девочка|странная|экстра)|lord\s+el-melloi\s+ii)/i },
+    { key: 'jojo', ru: 'Невероятные приключения ДжоДжо', en: "JoJo's Bizarre Adventure", rx: /^(?:невероятные\s+приключения\s+джоджо|так\s+говорил\s+(?:рохан|кисибэ)|jojo'?s\s+bizarre\s+adventure|jojo\s+no\s+kimyou\s+na\s+bouken|kishibe\s+rohan|thus\s+spoke\s+kishibe\s+rohan)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'dragon_ball', ru: 'Драконий жемчуг', en: 'Dragon Ball', rx: /^(?:драконий\s+жемчуг|драгонболл|dragon\s*ball)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'one_piece', ru: 'Ван-Пис', en: 'One Piece', rx: /^(?:ван[\s\-]пис|one\s+piece)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'bleach', ru: 'Блич', en: 'Bleach', rx: /^(?:блич|bleach)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'gintama', ru: 'Гинтама', en: 'Gintama', rx: /^(?:гинтама|gintama)(?:$|[\s:：—–\-.,!?°'])/i },
+    { key: 'sao', ru: 'Мастера меча онлайн', en: 'Sword Art Online', rx: /^(?:мастера\s+меча\s+онлайн|sword\s+art\s+online)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'evangelion', ru: 'Евангелион', en: 'Evangelion', rx: /^(?:евангелион|neon\s+genesis\s+evangelion|evangelion|rebuild\s+of\s+evangelion|the\s+end\s+of\s+evangelion)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'code_geass', ru: 'Код Гиас', en: 'Code Geass', rx: /^(?:код\s+гиасс?|code\s+geass)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'steins_gate', ru: 'Врата Штейна', en: 'Steins;Gate', rx: /^(?:врата[\s;]+штейна|steins[\s;]*gate)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 're_zero', ru: 'Re:Zero', en: 'Re:Zero', rx: /^(?:re\s*[:\s\-]\s*zero|ре\s*[:\s\-]\s*зеро|жизнь\s+в\s+альтернативном\s+мире\s+с\s+нуля)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'konosuba', ru: 'Этот замечательный мир!', en: 'KonoSuba', rx: /^(?:этот\s+замечательный\s+мир|богиня\s+благословляет\s+этот\s+прекрасный\s+мир|konosuba|kono\s+subarashii\s+sekai)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'jjk', ru: 'Магическая битва', en: 'Jujutsu Kaisen', rx: /^(?:магическая\s+битва|jujutsu\s+kaisen)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'demon_slayer', ru: 'Клинок, рассекающий демонов', en: 'Demon Slayer', rx: /^(?:клинок[,\s]+рассекающий\s+демонов|demon\s+slayer|kimetsu\s+no\s+yaiba)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'mha', ru: 'Моя геройская академия', en: 'My Hero Academia', rx: /^(?:моя\s+геройская\s+академия|my\s+hero\s+academia|boku\s+no\s+hero\s+academia)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'fma', ru: 'Стальной алхимик', en: 'Fullmetal Alchemist', rx: /^(?:стальной\s+алхимик|fullmetal\s+alchemist|hagane\s+no\s+renkinjutsushi)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'mob_psycho', ru: 'Моб Психо 100', en: 'Mob Psycho 100', rx: /^(?:моб\s+психо\s+100|mob\s+psycho\s+100)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'kaguya', ru: 'Госпожа Кагуя', en: 'Kaguya-sama: Love is War', rx: /^(?:госпожа\s+кагуя|kaguya[\s\-]sama)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'spy_family', ru: 'Семья шпиона', en: 'Spy x Family', rx: /^(?:семья\s+шпиона|spy\s*[xх×]\s*family)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'chainsaw_man', ru: 'Человек-бензопила', en: 'Chainsaw Man', rx: /^(?:человек[\s\-]бензопила|chainsaw\s+man)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'tokyo_ghoul', ru: 'Токийский гуль', en: 'Tokyo Ghoul', rx: /^(?:токийский\s+гуль|tokyo\s+ghoul)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'haikyuu', ru: 'Волейбол!!', en: 'Haikyu!!', rx: /^(?:волейбол|haikyuu?)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'bungou', ru: 'Проза бродячих псов', en: 'Bungo Stray Dogs', rx: /^(?:проза\s+бродячих\s+псов|великий\s+из\s+бродячих\s+псов|bungou?\s+stray\s+dogs)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'overlord', ru: 'Повелитель', en: 'Overlord', rx: /^(?:повелитель|overlord)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'mushoku', ru: 'Реинкарнация безработного', en: 'Mushoku Tensei', rx: /^(?:реинкарнация\s+безработного|mushoku\s+tensei)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'tensura', ru: 'О моём перерождении в слизь', en: 'That Time I Got Reincarnated as a Slime', rx: /^(?:о\s+мо[её]м\s+перерождении\s+в\s+слизь|tensei\s+shitara\s+slime\s+datta\s+ken|that\s+time\s+i\s+got\s+reincarnated\s+as\s+a\s+slime)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'harry_potter', ru: 'Гарри Поттер', en: 'Harry Potter', rx: /^(?:гарри\s+поттер|фантастические\s+твари|harry\s+potter|fantastic\s+beasts)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'lotr', ru: 'Властелин колец', en: 'The Lord of the Rings', rx: /^(?:властелин\s+колец|хоббит|the\s+lord\s+of\s+the\s+rings|lord\s+of\s+the\s+rings|the\s+hobbit)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'star_wars', ru: 'Звёздные войны', en: 'Star Wars', rx: /^(?:зв[её]здные\s+войны|star\s+wars)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'matrix', ru: 'Матрица', en: 'The Matrix', rx: /^(?:матрица|the\s+matrix|matrix)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'john_wick', ru: 'Джон Уик', en: 'John Wick', rx: /^(?:джон\s+уик|john\s+wick)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'got', ru: 'Игра престолов', en: 'Game of Thrones', rx: /^(?:игра\s+престолов|дом\s+дракона|рыцарь\s+семи\s+королевств|game\s+of\s+thrones|house\s+of\s+the\s+dragon|a\s+knight\s+of\s+the\s+seven\s+kingdoms)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'breaking_bad', ru: 'Во все тяжкие', en: 'Breaking Bad', rx: /^(?:во\s+все\s+тяжкие|лучше\s+звоните\s+солу|эль\s+камино|breaking\s+bad|better\s+call\s+saul|el\s+camino)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'rick_and_morty', ru: 'Рик и Морти', en: 'Rick and Morty', rx: /^(?:рик\s+и\s+морти|rick\s+and\s+morty)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'witcher', ru: 'Ведьмак', en: 'The Witcher', rx: /^(?:ведьмак|the\s+witcher)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'dune', ru: 'Дюна', en: 'Dune', rx: /^(?:дюна|dune)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'shrek', ru: 'Шрек', en: 'Shrek', rx: /^(?:шр[еэ]к|shrek)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'toy_story', ru: 'История игрушек', en: 'Toy Story', rx: /^(?:история\s+игрушек|toy\s+story)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'httyd', ru: 'Как приручить дракона', en: 'How to Train Your Dragon', rx: /^(?:как\s+приручить\s+дракона|how\s+to\s+train\s+your\s+dragon)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'kung_fu_panda', ru: 'Кунг-фу панда', en: 'Kung Fu Panda', rx: /^(?:кунг[\s\-]фу\s+панда|kung\s+fu\s+panda)(?:$|[\s:：—–\-.,!?])/i },
+    { key: 'spider_man', ru: 'Человек-паук', en: 'Spider-Man', rx: /^(?:человек[\s\-]паук|spider[\s\-]man)(?:$|[\s:：—–\-.,!?])/i }
+  ];
+
+  function _cleanFranchiseTitleBase(rawStr) {
+    let s = String(rawStr || '').trim();
+    if (!s) return '';
+    // Убираем год/формат в скобках в конце: (2011), (ТВ), [ТВ-1], (OVA), (Фильм), (Movie)
+    for (let pass = 0; pass < 3; pass++) {
+      const prev = s;
+      s = s
+        .replace(/\s*[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]\s*$/i, '')
+        .replace(/\s*[\(\[]\s*(?:тв|tv|ova|oad|ona|special|спешл|спецвыпуск|фильм|movie|film|uncensored|bd|рекап|recap|часть\s*\d+|part\s*\d+|сезон\s*\d+|season\s*\d+|тв[\-\s]*\d+|tv[\-\s]*\d+)\s*[\)\]]\s*$/i, '')
+        .trim();
+      if (s === prev) break;
+    }
+    // Убираем хвостовые маркеры сезонов/частей/фильмов/спешлов
+    for (let pass = 0; pass < 4; pass++) {
+      const prev = s;
+      s = s
+        .replace(/(?:[\s:：—–\-]+)(?:the\s+)?(?:final\s+season|final\s+chapters?|season\s*\d+|s\d{1,2}|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|the\s+movie(?:\s*\d+)?|movie(?:\s*\d+)?|film(?:\s*\d+)?|ova(?:\s*\d+)?|oad(?:\s*\d+)?|ona(?:\s*\d+)?|tv\s*special|specials?(?:\s*\d+)?|recap|tv[\-\s]*\d+)$/i, '')
+        .replace(/(?:[\s:：—–\-]+)(?:финальный\s+сезон|финал|заключительные\s+главы|сезон\s*\d+|\d+[\-\s]*(?:й|ой|ий)?\s*сезон|часть\s*\d+|\d+[\-\s]*(?:я|ая)?\s*часть|тв[\-\s]*\d+|полнометражный\s+фильм(?:\s*\d+)?|фильм(?:\s*\d+)?|спецвыпуск(?:\s*\d+)?|спешл(?:\s*\d+)?|рекап|ова(?:\s*\d+)?)$/i, '')
+        .trim();
+      // Убираем хвостовые римские цифры II..VIII или одиночный номер сиквела 2..9 (если перед ним непустая база >= 4 символов)
+      const romanMatch = s.match(/^(.{4,}?)(?:[\s:：—–\-]+)(?:II|III|IV|V|VI|VII|VIII)$/);
+      if (romanMatch) {
+        s = romanMatch[1].trim();
+      } else {
+        const numMatch = s.match(/^(.{4,}?)(?:[\s:：—–\-]+)([2-9]|1[0-2])$/);
+        if (numMatch && !/(?:психо|psycho|район|district|метро|metro|агент|agent|номер|number|отряд|squad|станция|station|зона|zone|квартал|улица|street|комната|room)\s*$/i.test(numMatch[1])) {
+          s = numMatch[1].trim();
+        }
+      }
+      s = s.replace(/[\s:：—–\-]+$/, '').trim();
+      if (s === prev) break;
+    }
+    return s;
+  }
+
+  function _normFranchiseKey(str) {
+    return String(str || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[’'`"«»]/g, '')
+      .replace(/[^a-zа-я0-9\u3040-\u30ff\u4e00-\u9faf]+/gi, ' ')
+      .trim()
+      .replace(/\s+/g, ' ');
+  }
+
+  function _extractSafeFranchisePrefix(rawClean) {
+    const s = String(rawClean || '').trim();
+    if (!s) return '';
+    // Делитель подзаголовка: двоеточие или тире с пробелами
+    const splitMatch = s.match(/^(.+?)\s*(?:[:：]|[\s]+(?:—|–|-)[\s]+)\s*(.+)$/);
+    if (!splitMatch) return '';
+    const left = _cleanFranchiseTitleBase(splitMatch[1]);
+    const normLeft = _normFranchiseKey(left);
+    if (!normLeft || normLeft.length < 5) return '';
+    const words = normLeft.split(' ').filter(Boolean);
+    if (!words.length) return '';
+    if (words.length === 1 && FRANCHISE_GENERIC_PREFIXES.has(words[0])) return '';
+    return left;
+  }
+
+  function extractFranchiseRootInfo(item) {
+    if (!item || typeof item !== 'object') {
+      return {
+        mediaFamily: 'watch',
+        explicitKey: '',
+        canonicalKey: '',
+        canonicalLabelRu: '',
+        canonicalLabelEn: '',
+        baseKeys: [],
+        prefixKeys: [],
+        displayRoot: ''
+      };
+    }
+    const cat = String(item.category || '').trim();
+    const mediaFamily = (cat === 'Манга' || cat === 'Ранобэ') ? 'read' : 'watch';
+    const explicitKey = item.franchiseKey
+      ? 'fk:' + String(item.franchiseKey).trim().toLowerCase()
+      : (item.tmdbCollectionId ? 'tmdbc:' + String(item.tmdbCollectionId).trim() : '');
+
+    const rawTitles = [
+      item.title,
+      item.titleRu,
+      item.titleEn,
+      item.en,
+      item.romaji,
+      item.titleOrig,
+      item.orig
+    ].map(x => String(x || '').trim()).filter(Boolean);
+
+    let canonicalKey = '';
+    let canonicalLabelRu = '';
+    let canonicalLabelEn = '';
+    for (const t of rawTitles) {
+      for (const rule of FRANCHISE_CANONICAL_RULES) {
+        if (rule.rx.test(t)) {
+          canonicalKey = 'canon:' + rule.key;
+          canonicalLabelRu = rule.ru;
+          canonicalLabelEn = rule.en;
+          break;
+        }
+      }
+      if (canonicalKey) break;
+    }
+
+    const baseKeySet = new Set();
+    const prefixKeySet = new Set();
+    let displayRoot = '';
+
+    for (let idx = 0; idx < rawTitles.length; idx++) {
+      const cleaned = _cleanFranchiseTitleBase(rawTitles[idx]);
+      if (idx === 0 && cleaned) displayRoot = cleaned;
+      const bKey = _normFranchiseKey(cleaned);
+      if (bKey && bKey.length >= 2) baseKeySet.add(bKey);
+      const pref = _extractSafeFranchisePrefix(cleaned);
+      if (pref) {
+        const pKey = _normFranchiseKey(pref);
+        if (pKey && pKey.length >= 5) {
+          prefixKeySet.add(pKey);
+          if (idx === 0 && pref.length >= 4) {
+            // Запомним чистый префикс основного названия как кандидат на короткое имя франшизы
+            if (!displayRoot || pref.length < displayRoot.length) {
+              // Используем только если группа действительно объединится
+            }
+          }
+        }
+      }
+    }
+
+    if (!displayRoot) {
+      displayRoot = String(item.title || item.titleEn || item.romaji || 'Без названия').trim();
+    }
+
+    return {
+      mediaFamily,
+      explicitKey,
+      canonicalKey,
+      canonicalLabelRu,
+      canonicalLabelEn,
+      baseKeys: [...baseKeySet],
+      prefixKeys: [...prefixKeySet],
+      displayRoot
+    };
+  }
+
+  function _getFranchisePartFormatRank(item) {
+    const fmt = inferNormalizedFormat(item);
+    const cat = String(item?.category || '').trim();
+    if (cat === 'Сериал' || fmt === 'TV' || fmt === 'TV_SHORT') return 0;
+    if (cat === 'Фильм' || cat === 'Мультфильм') return 1;
+    if (fmt === 'ONA') return 2;
+    if (fmt === 'MOVIE') return 3;
+    if (fmt === 'OVA') return 4;
+    if (fmt === 'SPECIAL') return 5;
+    return 2;
+  }
+
+  function _collectItemExternalIdsForFranchise(item) {
+    const out = [];
+    if (!item || typeof item !== 'object') return out;
+    if (item.aniId) out.push('ani:' + String(item.aniId));
+    if (item.malId) out.push('mal:' + String(item.malId));
+    if (item.shikiId) out.push('shiki:' + String(item.shikiId));
+    if (item.tmdbId) out.push('tmdb:' + String(item.tmdbType || '') + ':' + String(item.tmdbId));
+    if (item.kpId) out.push('kp:' + String(item.kpId));
+    return out;
+  }
+
+  function _pickFranchiseGroupDisplayTitle(parts, infos) {
+    if (!parts.length) return '';
+    if (parts.length === 1) return String(parts[0].title || '').trim();
+    const hasRu = parts.some(p => /[а-яё]/i.test(String(p.title || '')));
+    for (const inf of infos) {
+      if (inf.canonicalKey) {
+        return hasRu ? (inf.canonicalLabelRu || inf.canonicalLabelEn) : (inf.canonicalLabelEn || inf.canonicalLabelRu);
+      }
+    }
+    // Если части объединены через общий подзаголовочный префикс на языке основного заголовка — берём этот короткий префикс
+    const primaryCleanTitles = parts.map(p => _cleanFranchiseTitleBase(p.title || ''));
+    const primaryPrefixes = primaryCleanTitles.map(t => _extractSafeFranchisePrefix(t)).filter(Boolean);
+    if (primaryPrefixes.length) {
+      const prefCounts = new Map();
+      primaryPrefixes.forEach(pr => {
+        const k = _normFranchiseKey(pr);
+        if (!k) return;
+        const cur = prefCounts.get(k);
+        if (!cur) prefCounts.set(k, { label: pr, count: 1 });
+        else cur.count++;
+      });
+      // Если хотя бы у одной части базовое название совпадает с этим префиксом, или >= 2 частей имеют этот префикс
+      let best = null;
+      prefCounts.forEach((v, k) => {
+        const exactBaseHit = primaryCleanTitles.some(t => _normFranchiseKey(t) === k);
+        if (exactBaseHit || v.count >= 2) {
+          if (!best || v.count > best.count || (v.count === best.count && v.label.length < best.label.length)) {
+            best = v;
+          }
+        }
+      });
+      if (best && best.label) return best.label;
+    }
+    // Иначе берём самое короткое непустое очищенное название среди основных частей
+    const sortedCandidates = primaryCleanTitles.filter(Boolean).sort((a, b) => a.length - b.length);
+    return sortedCandidates[0] || String(parts[0].title || '').trim();
+  }
+
+  function groupItemsByFranchise(itemsList, opts = null) {
+    const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
+    const n = list.length;
+    if (!n) {
+      return { groups: [], totalItems: 0, totalFranchises: 0, multiPartCount: 0 };
+    }
+    const separateByMediaFamily = opts?.separateByMediaFamily !== false;
+    const infos = list.map(extractFranchiseRootInfo);
+
+    // Union-Find для транзитивного объединения всех связанных частей
+    const parent = Array.from({ length: n }, (_, i) => i);
+    const find = x => {
+      while (parent[x] !== x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    const union = (a, b) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+
+    const keyOwner = new Map();
+    const bindKey = (fam, key, idx) => {
+      if (!key) return;
+      const fullKey = (separateByMediaFamily ? (fam + '|') : 'all|') + key;
+      if (keyOwner.has(fullKey)) union(keyOwner.get(fullKey), idx);
+      else keyOwner.set(fullKey, idx);
+    };
+
+    // Индекс внешних ID для явных связей relations / relatedIds
+    const extIdToIdx = new Map();
+    for (let i = 0; i < n; i++) {
+      const fam = infos[i].mediaFamily;
+      _collectItemExternalIdsForFranchise(list[i]).forEach(eid => {
+        const k = (separateByMediaFamily ? (fam + '|') : 'all|') + eid;
+        if (!extIdToIdx.has(k)) extIdToIdx.set(k, i);
+      });
+    }
+
+    for (let i = 0; i < n; i++) {
+      const inf = infos[i];
+      const fam = inf.mediaFamily;
+      if (inf.explicitKey) bindKey(fam, inf.explicitKey, i);
+      if (inf.canonicalKey) bindKey(fam, inf.canonicalKey, i);
+      for (const bk of inf.baseKeys) {
+        bindKey(fam, 'b:' + bk, i);
+      }
+      for (const pk of inf.prefixKeys) {
+        // Префикс связывается как с одноимённой базой («Наруто» <-> «Наруто: Фильм»), так и с другими частями с тем же безопасным префиксом
+        bindKey(fam, 'b:' + pk, i);
+        bindKey(fam, 'p:' + pk, i);
+      }
+      const relIds = Array.isArray(list[i].relatedIds) ? list[i].relatedIds : [];
+      for (const rid of relIds) {
+        const k = (separateByMediaFamily ? (fam + '|') : 'all|') + String(rid);
+        if (extIdToIdx.has(k)) union(extIdToIdx.get(k), i);
+      }
+    }
+
+    const buckets = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = find(i);
+      if (!buckets.has(r)) buckets.set(r, []);
+      buckets.get(r).push(i);
+    }
+
+    const groups = [];
+    let multiPartCount = 0;
+
+    buckets.forEach(indices => {
+      const rawParts = indices.map(i => list[i]);
+      const partInfos = indices.map(i => infos[i]);
+      // Сортируем части внутри франшизы хронологически: по году, затем основной сериал/фильм раньше OVA/спешлов
+      const parts = rawParts.slice().sort((a, b) => {
+        const ya = Number(a.year) || 9999;
+        const yb = Number(b.year) || 9999;
+        if (ya !== yb) return ya - yb;
+        const fa = _getFranchisePartFormatRank(a);
+        const fb = _getFranchisePartFormatRank(b);
+        if (fa !== fb) return fa - fb;
+        return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
+      });
+
+      const isFranchise = parts.length > 1;
+      if (isFranchise) multiPartCount++;
+
+      const rep = parts.find(p => p.poster && String(p.poster).trim()) || parts[0];
+      const title = _pickFranchiseGroupDisplayTitle(parts, partInfos);
+
+      const years = parts.map(p => Number(p.year) || 0).filter(y => y >= 1900 && y <= 2100);
+      const yearMin = years.length ? Math.min(...years) : 0;
+      const yearMax = years.length ? Math.max(...years) : 0;
+
+      const statusCounts = {
+        completed: 0,
+        watching: 0,
+        planned: 0,
+        onHold: 0,
+        dropped: 0
+      };
+      let favCount = 0;
+      let totalEps = 0;
+      let watchedEps = 0;
+      let myRatingSum = 0;
+      let myRatingCnt = 0;
+      let maxExtRating = 0;
+      let extSrc = '';
+      let lastActionAt = 0;
+      let pin = false;
+      let ongoing = false;
+      let upcoming = false;
+      const tagSet = new Set();
+
+      for (const p of parts) {
+        if (p.status === 'Просмотрено/Прочитано') statusCounts.completed++;
+        else if (p.status === 'Смотрю/Читаю' || p.status === 'Пересматриваю') statusCounts.watching++;
+        else if (p.status === 'В планах') statusCounts.planned++;
+        else if (p.status === 'Отложено') statusCounts.onHold++;
+        else if (p.status === 'Брошено') statusCounts.dropped++;
+        if (p.fav) favCount++;
+        totalEps += Math.max(0, Number(p.eps) || 0);
+        watchedEps += Math.max(0, Number(p.watchedEps) || 0);
+        const mr = Number(p.rating) || 0;
+        if (mr > 0) { myRatingSum += mr; myRatingCnt++; }
+        const er = Number(p.extRating || p.ext) || 0;
+        if (er > maxExtRating) {
+          maxExtRating = er;
+          extSrc = String(p.extSrc || p.src || '');
+        }
+        const actTs = getItemLastActivityTs(p);
+        if (actTs > lastActionAt) lastActionAt = actTs;
+        if (p.pin) pin = true;
+        if (p.ongoing) ongoing = true;
+        if (p.upcoming) upcoming = true;
+        if (Array.isArray(p.tags)) {
+          p.tags.slice(0, 4).forEach(tg => { if (tg) tagSet.add(tg); });
+        }
+      }
+
+      const avgMyRating = myRatingCnt > 0 ? Math.round((myRatingSum / myRatingCnt) * 10) / 10 : 0;
+      const dominantStatus = statusCounts.watching > 0
+        ? 'Смотрю/Читаю'
+        : (statusCounts.completed === parts.length && parts.length > 0
+            ? 'Просмотрено/Прочитано'
+            : (statusCounts.completed > 0
+                ? 'Просмотрено/Прочитано'
+                : (statusCounts.planned > 0
+                    ? 'В планах'
+                    : (statusCounts.onHold > 0 ? 'Отложено' : (statusCounts.dropped > 0 ? 'Брошено' : String(parts[0].status || ''))))));
+
+      const groupKey = 'fr_' + _normFranchiseKey(title) + '_' + (partInfos[0]?.mediaFamily || 'watch') + '_' + String(rep.id || rep.aniId || rep.tmdbId || rep.shikiId || indices[0]);
+
+      groups.push({
+        key: groupKey,
+        title,
+        items: parts,
+        count: parts.length,
+        isFranchise,
+        poster: rep.poster || '',
+        representative: rep,
+        category: rep.category || '',
+        mediaFamily: partInfos[0]?.mediaFamily || 'watch',
+        year: yearMin || Number(rep.year) || 0,
+        yearMin,
+        yearMax,
+        statusCounts,
+        dominantStatus,
+        completedCount: statusCounts.completed,
+        watchingCount: statusCounts.watching,
+        plannedCount: statusCounts.planned,
+        favCount,
+        totalEps,
+        watchedEps,
+        rating: avgMyRating,
+        avgMyRating,
+        extRating: maxExtRating,
+        maxExtRating,
+        extSrc,
+        lastActionAt,
+        pin,
+        ongoing,
+        upcoming: !ongoing && upcoming,
+        tags: [...tagSet].slice(0, 4),
+        id: Number(rep.id) || 0
+      });
+    });
+
+    return {
+      groups,
+      totalItems: n,
+      totalFranchises: groups.length,
+      multiPartCount
+    };
+  }
+
+  function computeFranchiseStats(itemsList, opts = null) {
+    const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
+    const allGrouped = groupItemsByFranchise(list, opts);
+    const completedList = list.filter(i => i.status === 'Просмотрено/Прочитано');
+    const watchingList = list.filter(i => i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю');
+    const plannedList = list.filter(i => i.status === 'В планах');
+    const favList = list.filter(i => Boolean(i.fav));
+
+    return {
+      totalItems: list.length,
+      totalFranchises: allGrouped.totalFranchises,
+      multiPartFranchises: allGrouped.multiPartCount,
+      completedItems: completedList.length,
+      completedFranchises: groupItemsByFranchise(completedList, opts).totalFranchises,
+      watchingItems: watchingList.length,
+      watchingFranchises: groupItemsByFranchise(watchingList, opts).totalFranchises,
+      plannedItems: plannedList.length,
+      plannedFranchises: groupItemsByFranchise(plannedList, opts).totalFranchises,
+      favItems: favList.length,
+      favFranchises: groupItemsByFranchise(favList, opts).totalFranchises
+    };
+  }
+
+  function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
+    const cleanFallback = String(fallbackUrl || 'https://github.com/Ueste/Kirokucho').trim().replace(/\/+$/, '');
+    try {
+      const host = String(locationLike?.hostname || '').trim().toLowerCase();
+      const pathname = String(locationLike?.pathname || '').trim();
+      const ghPagesMatch = host.match(/^([a-z0-9-]+)\.github\.io$/i);
+      if (ghPagesMatch) {
+        const owner = ghPagesMatch[1];
+        const segs = pathname.split('/').filter(Boolean);
+        const repo = segs.length > 0 && !/\.[a-z0-9]{2,5}$/i.test(segs[0]) ? segs[0] : `${owner}.github.io`;
+        return `https://github.com/${owner}/${repo}`;
+      }
+    } catch (e) {}
+    return cleanFallback;
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -5609,7 +6117,11 @@
     normalizeFavCharacterEntry,
     toggleFavoriteCharacter,
     computePosterZoomScale,
-    clampPosterPanOffset
+    clampPosterPanOffset,
+    extractFranchiseRootInfo,
+    groupItemsByFranchise,
+    computeFranchiseStats,
+    resolveGithubRepoUrl
   };
 
   if (typeof module !== 'undefined' && module.exports) {

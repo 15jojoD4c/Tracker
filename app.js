@@ -2938,6 +2938,10 @@ function renderStatusAndCategoryBanner() {
   left.append(el('b', null, `📊 Статистика выборки (${stLbl}${lLbl})`), el('div', 'meta', 'Учитываются произведения внутри выбранного фильтра'));
   const addP = (l, v) => { const p = el('span', 'status-metric-pill'); p.append(document.createTextNode(l + ': '), el('b', null, v)); right.append(p); };
   addP('Тайтлов', String(lastList.length));
+  if (lastList.length > 0 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
+    const frCnt = KirokuEngine.groupItemsByFranchise(lastList).totalFranchises;
+    if (frCnt > 0 && frCnt < lastList.length) addP('📚 Франшиз', String(frCnt));
+  }
   const an = lastList.filter(i => i.category === 'Аниме');
   if (an.length) addP('🌸 Аниме', `${an.length} шт. · ${formatWatchTimeRu(an.reduce((s, i) => s + getItemMinutes(i), 0))}`);
   const mg = lastList.filter(i => i.category === 'Манга');
@@ -3020,6 +3024,10 @@ function renderAnixartHeroAndCategoryCards() {
     $('hybHeroTimeSub').textContent = `общее время просмотра (фильмы, сериалы и аниме) с ${sinceStr}${rewatchExtraMins > 0 ? ' · вкл. пересмотры: ' + formatWatchTimeRu(rewatchExtraMins) : ''}`;
   }
 
+  const frStats = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeFranchiseStats === 'function')
+    ? KirokuEngine.computeFranchiseStats(vis)
+    : { totalFranchises: vis.length, completedFranchises: vis.filter(i => i.status === 'Просмотрено/Прочитано').length };
+
   const qcBox = $('hybQuickCounters');
   if (qcBox) {
     qcBox.replaceChildren();
@@ -3035,6 +3043,15 @@ function renderAnixartHeroAndCategoryCards() {
     addQc(totalEpisodes.toLocaleString('ru-RU'), `${pluralRu(totalEpisodes, 'серия', 'серии', 'серий')} просмотрено`);
     if (totalChapters > 0) addQc(totalChapters.toLocaleString('ru-RU'), `${pluralRu(totalChapters, 'глава', 'главы', 'глав')} прочитано (манга и ранобэ)`);
     if (totalVolumes > 0) addQc(totalVolumes.toLocaleString('ru-RU'), `${pluralRu(totalVolumes, 'том', 'тома', 'томов')} прочитано`);
+    addQc(frStats.totalFranchises.toLocaleString('ru-RU'), pluralRu(frStats.totalFranchises, 'уникальная франшиза', 'уникальные франшизы', 'уникальных франшиз'), () => {
+      applyMainTabView('collection');
+      if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+      if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
+      $('profColWrap').style.display = '';
+      if (typeof setColGroupFranchises === 'function') setColGroupFranchises(true, true);
+      else render(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }, 'Нажми, чтобы открыть коллекцию с группировкой по франшизам');
     addQc(favCount, 'в любимом', () => {
       applyMainTabView('collection');
       if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
@@ -3051,7 +3068,10 @@ function renderAnixartHeroAndCategoryCards() {
     addQc(ratedCount, pluralRu(ratedCount, 'оценка', 'оценки', 'оценок'));
   }
 
-  if ($('hybTotalListCount')) $('hybTotalListCount').textContent = `${vis.length} ${pluralRu(vis.length, 'тайтл', 'тайтла', 'тайтлов')}`;
+  if ($('hybTotalListCount')) {
+    const frLabel = `${frStats.totalFranchises} ${pluralRu(frStats.totalFranchises, 'франшиза', 'франшизы', 'франшиз')}`;
+    $('hybTotalListCount').textContent = `${vis.length} ${pluralRu(vis.length, 'тайтл', 'тайтла', 'тайтлов')} (${frLabel})`;
+  }
   const tot = Math.max(1, vis.length);
   const wWatch = (vis.filter(i => i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю').length / tot * 100).toFixed(1);
   const wDone = (vis.filter(i => i.status === 'Просмотрено/Прочитано').length / tot * 100).toFixed(1);
@@ -3082,6 +3102,13 @@ function renderAnixartHeroAndCategoryCards() {
       { st: 'Брошено', title: 'Брошено', dot: '#ef4444', flt: i => i.status === 'Брошено' }
     ];
     const curSt = $('statusFilter').value;
+    const formatCardCountText = (def, count) => {
+      const base = `${count} ${pluralRu(count, 'тайтл', 'тайтла', 'тайтлов')}`;
+      if (def.st === 'Просмотрено/Прочитано' && frStats.completedFranchises > 0 && frStats.completedFranchises < count) {
+        return `${base} · ${frStats.completedFranchises} фр.`;
+      }
+      return base;
+    };
     const computedDefs = LIST_DEFS.map(def => {
       const matched = vis.filter(def.flt);
       const posterItems = matched.filter(x => isValidPosterUrl(x.poster)).slice(0, 3);
@@ -3094,7 +3121,7 @@ function renderAnixartHeroAndCategoryCards() {
         if (!card) return;
         card.classList.toggle('active', curSt === def.st);
         const cntEl = card.querySelector('.hyb-lcard-cnt');
-        if (cntEl) cntEl.textContent = `${count} ${pluralRu(count, 'тайтл', 'тайтла', 'тайтлов')}`;
+        if (cntEl) cntEl.textContent = formatCardCountText(def, count);
       });
     } else {
       cardsRow.dataset.collageSig = collageSig;
@@ -3117,7 +3144,7 @@ function renderAnixartHeroAndCategoryCards() {
         const lbl = el('div', 'hyb-lcard-lbl');
         const dot = el('span'); dot.style.cssText = `width:8px;height:8px;border-radius:50%;background:${def.dot};display:inline-block`;
         lbl.append(dot, document.createTextNode(def.title));
-        const cnt = el('div', 'hyb-lcard-cnt', `${count} ${pluralRu(count, 'тайтл', 'тайтла', 'тайтлов')}`);
+        const cnt = el('div', 'hyb-lcard-cnt', formatCardCountText(def, count));
         card.append(collage, lbl, cnt);
         card.onclick = () => {
           applyMainTabView('collection');

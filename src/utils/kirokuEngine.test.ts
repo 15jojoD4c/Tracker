@@ -3981,6 +3981,98 @@ test('Step 4: computePosterZoomScale and clampPosterPanOffset handle wheel, +/- 
   assert.equal(pan2x.ty, -240); // (600*2 - 800)/2 + 40 = 240
 });
 
+test('Step 5: groupItemsByFranchise merges seasons, movies, OVAs and spin-offs while guarding against generic-word false positives', () => {
+  const sample = [
+    { id: 1, title: 'Наруто', titleEn: 'Naruto', category: 'Аниме', format: 'TV', year: 2002, status: 'Просмотрено/Прочитано', rating: 9, eps: 220, updatedAt: 1000 },
+    { id: 2, title: 'Наруто: Ураганные хроники', titleEn: 'Naruto: Shippuden', category: 'Аниме', format: 'TV', year: 2007, status: 'Просмотрено/Прочитано', rating: 10, eps: 500, updatedAt: 2000 },
+    { id: 3, title: 'Наруто: Последний фильм', titleEn: 'The Last: Naruto the Movie', category: 'Аниме', format: 'MOVIE', year: 2014, status: 'Смотрю/Читаю', rating: 0, eps: 1, updatedAt: 5000 },
+    { id: 4, title: 'Боруто: Новое поколение Наруто', titleEn: 'Boruto: Naruto Next Generations', category: 'Аниме', format: 'TV', year: 2017, status: 'В планах', rating: 0, eps: 293, updatedAt: 3000 },
+    { id: 5, title: 'Наруто', titleEn: 'Naruto', category: 'Манга', year: 1999, status: 'Просмотрено/Прочитано', eps: 700, updatedAt: 1500 },
+    { id: 6, title: 'Атака титанов', category: 'Аниме', format: 'TV', year: 2013, status: 'Просмотрено/Прочитано', eps: 25, updatedAt: 4000 },
+    { id: 7, title: 'Атака титанов: Финал — Заключительные главы', category: 'Аниме', format: 'SPECIAL', year: 2023, status: 'Просмотрено/Прочитано', eps: 2, updatedAt: 4500 },
+    { id: 8, title: 'Охотник х Охотник (1999)', category: 'Аниме', format: 'TV', year: 1999, status: 'Просмотрено/Прочитано', eps: 62, updatedAt: 1200 },
+    { id: 9, title: 'Охотник х Охотник (2011)', category: 'Аниме', format: 'TV', year: 2011, status: 'Просмотрено/Прочитано', eps: 148, updatedAt: 1300 },
+    { id: 10, title: 'Истории монстров', romaji: 'Bakemonogatari', category: 'Аниме', format: 'TV', year: 2009, status: 'Просмотрено/Прочитано', eps: 15, updatedAt: 2100 },
+    { id: 11, title: 'Истории ран', romaji: 'Kizumonogatari', category: 'Аниме', format: 'MOVIE', year: 2016, status: 'Просмотрено/Прочитано', eps: 3, updatedAt: 2200 },
+    { id: 12, title: 'Киберпанк: Бегущие по краю', category: 'Аниме', format: 'ONA', year: 2022, status: 'Просмотрено/Прочитано', eps: 10, updatedAt: 6000 },
+    { id: 13, title: 'Киберпанк: Бегущие по краю 2', category: 'Аниме', format: 'ONA', year: 2025, status: 'В планах', eps: 10, updatedAt: 6100 },
+    // Generic single-word prefix false-positive guards: must NEVER merge!
+    { id: 14, title: 'Дом у дороги', category: 'Фильм', year: 2024, status: 'Просмотрено/Прочитано', updatedAt: 7000 },
+    { id: 15, title: 'Дом: Другое кино', category: 'Фильм', year: 2021, status: 'В планах', updatedAt: 7100 },
+    { id: 16, title: 'Мир: Дикого Запада', category: 'Сериал', year: 2016, status: 'Просмотрено/Прочитано', updatedAt: 7200 },
+    { id: 17, title: 'Мир: Юрского периода', category: 'Фильм', year: 2015, status: 'Просмотрено/Прочитано', updatedAt: 7300 }
+  ];
+
+  const res = KirokuEngine.groupItemsByFranchise(sample);
+  assert.equal(res.totalItems, 17);
+  // 4 Naruto anime -> 1, 1 Naruto manga -> 1, 2 AoT -> 1, 2 HxH -> 1, 2 Monogatari -> 1, 2 Cyberpunk -> 1, 4 standalone -> 4 => 10 groups
+  assert.equal(res.totalFranchises, 10);
+  assert.equal(res.multiPartCount, 5);
+
+  const narutoAnime = res.groups.find((g: any) => g.title === 'Наруто' && g.mediaFamily === 'watch');
+  assert.ok(narutoAnime);
+  assert.equal(narutoAnime.count, 4);
+  assert.equal(narutoAnime.isFranchise, true);
+  assert.deepEqual(narutoAnime.items.map((x: any) => x.id), [1, 2, 3, 4]);
+  assert.equal(narutoAnime.yearMin, 2002);
+  assert.equal(narutoAnime.yearMax, 2017);
+  assert.equal(narutoAnime.avgMyRating, 9.5);
+  assert.equal(narutoAnime.completedCount, 2);
+  assert.equal(narutoAnime.watchingCount, 1);
+  assert.equal(narutoAnime.plannedCount, 1);
+  assert.equal(narutoAnime.lastActionAt, 5000);
+
+  // Naruto manga stayed separated from Naruto anime by mediaFamily
+  const narutoManga = res.groups.find((g: any) => g.mediaFamily === 'read');
+  assert.ok(narutoManga);
+  assert.equal(narutoManga.count, 1);
+
+  // Generic single-word prefix items remained completely separate
+  assert.equal(res.groups.find((g: any) => g.items.some((x: any) => x.id === 14)).count, 1);
+  assert.equal(res.groups.find((g: any) => g.items.some((x: any) => x.id === 15)).count, 1);
+  assert.equal(res.groups.find((g: any) => g.items.some((x: any) => x.id === 16)).count, 1);
+  assert.equal(res.groups.find((g: any) => g.items.some((x: any) => x.id === 17)).count, 1);
+});
+
+test('Step 5: computeFranchiseStats preserves individual item totals and computes unique franchise counts per status', () => {
+  const items = [
+    { id: 1, title: 'Наруто', category: 'Аниме', year: 2002, status: 'Просмотрено/Прочитано' },
+    { id: 2, title: 'Наруто: Ураганные хроники', category: 'Аниме', year: 2007, status: 'Просмотрено/Прочитано' },
+    { id: 3, title: 'Наруто: Фильм 1', category: 'Аниме', year: 2004, status: 'В планах' },
+    { id: 4, title: 'Атака титанов', category: 'Аниме', year: 2013, status: 'Просмотрено/Прочитано' },
+    { id: 5, title: 'Атака титанов 2', category: 'Аниме', year: 2017, status: 'Смотрю/Читаю' },
+    { id: 6, title: 'Интерстеллар', category: 'Фильм', year: 2014, status: 'Просмотрено/Прочитано', fav: true }
+  ];
+
+  const stats = KirokuEngine.computeFranchiseStats(items);
+  assert.equal(stats.totalItems, 6);
+  assert.equal(stats.totalFranchises, 3);
+  assert.equal(stats.multiPartFranchises, 2);
+  assert.equal(stats.completedItems, 4);
+  assert.equal(stats.completedFranchises, 3); // Naruto + AoT + Interstellar
+  assert.equal(stats.watchingItems, 1);
+  assert.equal(stats.watchingFranchises, 1);
+  assert.equal(stats.plannedItems, 1);
+  assert.equal(stats.plannedFranchises, 1);
+  assert.equal(stats.favItems, 1);
+  assert.equal(stats.favFranchises, 1);
+});
+
+test('Step 5: resolveGithubRepoUrl auto-derives GitHub repository URL on github.io and falls back cleanly elsewhere', () => {
+  assert.equal(
+    KirokuEngine.resolveGithubRepoUrl({ hostname: 'ueste.github.io', pathname: '/kirokucho/index.html' }),
+    'https://github.com/ueste/kirokucho'
+  );
+  assert.equal(
+    KirokuEngine.resolveGithubRepoUrl({ hostname: 'myuser.github.io', pathname: '/' }),
+    'https://github.com/myuser/myuser.github.io'
+  );
+  assert.equal(
+    KirokuEngine.resolveGithubRepoUrl({ hostname: 'localhost', pathname: '/' }),
+    'https://github.com/Ueste/Kirokucho'
+  );
+});
+
 
 
 

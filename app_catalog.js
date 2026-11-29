@@ -5197,6 +5197,18 @@ function restoreCatalogHistorySnapshot(snap) {
   const s = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildCatalogHistorySnapshot === 'function')
     ? KirokuEngine.buildCatalogHistorySnapshot(snap)
     : snap;
+  const curSnap = captureCatalogHistorySnapshot();
+  const hasRenderedCards = Boolean(cgGrid && cgGrid.querySelector('.card:not(.sk-card)'));
+  const sameAsCurrent = hasRenderedCards
+    && typeof KirokuEngine !== 'undefined'
+    && typeof KirokuEngine.areCatalogHistorySnapshotsEquivalent === 'function'
+    && KirokuEngine.areCatalogHistorySnapshotsEquivalent(curSnap, s);
+
+  if (sameAsCurrent) {
+    if (typeof cgMarks === 'function') cgMarks();
+    return true;
+  }
+
   clearTimeout(cgT);
   if (_cgTagDebounceTimer) {
     clearTimeout(_cgTagDebounceTimer);
@@ -5634,8 +5646,32 @@ function renderOnDemandSimilarButton(r, container) {
   btn.type = 'button';
   btn.style.fontSize = '12px';
   btn.style.padding = '6px 12px';
-  btn.onclick = () => loadSimilarTitlesIntoBox(r, container);
-  container.append(btn);
+  const simBox = el('div', 'chips');
+  simBox.style.width = '100%';
+  simBox.style.marginTop = '8px';
+  simBox.style.display = 'none';
+  let loaded = false;
+  let open = false;
+  btn.onclick = async () => {
+    if (loaded) {
+      open = !open;
+      simBox.style.display = open ? 'flex' : 'none';
+      btn.textContent = open ? '🔗 Похожие ▴' : '🔗 Похожие ▾';
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = '⏳ Ищу похожие…';
+    simBox.style.display = 'flex';
+    try {
+      await loadSimilarTitlesIntoBox(r, simBox);
+      loaded = true;
+      open = true;
+      btn.textContent = '🔗 Похожие ▴';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  container.append(btn, simBox);
 }
 
 function formatRndMetaLine(r) {

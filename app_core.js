@@ -4153,6 +4153,9 @@ async function activateCloudUserSession(uObj) {
     : (_activeCloudSessionUid === effUid && (Boolean(unsub) || _activatingCloudSessionUid === effUid));
   if (reuseActive) {
     user = uObj;
+    if (uObj && uObj.email) {
+      try { localStorage.setItem('lastCloudEmail', uObj.email); } catch (e) {}
+    }
     setSync();
     return;
   }
@@ -6366,6 +6369,12 @@ if ($('colMoreResetBtn')) {
   };
 }
 $('xfBtn').onclick = () => { xf = null; render(); };
+const closeHdrMobSizeMenu = () => {
+  const wrap = $('hdrMobSizeWrap');
+  const btn = $('hdrMobSizeBtn');
+  if (wrap) wrap.classList.remove('open');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+};
 const setSize = (v, showHint = false, persistToCloud = false) => {
   const numV = typeof KirokuEngine !== 'undefined' ? KirokuEngine.normalizeGridSize(v) : (Number(v) || 190);
   const sizeKey = numV <= 150 ? 'sm' : numV >= 240 ? 'lg' : 'md';
@@ -6374,14 +6383,20 @@ const setSize = (v, showHint = false, persistToCloud = false) => {
   if ($('sizeSel') && $('sizeSel').value !== String(numV)) $('sizeSel').value = String(numV);
   const meta = typeof KirokuEngine !== 'undefined'
     ? KirokuEngine.getGridSizeMobileMeta(numV)
-    : { shortLabel: sizeKey === 'sm' ? '⊞ 3' : sizeKey === 'lg' ? '⊞ 1' : '⊞ 2', fullLabel: sizeKey === 'sm' ? 'Мелкие (3 в ряд)' : sizeKey === 'lg' ? 'Крупные (1 в ряд)' : 'Средние (2 в ряд)' };
-  ['hdrMobSizeBtn', 'cgMobSizeBtn', 'colMobSizeBtn'].forEach(id => {
-    const btn = $(id);
-    if (btn) {
-      btn.textContent = meta.shortLabel;
-      btn.title = 'Размер карточек: ' + meta.fullLabel;
-      btn.setAttribute('aria-label', 'Размер карточек: ' + meta.fullLabel);
-    }
+    : {
+        shortLabel: sizeKey === 'sm' ? '⊞ Мелкие ▾' : sizeKey === 'lg' ? '⊞ Крупные ▾' : '⊞ Средние ▾',
+        fullLabel: sizeKey === 'sm' ? 'Мелкие (3 в ряд)' : sizeKey === 'lg' ? 'Крупные (1 в ряд)' : 'Средние (2 в ряд)'
+      };
+  const hdrBtn = $('hdrMobSizeBtn');
+  if (hdrBtn) {
+    hdrBtn.textContent = meta.shortLabel;
+    hdrBtn.title = 'Размер карточек: ' + meta.fullLabel;
+    hdrBtn.setAttribute('aria-label', 'Размер карточек: ' + meta.fullLabel);
+  }
+  document.querySelectorAll('#hdrMobSizePop button[data-size]').forEach(opt => {
+    const active = Number(opt.dataset.size) === numV;
+    opt.classList.toggle('on', active);
+    opt.setAttribute('aria-checked', active ? 'true' : 'false');
   });
   try { localStorage.setItem('cw', String(numV)); } catch (e) {}
   if (persistToCloud) {
@@ -6394,16 +6409,27 @@ const setSize = (v, showHint = false, persistToCloud = false) => {
 $('sizeSel').value = localStorage.getItem('cw') || '190';
 setSize($('sizeSel').value || '190', false, false);
 $('sizeSel').onchange = e => setSize(e.target.value, false, true);
-['hdrMobSizeBtn', 'cgMobSizeBtn', 'colMobSizeBtn'].forEach(id => {
-  const btn = $(id);
-  if (btn) {
-    btn.onclick = () => {
-      const cur = Number($('sizeSel')?.value || localStorage.getItem('cw') || 190);
-      const next = typeof KirokuEngine !== 'undefined'
-        ? KirokuEngine.getNextMobileGridSize(cur)
-        : (cur === 190 ? 150 : cur === 150 ? 240 : 190);
-      setSize(next, true, true);
-    };
+if ($('hdrMobSizeBtn')) {
+  $('hdrMobSizeBtn').onclick = e => {
+    e.stopPropagation();
+    const wrap = $('hdrMobSizeWrap');
+    if (!wrap) return;
+    const willOpen = !wrap.classList.contains('open');
+    wrap.classList.toggle('open', willOpen);
+    $('hdrMobSizeBtn').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  };
+}
+document.querySelectorAll('#hdrMobSizePop button[data-size]').forEach(opt => {
+  opt.onclick = e => {
+    e.stopPropagation();
+    setSize(opt.dataset.size || 190, true, true);
+    closeHdrMobSizeMenu();
+  };
+});
+document.addEventListener('click', e => {
+  const wrap = $('hdrMobSizeWrap');
+  if (wrap && wrap.classList.contains('open') && !wrap.contains(e.target)) {
+    closeHdrMobSizeMenu();
   }
 });
 
@@ -7726,6 +7752,155 @@ function renderAuthProvidersInProfileModal() {
   pForm.append(passInp, savePassBtn);
   pRow.append(pForm);
   box.append(pRow);
+
+  // 3. Смена электронной почты (с обязательным подтверждением на новом ящике)
+  const eRow = el('div', 'auth-provider-row');
+  eRow.style.flexDirection = 'column';
+  eRow.style.alignItems = 'stretch';
+  const eTop = el('div', 'row');
+  eTop.style.justifyContent = 'space-between';
+  const eLeft = el('div');
+  const verifiedBadgeText = curUser.emailVerified ? '✓ Подтверждена' : '⚠ Не подтверждена';
+  const eTitle = el('b', null, 'Смена электронной почты');
+  const eSub = el('div', 'meta', emailStr ? `Текущая почта: ${emailStr}` : 'Почта пока не указана');
+  eSub.style.margin = '2px 0 0';
+  eLeft.append(eTitle, eSub);
+  eTop.append(eLeft);
+  if (emailStr) {
+    const vBadge = el('span', 'auth-provider-badge', verifiedBadgeText);
+    if (!curUser.emailVerified) {
+      vBadge.style.background = 'rgba(245,158,11,.14)';
+      vBadge.style.color = '#fbbf24';
+      vBadge.style.borderColor = 'rgba(245,158,11,.35)';
+    }
+    eTop.append(vBadge);
+  }
+  eRow.append(eTop);
+
+  const eForm = el('div', 'row');
+  eForm.style.marginTop = '6px';
+  eForm.style.gap = '8px';
+  const newEmailInp = el('input');
+  newEmailInp.id = 'pfChangeEmailInp';
+  newEmailInp.type = 'email';
+  newEmailInp.placeholder = 'Новый Email (придёт письмо со ссылкой)';
+  newEmailInp.style.flex = '1';
+  const changeEmailBtn = el('button', 'btn btn-s', 'Сменить почту');
+  changeEmailBtn.id = 'pfChangeEmailBtn';
+  changeEmailBtn.type = 'button';
+  changeEmailBtn.style.cssText = 'padding:7px 12px;font-size:12px;white-space:nowrap';
+  const eHint = el('div', 'auth-email-change-hint', 'На новый адрес придёт ссылка подтверждения. После перехода по ней старая почта перестанет принимать вход, а будущие коды будут приходить на новую.');
+  eHint.id = 'pfChangeEmailHint';
+
+  changeEmailBtn.onclick = async () => {
+    const nextEmail = (newEmailInp.value || '').trim();
+    if (!nextEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(nextEmail)) {
+      eHint.className = 'auth-email-change-hint err';
+      eHint.textContent = 'Укажи корректный новый адрес электронной почты.';
+      return toast('Укажи корректный новый Email', true);
+    }
+    if (emailStr && nextEmail.toLowerCase() === emailStr.toLowerCase()) {
+      eHint.className = 'auth-email-change-hint err';
+      eHint.textContent = 'Новый адрес совпадает с текущим.';
+      return toast('Этот Email уже привязан к аккаунту', true);
+    }
+
+    changeEmailBtn.disabled = true;
+    try {
+      let reauthed = false;
+      if (hasPassword && emailStr) {
+        let passInputEl = null;
+        let googleDone = false;
+        const confirmed = await dlgOpen(() => {
+          $('dlgTitle').textContent = 'Подтверждение смены почты';
+          $('dlgText').textContent = `Чтобы отправить письмо подтверждения на ${nextEmail}, подтверди текущий аккаунт (${emailStr}):`;
+          const body = $('dlgBody');
+          body.replaceChildren();
+          if (hasGoogle) {
+            const gReBtn = el('button', 'btn btn-s', '🔐 Подтвердить через Google');
+            gReBtn.type = 'button';
+            gReBtn.style.cssText = 'width:100%;font-size:13px;padding:9px 12px';
+            gReBtn.onclick = async () => {
+              try {
+                const prov = new GoogleAuthProvider();
+                prov.setCustomParameters({ prompt: 'select_account', login_hint: emailStr });
+                await reauthenticateWithPopup(auth.currentUser, prov);
+                googleDone = true;
+                gReBtn.textContent = '✓ Подтверждено через Google';
+                gReBtn.disabled = true;
+              } catch (err) {
+                if (err.code !== 'auth/popup-closed-by-user') toast('Ошибка подтверждения Google: ' + (err.message || err.code), true);
+              }
+            };
+            body.append(gReBtn);
+          }
+          passInputEl = el('input');
+          passInputEl.type = 'password';
+          passInputEl.placeholder = 'Текущий пароль от аккаунта';
+          body.append(passInputEl);
+        }, 'Отправить письмо', false, () => ({
+          pass: (passInputEl?.value || '').trim(),
+          googleDone
+        }));
+        if (!confirmed) return;
+        if (confirmed.googleDone) {
+          reauthed = true;
+        } else {
+          if (!confirmed.pass) {
+            eHint.className = 'auth-email-change-hint err';
+            eHint.textContent = 'Нужно ввести текущий пароль или подтвердить через Google.';
+            return toast('Введи текущий пароль для подтверждения', true);
+          }
+          const cred = EmailAuthProvider.credential(emailStr, confirmed.pass);
+          await reauthenticateWithCredential(auth.currentUser, cred);
+          reauthed = true;
+        }
+      } else if (hasGoogle) {
+        const prov = new GoogleAuthProvider();
+        prov.setCustomParameters({ prompt: 'select_account', login_hint: emailStr || undefined });
+        await reauthenticateWithPopup(auth.currentUser, prov);
+        reauthed = true;
+      }
+
+      if (!reauthed && emailStr) {
+        return toast('Не удалось подтвердить личность перед сменой почты.', true);
+      }
+
+      if (typeof verifyBeforeUpdateEmail !== 'function') {
+        throw new Error('Функция подтверждения почты недоступна в офлайн-режиме');
+      }
+      await verifyBeforeUpdateEmail(auth.currentUser, nextEmail);
+      newEmailInp.value = '';
+      eHint.className = 'auth-email-change-hint ok';
+      eHint.textContent = `✓ Письмо со ссылкой подтверждения отправлено на ${nextEmail}. Перейди по ссылке из письма (проверь также папку «Спам»), после чего перезайди или обнови страницу — новой почтой станет ${nextEmail}, а старая перестанет работать.`;
+      toast(`Ссылка подтверждения отправлена на ${nextEmail}!`);
+    } catch (e) {
+      const code = String(e?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') return;
+      let msg = e?.message || code || 'Неизвестная ошибка';
+      if (code === 'auth/email-already-in-use') {
+        msg = 'Этот адрес уже занят другим аккаунтом.';
+      } else if (code === 'auth/invalid-email') {
+        msg = 'Некорректный формат электронной почты.';
+      } else if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        msg = 'Неверный текущий пароль.';
+      } else if (code === 'auth/requires-recent-login') {
+        msg = 'Выйди и заново войди в аккаунт, затем повтори смену почты.';
+      } else if (code === 'auth/too-many-requests') {
+        msg = 'Слишком много запросов. Подожди немного и попробуй снова.';
+      } else if (code === 'auth/operation-not-allowed') {
+        msg = 'В настройках Firebase нужно включить «Email enumeration / Update email verification».';
+      }
+      eHint.className = 'auth-email-change-hint err';
+      eHint.textContent = msg;
+      toast(msg, true);
+    } finally {
+      changeEmailBtn.disabled = false;
+    }
+  };
+  eForm.append(newEmailInp, changeEmailBtn);
+  eRow.append(eForm, eHint);
+  box.append(eRow);
 }
 
 function pfOpen() {
@@ -8616,11 +8791,27 @@ function detailExtra(id) {
   simB.type = 'button';
   const simContainer = el('div', 'chips');
   simContainer.style.width = '100%';
+  simContainer.style.display = 'none';
+  let simLoaded = false;
+  let simExpanded = false;
   simB.onclick = async () => {
+    if (simLoaded) {
+      simExpanded = !simExpanded;
+      simContainer.style.display = simExpanded ? 'flex' : 'none';
+      simB.textContent = simExpanded ? '🔗 Похожие ▴' : '🔗 Похожие ▾';
+      return;
+    }
     simB.disabled = true;
     simB.textContent = '⏳ Ищу похожие…';
-    await loadSimilarTitlesIntoBox(i, simContainer);
-    simB.textContent = '🔗 Похожие ✓';
+    simContainer.style.display = 'flex';
+    try {
+      await loadSimilarTitlesIntoBox(i, simContainer);
+      simLoaded = true;
+      simExpanded = true;
+      simB.textContent = '🔗 Похожие ▴';
+    } finally {
+      simB.disabled = false;
+    }
   };
   box.append(simB);
 

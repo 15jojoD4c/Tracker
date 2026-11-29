@@ -24,12 +24,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261266" as="script">
-<link rel="preload" href="./app_core.js?v=20261266" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261266" as="script">
-<link rel="preload" href="./app.js?v=20261266" as="script">
-<link rel="stylesheet" href="./style.css?v=20261266">
-<link rel="stylesheet" href="./mobile.css?v=20261266" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261267" as="script">
+<link rel="preload" href="./app_core.js?v=20261267" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261267" as="script">
+<link rel="preload" href="./app.js?v=20261267" as="script">
+<link rel="stylesheet" href="./style.css?v=20261267">
+<link rel="stylesheet" href="./mobile.css?v=20261267" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -67,7 +67,14 @@
         <input type="file" id="importFile" accept=".json" onchange="importData(event)">
         <input type="file" id="malXmlFile" accept=".xml,.json" onchange="importMalXml(event)">
         <select id="sizeSel" title="Размер карточек" aria-label="Размер карточек"><option value="150">Мелкие карточки</option><option value="190">Средние карточки</option><option value="240">Крупные карточки</option></select>
-        <button class="btn btn-s hdr-mob-size-btn" id="hdrMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек">⊞ 2</button>
+        <div class="hdr-mob-size-wrap" id="hdrMobSizeWrap">
+          <button class="btn btn-s hdr-mob-size-btn" id="hdrMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек" aria-haspopup="true" aria-expanded="false">⊞ Средние ▾</button>
+          <div class="hdr-mob-size-pop" id="hdrMobSizePop" role="menu" aria-label="Выбор размера карточек">
+            <button type="button" data-size="150" role="menuitemradio" aria-checked="false"><span>Мелкие карточки</span><small>3 в ряд</small></button>
+            <button type="button" data-size="190" role="menuitemradio" aria-checked="true"><span>Средние карточки</span><small>2 в ряд</small></button>
+            <button type="button" data-size="240" role="menuitemradio" aria-checked="false"><span>Крупные карточки</span><small>1 в ряд</small></button>
+          </div>
+        </div>
         <button class="btn" id="openModalBtn" type="button" aria-label="Добавить тайтл"><span class="add-btn-plus">+</span><span class="add-btn-lbl"> Добавить</span></button>
         <div class="acc">
           <button class="av" id="accBtn" title="Аккаунт и настройки" aria-haspopup="true"><img id="hdrAvatar" referrerpolicy="no-referrer" alt=""></button>
@@ -141,7 +148,6 @@
             <option value="rare">Малоизвестные</option>
           </select>
           <button class="tb" id="cgFltBtn" type="button" aria-expanded="false">Фильтры ▾</button>
-          <button class="tb mob-size-btn" id="cgMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек">⊞ 2</button>
           <div class="pick-menu-wrap" id="cgPickMenuWrap">
             <button class="btn" id="cgPickMenuBtn" type="button">Подобрать ▾</button>
             <div class="pick-menu-pop" id="cgPickMenuPop">
@@ -355,7 +361,6 @@
             <option>Брошено</option>
           </select>
           <button class="btn btn-s" id="viewBtn" type="button" title="Переключить вид: Сетка ↔ Список">Вид: Сетка</button>
-          <button class="btn btn-s mob-size-btn" id="colMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек">⊞ 2</button>
           <button class="btn btn-s" id="selBtn" type="button">Выбрать</button>
           <div class="toolbar-more-wrap" id="colMoreWrap">
             <button class="btn btn-s" id="colMoreBtn" type="button">Дополнительно ▾</button>
@@ -831,6 +836,10 @@
           </div>
         </div>
       </div>
+      <div id="charPopExtWrap" class="char-pop-ext-wrap" style="display:none">
+        <div id="charPopFactsRow" class="char-pop-facts"></div>
+        <div id="charPopBioBox" class="char-pop-bio-box"></div>
+      </div>
       <div style="margin-top:16px">
         <button type="button" class="btn btn-s" id="favCharToggleBtn" style="width:100%">❤ Добавить персонажа в любимые</button>
       </div>
@@ -929,7 +938,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261266";
+const APP_VER = "20261267";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1195,7 +1204,7 @@ try {
     EmailAuthProvider: { credential: () => ({}) },
     signInWithPopup: noop, signInWithRedirect: noop, getRedirectResult: () => Promise.resolve(null),
     linkWithPopup: noop, linkWithCredential: noop, reauthenticateWithPopup: noop, reauthenticateWithCredential: noop,
-    updatePassword: noop, signOut: noop,
+    updatePassword: noop, verifyBeforeUpdateEmail: noop, signOut: noop,
     onAuthStateChanged: (_a, cb) => {
       let cachedUid = "";
       try { cachedUid = localStorage.getItem("lastCloudUid") || ""; } catch (err) {}

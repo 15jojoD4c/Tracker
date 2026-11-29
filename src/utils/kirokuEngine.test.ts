@@ -736,3 +736,80 @@ test('validateLoadedChunks detects incomplete or missing cloud chunks so partial
   assert.equal(KirokuEngine.validateLoadedChunks(corrupted, 2).valid, false);
 });
 
+test('getGridSizeMobileMeta provides readable PC-style labels without breaking grid columns', () => {
+  const sm = KirokuEngine.getGridSizeMobileMeta(150);
+  const md = KirokuEngine.getGridSizeMobileMeta(190);
+  const lg = KirokuEngine.getGridSizeMobileMeta(240);
+  assert.equal(sm.cols, 3);
+  assert.equal(sm.label, 'Мелкие');
+  assert.equal(md.cols, 2);
+  assert.equal(md.label, 'Средние');
+  assert.equal(lg.cols, 1);
+  assert.equal(lg.label, 'Крупные');
+});
+
+test('resolveSwipeNextMainTab switches between catalog, collection, and profile only on clear horizontal swipes', () => {
+  assert.deepEqual(KirokuEngine.resolveSwipeNextMainTab('catalog', -90, 10, 220), {
+    shouldSwitch: true,
+    nextTab: 'collection',
+    direction: 1
+  });
+  assert.deepEqual(KirokuEngine.resolveSwipeNextMainTab('collection', -90, 12, 240), {
+    shouldSwitch: true,
+    nextTab: 'profile',
+    direction: 1
+  });
+  assert.deepEqual(KirokuEngine.resolveSwipeNextMainTab('profile', 90, 15, 240), {
+    shouldSwitch: true,
+    nextTab: 'collection',
+    direction: -1
+  });
+  // Cannot swipe past edges
+  assert.equal(KirokuEngine.resolveSwipeNextMainTab('catalog', 120, 5, 200).shouldSwitch, false);
+  assert.equal(KirokuEngine.resolveSwipeNextMainTab('profile', -120, 5, 200).shouldSwitch, false);
+  // Reject vertical scroll, diagonal gesture, short tap, or slow drag
+  assert.equal(KirokuEngine.resolveSwipeNextMainTab('catalog', -80, 75, 200).shouldSwitch, false);
+  assert.equal(KirokuEngine.resolveSwipeNextMainTab('catalog', -35, 2, 150).shouldSwitch, false);
+  assert.equal(KirokuEngine.resolveSwipeNextMainTab('catalog', -100, 5, 900).shouldSwitch, false);
+});
+
+test('areCatalogHistorySnapshotsEquivalent detects matching filters regardless of tag order', () => {
+  const a = {
+    g: 'Аниме',
+    q: 'Берсерк',
+    tags: [['g:Action', 1], ['g:Drama', 1]],
+    mode: 'top',
+    ongOnly: false
+  };
+  const b = {
+    g: 'Аниме',
+    q: 'Берсерк',
+    tags: [['g:Drama', 1], ['g:Action', 1]],
+    mode: 'top',
+    ongOnly: false
+  };
+  const c = { ...b, mode: 'actual' };
+  assert.equal(KirokuEngine.areCatalogHistorySnapshotsEquivalent(a, b), true);
+  assert.equal(KirokuEngine.areCatalogHistorySnapshotsEquivalent(a, c), false);
+});
+
+test('parseCharacterExtendedInfo lifts metadata facts and masks AniList/Shikimori spoilers safely', () => {
+  const parsed = KirokuEngine.parseCharacterExtendedInfo({
+    gender: 'Male',
+    bloodType: 'O',
+    dateOfBirth: { year: 2000, month: 7, day: 7 },
+    description: 'Height: 160 cm\nAge: 14\n<b>Киллуа</b> — наследник семьи ~!Золдик и близкий друг Гона!~.\n[spoiler=Арка муравьёв]Он удалил иглу Иллуми.[/spoiler]'
+  });
+  assert.equal(parsed.birthday, '7 июля 2000');
+  assert.equal(parsed.height, '160 см');
+  assert.equal(parsed.age, '14');
+  assert.equal(parsed.gender, 'Мужской');
+  assert.equal(parsed.bloodType, 'O');
+  assert.equal(parsed.hasSpoilers, true);
+  assert.equal(parsed.segments.some((s: { isSpoiler: boolean }) => s.isSpoiler), true);
+  assert.equal(parsed.plainTextNoSpoiler.includes('Золдик'), false);
+  assert.equal(parsed.plainTextNoSpoiler.includes('иглу'), false);
+  assert.equal(parsed.plainTextNoSpoiler.includes('<b>'), false);
+});
+
+

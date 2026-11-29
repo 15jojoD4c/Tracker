@@ -394,9 +394,37 @@
 
   function getGridSizeMobileMeta(val) {
     const n = normalizeGridSize(val);
-    if (n === 150) return { key: 'sm', cols: 3, shortLabel: '⊞ 3', fullLabel: 'Мелкие (3 в ряд)' };
-    if (n === 240) return { key: 'lg', cols: 1, shortLabel: '⊞ 1', fullLabel: 'Крупные (1 в ряд)' };
-    return { key: 'md', cols: 2, shortLabel: '⊞ 2', fullLabel: 'Средние (2 в ряд)' };
+    if (n === 150) {
+      return {
+        key: 'sm',
+        cols: 3,
+        label: 'Мелкие',
+        pcLabel: 'Мелкие карточки',
+        colsLabel: '3 в ряд',
+        shortLabel: '⊞ Мелкие ▾',
+        fullLabel: 'Мелкие (3 в ряд)'
+      };
+    }
+    if (n === 240) {
+      return {
+        key: 'lg',
+        cols: 1,
+        label: 'Крупные',
+        pcLabel: 'Крупные карточки',
+        colsLabel: '1 в ряд',
+        shortLabel: '⊞ Крупные ▾',
+        fullLabel: 'Крупные (1 в ряд)'
+      };
+    }
+    return {
+      key: 'md',
+      cols: 2,
+      label: 'Средние',
+      pcLabel: 'Средние карточки',
+      colsLabel: '2 в ряд',
+      shortLabel: '⊞ Средние ▾',
+      fullLabel: 'Средние (2 в ряд)'
+    };
   }
 
   const SYSTEM_MANUAL_LIST_KEY = '__sys_manual__';
@@ -7382,6 +7410,219 @@
     return rank(b) > rank(a) ? b : a;
   }
 
+  const MAIN_TABS_SWIPE_ORDER = ['catalog', 'collection', 'profile'];
+
+  function resolveSwipeNextMainTab(currentTab, dx, dy, dt, opts = {}) {
+    const cur = MAIN_TABS_SWIPE_ORDER.includes(currentTab) ? currentTab : 'catalog';
+    const minDx = Number(opts.minDx) > 0 ? Number(opts.minDx) : 64;
+    const maxDy = Number(opts.maxDy) > 0 ? Number(opts.maxDy) : 95;
+    const maxDt = Number(opts.maxDt) > 0 ? Number(opts.maxDt) : 650;
+    const minRatio = Number(opts.minRatio) > 0 ? Number(opts.minRatio) : 1.45;
+
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+      return { shouldSwitch: false, nextTab: cur, direction: 0 };
+    }
+    if (Number.isFinite(dt) && dt > maxDt) {
+      return { shouldSwitch: false, nextTab: cur, direction: 0 };
+    }
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    if (absX < minDx || absY > maxDy || absX < absY * minRatio) {
+      return { shouldSwitch: false, nextTab: cur, direction: 0 };
+    }
+
+    const curIdx = MAIN_TABS_SWIPE_ORDER.indexOf(cur);
+    const step = dx < 0 ? 1 : -1;
+    const nextIdx = curIdx + step;
+    if (nextIdx < 0 || nextIdx >= MAIN_TABS_SWIPE_ORDER.length) {
+      return { shouldSwitch: false, nextTab: cur, direction: 0 };
+    }
+    return {
+      shouldSwitch: true,
+      nextTab: MAIN_TABS_SWIPE_ORDER[nextIdx],
+      direction: step
+    };
+  }
+
+  function areCatalogHistorySnapshotsEquivalent(snapA, snapB) {
+    if (!snapA || !snapB || typeof snapA !== 'object' || typeof snapB !== 'object') return false;
+    const a = buildCatalogHistorySnapshot(snapA);
+    const b = buildCatalogHistorySnapshot(snapB);
+    const scalarKeys = ['g', 'q', 'mode', 'kind', 'animeKind', 'videoKind', 'year', 'year2', 'len', 'country', 'age', 'min', 'ongOnly', 'finOnly', 'hide'];
+    for (const k of scalarKeys) {
+      if (a[k] !== b[k]) return false;
+    }
+    const creatorA = a.creator ? `${a.creator.kindType}|${a.creator.nameStr}|${a.creator.itemCat}` : '';
+    const creatorB = b.creator ? `${b.creator.kindType}|${b.creator.nameStr}|${b.creator.itemCat}` : '';
+    if (creatorA !== creatorB) return false;
+    const tagsA = Array.isArray(a.tags) ? [...a.tags].map(t => `${t[0]}:${t[1]}`).sort() : [];
+    const tagsB = Array.isArray(b.tags) ? [...b.tags].map(t => `${t[0]}:${t[1]}`).sort() : [];
+    if (tagsA.length !== tagsB.length) return false;
+    for (let i = 0; i < tagsA.length; i++) {
+      if (tagsA[i] !== tagsB[i]) return false;
+    }
+    return true;
+  }
+
+  const RU_GEN_MONTHS = [
+    '', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
+  ];
+
+  function formatCharacterBirthdayRu(dobOrStr) {
+    if (!dobOrStr) return '';
+    if (typeof dobOrStr === 'object') {
+      const y = Number(dobOrStr.year) || 0;
+      const m = Number(dobOrStr.month) || 0;
+      const d = Number(dobOrStr.day) || 0;
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return y > 0 ? `${d} ${RU_GEN_MONTHS[m]} ${y}` : `${d} ${RU_GEN_MONTHS[m]}`;
+      }
+      if (y > 0) return String(y);
+      return '';
+    }
+    const s = String(dobOrStr || '').trim();
+    if (!s) return '';
+    const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (iso) {
+      const m = Number(iso[2]);
+      const d = Number(iso[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return `${d} ${RU_GEN_MONTHS[m]} ${iso[1]}`;
+      }
+    }
+    return s;
+  }
+
+  function translateCharacterGenderRu(rawGender) {
+    const g = String(rawGender || '').trim();
+    if (!g) return '';
+    const low = g.toLowerCase();
+    if (low === 'male' || low === 'man') return 'Мужской';
+    if (low === 'female' || low === 'woman') return 'Женский';
+    if (low === 'non-binary' || low === 'nonbinary') return 'Небинарный';
+    return g;
+  }
+
+  function decodeHtmlEntitiesBasic(str) {
+    return String(str || '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'");
+  }
+
+  function splitCharacterSpoilerSegments(rawText) {
+    const src = String(rawText || '');
+    if (!src.trim()) return [];
+    // Поддерживаем AniList (~!...!~) и Shikimori/BBCode ([spoiler]...[/spoiler], [spoiler=...]...[/spoiler])
+    const tokenRe = /~!([\s\S]*?)!~|\[spoiler(?:=[^\]]*)?\]([\s\S]*?)\[\/spoiler\]/gi;
+    const out = [];
+    let lastIdx = 0;
+    let m;
+    while ((m = tokenRe.exec(src)) !== null) {
+      if (m.index > lastIdx) {
+        const before = src.slice(lastIdx, m.index).trim();
+        if (before) out.push({ text: before, isSpoiler: false });
+      }
+      const inner = String(m[1] != null ? m[1] : (m[2] != null ? m[2] : '')).trim();
+      if (inner) out.push({ text: inner, isSpoiler: true });
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < src.length) {
+      const tail = src.slice(lastIdx).trim();
+      if (tail) out.push({ text: tail, isSpoiler: false });
+    }
+    return out;
+  }
+
+  function parseCharacterExtendedInfo(raw = {}) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    let desc = String(r.description || r.bio || r.about || '').trim();
+
+    // Преобразуем BBCode/HTML-ссылки [character=123]Имя[/character] -> Имя и <br> -> \n
+    desc = desc
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+      .replace(/<\/?(?:p|div|b|strong|i|em|u|span|h[1-6])[^>]*>/gi, '')
+      .replace(/\[character=\d+\]([\s\S]*?)\[\/character\]/gi, '$1')
+      .replace(/\[(?:url|b|i|u|s|quote)(?:=[^\]]*)?\]([\s\S]*?)\[\/(?:url|b|i|u|s|quote)\]/gi, '$1')
+      .replace(/\[(?:b|i|u|s)\]/gi, '')
+      .replace(/\[\/(?:b|i|u|s)\]/gi, '');
+    desc = decodeHtmlEntitiesBasic(desc);
+    // Убираем markdown жирный/курсив/ссылки вида __текст__ или **текст** или [текст](url)
+    desc = desc
+      .replace(/\[([^\]]+)\]\((?:https?:\/\/[^)]+)\)/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1');
+
+    let age = String(r.age || '').trim();
+    let height = String(r.height || '').trim();
+    let bloodType = String(r.bloodType || '').trim();
+    let birthday = formatCharacterBirthdayRu(r.dateOfBirth || r.birthday || r.birthdayStr);
+    const gender = translateCharacterGenderRu(r.gender);
+    const placeOfBirth = String(r.placeOfBirth || '').trim();
+
+    // Поднимаем структурированные строки из начала биографии (формат AniList/MAL/Shikimori) в аккуратные мета-бейджи
+    const lines = desc.split(/\r?\n/);
+    const keptLines = [];
+    for (const line of lines) {
+      const cleanLine = line.trim();
+      const mBirth = cleanLine.match(/^(?:Birthdate|Birthday|Date of Birth|День рождения|Дата рождения)\s*:\s*(.+)$/i);
+      if (mBirth) {
+        if (!birthday) birthday = formatCharacterBirthdayRu(mBirth[1].trim());
+        continue;
+      }
+      const mAge = cleanLine.match(/^(?:Age|Возраст)\s*:\s*(.+)$/i);
+      if (mAge) {
+        if (!age) age = mAge[1].trim();
+        continue;
+      }
+      const mHeight = cleanLine.match(/^(?:Height|Рост)\s*:\s*(.+)$/i);
+      if (mHeight) {
+        if (!height) height = mHeight[1].trim().replace(/\bcm\b/i, 'см');
+        continue;
+      }
+      const mBlood = cleanLine.match(/^(?:Blood\s*Type|Группа крови)\s*:\s*(.+)$/i);
+      if (mBlood) {
+        if (!bloodType) bloodType = mBlood[1].trim();
+        continue;
+      }
+      keptLines.push(line);
+    }
+
+    desc = keptLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (height && /\bcm\b/i.test(height)) height = height.replace(/\bcm\b/i, 'см');
+
+    const segments = splitCharacterSpoilerSegments(desc);
+    const hasSpoilers = segments.some(s => s.isSpoiler);
+    const plainTextNoSpoiler = segments.filter(s => !s.isSpoiler).map(s => s.text).join('\n\n').trim();
+
+    const facts = [];
+    if (birthday) facts.push({ key: 'birthday', label: 'День рождения', value: birthday });
+    if (age) facts.push({ key: 'age', label: 'Возраст', value: age });
+    if (height) facts.push({ key: 'height', label: 'Рост', value: height });
+    if (gender) facts.push({ key: 'gender', label: 'Пол', value: gender });
+    if (bloodType) facts.push({ key: 'bloodType', label: 'Группа крови', value: bloodType });
+    if (placeOfBirth) facts.push({ key: 'placeOfBirth', label: 'Место рождения', value: placeOfBirth });
+
+    return {
+      facts,
+      birthday,
+      age,
+      height,
+      gender,
+      bloodType,
+      placeOfBirth,
+      segments,
+      hasSpoilers,
+      plainTextNoSpoiler,
+      hasDescription: segments.length > 0
+    };
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -7579,7 +7820,12 @@
     pickBestPosterForMergedItem,
     pickBestExtRatingForMergedItem,
     splitDuplicateGroupsByAutoEligibility,
-    deduplicateFranchiseParts
+    deduplicateFranchiseParts,
+    resolveSwipeNextMainTab,
+    areCatalogHistorySnapshotsEquivalent,
+    parseCharacterExtendedInfo,
+    splitCharacterSpoilerSegments,
+    formatCharacterBirthdayRu
   };
 
   if (typeof module !== 'undefined' && module.exports) {

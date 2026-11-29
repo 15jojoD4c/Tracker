@@ -3904,8 +3904,245 @@ function enableDragToScroll(trackEl) {
 }
 
 const seiyuuRuCache = new Map();
+const _charDetailsCache = new Map();
+let _charPopupReqTok = 0;
+
+async function loadCharacterExtendedDetails(ch) {
+  if (!ch || typeof ch !== 'object') return null;
+  const cacheKey = [
+    ch.isLiveActor ? 'tmdb' : 'ani',
+    ch.aniCharId || '',
+    ch.shikiCharId || '',
+    ch.malCharId || '',
+    ch.tmdbPersonId || '',
+    String(ch.enName || ch.name || '').trim().toLowerCase()
+  ].join('|');
+  if (_charDetailsCache.has(cacheKey)) {
+    return _charDetailsCache.get(cacheKey);
+  }
+
+  const raw = {
+    gender: ch.gender || '',
+    age: ch.age || '',
+    bloodType: ch.bloodType || '',
+    dateOfBirth: ch.dateOfBirth || null,
+    placeOfBirth: '',
+    description: ''
+  };
+
+  if (ch.isLiveActor) {
+    const tmdbPersonId = Number(ch.tmdbPersonId) || 0;
+    const tk = typeof getActiveTmdbKey === 'function' ? getActiveTmdbKey() : '';
+    if (tmdbPersonId > 0 && tk && typeof fetchTmdbJson === 'function') {
+      try {
+        const ruData = await fetchTmdbJson(
+          `https://api.themoviedb.org/3/person/${tmdbPersonId}?api_key=${encodeURIComponent(tk)}&language=ru-RU`,
+          4200
+        );
+        if (ruData && typeof ruData === 'object') {
+          if (ruData.birthday) raw.birthday = ruData.birthday;
+          if (ruData.place_of_birth) raw.placeOfBirth = ruData.place_of_birth;
+          if (ruData.gender === 1) raw.gender = 'female';
+          else if (ruData.gender === 2) raw.gender = 'male';
+          else if (ruData.gender === 3) raw.gender = 'non-binary';
+          if (ruData.biography) raw.description = ruData.biography;
+        }
+        if (!raw.description) {
+          const enData = await fetchTmdbJson(
+            `https://api.themoviedb.org/3/person/${tmdbPersonId}?api_key=${encodeURIComponent(tk)}&language=en-US`,
+            4200
+          );
+          if (enData && typeof enData === 'object') {
+            if (!raw.birthday && enData.birthday) raw.birthday = enData.birthday;
+            if (!raw.placeOfBirth && enData.place_of_birth) raw.placeOfBirth = enData.place_of_birth;
+            if (!raw.gender && enData.gender === 1) raw.gender = 'female';
+            else if (!raw.gender && enData.gender === 2) raw.gender = 'male';
+            if (enData.biography) raw.description = enData.biography;
+          }
+        }
+      } catch (e) {}
+    }
+  } else {
+    let shikiDesc = '';
+    let resolvedShikiId = Number(ch.shikiCharId) || 0;
+    let resolvedMalCharId = Number(ch.malCharId) || 0;
+    const targetName = String(ch.enName || ch.name || '').trim();
+    const normTarget = targetName ? ruN(targetName) : '';
+
+    // 1. Shikimori (без VPN + готовое описание на русском, если есть)
+    try {
+      if (resolvedShikiId > 0 && typeof shiki === 'function') {
+        const sc = await shiki(`/api/characters/${resolvedShikiId}`);
+        if (sc && typeof sc === 'object') {
+          if (!resolvedMalCharId && Number(sc.id) > 0) resolvedMalCharId = Number(sc.id);
+          if (sc.description) shikiDesc = String(sc.description).trim();
+        }
+      } else if (normTarget && typeof shikiGraphQL === 'function') {
+        const gRes = await shikiGraphQL(
+          'query($s:String){characters(search:$s,limit:5){id malId name russian description}}',
+          { s: targetName }
+        );
+        const list = Array.isArray(gRes?.characters) ? gRes.characters : [];
+        const hit = list.find(c => ruN(c?.name || '') === normTarget || ruN(c?.russian || '') === normTarget) || list[0];
+        if (hit) {
+          if (!resolvedShikiId && Number(hit.id) > 0) resolvedShikiId = Number(hit.id);
+          if (!resolvedMalCharId && Number(hit.malId) > 0) resolvedMalCharId = Number(hit.malId);
+          if (hit.description) shikiDesc = String(hit.description).trim();
+        }
+      }
+    } catch (e) {}
+
+    // 2. AniList GraphQL (полные метаданные: возраст, пол, дата рождения, группа крови + подробное описание со спойлерами)
+    let aniDesc = '';
+    const needAniFacts = !raw.gender || !raw.age || !raw.bloodType || !raw.dateOfBirth;
+    if ((needAniFacts || !shikiDesc) && typeof isAniListBlockedNow === 'function' && !isAniListBlockedNow() && typeof fetchAniListGraphQL === 'function') {
+      const aniId = Number(ch.aniCharId) || 0;
+      if (aniId > 0 || normTarget) {
+        try {
+          const q = aniId > 0
+            ? 'query($id:Int){Character(id:$id){id name{full native} description(asHtml:false) gender age bloodType dateOfBirth{year month day}}}'
+            : 'query($s:String){Character(search:$s){id name{full native} description(asHtml:false) gender age bloodType dateOfBirth{year month day}}}';
+          const vars = aniId > 0 ? { id: aniId } : { s: targetName };
+          const aj = await fetchAniListGraphQL(q, vars, 2800);
+          const ac = aj?.data?.Character || null;
+          if (ac && (aniId > 0 || (normTarget && (ruN(ac.name?.full || '') === normTarget || ruN(ac.name?.full || '').includes(normTarget))))) {
+            if (!raw.gender && ac.gender) raw.gender = ac.gender;
+            if (!raw.age && ac.age) raw.age = ac.age;
+            if (!raw.bloodType && ac.bloodType) raw.bloodType = ac.bloodType;
+            if (!raw.dateOfBirth && ac.dateOfBirth) raw.dateOfBirth = ac.dateOfBirth;
+            if (ac.description) aniDesc = String(ac.description).trim();
+          }
+        } catch (e) {}
+      }
+    }
+
+    // 3. Jikan v4 fallback (если не хватило ни Shikimori, ни AniList)
+    let jikanDesc = '';
+    if (!shikiDesc && !aniDesc && resolvedMalCharId > 0 && typeof _jikanJson === 'function') {
+      try {
+        const jd = await _jikanJson(`https://api.jikan.moe/v4/characters/${resolvedMalCharId}/full`, 4200);
+        if (jd?.data?.about) jikanDesc = String(jd.data.about).trim();
+      } catch (e) {}
+    }
+
+    if (shikiDesc && hasRu(shikiDesc)) {
+      raw.description = shikiDesc;
+    } else if (aniDesc) {
+      raw.description = aniDesc;
+    } else if (shikiDesc) {
+      raw.description = shikiDesc;
+    } else if (jikanDesc) {
+      raw.description = jikanDesc;
+    }
+  }
+
+  if (raw.placeOfBirth && !hasRu(raw.placeOfBirth) && typeof ruChunk === 'function') {
+    try {
+      const trPlace = await ruChunk(raw.placeOfBirth);
+      if (hasRu(trPlace)) raw.placeOfBirth = trPlace.trim();
+    } catch (e) {}
+  }
+
+  const parsed = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseCharacterExtendedInfo === 'function')
+    ? KirokuEngine.parseCharacterExtendedInfo(raw)
+    : {
+        facts: [],
+        segments: raw.description ? [{ text: String(raw.description), isSpoiler: false }] : [],
+        hasSpoilers: false,
+        hasDescription: Boolean(raw.description)
+      };
+
+  // Переводим открытые не-русские абзацы сразу; спойлеры — лениво при раскрытии (чтобы не тратить лишние запросы)
+  if (Array.isArray(parsed.segments) && parsed.segments.length && typeof ruTranslate === 'function') {
+    for (const seg of parsed.segments) {
+      if (!seg.isSpoiler && seg.text && !hasRu(seg.text)) {
+        try {
+          const sample = seg.text.length > 2600 ? seg.text.slice(0, 2600) + '…' : seg.text;
+          const tr = await ruTranslate(sample);
+          if (tr && hasRu(tr)) seg.text = tr.trim();
+        } catch (e) {}
+      }
+    }
+  }
+
+  _charDetailsCache.set(cacheKey, parsed);
+  if (_charDetailsCache.size > 120) {
+    _charDetailsCache.delete(_charDetailsCache.keys().next().value);
+  }
+  return parsed;
+}
+
+function renderCharacterExtendedUI(extWrap, factsRow, bioBox, info, isLoading = false) {
+  if (!extWrap || !factsRow || !bioBox) return;
+  factsRow.replaceChildren();
+  bioBox.replaceChildren();
+
+  const facts = Array.isArray(info?.facts) ? info.facts : [];
+  facts.forEach(f => {
+    const pill = el('span', 'char-pop-fact-pill');
+    pill.append(el('span', null, `${f.label}:`), el('b', null, String(f.value)));
+    factsRow.append(pill);
+  });
+  factsRow.style.display = facts.length ? 'flex' : 'none';
+
+  const segments = Array.isArray(info?.segments) ? info.segments : [];
+  if (isLoading && !segments.length) {
+    const sk = el('div', 'char-pop-bio-loading');
+    sk.setAttribute('aria-hidden', 'true');
+    sk.append(el('div', 'sk-line w96'), el('div', 'sk-line w90'), el('div', 'sk-line w65'));
+    bioBox.append(sk);
+    bioBox.style.display = 'block';
+    extWrap.style.display = 'flex';
+    return;
+  }
+
+  if (!segments.length) {
+    bioBox.style.display = 'none';
+    extWrap.style.display = facts.length ? 'flex' : 'none';
+    return;
+  }
+
+  segments.forEach((seg, idx) => {
+    if (!seg || !seg.text) return;
+    if (!seg.isSpoiler) {
+      if (idx > 0) bioBox.append(document.createTextNode('\n\n'));
+      bioBox.append(document.createTextNode(seg.text));
+      return;
+    }
+    const spWrap = el('div', 'char-pop-spoiler-block');
+    const spBtn = el('button', 'char-pop-spoiler-btn', '👁 Показать спойлер');
+    spBtn.type = 'button';
+    spBtn.setAttribute('aria-expanded', 'false');
+    const spTxt = el('div', 'char-pop-spoiler-text', seg.text);
+    spTxt.hidden = true;
+    spBtn.onclick = async () => {
+      const nextOpen = spTxt.hidden;
+      spTxt.hidden = !nextOpen;
+      spBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+      spBtn.textContent = nextOpen ? 'Скрыть спойлер' : '👁 Показать спойлер';
+      if (nextOpen && !hasRu(seg.text) && typeof ruTranslate === 'function' && !seg._translatedTried) {
+        seg._translatedTried = true;
+        try {
+          const sample = seg.text.length > 2600 ? seg.text.slice(0, 2600) + '…' : seg.text;
+          const tr = await ruTranslate(sample);
+          if (tr && hasRu(tr)) {
+            seg.text = tr.trim();
+            spTxt.textContent = seg.text;
+          }
+        } catch (e) {}
+      }
+    };
+    spWrap.append(spBtn, spTxt);
+    bioBox.append(spWrap);
+  });
+
+  bioBox.style.display = 'block';
+  extWrap.style.display = 'flex';
+}
+
 async function openCharacterPopup(ch) {
-  const modal = $('charPopupModal'); if (!modal) return;
+  const modal = $('charPopupModal'); if (!modal || !ch) return;
+  const reqTok = ++_charPopupReqTok;
   applyPosterImg($('charPopPoster'), ch.img, null);
   const badge = $('charPopBadge');
   badge.textContent = ch.role === 'MAIN' ? 'Главный персонаж' : 'Второстепенный персонаж';
@@ -3931,6 +4168,14 @@ async function openCharacterPopup(ch) {
     }
   }
 
+  const extWrap = $('charPopExtWrap');
+  const factsRow = $('charPopFactsRow');
+  const bioBox = $('charPopBioBox');
+  const initialFactsInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseCharacterExtendedInfo === 'function')
+    ? KirokuEngine.parseCharacterExtendedInfo(ch)
+    : { facts: [], segments: [] };
+  renderCharacterExtendedUI(extWrap, factsRow, bioBox, initialFactsInfo, true);
+
   const vaBlock = $('charPopVaBlock');
   if (ch.vaName) {
     vaBlock.style.display = 'block';
@@ -3940,16 +4185,20 @@ async function openCharacterPopup(ch) {
     $('charPopVaRu').textContent = seiyuuRuCache.get(ch.vaName) || ch.vaName;
     modal.style.display = 'flex';
     if (!hasRu($('charPopVaRu').textContent) && !seiyuuRuCache.has(ch.vaName)) {
-      try {
-        const tr = await ruChunk(ch.vaName);
-        if (hasRu(tr)) { seiyuuRuCache.set(ch.vaName, tr.trim()); if (seiyuuRuCache.size > 150) seiyuuRuCache.delete(seiyuuRuCache.keys().next().value); $('charPopVaRu').textContent = tr.trim(); }
-      } catch (e) {}
+      ruChunk(ch.vaName).then(tr => {
+        if (reqTok !== _charPopupReqTok) return;
+        if (hasRu(tr)) {
+          seiyuuRuCache.set(ch.vaName, tr.trim());
+          if (seiyuuRuCache.size > 150) seiyuuRuCache.delete(seiyuuRuCache.keys().next().value);
+          $('charPopVaRu').textContent = tr.trim();
+        }
+      }).catch(() => {});
     }
     if (!hasRu($('charPopRuName').textContent) && ch.enName) {
-      try {
-        const trC = await ruChunk(ch.enName);
+      ruChunk(ch.enName).then(trC => {
+        if (reqTok !== _charPopupReqTok) return;
         if (hasRu(trC)) $('charPopRuName').textContent = trC.trim();
-      } catch (e) {}
+      }).catch(() => {});
     }
   } else {
     vaBlock.style.display = 'none';
@@ -3958,15 +4207,19 @@ async function openCharacterPopup(ch) {
 
   const favBtn = $('favCharToggleBtn');
   if (favBtn) {
-    const favs = Array.isArray(prof.favChars) ? prof.favChars : [];
     const getKey = x => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getFavCharacterKey === 'function')
       ? KirokuEngine.getFavCharacterKey(x)
       : String(x?.enName || x?.name || '').trim().toLowerCase();
-    const key = getKey(ch);
-    const isFav = Boolean(key && favs.some(f => getKey(f) === key));
-    favBtn.textContent = isFav ? '💔 Убрать из любимых персонажей' : '❤ Добавить персонажа в любимые';
+    const syncFavCharBtn = () => {
+      const favs = Array.isArray(prof.favChars) ? prof.favChars : [];
+      const key = getKey(ch);
+      const isFav = Boolean(key && favs.some(f => getKey(f) === key));
+      favBtn.textContent = isFav ? '💔 Убрать из любимых персонажей' : '❤ Добавить персонажа в любимые';
+    };
+    syncFavCharBtn();
     favBtn.onclick = () => {
       prof.favChars = Array.isArray(prof.favChars) ? prof.favChars : [];
+      const key = getKey(ch);
       const payload = {
         name: $('charPopRuName').textContent || ch.name,
         enName: ch.enName || ch.name,
@@ -3976,6 +4229,14 @@ async function openCharacterPopup(ch) {
         vaImg: ch.vaImg || '',
         role: ch.role || 'MAIN',
         isLiveActor: Boolean(ch.isLiveActor),
+        aniCharId: Number(ch.aniCharId) || 0,
+        shikiCharId: Number(ch.shikiCharId) || 0,
+        malCharId: Number(ch.malCharId) || 0,
+        tmdbPersonId: Number(ch.tmdbPersonId) || 0,
+        gender: ch.gender || '',
+        age: ch.age || '',
+        bloodType: ch.bloodType || '',
+        dateOfBirth: ch.dateOfBirth || null,
         sourceTitle: ch.sourceTitle || '',
         sourceTitleEn: ch.sourceTitleEn || '',
         sourceId: ch.sourceId != null ? String(ch.sourceId) : '',
@@ -4010,8 +4271,18 @@ async function openCharacterPopup(ch) {
       refresh();
       if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
       if ($('favCharsViewBox')?.style.display !== 'none') renderFavCharsTab();
-      openCharacterPopup(ch);
+      syncFavCharBtn();
     };
+  }
+
+  try {
+    const extInfo = await loadCharacterExtendedDetails(ch);
+    if (reqTok !== _charPopupReqTok || modal.style.display === 'none') return;
+    renderCharacterExtendedUI(extWrap, factsRow, bioBox, extInfo, false);
+  } catch (e) {
+    if (reqTok === _charPopupReqTok && modal.style.display !== 'none') {
+      renderCharacterExtendedUI(extWrap, factsRow, bioBox, initialFactsInfo, false);
+    }
   }
 }
 if ($('charPopCloseBtn')) $('charPopCloseBtn').onclick = () => hideModalElement('charPopupModal');
@@ -4234,7 +4505,7 @@ class CharacterSeiyuuManager {
       const mType = item.category === 'Аниме' ? 'ANIME' : 'MANGA';
       const isAnime = item.category === 'Аниме';
       const hasDirectId = Boolean(Number(item.aniId) > 0 || Number(item.mal) > 0);
-      const q = `query($id:Int,$mal:Int,$s:String,$t:MediaType){Media(id:$id,idMal:$mal,search:$s,type:$t){id idMal status bannerImage description(asHtml:false) format source duration episodes volumes chapters genres tags{name rank isMediaSpoiler} title{romaji english native} synonyms startDate{year month day} endDate{year month day} nextAiringEpisode{airingAt episode} trailer{id site} studios(isMain:true){nodes{name}} staff(perPage:12){edges{role node{name{full}}}} relations{edges{relationType node{id idMal title{romaji english} format type coverImage{large} startDate{year} averageScore}}} characters(sort:[ROLE,FAVOURITES_DESC,RELEVANCE],perPage:50){edges{role node{name{full native}image{large}favourites}voiceActors(language:JAPANESE,sort:[RELEVANCE,ID]){name{full native}image{large}}}}}}`;
+      const q = `query($id:Int,$mal:Int,$s:String,$t:MediaType){Media(id:$id,idMal:$mal,search:$s,type:$t){id idMal status bannerImage description(asHtml:false) format source duration episodes volumes chapters genres tags{name rank isMediaSpoiler} title{romaji english native} synonyms startDate{year month day} endDate{year month day} nextAiringEpisode{airingAt episode} trailer{id site} studios(isMain:true){nodes{name}} staff(perPage:12){edges{role node{name{full}}}} relations{edges{relationType node{id idMal title{romaji english} format type coverImage{large} startDate{year} averageScore}}} characters(sort:[ROLE,FAVOURITES_DESC,RELEVANCE],perPage:50){edges{role node{id gender age bloodType dateOfBirth{year month day} name{full native}image{large}favourites}voiceActors(language:JAPANESE,sort:[RELEVANCE,ID]){name{full native}image{large}}}}}}`;
       const vars = { t: mType };
       if (Number(item.aniId) > 0) vars.id = Number(item.aniId);
       else if (Number(item.mal) > 0) vars.mal = Number(item.mal);
@@ -4315,6 +4586,7 @@ class CharacterSeiyuuManager {
           return (Number(b.node?.favourites) || 0) - (Number(a.node?.favourites) || 0);
         }).slice(0, 25);
         const ruMap = new Map();
+        const shikiCharIdMap = new Map();
         const malId = Number(media.idMal || item.mal) || 0;
         const staffEdges = media.staff?.edges || [];
         let aniAuthor = (typeof KirokuEngine !== 'undefined' && KirokuEngine.pickPrimaryAuthorsFromStaff)
@@ -4329,14 +4601,18 @@ class CharacterSeiyuuManager {
           try {
             const field = isAnime ? 'animes' : 'mangas';
             const extraStudioField = isAnime ? 'studios{name}' : 'publishers{name}';
-            const gChars = await shikiGraphQL(`query($ids:String){${field}(ids:$ids,limit:1){russian ${extraStudioField} characterRoles{character{name russian}}}}`, { ids: String(malId) });
+            const gChars = await shikiGraphQL(`query($ids:String){${field}(ids:$ids,limit:1){russian ${extraStudioField} characterRoles{character{id name russian}}}}`, { ids: String(malId) });
             const shNode = gChars?.[field]?.[0];
             if (shNode?.russian) {
               media.title = media.title || {};
               if (!media.title.russian) media.title.russian = shNode.russian;
             }
             (shNode?.characterRoles || []).forEach(r => {
-              if (r.character?.name && r.character?.russian) ruMap.set(ruN(r.character.name), r.character.russian);
+              if (r.character?.name) {
+                const nk = ruN(r.character.name);
+                if (r.character?.russian) ruMap.set(nk, r.character.russian);
+                if (Number(r.character?.id) > 0) shikiCharIdMap.set(nk, Number(r.character.id));
+              }
             });
             if (!aniStudio) {
               const stNames = (shNode?.studios || shNode?.publishers || []).map(x => x?.name).filter(Boolean);
@@ -4362,14 +4638,21 @@ class CharacterSeiyuuManager {
           isLiveAction: false,
           items: edges.map(e => {
             const en = e.node?.name?.full || '', va = (e.voiceActors || [])[0];
+            const nk = ruN(en);
             return {
-              name: ruMap.get(ruN(en)) || en,
+              name: ruMap.get(nk) || en,
               enName: en,
               role: e.role === 'MAIN' ? 'MAIN' : 'SUP',
               img: isValidPosterUrl(e.node?.image?.large) ? e.node.image.large : '',
               vaName: va?.name?.full || '',
               vaImg: isValidPosterUrl(va?.image?.large) ? va.image.large : '',
-              isLiveActor: false
+              isLiveActor: false,
+              aniCharId: Number(e.node?.id) || 0,
+              shikiCharId: shikiCharIdMap.get(nk) || 0,
+              gender: e.node?.gender || '',
+              age: e.node?.age || '',
+              bloodType: e.node?.bloodType || '',
+              dateOfBirth: e.node?.dateOfBirth || null
             };
           })
         };
@@ -4419,6 +4702,7 @@ class CharacterSeiyuuManager {
         const vaImg = jpVa?.person?.images?.jpg?.image_url || '';
         jikanMap.set(normName, {
           name: cName,
+          malCharId: Number(c.character?.mal_id) || 0,
           role: c.role === 'Main' ? 'MAIN' : 'SUP',
           favorites: Number(c.favorites) || 0,
           img: isValidPosterUrl(cImg) ? cImg : '',
@@ -4553,7 +4837,9 @@ class CharacterSeiyuuManager {
             img: isValidPosterUrl(shImg) ? shImg : (jHit?.img || ''),
             vaName: jHit?.vaName || '',
             vaImg: jHit?.vaImg || '',
-            isLiveActor: false
+            isLiveActor: false,
+            shikiCharId: Number(cr.character?.id) || 0,
+            malCharId: Number(jHit?.malCharId) || 0
           };
         });
       } else if (jikanChars.length) {
@@ -4572,7 +4858,8 @@ class CharacterSeiyuuManager {
             img: jHit?.img || '',
             vaName: jHit?.vaName || '',
             vaImg: jHit?.vaImg || '',
-            isLiveActor: false
+            isLiveActor: false,
+            malCharId: Number(c.character?.mal_id) || 0
           };
         });
       }
@@ -4716,7 +5003,7 @@ class CharacterSeiyuuManager {
           franchiseIsTvSeasons,
           relations: relationsEdges.length ? { edges: relationsEdges } : null
         },
-        items: cast.slice(0, 20).map((c, idx) => ({ name: c.character || c.name, enName: c.original_name || c.name, role: idx < 4 ? 'MAIN' : 'SUP', img: c.profile_path ? 'https://image.tmdb.org/t/p/w342' + c.profile_path : FALL, vaName: c.name || '', vaImg: c.profile_path ? 'https://image.tmdb.org/t/p/w185' + c.profile_path : '', isLiveActor: true }))
+        items: cast.slice(0, 20).map((c, idx) => ({ name: c.character || c.name, enName: c.original_name || c.name, role: idx < 4 ? 'MAIN' : 'SUP', img: c.profile_path ? 'https://image.tmdb.org/t/p/w342' + c.profile_path : FALL, vaName: c.name || '', vaImg: c.profile_path ? 'https://image.tmdb.org/t/p/w185' + c.profile_path : '', isLiveActor: true, tmdbPersonId: Number(c.id) || 0 }))
       };
       this.cache.set(k, res);
       if (this.cache.size > 120) this.cache.delete(this.cache.keys().next().value);
@@ -4724,7 +5011,7 @@ class CharacterSeiyuuManager {
     }
     return { items: [] };
   }
-  static async render(box, item) {
+  static async render(box, item, opts = {}) {
     if (!box || !item) return { items: [] };
     box.style.display = 'block';
     const skHdr = el('div', 'jutsu-hdr');
@@ -4755,9 +5042,10 @@ class CharacterSeiyuuManager {
       const track = el('div', 'jutsu-track');
       enableDragToScroll(track);
       pB.onclick = () => track.scrollBy({ left: -380, behavior: 'smooth' }); nB.onclick = () => track.scrollBy({ left: 380, behavior: 'smooth' });
-      let exp = false;
+      let exp = Boolean(opts && opts.initialExpanded);
       const draw = () => {
         track.replaceChildren(); track.classList.toggle('expanded-grid', exp); nav.style.display = exp ? 'none' : 'flex';
+        box.dataset.charsExpanded = exp ? '1' : '0';
         (exp ? data.items : data.items.slice(0, 8)).forEach(ch => {
           const c = el('div', 'j-char-card' + (ch.role === 'MAIN' ? ' is-main' : '')), art = el('div', 'j-char-art'), im = el('img', 'j-char-img');
           im.loading = 'lazy'; applyPosterImg(im, ch.img, null); art.append(im);
@@ -4788,8 +5076,14 @@ class CharacterSeiyuuManager {
       };
       draw(); box.append(hdr, track);
       if (data.items.length > 8) {
-        const w = el('div', 'jutsu-toggle-wrap'), b = el('button', 'jutsu-toggle-btn', `ПОКАЗАТЬ ВСЕХ (${data.items.length})`);
-        b.type = 'button'; b.onclick = () => { exp = !exp; b.textContent = exp ? 'СВЕРНУТЬ ▲' : `ПОКАЗАТЬ ВСЕХ (${data.items.length})`; draw(); };
+        const w = el('div', 'jutsu-toggle-wrap'), b = el('button', 'jutsu-toggle-btn', exp ? 'СВЕРНУТЬ ▲' : `ПОКАЗАТЬ ВСЕХ (${data.items.length})`);
+        b.type = 'button';
+        b.onclick = () => {
+          exp = !exp;
+          b.textContent = exp ? 'СВЕРНУТЬ ▲' : `ПОКАЗАТЬ ВСЕХ (${data.items.length})`;
+          draw();
+          if (typeof opts?.onExpandToggle === 'function') opts.onExpandToggle(exp);
+        };
         w.append(b); box.append(w);
       }
       return data;
@@ -4830,6 +5124,7 @@ function clearOpenTitlePageSession() {
 
 async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   if (!itemObj) return;
+  const restoreUi = (opts && opts.restoreUi && typeof opts.restoreUi === 'object') ? opts.restoreUi : null;
   if (!fromHistory && typeof syncCurrentHistoryStateSnapshot === 'function') {
     syncCurrentHistoryStateSnapshot();
   }
@@ -4839,7 +5134,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   $('profileView').style.display = 'none';
   page.style.display = 'block';
   if (typeof triggerViewEnterAnim === 'function') triggerViewEnterAnim(page);
-  window.scrollTo({ top: 0, behavior: opts && opts.instantScroll ? 'auto' : 'smooth' });
+  if (!fromHistory && !(restoreUi && Number(restoreUi.scrollY) > 0)) {
+    window.scrollTo({ top: 0, behavior: opts && opts.instantScroll ? 'auto' : 'smooth' });
+  }
 
   const inCol = items.find(i => (itemObj.id != null && String(i.id) === String(itemObj.id)) || same(i, itemObj));
   const activeItem = inCol || itemObj;
@@ -4870,7 +5167,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // Карточка тайтла в стиле Jut-su (Скриншот 5): слева постер, по центру информация, справа — мягкий фоновый арт главного героя / баннера
   const wrap = el('div', 'tp-wrap'), hero = el('div', 'tp-hero');
-  wrap.dataset.mobTab = 'about';
+  const initialMobTab = (restoreUi && ['about', 'chars', 'franchise', 'media'].includes(restoreUi.mobTab)) ? restoreUi.mobTab : 'about';
+  wrap.dataset.mobTab = initialMobTab;
+  wrap.dataset.simOpen = restoreUi && restoreUi.simExpanded ? '1' : '0';
   const heroArtBg = el('div', 'tp-hero-art-bg');
   const initialArt = safePosterUrl(activeItem.banner || activeItem.poster);
   if (initialArt && initialArt !== FALL) {
@@ -4892,6 +5191,16 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const subNames = el('div', 'meta tp-subnames');
   if (typeof renderCollapsibleAltTitlesUI === 'function') {
     renderCollapsibleAltTitlesUI(titleH1, subNames, activeItem, null);
+    if (restoreUi && restoreUi.altExpanded && subNames.childNodes.length) {
+      subNames.classList.add('open');
+      subNames.hidden = false;
+      const altToggle = titleH1.querySelector('.title-alt-toggle-btn');
+      if (altToggle) {
+        altToggle.setAttribute('aria-expanded', 'true');
+        altToggle.setAttribute('aria-label', 'Скрыть альтернативные названия');
+        altToggle.title = 'Скрыть альтернативные названия';
+      }
+    }
   } else {
     titleH1.textContent = activeItem.title;
   }
@@ -5230,12 +5539,28 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   }
   const simBtnFp = el('button', 'btn btn-s', '🔗 Похожие');
   simBtnFp.type = 'button';
-  simBtnFp.onclick = async () => {
+  fullPageSimBox.dataset.simLoaded = '0';
+  fullPageSimBox.style.display = 'none';
+  const openOrToggleSimilarFp = async (forceOpen = false) => {
+    if (fullPageSimBox.dataset.simLoaded === '1') {
+      const nextOpen = forceOpen ? true : (wrap.dataset.simOpen !== '1');
+      wrap.dataset.simOpen = nextOpen ? '1' : '0';
+      fullPageSimBox.style.display = nextOpen ? 'flex' : 'none';
+      simBtnFp.textContent = nextOpen ? '🔗 Похожие ▴' : '🔗 Похожие ▾';
+      return;
+    }
     simBtnFp.disabled = true;
     simBtnFp.textContent = '⏳ Ищу похожие…';
+    fullPageSimBox.style.display = 'flex';
+    wrap.dataset.simOpen = '1';
     await loadSimilarTitlesIntoBox(activeItem, fullPageSimBox);
-    simBtnFp.textContent = '🔗 Похожие ✓';
+    simBtnFp.disabled = false;
+    fullPageSimBox.dataset.simLoaded = '1';
+    wrap.dataset.simOpen = '1';
+    fullPageSimBox.style.display = 'flex';
+    simBtnFp.textContent = '🔗 Похожие ▴';
   };
+  simBtnFp.onclick = () => { openOrToggleSimilarFp(false); };
   actRow.append(simBtnFp);
 
   heroInfo.append(badgesRow, titleH1, subNames, specsGrid, tpProgressBox, tagsBox, fullPageListsBox, actRow, fullPageSimBox);
@@ -5268,6 +5593,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     skLines.append(el('div', 'sk-line w96'), el('div', 'sk-line w90'), el('div', 'sk-line w65'));
     descBody.append(skLines);
   }
+  let descUserExpanded = Boolean(restoreUi && restoreUi.descExpanded);
   const descToggleBtn = el('button', 'tp-desc-toggle-btn', 'Показать полностью ▾');
   descToggleBtn.type = 'button';
   descToggleBtn.style.display = 'none';
@@ -5278,12 +5604,16 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     if (!isLong) {
       descSec.dataset.expanded = '0';
       descToggleBtn.textContent = 'Показать полностью ▾';
+    } else if (descUserExpanded) {
+      descSec.dataset.expanded = '1';
+      descToggleBtn.textContent = 'Свернуть ▴';
     }
   };
   descToggleBtn.onclick = () => {
     const exp = descSec.dataset.expanded === '1';
-    descSec.dataset.expanded = exp ? '0' : '1';
-    descToggleBtn.textContent = exp ? 'Показать полностью ▾' : 'Свернуть ▴';
+    descUserExpanded = !exp;
+    descSec.dataset.expanded = descUserExpanded ? '1' : '0';
+    descToggleBtn.textContent = descUserExpanded ? 'Свернуть ▴' : 'Показать полностью ▾';
   };
   syncDescCollapsible(initialDesc || '');
   descSec.append(descHdr, descBody, descToggleBtn);
@@ -5333,11 +5663,12 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   ];
   const mobTabBtns = {};
   mobTabDefs.forEach(([key, label]) => {
-    const b = el('button', 'tp-mob-tab' + (key === 'about' ? ' on' : ''), label);
+    const isSelTab = key === initialMobTab;
+    const b = el('button', 'tp-mob-tab' + (isSelTab ? ' on' : ''), label);
     b.type = 'button';
     b.dataset.tab = key;
     b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', key === 'about' ? 'true' : 'false');
+    b.setAttribute('aria-selected', isSelTab ? 'true' : 'false');
     b.onclick = () => {
       wrap.dataset.mobTab = key;
       Object.entries(mobTabBtns).forEach(([k, btnEl]) => {
@@ -5352,6 +5683,16 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   wrap.append(hero, mobTabsBar, descSec, mediaPanel, charsPanel, franchisePanel);
   page.append(backWrap, wrap);
+  if (restoreUi && restoreUi.simExpanded) {
+    openOrToggleSimilarFp(true);
+  }
+  if (restoreUi && Number(restoreUi.scrollY) > 0) {
+    requestAnimationFrame(() => {
+      if (window._fullPageRenderTok === pageRenderTok) {
+        window.scrollTo(0, Number(restoreUi.scrollY) || 0);
+      }
+    });
+  }
 
   // Запускаем подгрузку описания и персонажей параллельно (не блокируя синопсис ожиданием API персонажей/сэйю)
   const cleanRawDesc = raw => ruClean(String(raw || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')).trim();
@@ -5403,7 +5744,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     }
   })();
 
-  const cachedData = await CharacterSeiyuuManager.render(charsSec, activeItem);
+  const cachedData = await CharacterSeiyuuManager.render(charsSec, activeItem, {
+    initialExpanded: Boolean(restoreUi && restoreUi.charsExpanded)
+  });
   if (window._fullPageRenderTok !== pageRenderTok) return;
   const mediaMeta = cachedData?.mediaMeta;
   const loadedCharsCount = Array.isArray(cachedData?.items) ? cachedData.items.length : 0;
@@ -6004,6 +6347,13 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         });
       };
       relGrid.append(card);
+    });
+  }
+  if (restoreUi && Number(restoreUi.scrollY) > 0) {
+    requestAnimationFrame(() => {
+      if (window._fullPageRenderTok === pageRenderTok && $('titlePageView')?.style.display === 'block') {
+        window.scrollTo(0, Number(restoreUi.scrollY) || 0);
+      }
     });
   }
 }
@@ -7353,11 +7703,51 @@ if ($('shikiImportBtn')) {
 
 // ---------- Навигация и поддержка кнопки «Назад» в браузере (History API) ----------
 let _suppressHistoryPush = false;
+let _nextHistorySeq = 1;
+const _historyUiStateMap = new Map();
+
+function saveHistoryUiState(histId, uiState) {
+  if (!histId || !uiState || typeof uiState !== 'object') return;
+  _historyUiStateMap.set(histId, { ...uiState });
+  if (_historyUiStateMap.size > 120) {
+    _historyUiStateMap.delete(_historyUiStateMap.keys().next().value);
+  }
+}
+
+function captureCurrentUiStateSnapshot() {
+  const scrollY = Math.max(0, Math.round(window.scrollY || document.documentElement.scrollTop || 0));
+  const page = $('titlePageView');
+  if (page && page.style.display === 'block') {
+    const tpWrap = page.querySelector('.tp-wrap');
+    const descSec = page.querySelector('.tp-desc-sec');
+    const subNames = page.querySelector('.tp-subnames');
+    const charsSec = page.querySelector('.jutsu-chars-sec');
+    return {
+      scrollY,
+      mobTab: tpWrap?.dataset.mobTab || 'about',
+      descExpanded: descSec?.dataset.expanded === '1',
+      altExpanded: Boolean(subNames && subNames.classList.contains('open') && !subNames.hidden),
+      charsExpanded: charsSec?.dataset.charsExpanded === '1',
+      simExpanded: tpWrap?.dataset.simOpen === '1'
+    };
+  }
+  const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
+  return {
+    scrollY,
+    favCharsOpen: Boolean(curTab === 'collection' && $('favCharsViewBox')?.style.display !== 'none')
+  };
+}
+
 function pushAppHistoryState(stateObj, replace = false) {
   if (_suppressHistoryPush) return;
   try {
-    if (replace) history.replaceState(stateObj, '');
-    else history.pushState(stateObj, '');
+    const next = (stateObj && typeof stateObj === 'object') ? { ...stateObj } : {};
+    if (!next.histId) {
+      next.histId = 'h_' + Date.now() + '_' + (_nextHistorySeq++);
+    }
+    if (next.uiState) saveHistoryUiState(next.histId, next.uiState);
+    if (replace) history.replaceState(next, '');
+    else history.pushState(next, '');
   } catch (e) {}
 }
 
@@ -7419,7 +7809,19 @@ function syncCurrentHistoryStateSnapshot() {
     const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
     const isFull = $('titlePageView')?.style.display === 'block';
     const curState = (history.state && typeof history.state === 'object') ? { ...history.state } : { tab: curTab, fullPage: isFull };
-    if (curState.modal || curState.fullPage || isFull) return;
+    if (curState.modal) return;
+    if (!curState.histId) {
+      curState.histId = 'h_' + Date.now() + '_' + (_nextHistorySeq++);
+    }
+    const uiState = captureCurrentUiStateSnapshot();
+    curState.uiState = uiState;
+    saveHistoryUiState(curState.histId, uiState);
+
+    if (isFull || curState.fullPage) {
+      curState.fullPage = true;
+      history.replaceState(curState, '');
+      return;
+    }
     curState.tab = curTab;
     curState.fullPage = false;
     if (curTab === 'catalog' && typeof captureCatalogHistorySnapshot === 'function') {
@@ -7600,6 +8002,8 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
 
   if (resetToHome) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  } else if (!fromHistory && prevTab !== mode && !(opts && opts.preserveScroll)) {
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
   if (!fromHistory && tabDone) {
@@ -8101,10 +8505,11 @@ window.addEventListener('popstate', e => {
       closeAll(true);
       return;
     }
+    const savedUi = (e.state && (e.state.uiState || (e.state.histId && _historyUiStateMap.get(e.state.histId)))) || null;
     if (e.state && e.state.fullPage && e.state.titleKey) {
       const targetItem = _fullPageHistoryItems.get(e.state.titleKey) || items.find(i => String(i.id) === String(e.state.titleKey));
       if (targetItem) {
-        openFullTitlePage(targetItem, true);
+        openFullTitlePage(targetItem, true, { instantScroll: true, restoreUi: savedUi });
         return;
       }
     }
@@ -8112,7 +8517,7 @@ window.addEventListener('popstate', e => {
       $('titlePageView').style.display = 'none';
     }
     const targetTab = (e.state && e.state.tab) || document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
-    applyMainTabView(targetTab, true);
+    applyMainTabView(targetTab, true, { preserveScroll: true });
     if (targetTab === 'catalog' && e.state && e.state.catalogSnap && typeof restoreCatalogHistorySnapshot === 'function') {
       restoreCatalogHistorySnapshot(e.state.catalogSnap);
     } else if (targetTab === 'catalog' && window._cgInCreatorView) {
@@ -8122,6 +8527,14 @@ window.addEventListener('popstate', e => {
       if (typeof cgLoad === 'function') cgLoad(true);
     } else if (targetTab === 'collection' && e.state && e.state.collectionSnap && typeof restoreCollectionHistorySnapshot === 'function') {
       restoreCollectionHistorySnapshot(e.state.collectionSnap);
+    }
+    if (savedUi && savedUi.favCharsOpen && targetTab === 'collection' && typeof openFavCharsTab === 'function') {
+      openFavCharsTab();
+    }
+    if (savedUi && Number(savedUi.scrollY) > 0) {
+      requestAnimationFrame(() => {
+        window.scrollTo(0, Number(savedUi.scrollY) || 0);
+      });
     }
   } finally {
     _suppressHistoryPush = false;
@@ -8149,4 +8562,77 @@ window.addEventListener('popstate', e => {
     };
     updateScrollTopBtn();
   }
+}
+
+// Мобильная горизонтальная навигация свайпом между 3 главными вкладками (Каталог ↔ Моя коллекция ↔ Профиль)
+{
+  let _tabSwipeStart = null;
+  const findHorizontalScroller = target => {
+    let cur = target;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.nodeType === 1) {
+        if (cur.classList && (cur.classList.contains('jutsu-track') || cur.classList.contains('cg-hero-track') || cur.classList.contains('hyb-list-cards-row') || cur.classList.contains('hyb-status-tabs') || cur.classList.contains('tp-mob-tabs'))) {
+          return cur;
+        }
+        const st = getComputedStyle(cur);
+        if ((st.overflowX === 'auto' || st.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth + 8) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+  const isMainSwipeAllowedNow = target => {
+    if (window.innerWidth > 768) return false;
+    if (!user) return false;
+    const authScr = $('authScreen');
+    if (authScr && getComputedStyle(authScr).display !== 'none') return false;
+    if ($('titlePageView')?.style.display === 'block') return false;
+    if (document.documentElement.classList.contains('modal-open')) return false;
+    if (document.body.classList.contains('selmode')) return false;
+    if ($('posterLightboxModal')?.classList.contains('open')) return false;
+    if ($('qaFloatMenu')?.classList.contains('open')) return false;
+    if ($('hdrMobSizeWrap')?.classList.contains('open')) return false;
+    if (document.querySelector('.cg-filter-sheet.open, .cat-dd.open, .toolbar-more-wrap.open, .pick-menu-wrap.open, .hyb-more-wrap.open')) return false;
+    if (!target || !target.closest) return false;
+    if (target.closest('input, textarea, select, [contenteditable], #selbar, .cg-hero-wrap, .jutsu-track, .hyb-list-cards-row')) return false;
+    if (findHorizontalScroller(target)) return false;
+    return true;
+  };
+  document.addEventListener('touchstart', e => {
+    _tabSwipeStart = null;
+    if (!e.touches || e.touches.length !== 1) return;
+    if (!isMainSwipeAllowedNow(e.target)) return;
+    _tabSwipeStart = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      t: Date.now()
+    };
+  }, { passive: true });
+  document.addEventListener('touchmove', e => {
+    if (_tabSwipeStart && (!e.touches || e.touches.length !== 1)) {
+      _tabSwipeStart = null;
+    }
+  }, { passive: true });
+  document.addEventListener('touchcancel', () => {
+    _tabSwipeStart = null;
+  }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (!_tabSwipeStart) return;
+    const st = _tabSwipeStart;
+    _tabSwipeStart = null;
+    if (!e.changedTouches || e.changedTouches.length !== 1) return;
+    if (!isMainSwipeAllowedNow(e.target)) return;
+    const dx = e.changedTouches[0].clientX - st.x;
+    const dy = e.changedTouches[0].clientY - st.y;
+    const dt = Date.now() - st.t;
+    const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
+    const res = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveSwipeNextMainTab === 'function')
+      ? KirokuEngine.resolveSwipeNextMainTab(curTab, dx, dy, dt)
+      : null;
+    if (res && res.shouldSwitch && res.nextTab) {
+      applyMainTabView(res.nextTab, false, { resetToHome: false });
+    }
+  }, { passive: true });
 }

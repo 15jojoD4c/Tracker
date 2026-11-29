@@ -794,7 +794,7 @@ window.importMalXml = e => {
           needsReview: Boolean(!knownSt || !mal),
           rating: score > 0 ? String(score) : '',
           eps: Number(gTxt(n, 'series_episodes')) || Number(gTxt(n, 'my_watched_episodes')) || 0,
-          dur: 24, rewatchCount: Number(gTxt(n, 'my_times_watched')) || 0,
+          dur: 0, rewatchCount: Number(gTxt(n, 'my_times_watched')) || 0,
           completedAt: compTs, tags: []
         }));
       });
@@ -959,7 +959,9 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
     imdbId,
     eps: epsVal,
     completedAt: isDone && dateTs > 0 ? dateTs : 0,
-    dur: parseInt(rec.dur || rec.runtime) || (cat === 'Аниме' ? 24 : 0),
+    dur: (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseDurationToMinutes === 'function')
+      ? KirokuEngine.parseDurationToMinutes(rec.dur || rec.runtime)
+      : (parseInt(rec.dur || rec.runtime) || 0),
     myNote: String(rec.comment || rec.note || '').trim(),
     tags: rec.genre ? parseTags(String(rec.genre)) : []
   });
@@ -1923,7 +1925,11 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   } else {
     if (match.eps && (!num(it.eps) || forceManual)) it.eps = match.eps;
     if (match.vols && (!num(it.vols) || forceManual)) it.vols = match.vols;
-    if (match.dur && (!num(it.dur) || forceManual)) it.dur = match.dur;
+    if (match.dur && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
+      ? KirokuEngine.shouldReplaceItemDurationWithCatalog(it, match.dur, { forceManual })
+      : (!num(it.dur) || forceManual))) {
+      it.dur = match.dur;
+    }
     if (typeof match.ongoing === 'boolean' && (forceManual || match.ongoing)) it.ongoing = match.ongoing;
     if (typeof match.upcoming === 'boolean' && (forceManual || match.upcoming)) it.upcoming = match.upcoming;
     if (match.releaseStatus && (!it.releaseStatus || forceManual)) it.releaseStatus = match.releaseStatus;
@@ -3380,8 +3386,12 @@ class CharacterSeiyuuManager {
           try {
             const field = isAnime ? 'animes' : 'mangas';
             const extraStudioField = isAnime ? 'studios{name}' : 'publishers{name}';
-            const gChars = await shikiGraphQL(`query($ids:String){${field}(ids:$ids,limit:1){${extraStudioField} characterRoles{character{name russian}}}}`, { ids: String(malId) });
+            const gChars = await shikiGraphQL(`query($ids:String){${field}(ids:$ids,limit:1){russian ${extraStudioField} characterRoles{character{name russian}}}}`, { ids: String(malId) });
             const shNode = gChars?.[field]?.[0];
+            if (shNode?.russian) {
+              media.title = media.title || {};
+              if (!media.title.russian) media.title.russian = shNode.russian;
+            }
             (shNode?.characterRoles || []).forEach(r => {
               if (r.character?.name && r.character?.russian) ruMap.set(ruN(r.character.name), r.character.russian);
             });
@@ -3445,8 +3455,8 @@ class CharacterSeiyuuManager {
       let jikanChars = [];
       if (malId > 0) {
         const detailFields = isAnime
-          ? 'id malId status kind description airedOn{year month day} releasedOn{year month day} nextEpisodeAt duration episodes episodesAired studios{name} videos{url kind} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl}} manga{id malId name russian kind score airedOn{year} poster{mainUrl}}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}'
-          : 'id malId status kind description airedOn{year month day} releasedOn{year month day} chapters volumes publishers{name} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl}} manga{id malId name russian kind score airedOn{year} poster{mainUrl}}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}';
+          ? 'id malId name russian english japanese status kind score description airedOn{year month day} releasedOn{year month day} nextEpisodeAt duration episodes episodesAired studios{name} videos{url kind} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl}} manga{id malId name russian kind score airedOn{year} poster{mainUrl}}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}'
+          : 'id malId name russian english japanese status kind score description airedOn{year month day} releasedOn{year month day} chapters volumes publishers{name} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl}} manga{id malId name russian kind score airedOn{year} poster{mainUrl}}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}';
         const shProm = shikiGraphQL(`query($ids:String){${field}(ids:$ids,limit:1){${detailFields}}}`, { ids: String(malId) })
           .then(d => d?.[field]?.[0] || null)
           .catch(() => null);
@@ -3537,15 +3547,35 @@ class CharacterSeiyuuManager {
         if (!fbStudio && fbCr.studio) fbStudio = fbCr.studio;
       }
 
+      let resolvedShDur = Number(shMedia?.duration) || 0;
+      if (isAnime && malId > 0 && resolvedShDur <= 0) {
+        try {
+          const jInfo = await _jikanJson(`https://api.jikan.moe/v4/anime/${malId}`, 4000);
+          const parsedJDur = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseDurationToMinutes === 'function')
+            ? KirokuEngine.parseDurationToMinutes(jInfo?.data?.duration)
+            : 0;
+          if (parsedJDur > 0) resolvedShDur = parsedJDur;
+        } catch (e) {}
+      }
+
       const mediaMeta = shMedia ? {
         idMal: Number(shMedia.malId || malId),
+        title: {
+          russian: String(shMedia.russian || '').trim(),
+          english: Array.isArray(shMedia.english) ? String(shMedia.english.find(Boolean) || '').trim() : String(shMedia.english || '').trim(),
+          romaji: String(shMedia.name || '').trim(),
+          native: Array.isArray(shMedia.japanese) ? String(shMedia.japanese.find(Boolean) || '').trim() : String(shMedia.japanese || '').trim()
+        },
         description: ruClean(shMedia.description || ''),
         status: shMedia.status === 'ongoing' ? 'RELEASING' : shMedia.status === 'anons' ? 'NOT_YET_RELEASED' : 'FINISHED',
-        duration: Number(shMedia.duration) || 0,
+        duration: resolvedShDur,
         episodes: Number(shMedia.episodes) || 0,
         episodesAired: Number(shMedia.episodesAired) || 0,
         chapters: Number(shMedia.chapters) || 0,
         volumes: Number(shMedia.volumes) || 0,
+        averageScore: shMedia.score ? Math.round(Number(shMedia.score) * 10) : 0,
+        extRating: shMedia.score && Number(shMedia.score) > 0 ? Number(shMedia.score).toFixed(1) : '',
+        extSrc: shMedia.score && Number(shMedia.score) > 0 ? 'Shikimori' : '',
         startDate: shMedia.airedOn || null,
         endDate: shMedia.releasedOn || null,
         nextAiringEpisode: shMedia.nextEpisodeAt ? {
@@ -3556,7 +3586,7 @@ class CharacterSeiyuuManager {
         author: fbAuthor,
         studio: fbStudio,
         relations: { edges: relEdges }
-      } : ((fbAuthor || fbStudio) ? { author: fbAuthor, studio: fbStudio } : null);
+      } : ((fbAuthor || fbStudio || resolvedShDur > 0) ? { author: fbAuthor, studio: fbStudio, duration: resolvedShDur } : null);
 
       let charItems = [];
       const rawRoles = Array.isArray(shMedia?.characterRoles) ? shMedia.characterRoles : [];
@@ -3696,6 +3726,12 @@ class CharacterSeiyuuManager {
         isAnime: false,
         isLiveAction: true,
         mediaMeta: {
+          title: {
+            russian: hasRu(d?.title || d?.name || '') ? String(d?.title || d?.name || '').trim() : '',
+            english: (d?.original_language === 'en') ? String(d?.original_title || d?.original_name || '').trim() : '',
+            romaji: '',
+            native: String(d?.original_title || d?.original_name || '').trim()
+          },
           bannerImage: d?.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : '',
           description: d?.overview || '',
           mediaType: normTmdb ? normTmdb.mediaType : tmdbTypeStr,
@@ -3892,8 +3928,13 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const catBadgeEl = el('span', 'chip', catLabel(activeItem));
   badgesRow.append(catBadgeEl);
 
-  const titleH1 = el('h1', null, activeItem.title); titleH1.style.cssText = 'margin:0 0 6px;font-size:26px';
-  const subNames = el('div', 'meta tp-subnames', [activeItem.titleEn || activeItem.en, activeItem.titleOrig || activeItem.orig].filter(Boolean).join(' / '));
+  const titleH1 = el('h1'); titleH1.style.cssText = 'margin:0 0 6px;font-size:26px';
+  const subNames = el('div', 'meta tp-subnames');
+  if (typeof renderCollapsibleAltTitlesUI === 'function') {
+    renderCollapsibleAltTitlesUI(titleH1, subNames, activeItem, null);
+  } else {
+    titleH1.textContent = activeItem.title;
+  }
   const specsGrid = el('div', 'tp-specs-grid');
   const tagsBox = el('div', 'chips tp-tags-row'); tagsBox.style.margin = '12px 0';
   const renderFullPageTagChips = listArr => {
@@ -4004,16 +4045,26 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const studioSpecBox = addClickableSpec('Студия / Издатель', activeItem.studio, 'studio', 'studio');
   if (activeItem.cast) addSpec('В главных ролях', activeItem.cast, 'cast');
   let latestMediaMeta = null;
+  const isManualForSpecs = isManualItemEditable(activeItem);
+  let metaFetchFinished = isManualForSpecs;
   const formatFullPageDuration = (target, meta = latestMediaMeta) => {
+    const isMovTgt = target && (target.category === 'Фильм' || String(target.format || '').toUpperCase() === 'MOVIE' || String(target.tmdb || '').startsWith('movie/'));
+    const metaDur = num(meta?.duration || meta?.dur);
+    const curDur = num(target?.dur);
+    if (!metaFetchFinished && !isManualForSpecs && metaDur <= 0 && (curDur <= 0 || (isMovTgt && curDur === 24))) {
+      return 'Уточняется…';
+    }
     if (typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary) {
       return KirokuEngine.formatOngoingDurationSummary(target, meta).durationLabel;
     }
-    const base = num(target.dur)
-      ? `${target.dur} мин. (${formatWatchTimeRu(getItemMinutes(target))} всего)`
-      : formatWatchTimeRu(getItemMinutes(target));
+    if (curDur <= 0 && metaDur <= 0) return 'Не указано';
+    const effDur = metaDur > 0 ? metaDur : curDur;
+    const base = isMovTgt
+      ? (effDur >= 60 ? `${effDur} мин (${formatWatchTimeRu(effDur)})` : `${effDur} мин`)
+      : `${effDur} мин. (${formatWatchTimeRu(getItemMinutes(target))} всего)`;
     const watched = Math.max(0, Math.floor(num(target.watchedEps)));
-    if (watched > 0 && num(target.dur) > 0 && target.status && target.status !== 'Просмотрено/Прочитано' && target.category !== 'Фильм') {
-      return `${base} · просмотрено ${formatWatchTimeRu(watched * num(target.dur))}`;
+    if (watched > 0 && effDur > 0 && target.status && target.status !== 'Просмотрено/Прочитано' && !isMovTgt) {
+      return `${base} · просмотрено ${formatWatchTimeRu(watched * effDur)}`;
     }
     return base;
   };
@@ -4043,8 +4094,48 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const valEl = durationSpecBox.querySelector('b');
     if (valEl) valEl.textContent = formatFullPageDuration(target, latestMediaMeta);
   };
-  addSpec('Внешний рейтинг', (activeItem.extRating || activeItem.ext) ? `★ ${activeItem.extRating || activeItem.ext}${activeItem.extSrc || activeItem.src ? ` (${activeItem.extSrc || activeItem.src})` : ''}` : '—', 'extRating');
-  addSpec('Моя оценка', activeItem.rating ? `★ ${activeItem.rating} / 10` : 'Не оценено', 'myRating');
+  const extRatingSpecBox = addSpec('Рейтинг сообщества', '—', 'extRating');
+  const myRatingSpecBox = addSpec('Моя оценка', '—', 'myRating');
+  const syncFullPageRatingSpecs = (target, meta = null) => {
+    const t = target || activeItem;
+    const rInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveTitleRatingDisplay === 'function')
+      ? KirokuEngine.resolveTitleRatingDisplay(t)
+      : {
+          hasMyRating: num(t.rating) > 0,
+          myRatingLabel: num(t.rating) > 0 ? `★ ${t.rating} / 10` : '',
+          hasExtRating: num(t.extRating || t.ext) > 0,
+          extRatingLabel: num(t.extRating || t.ext) > 0 ? `★ ${t.extRating || t.ext}${t.extSrc || t.src ? ` (${t.extSrc || t.src})` : ''}` : ''
+        };
+    let extLabel = rInfo.extRatingLabel;
+    if (!extLabel && meta) {
+      const mScore = num(meta.extRating) > 0
+        ? String(meta.extRating)
+        : (num(meta.averageScore) > 0 ? (num(meta.averageScore) / 10).toFixed(1) : '');
+      if (mScore) {
+        const mSrc = meta.extSrc || (t.tmdb ? 'TMDB' : (t.aniId ? 'AniList' : 'Shikimori'));
+        extLabel = `★ ${mScore} (${mSrc})`;
+      }
+    }
+    if (extRatingSpecBox) {
+      if (extLabel) {
+        extRatingSpecBox.style.display = '';
+        const bEl = extRatingSpecBox.querySelector('b');
+        if (bEl) bEl.textContent = extLabel;
+      } else {
+        extRatingSpecBox.style.display = 'none';
+      }
+    }
+    if (myRatingSpecBox) {
+      if (rInfo.hasMyRating) {
+        myRatingSpecBox.style.display = '';
+        const bEl = myRatingSpecBox.querySelector('b');
+        if (bEl) bEl.textContent = rInfo.myRatingLabel;
+      } else {
+        myRatingSpecBox.style.display = 'none';
+      }
+    }
+  };
+  syncFullPageRatingSpecs(activeItem, null);
   let addedSpecBox = null;
   if (inCol) {
     const addDt = formatAddedDateRu(inCol);
@@ -4145,6 +4236,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         }
         renderFullPageListChips(updated);
         syncFullPageProgress(updated);
+        syncFullPageRatingSpecs(updated || activeItem, latestMediaMeta);
       });
     };
     actRow.append(stB);
@@ -4414,9 +4506,20 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         }
       }
     } else {
-      if (foundDur > 0 && !num(activeItem.dur)) {
+      const shouldReplaceDurActive = foundDur > 0 && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
+        ? KirokuEngine.shouldReplaceItemDurationWithCatalog(activeItem, foundDur)
+        : !num(activeItem.dur));
+      if (shouldReplaceDurActive) {
         activeItem.dur = foundDur;
-        if (inCol && !num(inCol.dur)) { inCol.dur = foundDur; metaPatchedLocal = true; }
+      }
+      if (inCol && foundDur > 0) {
+        const shouldReplaceDurCol = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
+          ? KirokuEngine.shouldReplaceItemDurationWithCatalog(inCol, foundDur)
+          : !num(inCol.dur);
+        if (shouldReplaceDurCol) {
+          inCol.dur = foundDur;
+          metaPatchedLocal = true;
+        }
       }
       if (foundEps > 0 && !num(activeItem.eps)) {
         activeItem.eps = foundEps;
@@ -4468,7 +4571,34 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       const tgt = curMatch || activeItem;
       if (bEl) bEl.textContent = formatFullPageEpisodes(tgt, latestMediaMeta);
     }
+    metaFetchFinished = true;
+    if (latestMediaMeta?.title) {
+      const mT = latestMediaMeta.title;
+      const mRomaji = String(mT.romaji || '').trim();
+      const mEn = String(mT.english || '').trim();
+      const mNative = String(mT.native || '').trim();
+      const mRu = String(mT.russian || '').trim();
+      if (mRomaji && !activeItem.romaji) {
+        activeItem.romaji = mRomaji;
+        if (inCol && !inCol.romaji) { inCol.romaji = mRomaji; metaPatchedLocal = true; }
+      }
+      if (mEn && !activeItem.titleEn && !activeItem.en) {
+        activeItem.titleEn = mEn;
+        if (inCol && !inCol.titleEn) { inCol.titleEn = mEn; metaPatchedLocal = true; }
+      }
+      if (mNative && !activeItem.titleOrig && !activeItem.orig) {
+        activeItem.titleOrig = mNative;
+        if (inCol && !inCol.titleOrig) { inCol.titleOrig = mNative; metaPatchedLocal = true; }
+      }
+      if (mRu && !activeItem.titleRu) {
+        activeItem.titleRu = mRu;
+      }
+      if (typeof renderCollapsibleAltTitlesUI === 'function') {
+        renderCollapsibleAltTitlesUI(titleH1, subNames, curMatch || activeItem, latestMediaMeta, { preserveExpanded: true });
+      }
+    }
     syncFullPageDuration(curMatch || activeItem);
+    syncFullPageRatingSpecs(curMatch || activeItem, latestMediaMeta);
     if (sourceSpecBox) {
       const foundSrc = mediaMeta?.source && typeof SRC !== 'undefined' ? (SRC[mediaMeta.source] || '') : '';
       const foundCountries = String(mediaMeta?.countries || '').trim();
@@ -5934,7 +6064,7 @@ if ($('shikiImportBtn')) {
                 year: yearVal ? String(yearVal) : '',
                 eps: (isAn ? (d.episodes || r.episodes) : (d.chapters || r.chapters)) || 0,
                 vols: d.volumes || r.volumes || 0,
-                dur: Number(d.duration) || (isAn ? 24 : 0),
+                dur: Number(d.duration) || 0,
                 rewatchCount: r.rewatches || 0,
                 completedAt: compTs,
                 tags: Array.isArray(d.genres) ? d.genres.map(g => g.russian || g.name).filter(Boolean) : []

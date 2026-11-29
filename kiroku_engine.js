@@ -1747,8 +1747,11 @@
     }
 
     // Фильмы / Сериалы / Аниме
-    const rawDur = Math.max(0, Math.round(Number(meta.duration || it.dur) || 0));
-    const perUnitMin = rawDur || (cat === 'Аниме' ? 24 : cat === 'Сериал' ? 45 : cat === 'Фильм' ? 110 : 0);
+    const metaDurVal = Math.max(0, Math.round(Number(meta.duration || meta.dur) || 0));
+    const itemDurVal = Math.max(0, Math.round(Number(it.dur) || 0));
+    const rawDur = metaDurVal > 0 ? metaDurVal : itemDurVal;
+    const isMovieItem = cat === 'Фильм' || fmt === 'MOVIE' || String(it.tmdb || '').startsWith('movie/');
+    const perUnitMin = rawDur;
     const nextEpNum = Number(meta.nextAiringEpisode?.episode) || 0;
     const airedFromMeta = Math.max(0, Math.floor(Number(meta.episodesAired) || (nextEpNum > 1 ? nextEpNum - 1 : 0)));
     const airedCount = airedFromMeta || Math.max(0, Math.floor(Number(it.airedEps) || 0));
@@ -1765,18 +1768,25 @@
     }
 
     if (!isOngoing) {
-      const totalEps = plannedCount || airedCount;
-      const totalMins = cat === 'Фильм' || fmt === 'MOVIE'
+      const totalEps = isMovieItem ? 1 : (plannedCount || airedCount);
+      const totalMins = isMovieItem
         ? perUnitMin
         : (totalEps > 0 ? totalEps * perUnitMin : perUnitMin);
-      const base = rawDur > 0 && cat !== 'Фильм' && fmt !== 'MOVIE' && totalEps > 1
-        ? `${rawDur} мин. (${formatDurationMinsRu(totalMins)} всего)`
-        : (totalMins > 0 ? formatDurationMinsRu(totalMins) : 'Не указано');
+      let base = 'Не указано';
+      if (rawDur > 0) {
+        if (!isMovieItem && totalEps > 1) {
+          base = `${rawDur} мин. (${formatDurationMinsRu(totalMins)} всего)`;
+        } else if (rawDur >= 60) {
+          base = `${rawDur} мин (${formatDurationMinsRu(rawDur)})`;
+        } else {
+          base = `${rawDur} мин`;
+        }
+      }
       const durationLabel = (showWatchedProgress && perUnitMin > 0)
         ? `${base} · просмотрено ${formatDurationMinsRu(watched * perUnitMin)}`
         : base;
       let episodesLabel = 'Не указано';
-      if (cat === 'Фильм' || fmt === 'MOVIE') episodesLabel = 'Полнометражный фильм';
+      if (isMovieItem) episodesLabel = 'Полнометражный фильм';
       else if (totalEps > 0 && seasons > 1) episodesLabel = `${totalEps} эп. (${seasons} сез.)`;
       else if (totalEps > 0) episodesLabel = `${totalEps} эп.`;
       else if (seasons > 1) episodesLabel = `${seasons} сез.`;
@@ -1815,15 +1825,21 @@
     if (rawDur > 0) parts.push(`${rawDur} мин./эп.`);
     let shortBadge = '';
     if (effectiveAired > 0 && hasDistinctPlanned) {
-      parts.push(`вышло ${effectiveAired} эп. (${formatDurationMinsRu(airedMinutes)})`);
-      parts.push(`всего запланировано ${plannedCount} эп. (${formatDurationMinsRu(plannedMinutes)})`);
-      shortBadge = `вышло ${effectiveAired}/${plannedCount} эп. (${formatDurationMinsRu(airedMinutes)} из ${formatDurationMinsRu(plannedMinutes)})`;
+      const airedTimeTxt = airedMinutes > 0 ? ` (${formatDurationMinsRu(airedMinutes)})` : '';
+      const plannedTimeTxt = plannedMinutes > 0 ? ` (${formatDurationMinsRu(plannedMinutes)})` : '';
+      parts.push(`вышло ${effectiveAired} эп.${airedTimeTxt}`);
+      parts.push(`всего запланировано ${plannedCount} эп.${plannedTimeTxt}`);
+      shortBadge = airedMinutes > 0 && plannedMinutes > 0
+        ? `вышло ${effectiveAired}/${plannedCount} эп. (${formatDurationMinsRu(airedMinutes)} из ${formatDurationMinsRu(plannedMinutes)})`
+        : `вышло ${effectiveAired}/${plannedCount} эп.`;
     } else if (effectiveAired > 0) {
-      parts.push(`вышло ${effectiveAired} эп. (${formatDurationMinsRu(airedMinutes)})`);
-      shortBadge = `вышло ${effectiveAired} эп. (${formatDurationMinsRu(airedMinutes)})`;
+      const airedTimeTxt = airedMinutes > 0 ? ` (${formatDurationMinsRu(airedMinutes)})` : '';
+      parts.push(`вышло ${effectiveAired} эп.${airedTimeTxt}`);
+      shortBadge = `вышло ${effectiveAired} эп.${airedTimeTxt}`;
     } else if (plannedCount > 0) {
-      parts.push(`всего запланировано ${plannedCount} эп. (${formatDurationMinsRu(plannedMinutes)})`);
-      shortBadge = `план ${plannedCount} эп. (${formatDurationMinsRu(plannedMinutes)})`;
+      const plannedTimeTxt = plannedMinutes > 0 ? ` (${formatDurationMinsRu(plannedMinutes)})` : '';
+      parts.push(`всего запланировано ${plannedCount} эп.${plannedTimeTxt}`);
+      shortBadge = `план ${plannedCount} эп.${plannedTimeTxt}`;
     } else {
       parts.push('онгоинг (серии уточняются)');
     }
@@ -4981,6 +4997,291 @@
     };
   }
 
+  // --- Шаг 2: Парсинг длительности, чистая мета-строка мини-карточек и скрытие пустой «Моей оценки» ---
+  function parseDurationToMinutes(raw) {
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+    }
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || /^(?:unknown|n\/a|none|не\s*указан[оа]?|-|—)$/i.test(s)) return 0;
+
+    // Формат «1:52» или «01:52:00» (часы:минуты)
+    const colonMatch = s.match(/^(\d{1,2})\s*:\s*(\d{2})(?:\s*:\s*\d{2})?$/);
+    if (colonMatch) {
+      const h = Number(colonMatch[1]) || 0;
+      const m = Number(colonMatch[2]) || 0;
+      return h * 60 + m;
+    }
+
+    // Формат «1 hr 52 min», «2 hr», «1 ч 45 мин», «2 часа 10 мин.»
+    const hrMatch = s.match(/(\d+(?:[.,]\d+)?)\s*(?:hr|hrs|hour|hours|h|ч|час|часа|часов)(?=$|[^a-zа-яё])/i);
+    const minMatch = s.match(/(\d+(?:[.,]\d+)?)\s*(?:min|mins|minute|minutes|m|мин|минут|минуты|минута)(?=$|[^a-zа-яё])/i);
+    if (hrMatch || minMatch) {
+      const hrs = hrMatch ? parseFloat(hrMatch[1].replace(',', '.')) || 0 : 0;
+      const mins = minMatch ? parseFloat(minMatch[1].replace(',', '.')) || 0 : 0;
+      const total = Math.round(hrs * 60 + mins);
+      return total > 0 ? total : 0;
+    }
+
+    // Чистое число (минуты)
+    const numMatch = s.match(/^(\d+(?:[.,]\d+)?)$/);
+    if (numMatch) {
+      const v = Math.round(parseFloat(numMatch[1].replace(',', '.')) || 0);
+      return v > 0 ? v : 0;
+    }
+    return 0;
+  }
+
+  function shouldReplaceItemDurationWithCatalog(item, catalogDur, opts = {}) {
+    const dbDur = Math.max(0, Math.round(Number(catalogDur) || 0));
+    if (!item || typeof item !== 'object' || dbDur <= 0) return false;
+    if (opts.forceManual) return true;
+    const curDur = Math.max(0, Math.round(Number(item.dur) || 0));
+    if (curDur === dbDur) return false;
+    if (curDur <= 0) return true;
+    const hasCatalogLink = Boolean(
+      item.tmdb || item.aniId || item.mal || item.shikiId || item.imdbId
+    );
+    if (item.isManual && !hasCatalogLink) return false;
+    // Заменяем устаревшую заглушку 24 мин / 105 мин / 110 мин или некорректную длительность у привязанных тайтлов
+    if (curDur === 24 || curDur === 105 || curDur === 110) return true;
+    const fmt = String(item.format || '').trim().toUpperCase();
+    const isMovie = item.category === 'Фильм' || fmt === 'MOVIE' || String(item.tmdb || '').startsWith('movie/');
+    if (isMovie && hasCatalogLink) return true;
+    if (hasCatalogLink && Math.abs(curDur - dbDur) >= 5) return true;
+    return false;
+  }
+
+  function formatMiniCardMetaLine(item, fmtLabel = '', opts = {}) {
+    if (!item || typeof item !== 'object') return '';
+    const yearStr = String(item.year || '').trim();
+    const fmtStr = String(fmtLabel || '').trim();
+    const cat = String(item.category || '').trim();
+    const fmtUpper = String(item.format || '').trim().toUpperCase();
+    const isMovie = cat === 'Фильм' || fmtUpper === 'MOVIE' || String(item.tmdb || '').startsWith('movie/');
+    const isRead = isReadCategory(cat);
+    const unit = isRead ? 'гл.' : 'эп.';
+    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
+    const watched = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
+
+    let epsStr = '';
+    if (!isMovie) {
+      const showProgress = Boolean(opts.includeProgress)
+        && isTrackableProgressItem(item)
+        && (
+          item.status === 'Смотрю/Читаю'
+          || item.status === 'Пересматриваю'
+          || (watched > 0 && (total === 0 || watched < total) && item.status !== 'Просмотрено/Прочитано')
+        );
+      if (showProgress) {
+        if (total > 0) epsStr = `${Math.min(watched, total)} / ${total} ${unit}`;
+        else if (watched > 0) epsStr = `${watched} ${unit}`;
+      } else if (total > 0) {
+        epsStr = `${total} ${unit}`;
+      }
+    }
+
+    return [yearStr, fmtStr, epsStr].filter(Boolean).join(' • ');
+  }
+
+  function resolveTitleRatingDisplay(item) {
+    const it = item && typeof item === 'object' ? item : {};
+    const myNum = parseFloat(String(it.rating || '').replace(',', '.')) || 0;
+    const hasMyRating = myNum > 0;
+    const myRating = hasMyRating ? String(it.rating).trim() : '';
+
+    const rawExt = it.extRating != null && String(it.extRating).trim() !== ''
+      ? String(it.extRating).trim()
+      : (it.ext != null ? String(it.ext).trim() : '');
+    const extNum = parseFloat(rawExt.replace(',', '.')) || 0;
+    const hasExtRating = extNum > 0;
+    const extRating = hasExtRating ? rawExt : '';
+    const extSrc = String(it.extSrc || it.src || '').trim();
+
+    return {
+      hasMyRating,
+      myRating,
+      myRatingLabel: hasMyRating ? `★ ${myRating} / 10` : '',
+      hasExtRating,
+      extRating,
+      extSrc,
+      extRatingLabel: hasExtRating ? `★ ${extRating}${extSrc ? ` (${extSrc})` : ''}` : ''
+    };
+  }
+
+  function formatTitleRatingLine(item) {
+    const info = resolveTitleRatingDisplay(item);
+    const parts = [];
+    if (info.hasMyRating) {
+      parts.push(`★ Моя оценка: ${info.myRating}/10`);
+    }
+    if (info.hasExtRating) {
+      const prefix = info.hasMyRating ? '' : '★ ';
+      parts.push(`${prefix}Рейтинг сообщества: ${info.extRating}${info.extSrc ? ` (${info.extSrc})` : ''}`);
+    }
+    let text = parts.join(' | ');
+    const c = item && typeof item === 'object' ? item.criteria : null;
+    if (info.hasMyRating && c && typeof c === 'object') {
+      text += ` · [Сюжет: ${c.story} | Рисовка: ${c.art} | Герои: ${c.chars} | Музыка: ${c.music}]`;
+    }
+    return text;
+  }
+
+  // --- Шаг 3: Фильтрация и очистка альтернативных названий (без лишних языков и дублей латиницей) ---
+  const ALT_FORBIDDEN_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0E00-\u0E7F\u0900-\u0DFF\u0370-\u03FF\u0530-\u058F\u10A0-\u10FF\u1EA0-\u1EFF\u0110\u0111]/;
+  const ALT_NON_RU_CYRILLIC_RE = /[іїєґўђјљњћџѕ]/i;
+  const ALT_UKRAINIAN_WORD_RE = /(?:^|[^а-яёіїєґ])(мисливець|мисливці|хлопець|хлопці|дівчина|дівчата|кохання|подорож|подорожі|пригоди|таємниця|володар|серце|лицар|лицарі|переродження|повернення|полювання|помста|оповідь|наречена|життєпис|підземелля|світанок)(?=$|[^а-яёіїєґ])/i;
+  const ALT_NON_EN_LATIN_DIACRITIC_RE = /[ąćęłńśźżčďěňřšťůžğışİçăşț]/i;
+  const ALT_CYRILLIC_RE = /[а-яё]/i;
+  const ALT_LATIN_RE = /[a-z]/i;
+  const ALT_NATIVE_CJK_RE = /[\u3040-\u30FF\u4E00-\u9FFF\u3400-\u4DBF\uAC00-\uD7AF]/;
+
+  function _pickFirstNonEmptyTitleStr(val) {
+    if (Array.isArray(val)) {
+      for (const el of val) {
+        const s = String(el || '').trim();
+        if (s) return s;
+      }
+      return '';
+    }
+    return String(val || '').trim();
+  }
+
+  function _isCleanRussianAltTitle(str) {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    if (!ALT_CYRILLIC_RE.test(s)) return false;
+    if (ALT_FORBIDDEN_SCRIPT_RE.test(s)) return false;
+    if (ALT_NON_RU_CYRILLIC_RE.test(s)) return false;
+    if (ALT_UKRAINIAN_WORD_RE.test(s)) return false;
+    return true;
+  }
+
+  function _isCleanLatinAltTitle(str) {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    if (!ALT_LATIN_RE.test(s)) return false;
+    if (ALT_CYRILLIC_RE.test(s)) return false;
+    if (ALT_NATIVE_CJK_RE.test(s)) return false;
+    if (ALT_FORBIDDEN_SCRIPT_RE.test(s)) return false;
+    if (ALT_NON_EN_LATIN_DIACRITIC_RE.test(s)) return false;
+    return true;
+  }
+
+  function _isCleanNativeOriginalTitle(str) {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    if (!ALT_NATIVE_CJK_RE.test(s)) return false;
+    if (ALT_FORBIDDEN_SCRIPT_RE.test(s)) return false;
+    if (ALT_CYRILLIC_RE.test(s)) return false;
+    return true;
+  }
+
+  function normalizeAltTitleComparisonKey(str, stripYear = false) {
+    let s = String(str || '').normalize('NFKC').toLowerCase();
+    s = s.replace(/ё/g, 'е').replace(/[×✕✖*]/g, 'x');
+    s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (stripYear) {
+      s = s.replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ').replace(/\b(?:19|20)\d{2}\b/g, ' ');
+    }
+    return s.replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
+  function extractCleanAlternativeTitles(item, mediaMeta = null) {
+    const it = item && typeof item === 'object' ? item : {};
+    const meta = mediaMeta && typeof mediaMeta === 'object' ? mediaMeta : null;
+    const metaTitle = meta && meta.title && typeof meta.title === 'object' ? meta.title : null;
+
+    const mainTitle = _pickFirstNonEmptyTitleStr(it.title);
+    const mainIsRussian = _isCleanRussianAltTitle(mainTitle);
+    const mainIsLatin = _isCleanLatinAltTitle(mainTitle);
+
+    const seenExact = new Set();
+    const seenBase = new Set();
+    const registerIfUnique = candidate => {
+      const val = String(candidate || '').trim();
+      if (!val) return false;
+      const exact = normalizeAltTitleComparisonKey(val, false);
+      const base = normalizeAltTitleComparisonKey(val, true);
+      if (!exact) return false;
+      if (seenExact.has(exact)) return false;
+      if (base && base.length >= 4 && seenBase.has(base)) return false;
+      seenExact.add(exact);
+      if (base && base.length >= 4) seenBase.add(base);
+      return true;
+    };
+
+    if (mainTitle) registerIfUnique(mainTitle);
+
+    const rawAltParts = String(it.alt || '')
+      .split(/\s*(?:,|\/|;|\||\n)\s*/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const metaSynonyms = Array.isArray(meta?.synonyms)
+      ? meta.synonyms.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+    const altPool = [...metaSynonyms, ...rawAltParts];
+
+    const rawRu = _pickFirstNonEmptyTitleStr(metaTitle?.russian)
+      || _pickFirstNonEmptyTitleStr(meta?.russian)
+      || _pickFirstNonEmptyTitleStr(it.titleRu);
+    const rawEn = _pickFirstNonEmptyTitleStr(it.titleEn)
+      || _pickFirstNonEmptyTitleStr(it.en)
+      || _pickFirstNonEmptyTitleStr(metaTitle?.english);
+    const rawRomaji = _pickFirstNonEmptyTitleStr(it.romaji)
+      || _pickFirstNonEmptyTitleStr(metaTitle?.romaji);
+    const rawOrig = _pickFirstNonEmptyTitleStr(metaTitle?.native)
+      || _pickFirstNonEmptyTitleStr(it.titleOrig)
+      || _pickFirstNonEmptyTitleStr(it.orig);
+
+    const out = [];
+
+    // 1. Русское название — только если в основном заголовке НЕ русское
+    if (!mainIsRussian) {
+      let ruCand = _isCleanRussianAltTitle(rawRu) ? rawRu : '';
+      if (!ruCand) {
+        ruCand = altPool.find(c => _isCleanRussianAltTitle(c)) || '';
+      }
+      if (ruCand && registerIfUnique(ruCand)) {
+        out.push({ key: 'ru', label: 'Русское', value: ruCand });
+      }
+    }
+
+    // 2. Английское название — если в основном заголовке русское (или иероглифы/ромадзи, отличные от английского)
+    const mainMatchesRomaji = Boolean(
+      mainIsLatin && rawRomaji && normalizeAltTitleComparisonKey(mainTitle, true) === normalizeAltTitleComparisonKey(rawRomaji, true)
+    );
+    const allowEnSlot = mainIsRussian || !mainIsLatin || mainMatchesRomaji;
+    if (allowEnSlot) {
+      let enCand = _isCleanLatinAltTitle(rawEn) ? rawEn : '';
+      if (!enCand && _isCleanLatinAltTitle(rawOrig) && !_isCleanLatinAltTitle(rawRomaji)) {
+        enCand = rawOrig;
+      }
+      if (enCand && registerIfUnique(enCand)) {
+        out.push({ key: 'en', label: 'Английское', value: enCand });
+      }
+    }
+
+    // 3. Ромадзи — японское название латиницей (без дублирования основного или английского)
+    if (_isCleanLatinAltTitle(rawRomaji) && registerIfUnique(rawRomaji)) {
+      out.push({ key: 'romaji', label: 'Ромадзи', value: rawRomaji });
+    }
+
+    // 4. Оригинальное название — японское иероглифами/каной (или оригинальное название на родном языке без мусорных языков и дублей)
+    let origCand = _isCleanNativeOriginalTitle(rawOrig) ? rawOrig : '';
+    if (!origCand) {
+      origCand = altPool.find(c => _isCleanNativeOriginalTitle(c)) || '';
+    }
+    if (!origCand && mainIsRussian && rawOrig && !ALT_FORBIDDEN_SCRIPT_RE.test(rawOrig) && !ALT_CYRILLIC_RE.test(rawOrig) && ALT_LATIN_RE.test(rawOrig)) {
+      origCand = rawOrig;
+    }
+    if (origCand && registerIfUnique(origCand)) {
+      out.push({ key: 'orig', label: 'Оригинал', value: origCand });
+    }
+
+    return out;
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -5134,7 +5435,14 @@
     reconcileTvSeriesItemMetadata,
     scoreAndClassifyImportCatalogMatch,
     clusterDuplicateItemGroups,
-    planDuplicateMerge
+    planDuplicateMerge,
+    parseDurationToMinutes,
+    shouldReplaceItemDurationWithCatalog,
+    formatMiniCardMetaLine,
+    resolveTitleRatingDisplay,
+    formatTitleRatingLine,
+    normalizeAltTitleComparisonKey,
+    extractCleanAlternativeTitles
   };
 
   if (typeof module !== 'undefined' && module.exports) {

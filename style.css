@@ -2129,6 +2129,150 @@ html[data-theme=white] .data-btn-meta {
   animation: none !important;
 }
 
+/* Шаг 3: Скрытые альтернативные названия, раскрывающиеся по клику на основной заголовок */
+.title-alt-trigger {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  max-width: 100%;
+  border-radius: 6px;
+  transition: color 0.15s ease, opacity 0.15s ease;
+}
+.title-alt-trigger:hover {
+  color: var(--ach);
+}
+.title-alt-trigger:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 3px;
+}
+.title-alt-text {
+  min-width: 0;
+  word-break: break-word;
+}
+.title-alt-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 0.62em;
+  line-height: 1;
+  color: var(--mu);
+  opacity: 0.78;
+  transition: transform 0.18s ease, color 0.15s ease, opacity 0.15s ease;
+  transform: translateY(-0.08em);
+}
+.title-alt-trigger:hover .title-alt-caret {
+  color: var(--ach);
+  opacity: 1;
+}
+.title-alt-trigger[aria-expanded="true"] .title-alt-caret {
+  transform: translateY(-0.08em) rotate(180deg);
+  color: var(--ach);
+  opacity: 1;
+}
+
+.alt-names-panel {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--rad-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--bd);
+  text-align: left;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.alt-names-panel.open {
+  display: flex;
+}
+.alt-names-panel[hidden] {
+  display: none !important;
+}
+.alt-name-row {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.alt-name-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mu);
+  letter-spacing: 0.01em;
+  user-select: none;
+  flex-shrink: 0;
+}
+.alt-name-val {
+  color: var(--tx, #f1f3f9);
+  font-weight: 500;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.alt-name-copy {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--mu);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 6px;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+.alt-name-copy:hover {
+  color: var(--ach);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--bd);
+}
+.alt-name-copy:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 1px;
+}
+
+#rndTitle .title-alt-trigger {
+  justify-content: center;
+  text-align: center;
+}
+#rndNames.alt-names-panel {
+  margin: 4px 0 4px;
+}
+#detailNames.alt-names-panel {
+  margin: 4px 0 2px;
+}
+
+html[data-theme=white] .alt-names-panel {
+  background: #f5f7fc;
+  border-color: rgba(0, 0, 0, 0.1);
+}
+html[data-theme=white] .alt-name-val {
+  color: #14161f;
+}
+html[data-theme=white] .alt-name-copy:hover {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+
 
 
 

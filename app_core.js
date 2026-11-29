@@ -4838,12 +4838,16 @@ function syncItemProgressOnStatusChange(item, newStatus) {
 }
 
 function formatCardEpsMeta(item) {
+  if (!item) return '';
+  const fmtUpper = String(item.format || '').trim().toUpperCase();
+  if (item.category === 'Фильм' || fmtUpper === 'MOVIE' || String(item.tmdb || '').startsWith('movie/')) return '';
   const unit = getItemProgressUnit(item);
   const total = Math.max(0, Math.floor(num(item.eps)));
   const watched = Math.max(0, Math.floor(num(item.watchedEps)));
   const trackable = isItemProgressTrackable(item);
   const activeStatus = item.status === 'Смотрю/Читаю' || item.status === 'Пересматриваю';
-  if (trackable && (activeStatus || watched > 0)) {
+  const hasPartialProgress = watched > 0 && (total === 0 || watched < total) && item.status !== 'Просмотрено/Прочитано';
+  if (trackable && (activeStatus || hasPartialProgress)) {
     if (total > 0) return `${Math.min(watched, total)} / ${total} ${unit}`;
     if (watched > 0) return `${watched} ${unit}`;
   }
@@ -5245,16 +5249,33 @@ function createCollectionCardNode(i, renderMeta = null) {
   if (i.fav) { const hb = el('div', 'fav-heart-badge', '❤'); hb.title = 'В любимом'; rightBadges.append(hb); }
   if (i.pin) { const pb = el('div', 'pin-badge', '📌'); pb.title = 'Закреплено'; rightBadges.append(pb); }
   if (rightBadges.children.length) pc.append(rightBadges);
-  if (i.rating) pc.append(el('div', 'mine', '★ ' + i.rating));
+  const ratingInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveTitleRatingDisplay === 'function')
+    ? KirokuEngine.resolveTitleRatingDisplay(i)
+    : { hasMyRating: num(i.rating) > 0, myRating: num(i.rating) > 0 ? String(i.rating) : '', hasExtRating: num(i.extRating) > 0, extRating: num(i.extRating) > 0 ? String(i.extRating) : '', extSrc: i.extSrc || '' };
+  if (ratingInfo.hasMyRating) {
+    const mineBadge = el('div', 'mine', '★ ' + ratingInfo.myRating);
+    mineBadge.title = `Моя оценка: ${ratingInfo.myRating}/10`;
+    pc.append(mineBadge);
+  }
 
   const info = el('div', 'ci'), row = el('div', 'cm');
   const fmtStr = displayFormatLabel(i);
-  const epsStr = formatCardEpsMeta(i);
-  const scoreVal = i.rating ? `★ ${i.rating}` : (i.extRating ? `★ ${i.extRating}` : '');
+  const metaLine = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatMiniCardMetaLine === 'function')
+    ? KirokuEngine.formatMiniCardMetaLine(i, fmtStr, { includeProgress: true })
+    : [i.year, fmtStr, formatCardEpsMeta(i)].filter(Boolean).join(' • ');
+  const scoreVal = ratingInfo.hasMyRating
+    ? `★ ${ratingInfo.myRating}`
+    : (ratingInfo.hasExtRating ? `★ ${ratingInfo.extRating}` : '');
   const scoreEl = el('span', 'star', scoreVal);
-  if (scoreVal) scoreEl.title = i.rating ? 'Моя личная оценка' : (i.extSrc ? `Рейтинг: ${i.extSrc}` : 'Сторонний рейтинг');
+  if (scoreVal) {
+    scoreEl.title = ratingInfo.hasMyRating
+      ? `Моя оценка: ${ratingInfo.myRating}/10`
+      : (ratingInfo.extSrc ? `Рейтинг сообщества: ${ratingInfo.extSrc}` : 'Рейтинг сообщества');
+  } else {
+    scoreEl.style.display = 'none';
+  }
   row.append(
-    el('span', null, [i.year, fmtStr, epsStr].filter(Boolean).join(' • ')),
+    el('span', null, metaLine),
     scoreEl
   );
   const descSnip = el('div', 'list-desc-snip', i.description || 'Описание отсутствует.');
@@ -5322,10 +5343,14 @@ function patchCollectionCardNode(card, i) {
     } else if (rightBadges) {
       rightBadges.remove();
     }
+    const ratingInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveTitleRatingDisplay === 'function')
+      ? KirokuEngine.resolveTitleRatingDisplay(i)
+      : { hasMyRating: num(i.rating) > 0, myRating: num(i.rating) > 0 ? String(i.rating) : '', hasExtRating: num(i.extRating) > 0, extRating: num(i.extRating) > 0 ? String(i.extRating) : '', extSrc: i.extSrc || '' };
     let mineEl = pc.querySelector('.mine');
-    if (i.rating) {
+    if (ratingInfo.hasMyRating) {
       if (!mineEl) { mineEl = el('div', 'mine'); pc.append(mineEl); }
-      mineEl.textContent = '★ ' + i.rating;
+      mineEl.textContent = '★ ' + ratingInfo.myRating;
+      mineEl.title = `Моя оценка: ${ratingInfo.myRating}/10`;
     } else if (mineEl) {
       mineEl.remove();
     }
@@ -5334,13 +5359,23 @@ function patchCollectionCardNode(card, i) {
   if (titleEl) { titleEl.textContent = i.title; titleEl.title = i.title; }
   const cm = card.querySelector('.cm');
   if (cm) {
+    const ratingInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveTitleRatingDisplay === 'function')
+      ? KirokuEngine.resolveTitleRatingDisplay(i)
+      : { hasMyRating: num(i.rating) > 0, myRating: num(i.rating) > 0 ? String(i.rating) : '', hasExtRating: num(i.extRating) > 0, extRating: num(i.extRating) > 0 ? String(i.extRating) : '', extSrc: i.extSrc || '' };
     const fmtStr = displayFormatLabel(i);
-    const epsStr = formatCardEpsMeta(i);
-    const scoreVal = i.rating ? `★ ${i.rating}` : (i.extRating ? `★ ${i.extRating}` : '');
-    if (cm.children[0]) cm.children[0].textContent = [i.year, fmtStr, epsStr].filter(Boolean).join(' • ');
+    const metaLine = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatMiniCardMetaLine === 'function')
+      ? KirokuEngine.formatMiniCardMetaLine(i, fmtStr, { includeProgress: true })
+      : [i.year, fmtStr, formatCardEpsMeta(i)].filter(Boolean).join(' • ');
+    const scoreVal = ratingInfo.hasMyRating
+      ? `★ ${ratingInfo.myRating}`
+      : (ratingInfo.hasExtRating ? `★ ${ratingInfo.extRating}` : '');
+    if (cm.children[0]) cm.children[0].textContent = metaLine;
     if (cm.children[1]) {
       cm.children[1].textContent = scoreVal;
-      cm.children[1].title = scoreVal ? (i.rating ? 'Моя личная оценка' : (i.extSrc ? `Рейтинг: ${i.extSrc}` : 'Сторонний рейтинг')) : '';
+      cm.children[1].style.display = scoreVal ? '' : 'none';
+      cm.children[1].title = scoreVal
+        ? (ratingInfo.hasMyRating ? `Моя оценка: ${ratingInfo.myRating}/10` : (ratingInfo.extSrc ? `Рейтинг сообщества: ${ratingInfo.extSrc}` : 'Рейтинг сообщества'))
+        : '';
     }
   }
   const descSnip = card.querySelector('.list-desc-snip');
@@ -6478,12 +6513,20 @@ function ruFull(r) {
           if (Array.isArray(x.publishers) && x.publishers.length && !r.studio) {
             r.studio = x.publishers.map(p => p.name).filter(Boolean).slice(0, 2).join(', ');
           }
-          if (Number(x.duration) > 0 && !r.dur) r.dur = Number(x.duration);
+          const shDurNum = Number(x.duration) || 0;
+          if (shDurNum > 0 && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
+            ? KirokuEngine.shouldReplaceItemDurationWithCatalog(r, shDurNum)
+            : !num(r.dur))) {
+            r.dur = shDurNum;
+          }
           if (Number(x.episodes || x.chapters) > 0 && !r.eps) r.eps = Number(x.episodes || x.chapters);
           if (Number(x.volumes) > 0 && !r.vols) r.vols = Number(x.volumes);
-          if (x.name && !r.romaji) r.romaji = x.name;
-          if ((x.english || x.name) && !r.en) r.en = x.english || x.name;
-          if (x.japanese && !r.orig) r.orig = x.japanese;
+          if (ru && !r.titleRu) r.titleRu = ru;
+          if (x.name && !r.romaji) r.romaji = String(x.name).trim();
+          const xEnVal = Array.isArray(x.english) ? (x.english.find(Boolean) || '') : (x.english || '');
+          if ((xEnVal || x.name) && !r.en) r.en = String(xEnVal || x.name).trim();
+          const xJpVal = Array.isArray(x.japanese) ? (x.japanese.find(Boolean) || '') : (x.japanese || '');
+          if (xJpVal && !r.orig) r.orig = String(xJpVal).trim();
           if (Array.isArray(x.synonyms) && x.synonyms.length && !r.alt) {
             r.alt = [x.name, ...x.synonyms].filter(s => s && s !== ru && s !== r.en).slice(0, 5).join(', ');
           }
@@ -6532,8 +6575,7 @@ async function ruPreview(r) {
   else if (!hasRu(r.desc)) $('rndDesc').textContent = 'Перевожу на русский…';
   await ruFull(r);
   if (rndR === r) {
-    $('rndTitle').textContent = r.title;
-    $('rndNames').textContent = [r.en, r.orig].filter(Boolean).join(' / ');
+    renderCollapsibleAltTitlesUI($('rndTitle'), $('rndNames'), r, null, { preserveExpanded: true });
     if (typeof formatRndMetaLine === 'function') $('rndMeta').textContent = formatRndMetaLine(r);
     $('rndDesc').textContent = r.desc || 'Описание отсутствует.';
     $('rndCredits').textContent = [r.author && 'Автор: ' + r.author, r.studio && 'Студия: ' + r.studio, r.source && 'Источник: ' + r.source].filter(Boolean).join('  •  ');
@@ -7644,7 +7686,7 @@ function pvDraw() {
   const pc = el('div', 'pvp'), im = el('img'), st = el('div', 'status', getStatusLabelForCategory(stRaw, catVal)), info = el('div');
   im.alt = ''; im.src = $('posterPreview').src || FALL; st.dataset.s = stRaw; pc.append(im, st);
   const myVal = ($('inputRating')?.value || '').trim();
-  if (myVal) pc.append(el('div', 'mine', '★ ' + myVal));
+  if (parseFloat(myVal.replace(',', '.')) > 0) pc.append(el('div', 'mine', '★ ' + myVal));
   const extRaw = ($('inputExtRating')?.value || '').trim();
   const extSrcVal = ($('inputExtSrc')?.value || '').trim();
   const extVal = extRaw ? ('★ ' + extRaw + (extSrcVal ? ' (' + extSrcVal + ')' : '')) : '';
@@ -7945,15 +7987,108 @@ function pluralRu(n, one, two, five) {
   return n1 === 1 ? one : five;
 }
 
+function renderCollapsibleAltTitlesUI(titleEl, panelEl, item, mediaMeta = null, opts = {}) {
+  if (!titleEl) return [];
+  const mainTitle = String(item?.title || '').trim();
+  const entries = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractCleanAlternativeTitles === 'function')
+    ? KirokuEngine.extractCleanAlternativeTitles(item, mediaMeta)
+    : [];
+  const preserveExpanded = Boolean(opts && opts.preserveExpanded);
+  const wasExpanded = Boolean(preserveExpanded && panelEl && panelEl.classList.contains('open') && !panelEl.hidden);
+
+  if (panelEl) {
+    panelEl.classList.add('alt-names-panel');
+    panelEl.replaceChildren();
+  }
+
+  if (!entries.length || !panelEl) {
+    titleEl.replaceChildren(document.createTextNode(mainTitle));
+    titleEl.classList.remove('has-alt-titles');
+    if (panelEl) {
+      panelEl.classList.remove('open');
+      panelEl.hidden = true;
+    }
+    return entries;
+  }
+
+  if (!panelEl.id) {
+    panelEl.id = 'altNamesPanel_' + Math.random().toString(36).slice(2, 9);
+  }
+
+  const triggerBtn = el('button', 'title-alt-trigger');
+  triggerBtn.type = 'button';
+  triggerBtn.setAttribute('aria-expanded', wasExpanded ? 'true' : 'false');
+  triggerBtn.setAttribute('aria-controls', panelEl.id);
+  triggerBtn.title = wasExpanded ? 'Скрыть альтернативные названия' : 'Показать альтернативные названия';
+  const textSpan = el('span', 'title-alt-text', mainTitle);
+  const caretSpan = el('span', 'title-alt-caret', '▾');
+  caretSpan.setAttribute('aria-hidden', 'true');
+  triggerBtn.append(textSpan, caretSpan);
+
+  triggerBtn.onclick = e => {
+    e.stopPropagation();
+    const nextOpen = !panelEl.classList.contains('open');
+    panelEl.classList.toggle('open', nextOpen);
+    panelEl.hidden = !nextOpen;
+    triggerBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    triggerBtn.title = nextOpen ? 'Скрыть альтернативные названия' : 'Показать альтернативные названия';
+  };
+
+  titleEl.replaceChildren(triggerBtn);
+  titleEl.classList.add('has-alt-titles');
+
+  entries.forEach(entry => {
+    const row = el('div', 'alt-name-row');
+    row.dataset.altKey = entry.key;
+    const lbl = el('span', 'alt-name-lbl', entry.label);
+    const val = el('span', 'alt-name-val', entry.value);
+    const copyBtn = el('button', 'alt-name-copy', '📋');
+    copyBtn.type = 'button';
+    copyBtn.setAttribute('aria-label', `Скопировать ${entry.label.toLowerCase()} название`);
+    copyBtn.title = 'Скопировать название';
+    copyBtn.onclick = async e => {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(entry.value);
+        toast(`Скопировано: ${entry.value}`);
+      } catch (err) {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(val);
+          const sel = window.getSelection();
+          if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+          document.execCommand('copy');
+          toast(`Скопировано: ${entry.value}`);
+        } catch (err2) {
+          toast(entry.value);
+        }
+      }
+    };
+    row.append(lbl, val, copyBtn);
+    panelEl.append(row);
+  });
+
+  panelEl.classList.toggle('open', wasExpanded);
+  panelEl.hidden = !wasExpanded;
+  return entries;
+}
+
 function openDetail(id) {
   const i = getVisibleItems().find(x => x.id === id) || items.find(x => x.id === id);
   if (!i) return;
   curId = id;
   applyPosterImg($('detailPoster'), i.poster, i);
-  $('detailTitle').textContent = i.title;
+  renderCollapsibleAltTitlesUI($('detailTitle'), $('detailNames'), i, null);
   const detStLabel = getStatusLabelForCategory(i.status, i.category);
   $('detailStatus').textContent = detStLabel + (i.fav ? ' · ❤ Любимое' : '');
   $('detailStatus').dataset.s = i.status;
+  const isMovieDetail = i.category === 'Фильм' || String(i.format || '').toUpperCase() === 'MOVIE' || String(i.tmdb || '').startsWith('movie/');
+  let detailDurPending = Boolean(
+    !isManualItemEditable(i) && (
+      (i.tmdb && String(i.tmdb).startsWith('movie/') && (!num(i.dur) || num(i.dur) === 24))
+      || (i.category === 'Аниме' && (i.mal || i.aniId) && isMovieDetail && (!num(i.dur) || num(i.dur) === 24))
+    )
+  );
   const buildDetailMetaText = () => {
     const curStLbl = getStatusLabelForCategory(i.status, i.category);
     const addStr = formatAddedDateRu(i);
@@ -7964,11 +8099,21 @@ function openDetail(id) {
       ? KirokuEngine.formatOngoingDurationSummary(i)
       : null;
     const ongNote = ongSummary && ongSummary.shortBadge ? ` • ${ongSummary.shortBadge}` : '';
-    return `${catLabel(i)} • ${i.year || 'Год не указан'}${curRelText}${compStr}${i.seasons > 1 ? ' • ' + i.seasons + ' ' + pluralRu(i.seasons, 'сезон', 'сезона', 'сезонов') : ''}${i.eps ? ' • ' + i.eps + (i.category === 'Манга' || i.category === 'Ранобэ' ? ' гл.' : ' эп.') : ''}${i.vols ? ' • ' + i.vols + ' ' + pluralRu(i.vols, 'том', 'тома', 'томов') : ''}${i.dur ? ' • ' + i.dur + ' мин' : ''}${ongNote}`;
+    const isMov = i.category === 'Фильм' || String(i.format || '').toUpperCase() === 'MOVIE' || String(i.tmdb || '').startsWith('movie/');
+    const epsPart = (i.eps && !isMov)
+      ? (' • ' + i.eps + (i.category === 'Манга' || i.category === 'Ранобэ' ? ' гл.' : ' эп.'))
+      : '';
+    const durVal = num(i.dur);
+    let durPart = '';
+    if (durVal > 0 && !(detailDurPending && isMov && durVal === 24)) {
+      const hmStr = (isMov && durVal >= 60 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatDurationMinsRu === 'function')
+        ? ` (${KirokuEngine.formatDurationMinsRu(durVal)})`
+        : '';
+      durPart = ` • ${durVal} мин${hmStr}`;
+    }
+    return `${catLabel(i)} • ${i.year || 'Год не указан'}${curRelText}${compStr}${i.seasons > 1 ? ' • ' + i.seasons + ' ' + pluralRu(i.seasons, 'сезон', 'сезона', 'сезонов') : ''}${epsPart}${i.vols ? ' • ' + i.vols + ' ' + pluralRu(i.vols, 'том', 'тома', 'томов') : ''}${durPart}${ongNote}`;
   };
   $('detailMeta').textContent = buildDetailMetaText();
-  const detNamesUniq = [...new Set([i.titleEn, i.romaji, i.titleOrig, i.alt].map(x => String(x || '').trim()).filter(Boolean))];
-  $('detailNames').textContent = detNamesUniq.join(' / ');
 
   const cr = $('detailCredits'); cr.replaceChildren();
   [['Автор', 'author'], ['Студия', 'studio'], ['Источник', 'source']].forEach(([lab, k]) => {
@@ -8014,12 +8159,21 @@ function openDetail(id) {
     }
   }
 
-  let ratingTxt = `★ Моя оценка: ${i.rating ? i.rating + '/10' : 'не указана'}${i.extRating ? ' | Рейтинг сообщества: ' + i.extRating + (i.extSrc ? ' (' + i.extSrc + ')' : '') : ''}`;
-  if (i.criteria) {
-    const c = i.criteria;
-    ratingTxt += ` · [Сюжет: ${c.story} | Рисовка: ${c.art} | Герои: ${c.chars} | Музыка: ${c.music}]`;
-  }
+  const ratingTxt = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatTitleRatingLine === 'function')
+    ? KirokuEngine.formatTitleRatingLine(i)
+    : (() => {
+        const parts = [];
+        if (num(i.rating) > 0) parts.push(`★ Моя оценка: ${i.rating}/10`);
+        if (num(i.extRating) > 0) parts.push(`${parts.length ? '' : '★ '}Рейтинг сообщества: ${i.extRating}${i.extSrc ? ` (${i.extSrc})` : ''}`);
+        let txt = parts.join(' | ');
+        if (num(i.rating) > 0 && i.criteria) {
+          const c = i.criteria;
+          txt += ` · [Сюжет: ${c.story} | Рисовка: ${c.art} | Герои: ${c.chars} | Музыка: ${c.music}]`;
+        }
+        return txt;
+      })();
   $('detailRating').textContent = ratingTxt;
+  $('detailRating').style.display = ratingTxt ? '' : 'none';
 
   const tg = $('detailTags'); tg.replaceChildren();
   (i.tags || []).forEach(t => {
@@ -8140,7 +8294,7 @@ function openDetail(id) {
   };
 
   renderEpisodeProgressControl($('detailProgressWrap'), i);
-  // Ленивая подгрузка и авто-починка метаданных для сериалов из TMDB (тип, статус, сезоны, серии, длительность одной серии)
+  // Ленивая подгрузка и авто-починка метаданных для сериалов, фильмов TMDB и аниме (тип, статус, сезоны, серии, реальная длительность)
   const needsTmdbTvRepair = Boolean(
     i.tmdb && String(i.tmdb).startsWith('tv/') && typeof tmdbInfo === 'function' && (
       !Array.isArray(i.seasonsMeta) || !i.seasonsMeta.length
@@ -8150,6 +8304,16 @@ function openDetail(id) {
       || num(i.dur) >= 85
       || !i.releaseStatus
     )
+  );
+  const needsTmdbMovieDurRepair = Boolean(
+    !needsTmdbTvRepair && i.tmdb && String(i.tmdb).startsWith('movie/') && typeof tmdbInfo === 'function' && (
+      !num(i.dur) || num(i.dur) === 24
+    )
+  );
+  const needsAnimeDurRepair = Boolean(
+    !needsTmdbTvRepair && !needsTmdbMovieDurRepair
+    && i.category === 'Аниме' && (i.mal || i.aniId) && typeof ruFull === 'function'
+    && (!num(i.dur) || (num(i.dur) === 24 && (isMovieDetail || num(i.eps) <= 1)))
   );
   if (needsTmdbTvRepair) {
     tmdbInfo(i).then(info => {
@@ -8179,6 +8343,65 @@ function openDetail(id) {
         updateSingleItemCardInDOM(i.id);
       }
     }).catch(() => {});
+  } else if (needsTmdbMovieDurRepair) {
+    tmdbInfo(i).then(info => {
+      detailDurPending = false;
+      const dbDur = num(info?.dur);
+      let changed = false;
+      if (dbDur > 0 && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
+        ? KirokuEngine.shouldReplaceItemDurationWithCatalog(i, dbDur)
+        : (!num(i.dur) || num(i.dur) === 24))) {
+        i.dur = dbDur;
+        changed = true;
+      }
+      if (info?.ext && !num(i.extRating)) {
+        i.extRating = String(info.ext);
+        i.extSrc = 'TMDB';
+        changed = true;
+      }
+      if (changed) {
+        fix(i);
+        saveLocalItems();
+        if (typeof cloudSave === 'function') cloudSave(i);
+        updateSingleItemCardInDOM(i.id);
+      }
+      if (String(curId) === String(id)) {
+        $('detailMeta').textContent = buildDetailMetaText();
+        const nextRatingTxt = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatTitleRatingLine === 'function')
+          ? KirokuEngine.formatTitleRatingLine(i)
+          : $('detailRating').textContent;
+        $('detailRating').textContent = nextRatingTxt;
+        $('detailRating').style.display = nextRatingTxt ? '' : 'none';
+      }
+    }).catch(() => {
+      detailDurPending = false;
+      if (String(curId) === String(id)) $('detailMeta').textContent = buildDetailMetaText();
+    });
+  } else if (needsAnimeDurRepair) {
+    const probe = { ...i };
+    ruFull(probe).then(() => {
+      detailDurPending = false;
+      const dbDur = num(probe.dur);
+      let changed = false;
+      if (dbDur > 0 && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
+        ? KirokuEngine.shouldReplaceItemDurationWithCatalog(i, dbDur)
+        : (!num(i.dur) || num(i.dur) === 24))) {
+        i.dur = dbDur;
+        changed = true;
+      }
+      if (changed) {
+        fix(i);
+        saveLocalItems();
+        if (typeof cloudSave === 'function') cloudSave(i);
+        updateSingleItemCardInDOM(i.id);
+      }
+      if (String(curId) === String(id)) {
+        $('detailMeta').textContent = buildDetailMetaText();
+      }
+    }).catch(() => {
+      detailDurPending = false;
+      if (String(curId) === String(id)) $('detailMeta').textContent = buildDetailMetaText();
+    });
   }
 
   const favB = $('detailFavToggleBtn');

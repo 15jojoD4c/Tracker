@@ -2201,4 +2201,29 @@ html[data-grid-size="lg"] .grid:not(.list) > .card:not(.sk-card) {
   contain-intrinsic-block-size: auto 112px;
 }
 
+/* Шаг 3: Адаптивный вид раскрывающихся альтернативных названий на телефоне */
+#titlePageView h1 .title-alt-trigger {
+  justify-content: center;
+  text-align: center;
+}
+.alt-names-panel.tp-subnames {
+  text-align: left !important;
+  margin: 6px 0 10px !important;
+  padding: 9px 11px !important;
+}
+.alt-name-row {
+  grid-template-columns: 78px minmax(0, 1fr) auto;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.alt-name-copy {
+  padding: 5px 7px;
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+
 

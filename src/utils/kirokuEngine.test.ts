@@ -3725,4 +3725,188 @@ test('Step 1: clusterDuplicateItemGroups & planDuplicateMerge merge Monogatari d
   assert.equal(sameIdPlan.removedRawIds.length, 0);
 });
 
+test('Step 2: parseDurationToMinutes, shouldReplaceItemDurationWithCatalog, and formatOngoingDurationSummary avoid fake 24 min defaults on movies', () => {
+  assert.equal(KirokuEngine.parseDurationToMinutes('1 hr 52 min'), 112);
+  assert.equal(KirokuEngine.parseDurationToMinutes('2 hr'), 120);
+  assert.equal(KirokuEngine.parseDurationToMinutes('24 min per ep'), 24);
+  assert.equal(KirokuEngine.parseDurationToMinutes('1 ч 46 мин'), 106);
+  assert.equal(KirokuEngine.parseDurationToMinutes('2:49'), 169);
+  assert.equal(KirokuEngine.parseDurationToMinutes('Unknown'), 0);
+  assert.equal(KirokuEngine.parseDurationToMinutes(''), 0);
+
+  // Stale placeholder 24 min on a linked 2-hour movie MUST be replaced with authoritative DB duration
+  const pollutedMovie = { category: 'Фильм', format: 'MOVIE', tmdb: 'movie/157336', dur: 24 };
+  assert.equal(KirokuEngine.shouldReplaceItemDurationWithCatalog(pollutedMovie, 169), true);
+
+  const pollutedAnimeMovie = { category: 'Аниме', format: 'MOVIE', mal: 32281, dur: 24 };
+  assert.equal(KirokuEngine.shouldReplaceItemDurationWithCatalog(pollutedAnimeMovie, 106), true);
+
+  // Manual-only item with user-entered duration must NOT be overwritten unless forceManual
+  const manualMovie = { category: 'Фильм', isManual: true, dur: 95 };
+  assert.equal(KirokuEngine.shouldReplaceItemDurationWithCatalog(manualMovie, 120), false);
+  assert.equal(KirokuEngine.shouldReplaceItemDurationWithCatalog(manualMovie, 120, { forceManual: true }), true);
+
+  // Unknown duration on finished title must NOT fabricate fake "24 мин" or "1 ч 50 мин"
+  const unknownMovie = KirokuEngine.formatOngoingDurationSummary({ category: 'Фильм', format: 'MOVIE', dur: 0 });
+  assert.equal(unknownMovie.durationLabel, 'Не указано');
+  assert.equal(unknownMovie.episodesLabel, 'Полнометражный фильм');
+
+  const unknownAnime = KirokuEngine.formatOngoingDurationSummary({ category: 'Аниме', format: 'TV', eps: 12, dur: 0 });
+  assert.equal(unknownAnime.durationLabel, 'Не указано');
+  assert.doesNotMatch(unknownAnime.durationLabel, /24/);
+
+  // Real movie duration from mediaMeta overrides stale item.dur=24 and formats with minutes + hours
+  const repairedMovie = KirokuEngine.formatOngoingDurationSummary(
+    { category: 'Фильм', format: 'MOVIE', dur: 24 },
+    { duration: 169, status: 'FINISHED' }
+  );
+  assert.equal(repairedMovie.durationLabel, '169 мин (2 ч 49 мин)');
+  assert.equal(repairedMovie.episodesLabel, 'Полнометражный фильм');
+});
+
+test('Step 2: formatMiniCardMetaLine keeps only year, type, and episode count without episode duration', () => {
+  // Completed 148-ep anime shows clean "148 эп." without "24 мин" or redundant "148 / 148 эп."
+  const hxhDone = KirokuEngine.formatMiniCardMetaLine(
+    { year: '2011', category: 'Аниме', format: 'TV', eps: 148, dur: 24, status: 'Просмотрено/Прочитано', watchedEps: 148 },
+    'TV-сериал',
+    { includeProgress: true }
+  );
+  assert.equal(hxhDone, '2011 • TV-сериал • 148 эп.');
+  assert.doesNotMatch(hxhDone, /мин/);
+
+  // Actively watching anime still shows progress without duration
+  const hxhWatch = KirokuEngine.formatMiniCardMetaLine(
+    { year: '2011', category: 'Аниме', format: 'TV', eps: 148, dur: 24, status: 'Смотрю/Читаю', watchedEps: 42 },
+    'TV-сериал',
+    { includeProgress: true }
+  );
+  assert.equal(hxhWatch, '2011 • TV-сериал • 42 / 148 эп.');
+  assert.doesNotMatch(hxhWatch, /мин/);
+
+  // Feature film never shows "1 эп." or duration in mini-card meta line
+  const movieLine = KirokuEngine.formatMiniCardMetaLine(
+    { year: '2014', category: 'Фильм', format: 'MOVIE', eps: 1, dur: 169, status: 'В планах' },
+    'Полнометражный фильм',
+    { includeProgress: true }
+  );
+  assert.equal(movieLine, '2014 • Полнометражный фильм');
+  assert.doesNotMatch(movieLine, /эп\.|мин/);
+
+  // Anime movie also suppresses "1 эп." and duration
+  const animeMovieLine = KirokuEngine.formatMiniCardMetaLine(
+    { year: '2016', category: 'Аниме', format: 'MOVIE', eps: 1, dur: 106 },
+    'Полнометражный фильм'
+  );
+  assert.equal(animeMovieLine, '2016 • Полнометражный фильм');
+});
+
+test('Step 2: resolveTitleRatingDisplay and formatTitleRatingLine completely hide empty personal rating', () => {
+  // Unrated title with TMDB community rating -> hides "Моя оценка: не указана" completely
+  const unratedWithTmdb = { rating: '', extRating: '8.7', extSrc: 'TMDB' };
+  const dispUnrated = KirokuEngine.resolveTitleRatingDisplay(unratedWithTmdb);
+  assert.equal(dispUnrated.hasMyRating, false);
+  assert.equal(dispUnrated.myRatingLabel, '');
+  assert.equal(dispUnrated.hasExtRating, true);
+  assert.equal(dispUnrated.extRatingLabel, '★ 8.7 (TMDB)');
+
+  const lineUnrated = KirokuEngine.formatTitleRatingLine(unratedWithTmdb);
+  assert.equal(lineUnrated, '★ Рейтинг сообщества: 8.7 (TMDB)');
+  assert.doesNotMatch(lineUnrated, /Моя оценка|не указана/i);
+
+  // Unrated title with zero/empty ratings -> empty string so container can be completely hidden
+  assert.equal(KirokuEngine.formatTitleRatingLine({ rating: '0', extRating: '' }), '');
+
+  // Rated title with community rating -> shows both cleanly
+  const ratedBoth = { rating: '9', extRating: '8.7', extSrc: 'TMDB' };
+  const dispRated = KirokuEngine.resolveTitleRatingDisplay(ratedBoth);
+  assert.equal(dispRated.hasMyRating, true);
+  assert.equal(dispRated.myRatingLabel, '★ 9 / 10');
+  assert.equal(KirokuEngine.formatTitleRatingLine(ratedBoth), '★ Моя оценка: 9/10 | Рейтинг сообщества: 8.7 (TMDB)');
+
+  // Rated title without community rating -> shows only personal rating
+  assert.equal(KirokuEngine.formatTitleRatingLine({ rating: '10', extRating: '' }), '★ Моя оценка: 10/10');
+});
+
+test('Step 3: extractCleanAlternativeTitles filters out Hebrew/Thai/Arabic/Ukrainian and Latin duplicates when main title is Russian', () => {
+  // Hunter x Hunter (2011) with polluted alt string and duplicate Romaji vs English
+  const hxh = {
+    title: 'Охотник × Охотник (2011)',
+    titleEn: 'Hunter x Hunter (2011)',
+    romaji: 'HUNTER×HUNTER (2011)',
+    titleOrig: 'ハンター×ハンター',
+    alt: 'האנטר × האנטר, ฮันเตอร์ × ฮันเตอร์, القناص, Мисливець × Мисливець, Hunter × Hunter, HxH 2011'
+  };
+  const hxhAlts = KirokuEngine.extractCleanAlternativeTitles(hxh);
+  assert.deepEqual(hxhAlts, [
+    { key: 'en', label: 'Английское', value: 'Hunter x Hunter (2011)' },
+    { key: 'orig', label: 'Оригинал', value: 'ハンター×ハンター' }
+  ]);
+
+  // Attack on Titan (Russian main) has distinct English, Romaji, and Native Japanese — all 3 kept, foreign junk stripped
+  const aot = {
+    title: 'Атака титанов',
+    titleEn: 'Attack on Titan',
+    romaji: 'Shingeki no Kyojin',
+    titleOrig: '進撃の巨人',
+    alt: 'מתקפת הטיטאנים, ผ่าพิภพไททัน, هجوم العمالقة, Атака титанів, AoT, SnK'
+  };
+  const aotAlts = KirokuEngine.extractCleanAlternativeTitles(aot);
+  assert.deepEqual(aotAlts, [
+    { key: 'en', label: 'Английское', value: 'Attack on Titan' },
+    { key: 'romaji', label: 'Ромадзи', value: 'Shingeki no Kyojin' },
+    { key: 'orig', label: 'Оригинал', value: '進撃の巨人' }
+  ]);
+});
+
+test('Step 3: extractCleanAlternativeTitles shows Russian (never Ukrainian) when main title is English and omits English duplicate', () => {
+  const aotEnMain = {
+    title: 'Attack on Titan',
+    titleEn: 'Attack on Titan',
+    romaji: 'Shingeki no Kyojin',
+    titleOrig: '進撃の巨人',
+    alt: 'Атака титанів, Мисливець, Атака титанов, מתקפת הטיטאנים, هجوم العمالقة'
+  };
+  const alts = KirokuEngine.extractCleanAlternativeTitles(aotEnMain);
+  assert.deepEqual(alts, [
+    { key: 'ru', label: 'Русское', value: 'Атака титанов' },
+    { key: 'romaji', label: 'Ромадзи', value: 'Shingeki no Kyojin' },
+    { key: 'orig', label: 'Оригинал', value: '進撃の巨人' }
+  ]);
+
+  // Also picks Russian from mediaMeta.title.russian when item.alt has no Russian
+  const fromMeta = KirokuEngine.extractCleanAlternativeTitles(
+    { title: 'Your Name.', titleEn: 'Your Name.', romaji: 'Kimi no Na wa.', titleOrig: '君の名は。' },
+    { title: { russian: 'Твоё имя', english: 'Your Name.', romaji: 'Kimi no Na wa.', native: '君の名は。' } }
+  );
+  assert.deepEqual(fromMeta, [
+    { key: 'ru', label: 'Русское', value: 'Твоё имя' },
+    { key: 'romaji', label: 'Ромадзи', value: 'Kimi no Na wa.' },
+    { key: 'orig', label: 'Оригинал', value: '君の名は。' }
+  ]);
+});
+
+test('Step 3: extractCleanAlternativeTitles deduplicates Western movies and returns empty list when no alternatives exist', () => {
+  const interstellar = {
+    title: 'Интерстеллар',
+    titleEn: 'Interstellar',
+    titleOrig: 'Interstellar',
+    romaji: '',
+    alt: ''
+  };
+  assert.deepEqual(KirokuEngine.extractCleanAlternativeTitles(interstellar), [
+    { key: 'en', label: 'Английское', value: 'Interstellar' }
+  ]);
+
+  // Manual item with only main title -> empty list (no dropdown chevron or empty drawer)
+  assert.deepEqual(KirokuEngine.extractCleanAlternativeTitles({ title: 'Мой фильм' }), []);
+
+  // Normalization treats × vs x, macrons, and year suffixes consistently
+  assert.equal(
+    KirokuEngine.normalizeAltTitleComparisonKey('Hunter × Hunter (2011)', true),
+    KirokuEngine.normalizeAltTitleComparisonKey('HUNTER x HUNTER', true)
+  );
+});
+
+
+
 

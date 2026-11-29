@@ -616,7 +616,7 @@ function mapShikimoriGraphQLNode(d, type, isNovelHint = false, queryHint = null)
     vols: Number(d.volumes) || 0,
     eps: Number(d.episodes || d.chapters || d.episodesAired) || 0,
     airedEps: Number(d.episodesAired) || 0,
-    dur: Number(d.duration) || (isAnime ? 24 : 0),
+    dur: Number(d.duration) || 0,
     title: ruName,
     en: enName,
     romaji: romajiName,
@@ -704,7 +704,11 @@ function mapJikanNode(x, isAnime = true, isNovelHint = false) {
   const rawG = [...(x.genres || []), ...(x.explicit_genres || [])].map(g => g.name).filter(Boolean);
   const rawT = [...(x.themes || []), ...(x.demographics || [])].map(g => g.name).filter(Boolean);
   const isAdult = (x.rating || '').includes('Rx') || rawG.includes('Hentai');
-  const durMin = isAnime ? (parseInt(String(x.duration || '').match(/\d+/)?.[0] || '') || 24) : 0;
+  const durMin = isAnime
+    ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseDurationToMinutes === 'function')
+        ? KirokuEngine.parseDurationToMinutes(x.duration)
+        : (parseInt(String(x.duration || '').match(/\d+/)?.[0] || '') || 0))
+    : 0;
   return {
     aniId: 0,
     mal: Number(x.mal_id) || 0,
@@ -1498,7 +1502,7 @@ function tmdbExtra(r) {
     if (!$('inputAuthor').value.trim()) $('inputAuthor').value = x.author || '';
     if (!$('inputStudio').value.trim()) $('inputStudio').value = x.studio || '';
     if (x.ongoing) $('inputOngoing').checked = true;
-    if (x.dur && !$('inputDur').value) $('inputDur').value = x.dur;
+    if (x.dur && (!$('inputDur').value || Number($('inputDur').value) === 24)) $('inputDur').value = x.dur;
     if (x.eps && !$('inputEps').value) $('inputEps').value = x.eps;
   })();
 }
@@ -4653,8 +4657,10 @@ function renderCatalogHeroSlider(itemsList) {
     if (r.ext) badges.append(el('span', 'star', '★ ' + r.ext));
 
     const fmtStr = displayFormatLabel(r);
-    const epsStr = r.eps ? (r.eps + (r.category === 'Манга' || r.category === 'Ранобэ' ? ' гл.' : ' эп.')) : '';
-    const sub = el('div', 'cg-hero-meta', [r.year, fmtStr, epsStr].filter(Boolean).join(' • '));
+    const metaLine = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatMiniCardMetaLine === 'function')
+      ? KirokuEngine.formatMiniCardMetaLine(r, fmtStr)
+      : [r.year, fmtStr, (r.eps && r.category !== 'Фильм' && String(r.format || '').toUpperCase() !== 'MOVIE') ? (r.eps + (r.category === 'Манга' || r.category === 'Ранобэ' ? ' гл.' : ' эп.')) : ''].filter(Boolean).join(' • ');
+    const sub = el('div', 'cg-hero-meta', metaLine);
     const tgs = el('div', 'cg-hero-tags', (r.tags || []).slice(0, 3).join(', '));
     const tEl = el('div', 'cg-hero-title', r.title);
     body.append(badges, tEl, sub, tgs);
@@ -4703,10 +4709,14 @@ function cgCard(r, idx = 0) {
 
   const info = el('div', 'ci'), row = el('div', 'cm');
   const fmtStr = displayFormatLabel(r);
-  const epsStr = r.eps ? (r.eps + (r.category === 'Манга' || r.category === 'Ранобэ' ? ' гл.' : ' эп.')) : '';
+  const metaLine = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatMiniCardMetaLine === 'function')
+    ? KirokuEngine.formatMiniCardMetaLine(r, fmtStr)
+    : [r.year, fmtStr, (r.eps && r.category !== 'Фильм' && String(r.format || '').toUpperCase() !== 'MOVIE') ? (r.eps + (r.category === 'Манга' || r.category === 'Ранобэ' ? ' гл.' : ' эп.')) : ''].filter(Boolean).join(' • ');
+  const extScoreEl = Object.assign(el('span', 'star', r.ext ? '★ ' + r.ext : ''), {title: r.src ? 'Рейтинг сообщества: ' + r.src : 'Рейтинг сообщества'});
+  if (!r.ext) extScoreEl.style.display = 'none';
   row.append(
-    el('span', null, [r.year, fmtStr, epsStr].filter(Boolean).join(' • ')),
-    Object.assign(el('span', 'star', r.ext ? '★ ' + r.ext : ''), {title: r.src ? 'Оценка: ' + r.src : 'Внешняя оценка'})
+    el('span', null, metaLine),
+    extScoreEl
   );
   info.append(Object.assign(el('h3', 'title', r.title), {title: r.title}), row, el('div', 'tg', r.tags.slice(0, 3).join(', ')));
   card.append(pc, info); card.tabIndex = 0;
@@ -5469,8 +5479,12 @@ function showPreview(r, rnd) {
   }
   rndR = r;
   applyPosterImg($('rndPoster'), r.poster, r);
-  $('rndTitle').textContent = r.title;
-  $('rndNames').textContent = [r.en, r.orig].filter(Boolean).join(' / ');
+  if (typeof renderCollapsibleAltTitlesUI === 'function') {
+    renderCollapsibleAltTitlesUI($('rndTitle'), $('rndNames'), r, null);
+  } else {
+    $('rndTitle').textContent = r.title;
+    $('rndNames').textContent = '';
+  }
   $('rndMeta').textContent = formatRndMetaLine(r);
   $('rndCredits').textContent = [r.author && 'Автор: ' + r.author, r.studio && 'Студия: ' + r.studio, r.source && 'Источник: ' + r.source].filter(Boolean).join('  •  ');
   rndTagChips(r);
@@ -5738,7 +5752,7 @@ async function runSequelsCheckScan() {
       orig: ttlObj.native || '',
       year: node.startDate?.year ? String(node.startDate.year) : '',
       eps: Number(node.episodes || node.chapters) || 0,
-      dur: Number(node.duration) || (isAni ? 24 : 0),
+      dur: Number(node.duration) || 0,
       extRating: node.averageScore ? (node.averageScore / 10).toFixed(1) : '',
       ext: node.averageScore ? (node.averageScore / 10).toFixed(1) : '',
       poster: isValidPosterUrl(node.coverImage?.large) ? node.coverImage.large : '',
@@ -5848,7 +5862,7 @@ async function runSequelsCheckScan() {
                   year: obj.airedOn?.year ? String(obj.airedOn.year) : '',
                   eps: Number(obj.episodes || obj.chapters || obj.episodesAired) || 0,
                   airedEps: Number(obj.episodesAired) || 0,
-                  dur: Number(obj.duration) || (isRelAni ? 24 : 0),
+                  dur: Number(obj.duration) || 0,
                   extRating: obj.score && Number(obj.score) > 0 ? Number(obj.score).toFixed(1) : '',
                   ext: obj.score && Number(obj.score) > 0 ? Number(obj.score).toFixed(1) : '',
                   poster: typeof pickShikiGraphQLPoster === 'function' ? pickShikiGraphQLPoster(obj.poster) : (obj.poster?.originalUrl || obj.poster?.mainUrl || ''),

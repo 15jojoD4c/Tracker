@@ -812,4 +812,77 @@ test('parseCharacterExtendedInfo lifts metadata facts and masks AniList/Shikimor
   assert.equal(parsed.plainTextNoSpoiler.includes('<b>'), false);
 });
 
+test('resolveFranchiseScopeInfo classifies дилогия, трилогия, франшиза and honors explicit overrides', () => {
+  assert.deepEqual(KirokuEngine.resolveFranchiseScopeInfo(2), { kind: 'duology', label: 'Дилогия', count: 2 });
+  assert.deepEqual(KirokuEngine.resolveFranchiseScopeInfo(3), { kind: 'trilogy', label: 'Трилогия', count: 3 });
+  assert.deepEqual(KirokuEngine.resolveFranchiseScopeInfo(6), { kind: 'franchise', label: 'Франшиза', count: 6 });
+  assert.deepEqual(KirokuEngine.resolveFranchiseScopeInfo(6, 'trilogy'), { kind: 'trilogy', label: 'Трилогия', count: 6 });
+  assert.deepEqual(KirokuEngine.resolveFranchiseScopeInfo(3, 'franchise'), { kind: 'franchise', label: 'Франшиза', count: 3 });
+});
+
+test('normalizeFavFranchiseEntry, toggleFavoriteFranchise, and upsertFavoriteFranchise manage franchises cleanly', () => {
+  const hobbitPayload = {
+    title: 'Хоббит и Средиземье',
+    category: 'Фильм',
+    tmdbCollectionId: '121938',
+    parts: [
+      { title: 'Хоббит: Нежданное путешествие', year: '2012', tmdb: 'movie/49051', category: 'Фильм', poster: 'https://example.com/1.jpg' },
+      { title: 'Хоббит: Пустошь Смауга', year: '2013', tmdb: 'movie/57158', category: 'Фильм' },
+      { title: 'Хоббит: Битва пяти воинств', year: '2014', tmdb: 'movie/122917', category: 'Фильм' },
+      { title: 'Хоббит: Битва пяти воинств', year: '2014', tmdb: 'movie/122917', category: 'Фильм' }
+    ]
+  };
+  const added = KirokuEngine.toggleFavoriteFranchise([], hobbitPayload);
+  assert.equal(added.added, true);
+  assert.equal(added.list.length, 1);
+  assert.equal(added.entry.scopeLabel, 'Трилогия');
+  assert.equal(added.entry.partCount, 3);
+  assert.equal(added.entry.parts.length, 3);
+  assert.equal(added.entry.yearMin, 2012);
+  assert.equal(added.entry.yearMax, 2014);
+  assert.equal(added.entry.poster, 'https://example.com/1.jpg');
+
+  const updated = KirokuEngine.upsertFavoriteFranchise(added.list, {
+    ...added.entry,
+    parts: [
+      ...added.entry.parts,
+      { title: 'Властелин колец: Братство Кольца', year: '2001', tmdb: 'movie/120', category: 'Фильм' },
+      { title: 'Властелин колец: Две крепости', year: '2002', tmdb: 'movie/121', category: 'Фильм' },
+      { title: 'Властелин колец: Возвращение короля', year: '2003', tmdb: 'movie/122', category: 'Фильм' }
+    ]
+  }, added.entry.key);
+  assert.equal(updated.updated, true);
+  assert.equal(updated.entry.partCount, 6);
+  assert.equal(updated.entry.scopeLabel, 'Франшиза');
+  assert.equal(updated.entry.yearMin, 2001);
+  assert.equal(updated.entry.yearMax, 2014);
+
+  const matched = KirokuEngine.findMatchingFavoriteFranchise(updated.list, { tmdbCollectionId: '121938' });
+  assert.equal(matched?.title, 'Хоббит и Средиземье');
+
+  const removed = KirokuEngine.toggleFavoriteFranchise(updated.list, { tmdbCollectionId: '121938' });
+  assert.equal(removed.added, false);
+  assert.equal(removed.list.length, 0);
+});
+
+test('sanitizeProfilePayloadForFirestoreLimit strips oversized base64 posters from favFranchises only when exceeding limit', () => {
+  const bigDataUrl = 'data:image/png;base64,' + 'A'.repeat(20000);
+  const payload = {
+    name: 'Tester',
+    favFranchises: [
+      {
+        key: 'ft:test:watch',
+        title: 'Test Franchise',
+        poster: bigDataUrl,
+        parts: [{ title: 'Part 1', poster: bigDataUrl, desc: 'Short' }]
+      }
+    ]
+  };
+  const safe = KirokuEngine.sanitizeProfilePayloadForFirestoreLimit(payload, 12000);
+  assert.equal(safe.payload.favFranchises[0].poster, '');
+  assert.equal(safe.payload.favFranchises[0].parts[0].poster, '');
+  assert.equal(safe.payload.favFranchises[0].parts[0].desc, undefined);
+});
+
+
 

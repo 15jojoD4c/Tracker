@@ -24,12 +24,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261267" as="script">
-<link rel="preload" href="./app_core.js?v=20261267" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261267" as="script">
-<link rel="preload" href="./app.js?v=20261267" as="script">
-<link rel="stylesheet" href="./style.css?v=20261267">
-<link rel="stylesheet" href="./mobile.css?v=20261267" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261268" as="script">
+<link rel="preload" href="./app_core.js?v=20261268" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261268" as="script">
+<link rel="preload" href="./app.js?v=20261268" as="script">
+<link rel="stylesheet" href="./style.css?v=20261268">
+<link rel="stylesheet" href="./mobile.css?v=20261268" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -338,10 +338,14 @@
       <div id="favSectionTabs" class="fav-subtabs-bar" style="display:none" role="tablist" aria-label="Раздел Любимое">
         <button class="hyb-st-tab on" id="favTitlesTabBtn" data-fav-sub="titles" type="button" role="tab" aria-selected="true">❤ Любимые тайтлы (0)</button>
         <button class="hyb-st-tab" id="favCharsTabBtn" data-fav-sub="chars" type="button" role="tab" aria-selected="false">🌟 Любимые персонажи (0)</button>
+        <button class="hyb-st-tab" id="favFranchisesTabBtn" data-fav-sub="franchises" type="button" role="tab" aria-selected="false">📚 Любимые франшизы (0)</button>
       </div>
 
       <!-- Вкладка «Любимые персонажи» -->
       <div id="favCharsViewBox" class="fav-chars-panel" style="display:none"></div>
+
+      <!-- Вкладка «Любимые франшизы» -->
+      <div id="favFranchisesViewBox" class="fav-chars-panel" style="display:none"></div>
 
       <!-- Блок Списка/Сетки коллекции (как на Скриншоте 1) -->
       <div id="profColWrap">
@@ -469,17 +473,72 @@
 
 <!-- Модальное окно: Состав франшизы (все сезоны, фильмы и OVA одной серии) -->
 <div class="modal" id="franchiseModal" style="z-index:995"><div class="mc franchise-modal-mc" style="max-width:680px">
-  <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap;gap:12px">
+  <div class="row franchise-modal-head" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap;gap:12px">
     <div style="min-width:0">
-      <div class="fr-modal-kicker">📚 Франшиза</div>
+      <div class="fr-modal-kicker-row">
+        <span class="fr-modal-kicker" id="franchiseModalKicker">📚 Франшиза</span>
+        <span class="fr-modal-scope-badge" id="franchiseModalBadge" style="display:none"></span>
+      </div>
       <h2 id="franchiseModalTitle" style="margin:2px 0 0;font-size:20px;line-height:1.25"></h2>
     </div>
-    <button class="btn btn-s" id="closeFranchiseTopBtn" type="button" aria-label="Закрыть" style="flex-shrink:0">✕</button>
+    <div class="fr-modal-head-actions">
+      <button class="btn btn-s fr-fav-toggle-btn" id="franchiseModalFavBtn" type="button" style="display:none" title="Добавить или убрать франшизу из любимых"></button>
+      <button class="btn btn-s" id="closeFranchiseTopBtn" type="button" aria-label="Закрыть" style="flex-shrink:0">✕</button>
+    </div>
   </div>
   <div id="franchiseModalSummary" class="fr-modal-summary"></div>
   <div id="franchiseModalList" class="fr-parts-list"></div>
-  <div class="mb" style="justify-content:flex-end;margin-top:4px">
-    <button class="btn btn-s" id="closeFranchiseBtn" type="button">Закрыть</button>
+  <div class="mb" style="justify-content:space-between;align-items:center;margin-top:4px;gap:8px;flex-wrap:wrap">
+    <button class="btn btn-s" id="franchiseModalEditFavBtn" type="button" style="display:none">✏ Изменить состав / тип</button>
+    <button class="btn btn-s" id="closeFranchiseBtn" type="button" style="margin-left:auto">Закрыть</button>
+  </div>
+</div></div>
+
+<!-- Модальное окно: Добавление / редактирование любимой франшизы -->
+<div class="modal" id="favFranchiseModal" style="z-index:997"><div class="mc" style="max-width:600px">
+  <div class="row" style="justify-content:space-between;align-items:center;gap:10px">
+    <h3 id="favFrFormTitle" style="margin:0">Добавить любимую франшизу</h3>
+    <button class="btn btn-s" id="closeFavFrTopBtn" type="button" aria-label="Закрыть">✕</button>
+  </div>
+  <p style="margin:4px 0 10px;font-size:12.5px;color:var(--mu);line-height:1.4">Сохраните целую серию фильмов, трилогию или вселенную аниме в избранное — без добавления каждой части в основную коллекцию.</p>
+  <input type="hidden" id="favFrEditKey">
+  <div class="fs" style="margin-top:2px">Быстрый поиск серии (TMDB)</div>
+  <div class="row" style="gap:8px;flex-wrap:nowrap">
+    <input type="text" id="favFrSearchInp" placeholder="Например: Хоббит, Властелин колец, Матрица..." style="flex:1;min-width:0">
+    <button class="btn btn-s" id="favFrSearchBtn" type="button" style="flex-shrink:0">Найти</button>
+  </div>
+  <div id="favFrSearchResults" class="fav-fr-search-res" style="display:none"></div>
+  <div class="fs">Параметры франшизы</div>
+  <div class="fld">
+    <label for="favFrTitleInp" style="font-size:12px;color:var(--mu)">Название *</label>
+    <input type="text" id="favFrTitleInp" placeholder="Например: Хоббит / Средиземье">
+  </div>
+  <div class="row2">
+    <div class="fld" style="margin:0">
+      <label for="favFrCategorySel" style="font-size:12px;color:var(--mu)">Категория</label>
+      <select id="favFrCategorySel"><option value="Фильм">Фильм</option><option value="Сериал">Сериал</option><option value="Аниме">Аниме</option><option value="Манга">Манга</option><option value="Ранобэ">Ранобэ</option></select>
+    </div>
+    <div class="fld" style="margin:0">
+      <label for="favFrScopeSel" style="font-size:12px;color:var(--mu)">Отображаемый тип</label>
+      <select id="favFrScopeSel"><option value="auto">Авто (по частям)</option><option value="trilogy">Трилогия</option><option value="duology">Дилогия</option><option value="franchise">Франшиза</option></select>
+    </div>
+  </div>
+  <div class="fld">
+    <label for="favFrPosterInp" style="font-size:12px;color:var(--mu)">Ссылка на постер (необязательно — подставится из 1-й части)</label>
+    <input type="text" id="favFrPosterInp" placeholder="https://...">
+  </div>
+  <div class="fs" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+    <span>Части франшизы (<span id="favFrPartsCountLbl">0</span>)</span>
+  </div>
+  <div id="favFrPartsEditorList" class="fav-fr-parts-editor"></div>
+  <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
+    <input type="text" id="favFrAddPartTitleInp" placeholder="Название части..." style="flex:2;min-width:150px">
+    <input type="number" id="favFrAddPartYearInp" placeholder="Год" min="1900" max="2100" style="width:88px;flex:0 0 auto">
+    <button class="btn btn-s" id="favFrAddPartBtn" type="button">＋ Часть</button>
+  </div>
+  <div class="mb" style="justify-content:flex-end;gap:8px;margin-top:12px">
+    <button class="btn btn-s" id="cancelFavFrBtn" type="button">Отмена</button>
+    <button class="btn btn-p" id="saveFavFrBtn" type="button">Сохранить франшизу</button>
   </div>
 </div></div>
 
@@ -938,7 +997,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261267";
+const APP_VER = "20261268";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

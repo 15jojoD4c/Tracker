@@ -260,8 +260,19 @@ body[data-pview="profile"] #profColWrap,
 body[data-pview="profile"] #reviewItemsBox,
 body[data-pview="profile"] #favSectionTabs,
 body[data-pview="profile"] #favCharsViewBox,
+body[data-pview="profile"] #favFranchisesViewBox,
 body[data-pview="profile"] #catalogLinkProgressBar {
   display: none !important;
+}
+.fav-chars-hdr-actions {
+  width: 100%;
+}
+.fav-chars-hdr-actions .fav-chars-search {
+  flex: 1 1 auto !important;
+}
+.fr-modal-head-actions .fr-fav-toggle-btn {
+  padding: 6px 10px;
+  font-size: 12px;
 }
 
 .fav-chars-grid {

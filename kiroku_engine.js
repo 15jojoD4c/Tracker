@@ -36,7 +36,7 @@
       if (skipKeys.has(k) || v === undefined) continue;
       if (v === '' || v === null) continue;
       if (Array.isArray(v) && v.length === 0) continue;
-      if (v === false && (k === 'fav' || k === 'pin' || k === 'ongoing' || k === 'needsReview' || k === 'isAdult' || k === 'isManual')) continue;
+      if (v === false && (k === 'fav' || k === 'pin' || k === 'ongoing' || k === 'needsReview' || k === 'isAdult' || k === 'isManual' || k === 'skipAutoMatch')) continue;
       if (v === 0 && (k === 'rewatchCount' || k === 'watchedEps' || k === 'completedAt' || k === 'aniId' || k === 'mal' || k === 'eps' || k === 'vols' || k === 'dur')) continue;
       out[k] = v;
     }
@@ -4851,11 +4851,17 @@
       && !(top.yearExact && !second.yearExact)
     );
 
+    const filteredCandidates = filterAmbiguousCatalogCandidates(it, rankedCandidates, {
+      allowCrossFilmToTv,
+      maxResults: opts.maxFilteredResults || 8
+    });
+
     if (top && top.canAutoLink && !ambiguousTie) {
       return {
         confident: true,
         match: top.cand,
         candidates: rankedCandidates,
+        filteredCandidates,
         reason: top.reason || 'exact_match'
       };
     }
@@ -4864,7 +4870,471 @@
       confident: false,
       match: null,
       candidates: rankedCandidates,
+      filteredCandidates,
       reason: ambiguousTie ? 'ambiguous_tie' : (top?.reason || 'low_confidence')
+    };
+  }
+
+  function hasExternalCatalogIdPure(item) {
+    if (!item || typeof item !== 'object') return false;
+    return Boolean(
+      Number(item.aniId) > 0
+      || Number(item.mal) > 0
+      || Number(item.shikiId) > 0
+      || Boolean(item.mdId && String(item.mdId).trim())
+      || Boolean(item.tmdb && String(item.tmdb).includes('/'))
+      || Boolean(item.imdbId && String(item.imdbId).trim())
+    );
+  }
+
+  function isItemEligibleForAutoCatalogLink(item, opts = {}) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
+    if (opts.manualOnly) {
+      return Boolean(isManualTitleItem(item) || !hasExternalCatalogIdPure(item));
+    }
+    const isBrokenTv = Boolean(
+      String(item.tmdb || '').startsWith('tv/')
+      && ((item.category !== 'Сериал' && item.category !== 'Аниме') || Number(item.eps || 0) <= 1 || Number(item.dur || 0) === 105 || !item.releaseStatus)
+    );
+    if (isBrokenTv) return true;
+    const hasId = hasExternalCatalogIdPure(item);
+    const hasPoster = Boolean(item.poster && /^https?:\/\//i.test(String(item.poster).trim()));
+    const hasVolume = Boolean(Number(item.eps || 0) > 0 || Number(item.dur || 0) > 0);
+    if (!hasId || !hasPoster || !hasVolume) return true;
+    if (opts.requireRichMeta && (!item.description || !Array.isArray(item.tags) || !item.tags.length)) return true;
+    return false;
+  }
+
+  function markItemSkipAutoMatch(item, nowTs = Date.now(), opts = {}) {
+    if (!item || typeof item !== 'object') return item;
+    const ts = Math.max(Number(item.updatedAt || 0) + 1, Number(nowTs) || Date.now());
+    const target = opts.mutate ? item : { ...item };
+    target.skipAutoMatch = true;
+    target.needsReview = false;
+    target.updatedAt = ts;
+    return target;
+  }
+
+  function buildExternalSourceUrlForCandidate(cand) {
+    if (!cand || typeof cand !== 'object') return '';
+    const existing = String(cand.url || '').trim();
+    if (/^https?:\/\//i.test(existing)) return existing;
+    const cat = String(cand.category || '');
+    const isReading = cat === 'Манга' || cat === 'Ранобэ';
+    if (cand.tmdb && /^(movie|tv)\/\d+$/i.test(String(cand.tmdb).trim())) {
+      return 'https://www.themoviedb.org/' + String(cand.tmdb).trim().toLowerCase();
+    }
+    if (Number(cand.aniId) > 0) {
+      return `https://anilist.co/${isReading ? 'manga' : 'anime'}/${Number(cand.aniId)}`;
+    }
+    if (Number(cand.mal) > 0) {
+      const shikiKind = cat === 'Ранобэ' ? 'ranobe' : (isReading ? 'mangas' : 'animes');
+      return `https://shikimori.one/${shikiKind}/${Number(cand.mal)}`;
+    }
+    if (Number(cand.shikiId) > 0) {
+      const shikiKind = cat === 'Ранобэ' ? 'ranobe' : (isReading ? 'mangas' : 'animes');
+      return `https://shikimori.one/${shikiKind}/${Number(cand.shikiId)}`;
+    }
+    if (cand.mdId && String(cand.mdId).trim()) {
+      return 'https://mangadex.org/title/' + encodeURIComponent(String(cand.mdId).trim());
+    }
+    if (cand.imdbId && /^tt\d+$/i.test(String(cand.imdbId).trim())) {
+      return 'https://www.imdb.com/title/' + String(cand.imdbId).trim() + '/';
+    }
+    return '';
+  }
+
+  function _areCategoriesStrictlyCompatibleForSuggestion(item, cand, allowCrossFilmToTv = false) {
+    const itemCat = String(item?.category || '').trim();
+    const candCat = String(cand?.category || '').trim();
+    if (!itemCat || !candCat) return true;
+    const itemReading = itemCat === 'Манга' || itemCat === 'Ранобэ';
+    const candReading = candCat === 'Манга' || candCat === 'Ранобэ';
+    if (itemReading !== candReading) return false;
+    if (itemReading && candReading) {
+      return itemCat === candCat;
+    }
+    if (itemCat === candCat) return true;
+    const itemFmt = inferNormalizedFormat(item);
+    const candFmt = inferNormalizedFormat(cand);
+    // Аниме не должно получать обычные не-аниме фильмы/сериалы (только японскую анимацию из TMDB)
+    if (itemCat === 'Аниме') {
+      return Boolean(cand.isTmdbAnime || isTmdbJapaneseAnime(cand));
+    }
+    if (candCat === 'Аниме') {
+      return Boolean(allowCrossFilmToTv && (itemCat === 'Фильм' || itemCat === 'Сериал'));
+    }
+    // Мультфильм совместим с кино/сериалами в рамках своего формата (фильм vs сериал)
+    if (itemCat === 'Мультфильм' || candCat === 'Мультфильм') {
+      if (itemFmt === 'MOVIE' && candFmt === 'TV') return false;
+      if (itemFmt === 'TV' && candFmt === 'MOVIE') return false;
+      return true;
+    }
+    // Сериал не должен предлагать полнометражный фильм
+    if (itemCat === 'Сериал' && candCat === 'Фильм') return false;
+    // Фильм может предлагать Сериал ТОЛЬКО если allowCrossFilmToTv=true и формат не зафиксирован как MOVIE
+    if (itemCat === 'Фильм' && candCat === 'Сериал') {
+      if (!allowCrossFilmToTv) return false;
+      if (itemFmt === 'MOVIE' || String(item?.tmdb || '').startsWith('movie/')) return false;
+      const m = _extractImportMarker(item?.title || item?.titleEn || '');
+      if (m.includes('фильм')) return false;
+      return true;
+    }
+    return false;
+  }
+
+  function _tokenizeStrictSuggestionWords(normStr) {
+    const extraStop = new Set([
+      'the', 'a', 'an', 'of', 'in', 'to', 'and', 'or', 'for', 'on', 'at', 'by', 'from', 'with',
+      'no', 'wa', 'ga', 'wo', 'de', 'ni', 'to', 'mo', 'ka',
+      'и', 'в', 'во', 'на', 'с', 'со', 'о', 'об', 'к', 'из', 'от', 'по', 'для', 'не', 'ни',
+      'за', 'до', 'при', 'под', 'над', 'про', 'как', 'это', 'все', 'всё', 'часть', 'сезон', 'фильм', 'сериал', 'movie', 'series', 'season', 'part'
+    ]);
+    const raw = String(normStr || '').split(' ').filter(w => w.length >= 2);
+    const filtered = raw.filter(w => !extraStop.has(w));
+    return filtered.length ? filtered : raw;
+  }
+
+  // Строгая фильтрация мусорных кандидатов для окна «Подтверждение спорных совпадений»:
+  // отсекает чужие типы (фильм вместо сериала, манга вместо аниме), конфликтующие оригиналы,
+  // и случайные совпадения всего по 1 слову из многословного названия (напр. «Закулисье: Реальность» vs «Реальность»).
+  function filterAmbiguousCatalogCandidates(item, candidates, opts = {}) {
+    const it = item || {};
+    const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+    if (!list.length) return [];
+
+    const allowCrossFilmToTv = Boolean(opts.allowCrossFilmToTv);
+    const maxResults = Math.max(1, Number(opts.maxResults || 8));
+    const itemYear = parseInt(it.year, 10) || 0;
+    const itemPrimaryNames = _extractPrimaryRuOrAllNames(it);
+    const itemOrigNames = _extractLatinOrOrigNames(it);
+    const itemCjk = extractCjkCore(it.titleOrig || it.orig || it.title || '');
+    const itemFmt = inferNormalizedFormat(it);
+
+    const passed = [];
+    for (const cand of list) {
+      // 1. Строгая проверка совместимости типа/категории
+      if (!_areCategoriesStrictlyCompatibleForSuggestion(it, cand, allowCrossFilmToTv)) {
+        continue;
+      }
+
+      // Проверка явного конфликта формата (если оба известны и несовместимы: MOVIE vs TV)
+      const candFmt = inferNormalizedFormat(cand);
+      if (itemFmt === 'MOVIE' && candFmt === 'TV' && !allowCrossFilmToTv) continue;
+      if (itemFmt === 'TV' && candFmt === 'MOVIE') continue;
+
+      const candPrimaryNames = _extractPrimaryRuOrAllNames(cand);
+      const candAllNames = [...new Set([...candPrimaryNames, ..._extractAltNames(cand)])];
+      const candOrigNames = _extractLatinOrOrigNames(cand);
+      const candCjk = extractCjkCore(cand.titleOrig || cand.orig || cand.title || '');
+
+      let origExact = false;
+      let bestOrigOverlap = 0;
+      if (itemOrigNames.length && candOrigNames.length) {
+        for (const a of itemOrigNames) {
+          for (const b of candOrigNames) {
+            if (a === b) { origExact = true; bestOrigOverlap = 1; }
+            else {
+              const ov = _tokenOverlapScore(a, b);
+              if (ov > bestOrigOverlap) bestOrigOverlap = ov;
+            }
+          }
+        }
+      }
+      const cjkExact = Boolean(itemCjk && candCjk && itemCjk.length >= 2 && itemCjk === candCjk);
+      if (cjkExact) {
+        origExact = true;
+        bestOrigOverlap = 1;
+      }
+
+      // 2. Отсекаем явное противоречие оригинальных названий
+      const origContradiction = Boolean(
+        itemOrigNames.length > 0
+        && candOrigNames.length > 0
+        && !origExact
+        && bestOrigOverlap < 0.45
+      );
+      if (origContradiction) continue;
+
+      // 3. Проверка критического расхождения по году (если оба года указаны и нет точного совпадения оригинала)
+      const cYear = parseInt(cand.year, 10) || 0;
+      if (itemYear > 0 && cYear > 0 && !origExact && Math.abs(itemYear - cYear) > 5) {
+        continue;
+      }
+
+      // 4. Проверка текстового совпадения и отсечение мусора по 1 случайному слову
+      let exactNameHit = origExact || cjkExact;
+      if (!exactNameHit) {
+        for (const a of itemPrimaryNames) {
+          if (candAllNames.includes(a)) {
+            exactNameHit = true;
+            break;
+          }
+        }
+      }
+
+      let textPassed = exactNameHit;
+      if (!textPassed) {
+        for (const qName of itemPrimaryNames) {
+          const qTokens = _tokenizeStrictSuggestionWords(qName);
+          if (!qTokens.length) continue;
+          const qSet = new Set(qTokens);
+          for (const cName of candAllNames) {
+            const cTokens = _tokenizeStrictSuggestionWords(cName);
+            if (!cTokens.length) continue;
+            const cSet = new Set(cTokens);
+            let common = 0;
+            for (const tok of qSet) {
+              if (cSet.has(tok)) common++;
+            }
+            if (!common) continue;
+            const dice = (2 * common) / (qSet.size + cSet.size);
+            const qCov = common / qSet.size;
+            if (qSet.size >= 2) {
+              // Для многословных названий (≥ 2 значимых слов) ЗАПРЕЩАЕМ совпадение только по 1 слову!
+              if (common >= 2 && (dice >= 0.5 || qCov >= 0.6)) {
+                textPassed = true;
+                break;
+              }
+            } else {
+              // Для однословных названий требуем либо точное 1-словное совпадение, либо короткое родственное название (≤ 2 слов)
+              const onlyTok = qTokens[0] || '';
+              if (cSet.size === 1) {
+                textPassed = true;
+                break;
+              }
+              if (cSet.size <= 2 && onlyTok.length >= 4 && (cTokens[0] === onlyTok || dice >= 0.65)) {
+                textPassed = true;
+                break;
+              }
+            }
+          }
+          if (textPassed) break;
+        }
+      }
+
+      if (!textPassed) continue;
+      passed.push(cand);
+      if (passed.length >= maxResults) break;
+    }
+
+    return passed;
+  }
+
+  function _itemsShareSameExternalId(a, b) {
+    if (!a || !b) return false;
+    if (a.tmdb && b.tmdb && String(a.tmdb).toLowerCase() === String(b.tmdb).toLowerCase()) return true;
+    if (Number(a.aniId) > 0 && Number(b.aniId) > 0 && Number(a.aniId) === Number(b.aniId)) {
+      return areCategoriesCompatibleForExternalId(a.category, b.category);
+    }
+    const malA = Number(a.mal) || Number(a.shikiId) || 0;
+    const malB = Number(b.mal) || Number(b.shikiId) || 0;
+    if (malA > 0 && malB > 0 && malA === malB) {
+      return areCategoriesCompatibleForExternalId(a.category, b.category);
+    }
+    if (a.mdId && b.mdId && String(a.mdId) === String(b.mdId)) return true;
+    if (a.imdbId && b.imdbId && String(a.imdbId).toLowerCase() === String(b.imdbId).toLowerCase()) return true;
+    return false;
+  }
+
+  function _defaultApplyCatalogMetaToClone(baseItem, catalogMatch, forceManual = true) {
+    const out = { ...baseItem };
+    if (!catalogMatch || typeof catalogMatch !== 'object') return out;
+    if (catalogMatch.aniId) out.aniId = Number(catalogMatch.aniId);
+    if (catalogMatch.mal) out.mal = Number(catalogMatch.mal);
+    if (catalogMatch.shikiId) out.shikiId = Number(catalogMatch.shikiId);
+    if (catalogMatch.mdId) out.mdId = String(catalogMatch.mdId);
+    if (catalogMatch.tmdb) out.tmdb = String(catalogMatch.tmdb);
+    if (catalogMatch.imdbId) out.imdbId = String(catalogMatch.imdbId);
+    if (catalogMatch.category && (forceManual || !out.category)) out.category = catalogMatch.category;
+    if (catalogMatch.format && (forceManual || !out.format)) out.format = catalogMatch.format;
+    if (catalogMatch.title && (forceManual || !out.title)) out.title = catalogMatch.title;
+    if (catalogMatch.en && (forceManual || !out.titleEn)) out.titleEn = catalogMatch.en;
+    if (catalogMatch.romaji && (forceManual || !out.romaji)) out.romaji = catalogMatch.romaji;
+    if (catalogMatch.orig && (forceManual || !out.titleOrig)) out.titleOrig = catalogMatch.orig;
+    if (catalogMatch.alt && (forceManual || !out.alt)) out.alt = catalogMatch.alt;
+    if (catalogMatch.year && (forceManual || !out.year)) out.year = String(catalogMatch.year);
+    if (catalogMatch.poster && (forceManual || !out.poster)) out.poster = catalogMatch.poster;
+    if (Array.isArray(catalogMatch.posterFallbacks) && catalogMatch.posterFallbacks.length) {
+      out.posterFallbacks = [...new Set([out.poster, ...catalogMatch.posterFallbacks].filter(Boolean))].slice(0, 6);
+    }
+    if ((catalogMatch.desc || catalogMatch.description) && (forceManual || !out.description)) {
+      out.description = catalogMatch.desc || catalogMatch.description;
+    }
+    if (Number(catalogMatch.eps) > 0 && (forceManual || !Number(out.eps))) out.eps = Number(catalogMatch.eps);
+    if (Number(catalogMatch.vols) > 0 && (forceManual || !Number(out.vols))) out.vols = Number(catalogMatch.vols);
+    if (Number(catalogMatch.dur) > 0 && (forceManual || !Number(out.dur))) out.dur = Number(catalogMatch.dur);
+    if (Number(catalogMatch.seasons) > 0 && (forceManual || !Number(out.seasons))) out.seasons = Number(catalogMatch.seasons);
+    if (catalogMatch.ext && (forceManual || !out.extRating)) {
+      out.extRating = String(catalogMatch.ext);
+      out.extSrc = catalogMatch.src || out.extSrc || '';
+    }
+    if (Array.isArray(catalogMatch.tags) && catalogMatch.tags.length && (forceManual || !Array.isArray(out.tags) || !out.tags.length)) {
+      out.tags = [...catalogMatch.tags];
+    }
+    if (catalogMatch.author && (forceManual || !out.author)) out.author = catalogMatch.author;
+    if (catalogMatch.studio && (forceManual || !out.studio)) out.studio = catalogMatch.studio;
+    if (catalogMatch.source && (forceManual || !out.source)) out.source = catalogMatch.source;
+    if (catalogMatch.url && (forceManual || !out.url)) out.url = catalogMatch.url;
+    if (catalogMatch.src && !out.src) out.src = catalogMatch.src;
+    return out;
+  }
+
+  function _defaultMergeManualIntoOfficial(official, manual, profObj) {
+    const merged = { ...official };
+    if (!Number(merged.rating || 0) && Number(manual.rating || 0) > 0) {
+      merged.rating = manual.rating;
+    }
+    if (!merged.criteria && manual.criteria) merged.criteria = manual.criteria;
+    if (merged.status === 'В планах' && manual.status && manual.status !== 'В планах') {
+      merged.status = manual.status;
+    }
+    if (!merged.completedAt && manual.completedAt) merged.completedAt = manual.completedAt;
+    if (Number(manual.addedAt || 0) > 0 && (!Number(merged.addedAt || 0) || Number(manual.addedAt) < Number(merged.addedAt))) {
+      merged.addedAt = manual.addedAt;
+    }
+    merged.fav = Boolean(merged.fav || manual.fav);
+    merged.pin = Boolean(merged.pin || manual.pin);
+    merged.rewatchCount = Math.max(Number(merged.rewatchCount || 0), Number(manual.rewatchCount || 0));
+    merged.watchedEps = Math.max(Math.floor(Number(merged.watchedEps || 0)), Math.floor(Number(manual.watchedEps || 0)));
+    if (manual.myNote && !merged.myNote) merged.myNote = manual.myNote;
+    else if (manual.myNote && merged.myNote && !String(merged.myNote).includes(String(manual.myNote))) {
+      merged.myNote = merged.myNote + '\n' + manual.myNote;
+    }
+    const cleanMergedLists = stripSystemManualListFromUserLists(
+      [...(merged.lists || []), ...(manual.lists || [])],
+      profObj
+    );
+    merged.lists = [...new Set(cleanMergedLists)];
+    return merged;
+  }
+
+  // Единый планировщик привязки ручной карточки к официальной базе:
+  // - Case A ('merge'): если официальный тайтл уже есть в коллекции -> переносит статус/дату/оценку/подборки из ручной записи в официальную и удаляет ручной дубль.
+  // - Case B ('upgrade'): если в коллекции ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
+  function planManualItemBindToCatalog(itemsList, manualItem, catalogMatch, opts = {}) {
+    const list = Array.isArray(itemsList) ? itemsList : [];
+    if (!manualItem || !catalogMatch) {
+      return {
+        action: 'noop',
+        targetItem: manualItem || null,
+        removedItem: null,
+        nextItems: list.slice(),
+        removedDocIds: [],
+        removedRawIds: []
+      };
+    }
+
+    const nowTs = Number(opts.nowTs) || Date.now();
+    const profObj = opts.profObj || null;
+    const getDocIdFn = typeof opts.getDocIdFn === 'function' ? opts.getDocIdFn : null;
+    const sameFn = typeof opts.sameFn === 'function' ? opts.sameFn : null;
+    const applyMatchFn = typeof opts.applyMatchFn === 'function' ? opts.applyMatchFn : null;
+    const mergeFn = typeof opts.mergeFn === 'function' ? opts.mergeFn : null;
+
+    const previewUpgraded = { ...manualItem };
+    if (applyMatchFn) {
+      applyMatchFn(previewUpgraded, catalogMatch, true, true);
+    } else {
+      Object.assign(previewUpgraded, _defaultApplyCatalogMetaToClone(previewUpgraded, catalogMatch, true));
+    }
+
+    const isSameRecordRef = x => x === manualItem || (manualItem.id != null && x && String(x.id) === String(manualItem.id));
+
+    // Ищем, есть ли уже официальная запись в коллекции, совпадающая с выбранным тайтлом из базы
+    const existingCandidates = list.filter(x => {
+      if (!x || isSameRecordRef(x)) return false;
+      if (_itemsShareSameExternalId(x, previewUpgraded) || _itemsShareSameExternalId(x, catalogMatch)) return true;
+      if (sameFn && sameFn(x, previewUpgraded)) return true;
+      return false;
+    });
+
+    const existingOfficial = existingCandidates.sort((a, b) => {
+      const aId = hasExternalCatalogIdPure(a) ? 1 : 0;
+      const bId = hasExternalCatalogIdPure(b) ? 1 : 0;
+      if (aId !== bId) return bId - aId;
+      const aScore = (a.poster ? 2 : 0) + (a.description ? 2 : 0) + (Number(a.rating || 0) > 0 ? 1 : 0);
+      const bScore = (b.poster ? 2 : 0) + (b.description ? 2 : 0) + (Number(b.rating || 0) > 0 ? 1 : 0);
+      return bScore - aScore;
+    })[0] || null;
+
+    if (existingOfficial) {
+      let merged = mergeFn
+        ? mergeFn(existingOfficial, manualItem)
+        : _defaultMergeManualIntoOfficial(existingOfficial, manualItem, profObj);
+      // Гарантируем перенос даты добавления, оценки и статуса при ручной привязке, даже если mergeFn был более консервативным
+      if (!Number(merged.rating || 0) && Number(manualItem.rating || 0) > 0) merged.rating = manualItem.rating;
+      if (!merged.completedAt && manualItem.completedAt) merged.completedAt = manualItem.completedAt;
+      if (Number(manualItem.addedAt || 0) > 0 && (!Number(merged.addedAt || 0) || Number(manualItem.addedAt) < Number(merged.addedAt))) {
+        merged.addedAt = manualItem.addedAt;
+      }
+      if (merged.status === 'В планах' && manualItem.status && manualItem.status !== 'В планах') {
+        merged.status = manualItem.status;
+      }
+      // Дополняем официальные поля из выбранного каталога (без перезаписи существующих)
+      if (applyMatchFn) {
+        applyMatchFn(merged, catalogMatch, true, false);
+      } else {
+        merged = _defaultApplyCatalogMetaToClone(merged, catalogMatch, false);
+      }
+      merged.isManual = false;
+      merged.needsReview = false;
+      delete merged.skipAutoMatch;
+      merged.lists = [...new Set(stripSystemManualListFromUserLists(merged.lists || [], profObj))];
+      merged.updatedAt = Math.max(Number(merged.updatedAt || 0) + 1, nowTs);
+      merged.lastActionAt = Math.max(Number(merged.lastActionAt || 0), nowTs);
+
+      const removedDocIdsSet = new Set();
+      const removedRawIdsSet = new Set();
+      const targetDocId = getDocIdFn ? String(getDocIdFn(merged) || '') : String(merged._docId || '');
+      if (manualItem.id != null && String(manualItem.id) !== String(merged.id)) {
+        removedRawIdsSet.add(String(manualItem.id));
+      }
+      if (getDocIdFn) {
+        const mDocId = String(getDocIdFn(manualItem) || '');
+        if (mDocId && mDocId !== targetDocId) removedDocIdsSet.add(mDocId);
+      }
+      if (manualItem._docId && String(manualItem._docId) !== targetDocId) {
+        removedDocIdsSet.add(String(manualItem._docId));
+      }
+
+      const nextItems = [];
+      for (const x of list) {
+        if (isSameRecordRef(x)) continue;
+        if (x === existingOfficial || (existingOfficial.id != null && x && String(x.id) === String(existingOfficial.id))) {
+          nextItems.push(merged);
+        } else {
+          nextItems.push(x);
+        }
+      }
+
+      return {
+        action: 'merge',
+        targetItem: merged,
+        removedItem: manualItem,
+        nextItems,
+        removedDocIds: [...removedDocIdsSet],
+        removedRawIds: [...removedRawIdsSet]
+      };
+    }
+
+    // Case B: официального тайтла ещё нет в коллекции -> апгрейдим ручную карточку до полноценной и убираем метку «Добавлено вручную»
+    previewUpgraded.isManual = false;
+    previewUpgraded.needsReview = false;
+    delete previewUpgraded.skipAutoMatch;
+    previewUpgraded.lists = [...new Set(stripSystemManualListFromUserLists(previewUpgraded.lists || [], profObj))];
+    previewUpgraded.updatedAt = Math.max(Number(previewUpgraded.updatedAt || 0) + 1, nowTs);
+    previewUpgraded.lastActionAt = Math.max(Number(previewUpgraded.lastActionAt || 0), nowTs);
+
+    const nextItems = list.map(x => (isSameRecordRef(x) ? previewUpgraded : x));
+    return {
+      action: 'upgrade',
+      targetItem: previewUpgraded,
+      removedItem: null,
+      nextItems,
+      removedDocIds: [],
+      removedRawIds: []
     };
   }
 
@@ -6121,7 +6591,13 @@
     extractFranchiseRootInfo,
     groupItemsByFranchise,
     computeFranchiseStats,
-    resolveGithubRepoUrl
+    resolveGithubRepoUrl,
+    hasExternalCatalogIdPure,
+    isItemEligibleForAutoCatalogLink,
+    markItemSkipAutoMatch,
+    buildExternalSourceUrlForCandidate,
+    filterAmbiguousCatalogCandidates,
+    planManualItemBindToCatalog
   };
 
   if (typeof module !== 'undefined' && module.exports) {

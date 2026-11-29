@@ -1773,14 +1773,26 @@ async function restoreUncertainMatchesFromStorage() {
     }
     if (Array.isArray(raw) && raw.length) {
       const existingIds = new Set(uncertainMatchesQueue.map(u => String(u.item.id)));
+      let pruned = false;
       raw.forEach(entry => {
         if (existingIds.has(String(entry.itemId))) return;
-        const it = items.find(x => String(x.id) === String(entry.itemId) && !hasExternalCatalogId(x));
-        if (it && Array.isArray(entry.candidates) && entry.candidates.length) {
-          uncertainMatchesQueue.push({ item: it, candidates: entry.candidates });
+        const it = items.find(x => String(x.id) === String(entry.itemId) && !hasExternalCatalogId(x) && !x.skipAutoMatch);
+        if (!it || !Array.isArray(entry.candidates) || !entry.candidates.length) {
+          pruned = true;
+          return;
+        }
+        const allowCross = !['Аниме', 'Манга', 'Ранобэ'].includes(String(it.category || ''));
+        const cleanCands = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterAmbiguousCatalogCandidates === 'function')
+          ? KirokuEngine.filterAmbiguousCatalogCandidates(it, entry.candidates, { allowCrossFilmToTv: allowCross, maxResults: 5 })
+          : entry.candidates;
+        if (cleanCands.length) {
+          uncertainMatchesQueue.push({ item: it, candidates: cleanCands });
           existingIds.add(String(it.id));
+        } else {
+          pruned = true;
         }
       });
+      if (pruned) saveUncertainMatchesCache();
     }
     if (uncertainMatchesQueue.length) {
       updateCatalogLinkProgressUI(`📋 Спорные совпадения для проверки: ${uncertainMatchesQueue.length} шт.`, false);
@@ -2098,11 +2110,12 @@ async function findCatalogMatchForItem(it) {
 
     const finalMerged = dedupImportCandidatesList(collected);
     const finalRes = evalAniCandidates(finalMerged);
+    const cleanFinalCands = Array.isArray(finalRes.filteredCandidates) ? finalRes.filteredCandidates : finalRes.candidates;
     if (finalRes.confident && finalRes.match) {
       try { await ruFull(finalRes.match); } catch (e) {}
-      return { confident: true, match: finalRes.match, candidates: finalRes.candidates.slice(0, 5) };
+      return { confident: true, match: finalRes.match, candidates: cleanFinalCands.slice(0, 5) };
     }
-    return { confident: false, match: null, candidates: finalRes.candidates.slice(0, 5) };
+    return { confident: false, match: null, candidates: cleanFinalCands.slice(0, 5) };
   } else {
     const k = getActiveTmdbKey();
     // 1. Если у тайтла УЖЕ есть tmdb ('movie/123' или 'tv/123') — запрашиваем TMDB напрямую по этому ID
@@ -2226,14 +2239,15 @@ async function findCatalogMatchForItem(it) {
       } catch (e) {}
     }
 
+    const cleanKinoCands = Array.isArray(res.filteredCandidates) ? res.filteredCandidates : res.candidates;
     if (res.confident && res.match) {
       if (res.match.tmdb) {
         try { Object.assign(res.match, await tmdbInfo(res.match)); } catch (e) {}
-        return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5) };
+        return { confident: true, match: res.match, candidates: cleanKinoCands.slice(0, 5) };
       }
-      return { confident: true, match: res.match, candidates: res.candidates.slice(0, 5), needsFullEnrich: !isAniListBlockedNow() };
+      return { confident: true, match: res.match, candidates: cleanKinoCands.slice(0, 5), needsFullEnrich: !isAniListBlockedNow() };
     }
-    return { confident: false, match: null, candidates: res.candidates.slice(0, 5) };
+    return { confident: false, match: null, candidates: cleanKinoCands.slice(0, 5) };
   }
 }
 
@@ -2326,27 +2340,196 @@ async function enrichItemsByMalIdsBatch(itemsWithMal) {
   }
 }
 
-async function startCatalogLinkingForList(targetList, manualTrigger = false) {
+// Единая привязка ручной/несвязанной карточки к официальному тайтлу:
+// - Если официальный тайтл уже есть в коллекции -> объединяет (переносит статус, даты, оценку, заметки, подборки) и удаляет ручной дубль.
+// - Если его ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
+async function applyManualItemCatalogBind(item, cand, opts = {}) {
+  if (!item || !cand) return { action: 'noop', targetItem: item || null, removedItem: null };
+  let enrichedCand = { ...cand };
+  if (!opts.skipEnrich) {
+    if (enrichedCand.tmdb && typeof tmdbInfo === 'function') {
+      try { Object.assign(enrichedCand, await tmdbInfo(enrichedCand)); } catch (e) {}
+    } else if (['AniList', 'Jikan', 'MangaDex', 'Shikimori'].includes(enrichedCand.src) && typeof ruFull === 'function' && (!enrichedCand.desc || !hasRu(enrichedCand.desc))) {
+      try { await ruFull(enrichedCand); } catch (e) {}
+    }
+  }
+
+  const nowTs = Date.now();
+  const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planManualItemBindToCatalog === 'function')
+    ? KirokuEngine.planManualItemBindToCatalog(items, item, enrichedCand, {
+        sameFn: same,
+        mergeFn: mergeTwoDuplicateItems,
+        applyMatchFn: applyCatalogMatchToItem,
+        getDocIdFn: getCloudDocId,
+        profObj: prof,
+        nowTs
+      })
+    : (() => {
+        applyCatalogMatchToItem(item, enrichedCand, true, true);
+        item.isManual = false;
+        item.needsReview = false;
+        delete item.skipAutoMatch;
+        item.updatedAt = nowTs;
+        item.lastActionAt = nowTs;
+        return {
+          action: 'upgrade',
+          targetItem: item,
+          removedItem: null,
+          nextItems: items,
+          removedDocIds: [],
+          removedRawIds: []
+        };
+      })();
+
+  if (plan.targetItem) fix(plan.targetItem);
+
+  if (plan.action === 'merge') {
+    const removedRawIds = plan.removedRawIds || [];
+    const removedDocIds = plan.removedDocIds || [];
+    window._recentlyDeletedIds = window._recentlyDeletedIds || new Set();
+    removedRawIds.forEach(id => window._recentlyDeletedIds.add(String(id)));
+    removedDocIds.forEach(dId => window._recentlyDeletedIds.add(String(dId)));
+    if (user && !user.isLocal && removedDocIds.length && typeof addPendingDeletes === 'function') {
+      addPendingDeletes(removedDocIds, user.uid);
+    }
+    const removedRawSet = new Set(removedRawIds.map(String));
+    removedRawSet.add(String(item.id));
+    for (let qi = uncertainMatchesQueue.length - 1; qi >= 0; qi--) {
+      if (removedRawSet.has(String(uncertainMatchesQueue[qi]?.item?.id))) {
+        uncertainMatchesQueue.splice(qi, 1);
+      }
+    }
+    saveUncertainMatchesCache();
+
+    window._userInitiatedDelete = true;
+    items = deduplicateListByIdAndCleanupCloud(plan.nextItems, false);
+    const liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
+    if (liveTarget) {
+      liveTarget.dirty = true;
+      if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
+        await enrichItemsByMalIdsBatch([liveTarget]);
+      }
+    }
+    flushLocalItemsNow(false);
+
+    if (!opts.skipCloudNow && user && !user.isLocal && auth.currentUser) {
+      if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
+        try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+        setSync();
+      } else {
+        try {
+          let savedViaChunks = false;
+          if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
+            const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
+            const ok = await chunkWriter(user.uid, items, { throwOnError: false });
+            if (ok) {
+              savedViaChunks = true;
+              if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+                removePendingDeletes(removedDocIds, user.uid);
+              }
+            } else {
+              try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+              setSync();
+              savedViaChunks = true;
+            }
+          }
+          if (!savedViaChunks) {
+            const b = writeBatch(db);
+            if (liveTarget) {
+              const { docId, payload } = prepareTitleForCloud(liveTarget, user.uid);
+              b.set(doc(db, 'items', docId), payload);
+            }
+            removedDocIds.forEach(dId => b.delete(doc(db, 'items', dId)));
+            await track(b.commit());
+            if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+              removePendingDeletes(removedDocIds, user.uid);
+            }
+            if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
+          }
+        } catch (cloudErr) {
+          if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
+        }
+      }
+    }
+    return { ...plan, targetItem: liveTarget };
+  }
+
+  if (plan.action === 'upgrade') {
+    items = plan.nextItems;
+    const liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
+    const qIdx = uncertainMatchesQueue.findIndex(u => String(u?.item?.id) === String(item.id));
+    if (qIdx > -1) {
+      uncertainMatchesQueue.splice(qIdx, 1);
+      saveUncertainMatchesCache();
+    }
+    if (liveTarget) {
+      if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
+        await enrichItemsByMalIdsBatch([liveTarget]);
+      }
+      if (!opts.skipCloudNow) {
+        await cloudSave(liveTarget);
+      } else {
+        liveTarget.dirty = true;
+        saveLocalItems();
+      }
+    }
+    return { ...plan, targetItem: liveTarget };
+  }
+
+  return plan;
+}
+
+async function markItemAsSkippedForAutoMatch(it) {
+  if (!it) return;
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.markItemSkipAutoMatch === 'function') {
+    KirokuEngine.markItemSkipAutoMatch(it, Date.now(), { mutate: true });
+  } else {
+    it.skipAutoMatch = true;
+    it.needsReview = false;
+    it.updatedAt = Date.now();
+  }
+  const qIdx = uncertainMatchesQueue.findIndex(u => String(u?.item?.id) === String(it.id));
+  if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
+  saveUncertainMatchesCache();
+  saveLocalItems();
+  try { await cloudSave(it); } catch (e) {}
+}
+
+async function startCatalogLinkingForList(targetList, manualTrigger = false, opts = {}) {
   if (catalogLinkingActive) {
     if (manualTrigger) toast('Связывание с каталогом уже выполняется в фоне');
     return;
   }
   const now = Date.now();
+  const manualOnly = Boolean(opts && opts.manualOnly);
   const queue = (targetList || []).filter(i => {
     if (!i) return false;
-    const isBrokenTv = Boolean(
-      String(i.tmdb || '').startsWith('tv/')
-      && ((i.category !== 'Сериал' && i.category !== 'Аниме') || num(i.eps) <= 1 || num(i.dur) === 105 || !i.releaseStatus)
-    );
-    if (!isBrokenTv && hasExternalCatalogId(i) && i.poster && i.description && (i.tags || []).length && num(i.eps || i.dur)) return false;
+    if (i.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function') {
+      if (!KirokuEngine.isItemEligibleForAutoCatalogLink(i, { manualOnly, requireRichMeta: !manualOnly })) return false;
+    } else {
+      const isBrokenTv = Boolean(
+        String(i.tmdb || '').startsWith('tv/')
+        && ((i.category !== 'Сериал' && i.category !== 'Аниме') || num(i.eps) <= 1 || num(i.dur) === 105 || !i.releaseStatus)
+      );
+      if (!isBrokenTv && hasExternalCatalogId(i) && i.poster && i.description && (i.tags || []).length && num(i.eps || i.dur)) return false;
+    }
     const lastTry = getItemLastLinkAttempt(i);
-    if (!manualTrigger && !isBrokenTv && lastTry && (now - lastTry) < 86400000) return false;
+    if (!manualTrigger && lastTry && (now - lastTry) < 86400000) return false;
     return true;
   });
 
   if (!queue.length) {
-    restoreUncertainMatchesFromStorage();
-    if (manualTrigger) toast('Все тайтлы уже связаны с каталогом (AniList / TMDB) ✓', false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+    await restoreUncertainMatchesFromStorage();
+    if (manualTrigger) {
+      if (opts && opts.openReviewWhenDone && uncertainMatchesQueue.length) {
+        openUncertainMatchesConfirmDialog();
+        return;
+      }
+      const skippedCnt = (targetList || []).filter(i => i && i.skipAutoMatch).length;
+      const skipHint = skippedCnt > 0 ? ` (пропущено вручную: ${skippedCnt} шт.)` : '';
+      toast(`Все подходящие тайтлы уже привязаны к базам ✓${skipHint}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+    }
     return;
   }
 
@@ -2356,9 +2539,11 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false) {
   try { localStorage.setItem(getUidStorageKey('catalogLinkPending'), '1'); } catch (e) {}
 
   let linkedCount = 0;
+  let mergedCount = 0;
   let cloudBlockedNotified = false;
   const dirtyBatch = [];
   const cloudPendingBatch = [];
+  let hadCollectionMerge = false;
   const CLOUD_LINK_BATCH_THRESHOLD = 120;
 
   const flushLocalDirtyBatch = () => {
@@ -2373,14 +2558,21 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false) {
 
   const flushCloudPendingBatch = async () => {
     flushLocalDirtyBatch();
-    if (!cloudPendingBatch.length) return;
+    if (!cloudPendingBatch.length && !hadCollectionMerge) return;
     const toCloud = cloudPendingBatch.splice(0, cloudPendingBatch.length);
+    const needFullChunkFlush = hadCollectionMerge;
+    hadCollectionMerge = false;
     if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
       setSync();
       return;
     }
     try {
-      await batchSaveItems(toCloud);
+      if (needFullChunkFlush && user && !user.isLocal && auth.currentUser && typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
+        const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
+        await chunkWriter(user.uid, items, { throwOnError: false });
+      } else if (toCloud.length) {
+        await batchSaveItems(toCloud);
+      }
     } catch (e) {
       if (!cloudBlockedNotified && typeof isCloudQuotaBlocked === 'function' && isCloudQuotaBlocked()) {
         cloudBlockedNotified = true;
@@ -2420,23 +2612,38 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false) {
     await Promise.all(slice.map(async it => {
       try {
         const res = await findCatalogMatchForItem(it);
-        // Отмечаем попытку ТОЛЬКО при успешном ответе каталога (не при сетевом сбое / 429)
         recordItemLinkAttempt(it.id);
         if (res.confident && res.match) {
-          applyCatalogMatchToItem(it, res.match, true);
-          it.needsReview = false;
-          if (res.needsFullEnrich && Number(it.mal) > 0) {
-            pendingMalEnrich.push(it);
+          const bindRes = await applyManualItemCatalogBind(it, res.match, {
+            skipCloudNow: true,
+            skipEnrich: true
+          });
+          if (bindRes.action === 'merge') {
+            hadCollectionMerge = true;
+            mergedCount++;
+            linkedCount++;
+            if (bindRes.targetItem) {
+              dirtyBatch.push(bindRes.targetItem);
+              if (res.needsFullEnrich && Number(bindRes.targetItem.mal) > 0) pendingMalEnrich.push(bindRes.targetItem);
+            }
+          } else if (bindRes.targetItem) {
+            linkedCount++;
+            dirtyBatch.push(bindRes.targetItem);
+            if (res.needsFullEnrich && Number(bindRes.targetItem.mal) > 0) pendingMalEnrich.push(bindRes.targetItem);
+            updateSingleItemCardInDOM(bindRes.targetItem.id);
           }
-          dirtyBatch.push(it);
-          linkedCount++;
           const qIdx = uncertainMatchesQueue.findIndex(u => String(u.item.id) === String(it.id));
           if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
-          updateSingleItemCardInDOM(it.id);
         } else if (res.candidates && res.candidates.length) {
-          const existingQ = uncertainMatchesQueue.findIndex(u => String(u.item.id) === String(it.id));
-          if (existingQ > -1) uncertainMatchesQueue[existingQ] = { item: it, candidates: res.candidates.slice(0, 5) };
-          else uncertainMatchesQueue.push({ item: it, candidates: res.candidates.slice(0, 5) });
+          const allowCross = !['Аниме', 'Манга', 'Ранобэ'].includes(String(it.category || ''));
+          const cleanCands = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterAmbiguousCatalogCandidates === 'function')
+            ? KirokuEngine.filterAmbiguousCatalogCandidates(it, res.candidates, { allowCrossFilmToTv: allowCross, maxResults: 5 })
+            : res.candidates.slice(0, 5);
+          if (cleanCands.length) {
+            const existingQ = uncertainMatchesQueue.findIndex(u => String(u.item.id) === String(it.id));
+            if (existingQ > -1) uncertainMatchesQueue[existingQ] = { item: it, candidates: cleanCands };
+            else uncertainMatchesQueue.push({ item: it, candidates: cleanCands });
+          }
         }
       } catch (e) {
         if (e && (e.isRateLimit || e.status === 429 || /429/.test(e.message || ''))) {
@@ -2479,27 +2686,61 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false) {
   refresh();
 
   if (uncertainMatchesQueue.length) {
-    updateCatalogLinkProgressUI(`🔗 Готово! Автоматически связано: ${linkedCount} из ${queue.length}. Требуют подтверждения: ${uncertainMatchesQueue.length} шт.`, false);
+    updateCatalogLinkProgressUI(`🔗 Готово! Автоматически привязано: ${linkedCount} из ${queue.length}. Спорных для проверки: ${uncertainMatchesQueue.length} шт.`, false);
   } else {
     updateCatalogLinkProgressUI('', false);
   }
-  // Этап 1 п.11: После связывания предлагаем «🧹 Найти повторы»
   if (manualTrigger || linkedCount > 0) {
-    toast(`🔗 Связано с каталогом: ${linkedCount} из ${queue.length} тайтлов!`, false, {
-      label: '🧹 Найти повторы',
-      fn: () => findAndMergeDuplicatesModal()
-    });
+    const mergeNote = mergedCount > 0 ? ` (из них объединено с дублями: ${mergedCount})` : '';
+    const extraAction = uncertainMatchesQueue.length
+      ? { label: `📋 Проверить спорные (${uncertainMatchesQueue.length})`, fn: () => openUncertainMatchesConfirmDialog() }
+      : { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() };
+    toast(`🔗 Привязано к базам: ${linkedCount} из ${queue.length}${mergeNote}!`, false, extraAction);
+  }
+  if (opts && opts.openReviewWhenDone && uncertainMatchesQueue.length) {
+    openUncertainMatchesConfirmDialog();
   }
 }
+
+async function runAutoBindForManualCollection() {
+  const manualCandidates = items.filter(i =>
+    typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function'
+      ? KirokuEngine.isItemEligibleForAutoCatalogLink(i, { manualOnly: true })
+      : (isManualItemEditable(i) && !i.skipAutoMatch)
+  );
+  if (!manualCandidates.length) {
+    await restoreUncertainMatchesFromStorage();
+    if (uncertainMatchesQueue.length) {
+      openUncertainMatchesConfirmDialog();
+      return;
+    }
+    const skippedCnt = items.filter(i => isManualItemEditable(i) && i.skipAutoMatch).length;
+    toast(
+      skippedCnt > 0
+        ? `Нет новых карточек для автопоиска (пропущено вручную: ${skippedCnt} шт. — их можно привязать вручную внутри карточки).`
+        : 'В подборке «Добавлено вручную» нет непривязанных карточек ✓'
+    );
+    return;
+  }
+  await startCatalogLinkingForList(manualCandidates, true, { manualOnly: true, openReviewWhenDone: true });
+}
+window.runAutoBindForManualCollection = runAutoBindForManualCollection;
 
 if ($('cleanupAndEnrichBtn')) {
   $('cleanupAndEnrichBtn').onclick = async () => {
     const ok = await uiActionConfirm(getDataActionDialogCfg('cleanupAndEnrich'));
     if (!ok) return;
     await findAndMergeDuplicatesModal();
-    const needLink = items.filter(i => (!hasExternalCatalogId(i) || !i.poster || (!num(i.eps) && !num(i.dur))));
+    const needLink = items.filter(i =>
+      typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function'
+        ? KirokuEngine.isItemEligibleForAutoCatalogLink(i, { requireRichMeta: false })
+        : (!i.skipAutoMatch && (!hasExternalCatalogId(i) || !i.poster || (!num(i.eps) && !num(i.dur))))
+    );
     await startCatalogLinkingForList(needLink, true);
   };
+}
+if ($('autoBindManualItemsBtn')) {
+  $('autoBindManualItemsBtn').onclick = () => runAutoBindForManualCollection();
 }
 if ($('catalogLinkStopBtn')) {
   $('catalogLinkStopBtn').onclick = () => {
@@ -2512,13 +2753,23 @@ if ($('catalogLinkReviewBtn')) {
   $('catalogLinkReviewBtn').onclick = () => openUncertainMatchesConfirmDialog();
 }
 
-async function searchManualCandidatesForItem(queryStr, item) {
+async function searchManualCandidatesForItem(queryStr, item, categoryOverride = '') {
   const q = String(queryStr || '').trim();
   if (!q) return [];
   const tasks = [];
-  const catName = String(item?.category || '');
+  const catName = String(categoryOverride || item?.category || '');
+  const isAll = catName === 'Все' || !catName;
   const isReading = catName === 'Манга' || catName === 'Ранобэ';
-  if (isReading) {
+  if (isAll) {
+    tasks.push(tmdb(q).catch(() => []));
+    if (typeof _shikiCatalogFallback === 'function') {
+      tasks.push(_shikiCatalogFallback(q, 'ANIME', { per: 6 }).catch(() => []));
+      tasks.push(_shikiCatalogFallback(q, 'MANGA', { per: 4 }).catch(() => []));
+    }
+    if (!isAniListBlockedNow()) {
+      tasks.push(anilist(q, 'ANIME', { per: 6 }).catch(() => []));
+    }
+  } else if (isReading) {
     if (typeof _shikiCatalogFallback === 'function') {
       tasks.push(_shikiCatalogFallback(q, 'MANGA', { per: 6, format: catName === 'Ранобэ' ? 'NOVEL' : undefined }).catch(() => []));
     }
@@ -2528,27 +2779,38 @@ async function searchManualCandidatesForItem(queryStr, item) {
     if (typeof _mangadexCatalogRaw === 'function') {
       tasks.push(_mangadexCatalogRaw(q, { per: 6, format: catName === 'Ранобэ' ? 'NOVEL' : undefined }).catch(() => []));
     }
+  } else if (catName === 'Аниме') {
+    if (typeof _shikiCatalogFallback === 'function') {
+      tasks.push(_shikiCatalogFallback(q, 'ANIME', { per: 8 }).catch(() => []));
+    }
+    if (!isAniListBlockedNow()) {
+      tasks.push(anilist(q, 'ANIME', { per: 6 }).catch(() => []));
+    }
+    if (typeof _jikanCatalogRaw === 'function') {
+      tasks.push(_jikanCatalogRaw(q, 'ANIME', { per: 5 }).catch(() => []));
+    }
   } else {
     tasks.push(tmdb(q).catch(() => []));
     if (typeof _shikiCatalogFallback === 'function') {
-      tasks.push(_shikiCatalogFallback(q, 'ANIME', { per: 6 }).catch(() => []));
-    }
-    if (!isAniListBlockedNow() && catName === 'Аниме') {
-      tasks.push(anilist(q, 'ANIME', { per: 6 }).catch(() => []));
+      tasks.push(_shikiCatalogFallback(q, 'ANIME', { per: 5 }).catch(() => []));
     }
   }
   const lists = await Promise.all(tasks);
   const merged = dedupImportCandidatesList(lists);
+  const probeItem = categoryOverride && categoryOverride !== 'Все'
+    ? { ...(item || {}), title: q, category: categoryOverride }
+    : { ...(item || {}), title: q };
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.scoreAndClassifyImportCatalogMatch === 'function') {
-    const res = KirokuEngine.scoreAndClassifyImportCatalogMatch(item || { title: q }, merged, { allowCrossFilmToTv: true });
-    return res.candidates.slice(0, 8);
+    const res = KirokuEngine.scoreAndClassifyImportCatalogMatch(probeItem, merged, { allowCrossFilmToTv: true });
+    return res.candidates.slice(0, 10);
   }
-  return merged.slice(0, 8);
+  return merged.slice(0, 10);
 }
 
 function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
-  const { onPicked, onSkip } = opts;
+  const { onPicked, onSkip, skipLabel = 'Не искать больше', showCategorySelect = true } = opts;
   const box = el('div');
+  box.className = 'match-picker-card';
   box.style.cssText = 'padding:10px;border-radius:12px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
 
   const topRow = el('div', 'row');
@@ -2564,52 +2826,93 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
   }
   topRow.append(titleWrap);
   if (typeof onSkip === 'function') {
-    const skipB = el('button', 'btn btn-s', 'Пропустить');
+    const skipB = el('button', 'btn btn-s', skipLabel);
     skipB.type = 'button';
-    skipB.style.cssText = 'padding:4px 9px;font-size:11.5px';
-    skipB.onclick = () => onSkip(box);
+    skipB.title = 'Оставить карточку как есть и больше не предлагать её при автопоиске';
+    skipB.style.cssText = 'padding:4px 9px;font-size:11.5px;white-space:nowrap';
+    skipB.onclick = async () => {
+      skipB.disabled = true;
+      await onSkip(box);
+    };
     topRow.append(skipB);
   }
   box.append(topRow);
 
-  // Встроенный ручной поиск варианта прямо внутри карточки спорного совпадения
+  // Встроенный ручной поиск варианта с выбором категории прямо внутри карточки
   const searchRow = el('div', 'row');
-  searchRow.style.cssText = 'gap:6px;margin-top:8px';
+  searchRow.style.cssText = 'gap:6px;margin-top:8px;flex-wrap:wrap';
   const searchInp = el('input');
   searchInp.type = 'search';
   searchInp.value = item.titleOrig || item.titleEn || item.title || '';
   searchInp.placeholder = 'Уточни название или оригинал для поиска…';
   searchInp.setAttribute('aria-label', `Поиск варианта для «${item.title}»`);
   searchInp.style.cssText = 'flex:1;min-width:140px;padding:6px 10px;font-size:12.5px';
+
+  let catSel = null;
+  if (showCategorySelect) {
+    catSel = el('select');
+    catSel.setAttribute('aria-label', 'Категория поиска');
+    catSel.style.cssText = 'padding:6px 8px;font-size:12px;max-width:130px';
+    ['Все', 'Аниме', 'Фильм', 'Сериал', 'Манга', 'Ранобэ'].forEach(c => {
+      catSel.add(new Option(c === 'Все' ? 'Все базы' : c, c));
+    });
+    if (['Аниме', 'Фильм', 'Сериал', 'Манга', 'Ранобэ'].includes(item.category)) {
+      catSel.value = item.category;
+    } else {
+      catSel.value = 'Все';
+    }
+  }
+
   const searchBtn = el('button', 'btn btn-s', '🔍 Найти');
   searchBtn.type = 'button';
   searchBtn.style.cssText = 'padding:6px 10px;font-size:12px;white-space:nowrap';
-  searchRow.append(searchInp, searchBtn);
+  if (catSel) searchRow.append(searchInp, catSel, searchBtn);
+  else searchRow.append(searchInp, searchBtn);
   box.append(searchRow);
 
   const cList = el('div');
   cList.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:8px';
   box.append(cList);
 
+  const openCandPreview = cand => {
+    if (typeof showPreview === 'function') {
+      showPreview(cand, false, { overDialog: true });
+    }
+  };
+
   const renderCandidates = list => {
     cList.replaceChildren();
     if (!Array.isArray(list) || !list.length) {
-      cList.append(el('div', 'meta', 'Подходящих вариантов не найдено — введи оригинальное или английское название выше и нажми «Найти».'));
+      cList.append(el('div', 'meta', 'Подходящих вариантов не найдено — уточни название, смени базу выше и нажми «Найти».'));
       return;
     }
     list.forEach(cand => {
       const r = el('div', 'u-res-row');
       r.style.cssText = 'padding:6px 8px;background:rgba(0,0,0,.25);gap:8px;align-items:center';
+
+      const posterBtn = el('button', 'cand-preview-poster-btn');
+      posterBtn.type = 'button';
+      posterBtn.title = 'Открыть описание и детали (не закрывая это окно)';
+      posterBtn.setAttribute('aria-label', `Предпросмотр постера: ${cand.title || cand.en || 'вариант'}`);
       const im = el('img');
       im.src = safePosterUrl(cand.poster);
       im.alt = cand.title || '';
       im.style.borderRadius = '6px';
+      posterBtn.append(im);
+      posterBtn.onclick = () => openCandPreview(cand);
+
       const inf = el('div');
       inf.style.cssText = 'flex:1;min-width:0';
       const candOrig = cand.orig || cand.en || cand.romaji || '';
       const candEpsTxt = num(cand.eps) ? ` · ${cand.eps} эп.` : '';
       const candSrcTxt = cand.src ? ` · ${cand.src}` : '';
-      inf.append(el('b', null, cand.title || candOrig || 'Без названия'));
+
+      const titleBtn = el('button', 'cand-preview-title-btn', cand.title || candOrig || 'Без названия');
+      titleBtn.type = 'button';
+      titleBtn.title = 'Открыть описание и детали (не закрывая это окно)';
+      titleBtn.onclick = () => openCandPreview(cand);
+      inf.append(titleBtn);
+
       if (candOrig && candOrig !== cand.title) {
         const origLine = el('div', 'meta', candOrig);
         origLine.style.fontSize = '11.5px';
@@ -2623,31 +2926,31 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
         badge.style.cssText = `margin-top:4px;font-size:11px;display:inline-block;${isWarn ? 'border-color:rgba(248,113,113,.45);color:#fca5a5' : 'border-color:rgba(74,222,128,.4);color:#86efac'}`;
         inf.append(badge);
       }
-      const pickB = el('button', 'btn', 'Выбрать');
+
+      const actions = el('div', 'cand-row-actions');
+      const eyeBtn = el('button', 'btn btn-s cand-preview-eye-btn', '👁');
+      eyeBtn.type = 'button';
+      eyeBtn.title = 'Открыть предпросмотр тайтла поверх окна';
+      eyeBtn.setAttribute('aria-label', `Подробнее: ${cand.title || candOrig || 'вариант'}`);
+      eyeBtn.onclick = () => openCandPreview(cand);
+
+      const pickB = el('button', 'btn', 'Привязать');
       pickB.type = 'button';
       pickB.style.cssText = 'padding:5px 10px;font-size:12px;white-space:nowrap';
       pickB.onclick = async () => {
         pickB.disabled = true;
         pickB.textContent = '⏳…';
         try {
-          let enrichedCand = { ...cand };
-          if (enrichedCand.tmdb && typeof tmdbInfo === 'function') {
-            try { Object.assign(enrichedCand, await tmdbInfo(enrichedCand)); } catch (e) {}
-          }
-          applyCatalogMatchToItem(item, enrichedCand, true, true);
-          item.needsReview = false;
-          if (Number(item.mal) > 0 && (!item.description || !(item.tags || []).length)) {
-            await enrichItemsByMalIdsBatch([item]);
-          }
-          await cloudSave(item);
-          if (typeof onPicked === 'function') onPicked(enrichedCand, box);
+          const bindRes = await applyManualItemCatalogBind(item, cand);
+          if (typeof onPicked === 'function') onPicked(bindRes, box);
         } catch (err) {
           pickB.disabled = false;
-          pickB.textContent = 'Выбрать';
+          pickB.textContent = 'Привязать';
           toast('Не удалось привязать: ' + (err?.message || 'ошибка'), true);
         }
       };
-      r.append(im, inf, pickB);
+      actions.append(eyeBtn, pickB);
+      r.append(posterBtn, inf, actions);
       cList.append(r);
     });
   };
@@ -2657,9 +2960,9 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
     if (!q) return;
     searchBtn.disabled = true;
     searchBtn.textContent = '⏳…';
-    cList.replaceChildren(el('div', 'meta', `Ищу «${q}» в TMDB / Shikimori / AniList…`));
+    cList.replaceChildren(el('div', 'meta', `Ищу «${q}» в Shikimori / AniList / TMDB / MangaDex…`));
     try {
-      const found = await searchManualCandidatesForItem(q, item);
+      const found = await searchManualCandidatesForItem(q, item, catSel ? catSel.value : '');
       renderCandidates(found);
     } catch (e) {
       cList.replaceChildren(el('div', 'meta', 'Ошибка поиска — попробуй ещё раз.'));
@@ -2669,6 +2972,7 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
     }
   };
   searchBtn.onclick = runManualSearch;
+  if (catSel) catSel.onchange = runManualSearch;
   searchInp.onkeydown = e => {
     if (e.key === 'Enter') { e.preventDefault(); runManualSearch(); }
   };
@@ -2690,12 +2994,13 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
     }
   }
   dlgOpen(() => {
-    $('dlgTitle').textContent = `🎯 Подбор совпадения: ${it.title}`;
-    $('dlgText').textContent = 'Выбери подходящий вариант из списка или уточни запрос (например, оригинальное название):';
+    $('dlgTitle').textContent = `🔗 Привязать к базе: ${it.title}`;
+    $('dlgText').textContent = 'Выбери официальный тайтл (нажми на постер или название для предпросмотра). Если такой тайтл уже есть в коллекции, записи объединятся без дубля; если нет — карточка обновится и выйдет из «Добавлено вручную».';
     const body = $('dlgBody');
     body.replaceChildren();
     const card = buildMatchCandidatePickerCard(it, cands, {
-      onPicked: () => {
+      showCategorySelect: true,
+      onPicked: bindRes => {
         const qIdx = uncertainMatchesQueue.findIndex(u => String(u?.item?.id) === String(it.id));
         if (qIdx > -1) {
           uncertainMatchesQueue.splice(qIdx, 1);
@@ -2703,17 +3008,52 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
         }
         if (dlgDone) dlgDone(true);
         refresh();
-        if (typeof onResolved === 'function') onResolved(it);
-        toast(`Связано: ${it.title}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+        if (typeof onResolved === 'function') onResolved(bindRes);
+        const tgtTitle = bindRes?.targetItem?.title || it.title;
+        if (bindRes?.action === 'merge') {
+          toast(`Объединено с существующим тайтлом «${tgtTitle}» (ручной дубль удалён) ✓`);
+        } else {
+          toast(`Привязано к базе: «${tgtTitle}» ✓`);
+        }
       }
     });
     body.append(card);
   }, 'Закрыть', false, () => true);
 }
+window.openSingleItemMatchPickerModal = openSingleItemMatchPickerModal;
 
 async function openUncertainMatchesConfirmDialog() {
   await restoreUncertainMatchesFromStorage();
-  if (!uncertainMatchesQueue.length) return toast('Нет спорных совпадений для подтверждения');
+  // Очищаем очередь от уже привязанных, пропущенных или не имеющих чистых кандидатов записей
+  let queueDirty = false;
+  for (let i = uncertainMatchesQueue.length - 1; i >= 0; i--) {
+    const entry = uncertainMatchesQueue[i];
+    const liveIt = items.find(x => String(x.id) === String(entry?.item?.id));
+    if (!liveIt || liveIt.skipAutoMatch || hasExternalCatalogId(liveIt)) {
+      uncertainMatchesQueue.splice(i, 1);
+      queueDirty = true;
+      continue;
+    }
+    entry.item = liveIt;
+    const allowCross = !['Аниме', 'Манга', 'Ранобэ'].includes(String(liveIt.category || ''));
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterAmbiguousCatalogCandidates === 'function') {
+      const clean = KirokuEngine.filterAmbiguousCatalogCandidates(liveIt, entry.candidates || [], { allowCrossFilmToTv: allowCross, maxResults: 5 });
+      if (clean.length !== (entry.candidates || []).length) {
+        entry.candidates = clean;
+        queueDirty = true;
+      }
+      if (!clean.length) {
+        uncertainMatchesQueue.splice(i, 1);
+        queueDirty = true;
+      }
+    }
+  }
+  if (queueDirty) saveUncertainMatchesCache();
+
+  if (!uncertainMatchesQueue.length) {
+    updateCatalogLinkProgressUI('', false);
+    return toast('Нет спорных совпадений для подтверждения ✓');
+  }
   dlgOpen(() => {
     const syncDialogHeader = () => {
       $('dlgTitle').textContent = `📋 Подтверждение спорных совпадений (${uncertainMatchesQueue.length})`;
@@ -2723,7 +3063,7 @@ async function openUncertainMatchesConfirmDialog() {
       );
     };
     syncDialogHeader();
-    $('dlgText').textContent = 'Алгоритм отложил неоднозначные позиции, чтобы не подтянуть чужие фильмы или постеры. Выбери нужный вариант из списка или уточни поиск прямо в карточке:';
+    $('dlgText').textContent = 'Нажми на постер, название или 👁 чтобы посмотреть описание и ссылку на источник, не закрывая это окно. Кнопка «Пропустить (не искать)» запоминает пропуск навсегда.';
     const body = $('dlgBody'); body.replaceChildren();
 
     const isSafeBulkCandidate = entry => {
@@ -2744,27 +3084,23 @@ async function openUncertainMatchesConfirmDialog() {
       acceptSafeBtn.onclick = async () => {
         acceptSafeBtn.disabled = true;
         acceptSafeBtn.textContent = '⏳ Привязываю проверенные записи…';
-        const modified = [];
+        let linked = 0;
+        let merged = 0;
         for (let idx = uncertainMatchesQueue.length - 1; idx >= 0; idx--) {
           const entry = uncertainMatchesQueue[idx];
           if (isSafeBulkCandidate(entry)) {
-            let cand = { ...entry.candidates[0] };
-            if (cand.tmdb && typeof tmdbInfo === 'function') {
-              try { Object.assign(cand, await tmdbInfo(cand)); } catch (e) {}
-            }
-            applyCatalogMatchToItem(entry.item, cand, true, true);
-            entry.item.needsReview = false;
-            modified.push(entry.item);
+            const res = await applyManualItemCatalogBind(entry.item, entry.candidates[0]);
+            if (res.action === 'merge') merged++;
+            if (res.action !== 'noop') linked++;
             uncertainMatchesQueue.splice(idx, 1);
           }
         }
         saveUncertainMatchesCache();
-        saveLocalItems();
-        if (modified.length) await batchSaveItems(modified);
         syncDialogHeader();
         if (dlgDone) dlgDone(true);
         refresh();
-        toast(`Связано записей: ${modified.length} шт.!`, false, { label: '🧹 Объединить дубликаты', fn: () => findAndMergeDuplicatesModal() });
+        const mergeNote = merged > 0 ? ` (объединено с дублями: ${merged})` : '';
+        toast(`Привязано записей: ${linked} шт.${mergeNote}!`, false, { label: '🧹 Объединить дубликаты', fn: () => findAndMergeDuplicatesModal() });
       };
       bulkRow.append(acceptSafeBtn);
     }
@@ -2783,7 +3119,7 @@ async function openUncertainMatchesConfirmDialog() {
     body.append(bulkRow);
 
     const wrap = el('div');
-    wrap.style.cssText = 'max-height:400px;overflow-y:auto;display:flex;flex-direction:column;gap:10px';
+    wrap.style.cssText = 'max-height:420px;overflow-y:auto;display:flex;flex-direction:column;gap:10px';
     let shownLimit = 20;
     const moreBtn = el('button', 'btn btn-s', '');
     moreBtn.type = 'button';
@@ -2794,21 +3130,29 @@ async function openUncertainMatchesConfirmDialog() {
       const slice = uncertainMatchesQueue.slice(0, shownLimit);
       slice.forEach(entry => {
         const card = buildMatchCandidatePickerCard(entry.item, entry.candidates, {
-          onPicked: (_cand, cardEl) => {
+          skipLabel: 'Пропустить (не искать)',
+          showCategorySelect: true,
+          onPicked: (bindRes, cardEl) => {
             const qIdx = uncertainMatchesQueue.indexOf(entry);
             if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
             saveUncertainMatchesCache();
             cardEl.remove();
             syncDialogHeader();
             refresh();
-            toast(`Связано: ${entry.item.title}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+            const tgtTitle = bindRes?.targetItem?.title || entry.item.title;
+            if (bindRes?.action === 'merge') {
+              toast(`Объединено с «${tgtTitle}» (ручной дубль удалён) ✓`);
+            } else {
+              toast(`Привязано к базе: «${tgtTitle}» ✓`);
+            }
+            if (!uncertainMatchesQueue.length && dlgDone) dlgDone(true);
           },
-          onSkip: cardEl => {
-            const qIdx = uncertainMatchesQueue.indexOf(entry);
-            if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
-            saveUncertainMatchesCache();
+          onSkip: async cardEl => {
+            await markItemAsSkippedForAutoMatch(entry.item);
             cardEl.remove();
             syncDialogHeader();
+            toast(`«${entry.item.title}» оставлено как есть — больше не будет всплывать при автопоиске`);
+            if (!uncertainMatchesQueue.length && dlgDone) dlgDone(true);
           }
         });
         wrap.append(card);
@@ -2829,6 +3173,7 @@ async function openUncertainMatchesConfirmDialog() {
     body.append(wrap, moreBtn);
   }, 'Готово', false, () => true);
 }
+window.openUncertainMatchesConfirmDialog = openUncertainMatchesConfirmDialog;
 
 // ---------- ВКЛАДКА «📥 Разобрать (N)» (Этап 2 п.5) ----------
 function renderReviewItemsTab() {
@@ -2951,6 +3296,14 @@ function renderStatusAndCategoryBanner() {
   }
   const vd = lastList.filter(i => KINO.includes(i.category));
   if (vd.length) addP('🎬 Кино и сериалы', `${vd.length} шт. · ${formatWatchTimeRu(vd.reduce((s, i) => s + getItemMinutes(i), 0))}`);
+  if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) {
+    const eligibleCnt = lastList.filter(i => !i.skipAutoMatch).length;
+    const autoBindBtn = el('button', 'btn manual-banner-bind-btn', `🔎 Найти и привязать автоматически (${eligibleCnt})`);
+    autoBindBtn.type = 'button';
+    autoBindBtn.id = 'manualBannerAutoBindBtn';
+    autoBindBtn.onclick = () => runAutoBindForManualCollection();
+    right.append(autoBindBtn);
+  }
   banner.append(left, right);
 }
 
@@ -4445,7 +4798,19 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     };
     actRow.append(stB);
 
-    // Кнопка «✏ Редактировать» отображается ТОЛЬКО у тайтлов, созданных вручную (без привязки к внешнему каталогу)
+    // Кнопки «🔗 Привязать к базе» и «✏ Редактировать» для карточек без привязки к внешнему API
+    if (curMatch && (isManualItemEditable(curMatch) || !hasExternalCatalogId(curMatch))) {
+      const bindB = el('button', 'btn', '🔗 Привязать к базе');
+      bindB.type = 'button';
+      bindB.id = 'tpBindToBaseBtn';
+      bindB.onclick = () => {
+        openSingleItemMatchPickerModal(curMatch, null, bindRes => {
+          const nextTarget = bindRes && bindRes.targetItem ? bindRes.targetItem : items.find(x => String(x.id) === String(curMatch.id));
+          if (nextTarget) openFullTitlePage(nextTarget, true);
+        });
+      };
+      actRow.append(bindB);
+    }
     if (curMatch && isManualItemEditable(curMatch)) {
       const edB = el('button', 'btn btn-s', '✏ Редактировать');
       edB.type = 'button';

@@ -5634,7 +5634,9 @@ function syncRndAddBtnUI(r) {
   a.textContent = m ? `${SHORT_ST_ICON[m.status] || '●'} ${stLbl || m.status}${m.fav ? ' ❤' : ''} ▾` : '＋ Выбрать статус ▾';
 }
 
-function showPreview(r, rnd) {
+function showPreview(r, rnd, opts = {}) {
+  if (!r) return;
+  const overDialog = Boolean(opts && opts.overDialog);
   if (rnd) {
     rndSeen.add(cgKey(r));
     try { localStorage.setItem('rndSeen', JSON.stringify([...rndSeen].slice(-300))); } catch (e) {}
@@ -5656,30 +5658,45 @@ function showPreview(r, rnd) {
     : (r.desc || RUC[dKeyRnd] || '');
   if (bestRndDesc && !r.desc) r.desc = bestRndDesc;
   $('rndDesc').textContent = bestRndDesc || 'Описание отсутствует.';
-  $('rndLink').href = r.url || '#';
-  $('rndLink').style.display = r.url ? '' : 'none';
-  $('rndMore').style.display = rnd ? '' : 'none';
+  const extUrl = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildExternalSourceUrlForCandidate === 'function')
+    ? KirokuEngine.buildExternalSourceUrlForCandidate(r)
+    : (r.url || '');
+  $('rndLink').href = extUrl || '#';
+  $('rndLink').style.display = extUrl ? '' : 'none';
+  $('rndMore').style.display = (rnd && !overDialog) ? '' : 'none';
   if ($('rndEdit')) $('rndEdit').style.display = 'none';
-  syncRndAddBtnUI(r);
-  $('rndModal').style.display = 'flex';
+  if ($('rndAdd')) $('rndAdd').style.display = overDialog ? 'none' : '';
+  if ($('openFullPageFromRndBtn')) $('openFullPageFromRndBtn').style.display = overDialog ? 'none' : '';
+  if ($('rndClose')) $('rndClose').textContent = overDialog ? '← Назад к выбору' : 'Закрыть';
+  if (!overDialog) syncRndAddBtnUI(r);
+  const modalEl = $('rndModal');
+  modalEl.classList.toggle('over-dlg', overDialog);
+  modalEl.style.display = 'flex';
   ruPreview(r);
-  renderOnDemandSimilarButton(r, $('rndSim'));
+  if ($('rndSim')) {
+    $('rndSim').replaceChildren();
+    if (!overDialog) renderOnDemandSimilarButton(r, $('rndSim'));
+  }
   if ($('rndCharsSec')) {
     const chSec = $('rndCharsSec');
     chSec.replaceChildren();
-    chSec.style.display = 'block';
-    const hintText = (r.category === 'Фильм' || r.category === 'Сериал')
-      ? '🎬 Актёры, трейлер, сезоны и франшиза доступны на полной странице тайтла →'
-      : (r.category === 'Манга' || r.category === 'Ранобэ')
-        ? '📖 Персонажи, подробности и франшиза доступны на полной странице тайтла →'
-        : '👤 Персонажи, сэйю, трейлер и франшиза доступны на полной странице тайтла →';
-    const hintBtn = el('button', 'chars-fullpage-hint', hintText);
-    hintBtn.type = 'button';
-    hintBtn.onclick = () => {
-      $('rndModal').style.display = 'none';
-      if (typeof openFullTitlePage === 'function') openFullTitlePage(r);
-    };
-    chSec.append(hintBtn);
+    if (overDialog) {
+      chSec.style.display = 'none';
+    } else {
+      chSec.style.display = 'block';
+      const hintText = (r.category === 'Фильм' || r.category === 'Сериал')
+        ? '🎬 Актёры, трейлер, сезоны и франшиза доступны на полной странице тайтла →'
+        : (r.category === 'Манга' || r.category === 'Ранобэ')
+          ? '📖 Персонажи, подробности и франшиза доступны на полной странице тайтла →'
+          : '👤 Персонажи, сэйю, трейлер и франшиза доступны на полной странице тайтла →';
+      const hintBtn = el('button', 'chars-fullpage-hint', hintText);
+      hintBtn.type = 'button';
+      hintBtn.onclick = () => {
+        $('rndModal').style.display = 'none';
+        if (typeof openFullTitlePage === 'function') openFullTitlePage(r);
+      };
+      chSec.append(hintBtn);
+    }
   }
 }
 

@@ -4073,6 +4073,192 @@ test('Step 5: resolveGithubRepoUrl auto-derives GitHub repository URL on github.
   );
 });
 
+test('Manual Binding: filterAmbiguousCatalogCandidates rejects single-random-word garbage and type mismatches', () => {
+  const backroomsItem = {
+    id: 'm-br',
+    title: 'Закулисье: Реальность',
+    year: '2024',
+    category: 'Сериал',
+    format: 'TV',
+    isManual: true
+  };
+  const garbageSingleWord1 = { title: 'Реальность', orig: 'Reality', year: '2023', category: 'Сериал', format: 'TV', tmdb: 'tv/1001' };
+  const garbageSingleWord2 = { title: 'Другая реальность', orig: 'Other Reality', year: '2022', category: 'Сериал', format: 'TV', tmdb: 'tv/1002' };
+  const garbageSingleWord3 = { title: 'Закулисье шоу', orig: 'Backstage Show', year: '2024', category: 'Сериал', format: 'TV', tmdb: 'tv/1003' };
+  const wrongTypeMovie = { title: 'Закулисье: Реальность', orig: 'Backrooms Reality', year: '2024', category: 'Фильм', format: 'MOVIE', tmdb: 'movie/1004' };
+  const wrongTypeManga = { title: 'Закулисье: Реальность', year: '2024', category: 'Манга', mal: 5551 };
+  const validMatch = { title: 'Закулисье: Реальность', orig: 'Backrooms: Reality', year: '2024', category: 'Сериал', format: 'TV', tmdb: 'tv/2001' };
+  const validMultiWord = { title: 'Закулисье Реальность 1', orig: 'Backrooms Reality', year: '2024', category: 'Сериал', format: 'TV', tmdb: 'tv/2002' };
+
+  const filtered = KirokuEngine.filterAmbiguousCatalogCandidates(
+    backroomsItem,
+    [garbageSingleWord1, garbageSingleWord2, garbageSingleWord3, wrongTypeMovie, wrongTypeManga, validMatch, validMultiWord],
+    { allowCrossFilmToTv: false }
+  );
+
+  assert.deepEqual(filtered.map((x: any) => x.tmdb), ['tv/2001', 'tv/2002']);
+
+  // Also ensure anime query rejects live-action movies/series
+  const animeItem = { title: 'Клинок рассекающий демонов', category: 'Аниме', year: '2019' };
+  const liveActionWrong = { title: 'Клинок демонов', category: 'Фильм', format: 'MOVIE', year: '2019', tmdb: 'movie/9001' };
+  const animeRight = { title: 'Клинок, рассекающий демонов', category: 'Аниме', format: 'TV', year: '2019', mal: 38000 };
+  const aniFiltered = KirokuEngine.filterAmbiguousCatalogCandidates(animeItem, [liveActionWrong, animeRight], { allowCrossFilmToTv: false });
+  assert.deepEqual(aniFiltered.map((x: any) => x.mal), [38000]);
+});
+
+test('Manual Binding: planManualItemBindToCatalog Case B upgrades manual card and removes manual folder marker', () => {
+  const manualCard = {
+    id: 'man-1',
+    title: 'Тетрадь смерти',
+    category: 'Аниме',
+    status: 'Просмотрено/Прочитано',
+    rating: 10,
+    isManual: true,
+    needsReview: true,
+    skipAutoMatch: true,
+    lists: [KirokuEngine.SYSTEM_MANUAL_LIST_KEY, 'Любимое классическое'],
+    updatedAt: 100
+  };
+  const otherCard = { id: 'ok-1', title: 'Наруто', category: 'Аниме', mal: 20, status: 'Просмотрено/Прочитано' };
+  const officialCatalog = {
+    title: 'Тетрадь смерти',
+    en: 'Death Note',
+    orig: 'デスノート',
+    category: 'Аниме',
+    format: 'TV',
+    year: '2006',
+    eps: 37,
+    dur: 23,
+    mal: 1535,
+    aniId: 1535,
+    poster: 'https://cdn.example/dn.jpg',
+    desc: 'История о загадочной тетради.',
+    ext: '8.6',
+    src: 'Shikimori',
+    tags: ['Триллер', 'Детектив']
+  };
+
+  const plan = KirokuEngine.planManualItemBindToCatalog([manualCard, otherCard], manualCard, officialCatalog, { nowTs: 5000 });
+  assert.equal(plan.action, 'upgrade');
+  assert.equal(plan.removedItem, null);
+  assert.equal(plan.nextItems.length, 2);
+  assert.equal(plan.targetItem.mal, 1535);
+  assert.equal(plan.targetItem.poster, 'https://cdn.example/dn.jpg');
+  assert.equal(plan.targetItem.eps, 37);
+  assert.equal(plan.targetItem.isManual, false);
+  assert.equal(plan.targetItem.needsReview, false);
+  assert.equal(plan.targetItem.skipAutoMatch, undefined);
+  assert.equal(KirokuEngine.isManualTitleItem(plan.targetItem), false);
+  assert.deepEqual(plan.targetItem.lists, ['Любимое классическое']);
+  assert.equal(plan.targetItem.rating, 10);
+});
+
+test('Manual Binding: planManualItemBindToCatalog Case A merges into existing official item and schedules manual duplicate deletion', () => {
+  const existingOfficial = {
+    id: 'off-naruto',
+    _docId: 'uid_off-naruto',
+    title: 'Наруто',
+    category: 'Аниме',
+    mal: 20,
+    aniId: 20,
+    poster: 'https://cdn.example/naruto.jpg',
+    status: 'В планах',
+    rating: 0,
+    addedAt: 2000,
+    lists: ['Сёнен'],
+    updatedAt: 2000
+  };
+  const manualDup = {
+    id: 'man-naruto',
+    _docId: 'uid_man-naruto',
+    title: 'Наруто (ручная запись)',
+    category: 'Аниме',
+    isManual: true,
+    status: 'Просмотрено/Прочитано',
+    rating: 9,
+    completedAt: 1700000000000,
+    addedAt: 1500,
+    fav: true,
+    myNote: 'Ностальгия',
+    lists: [KirokuEngine.SYSTEM_MANUAL_LIST_KEY, 'Классика'],
+    updatedAt: 2500
+  };
+  const officialCatalog = {
+    title: 'Наруто',
+    en: 'Naruto',
+    category: 'Аниме',
+    mal: 20,
+    aniId: 20,
+    eps: 220,
+    poster: 'https://cdn.example/naruto.jpg',
+    src: 'Shikimori'
+  };
+
+  const plan = KirokuEngine.planManualItemBindToCatalog([existingOfficial, manualDup], manualDup, officialCatalog, {
+    nowTs: 9000,
+    getDocIdFn: (x: any) => x._docId || x.id
+  });
+
+  assert.equal(plan.action, 'merge');
+  assert.equal(plan.nextItems.length, 1);
+  assert.equal(plan.targetItem.id, 'off-naruto');
+  assert.equal(plan.targetItem.status, 'Просмотрено/Прочитано');
+  assert.equal(plan.targetItem.rating, 9);
+  assert.equal(plan.targetItem.completedAt, 1700000000000);
+  assert.equal(plan.targetItem.addedAt, 1500);
+  assert.equal(plan.targetItem.fav, true);
+  assert.equal(plan.targetItem.myNote, 'Ностальгия');
+  assert.equal(plan.targetItem.eps, 220);
+  assert.equal(plan.targetItem.isManual, false);
+  assert.deepEqual(plan.targetItem.lists, ['Сёнен', 'Классика']);
+  assert.deepEqual(plan.removedRawIds, ['man-naruto']);
+  assert.deepEqual(plan.removedDocIds, ['uid_man-naruto']);
+});
+
+test('Manual Binding: markItemSkipAutoMatch persists exclusion from future auto-linking and survives chunk packing', () => {
+  const manualCard = { id: 'm-skip', title: 'Неизвестный локальный фильм', category: 'Фильм', isManual: true, needsReview: true, updatedAt: 100 };
+  assert.equal(KirokuEngine.isItemEligibleForAutoCatalogLink(manualCard, { manualOnly: true }), true);
+
+  const skipped = KirokuEngine.markItemSkipAutoMatch(manualCard, 5000);
+  assert.equal(skipped.skipAutoMatch, true);
+  assert.equal(skipped.needsReview, false);
+  assert.equal(skipped.updatedAt, 5000);
+  assert.equal(KirokuEngine.isItemEligibleForAutoCatalogLink(skipped, { manualOnly: true }), false);
+  assert.equal(KirokuEngine.isItemEligibleForAutoCatalogLink(skipped, { manualOnly: false }), false);
+  assert.equal(KirokuEngine.isItemEligibleForAutoCatalogLink(skipped, { manualOnly: true, ignoreSkipFlag: true }), true);
+
+  const packed = KirokuEngine.packCollectionChunks([skipped]);
+  const unpacked = KirokuEngine.unpackCollectionChunks(packed);
+  assert.equal(unpacked[0].skipAutoMatch, true);
+});
+
+test('Manual Binding: buildExternalSourceUrlForCandidate synthesizes source links for preview modal', () => {
+  assert.equal(
+    KirokuEngine.buildExternalSourceUrlForCandidate({ tmdb: 'tv/1399', category: 'Сериал' }),
+    'https://www.themoviedb.org/tv/1399'
+  );
+  assert.equal(
+    KirokuEngine.buildExternalSourceUrlForCandidate({ aniId: 1535, category: 'Аниме' }),
+    'https://anilist.co/anime/1535'
+  );
+  assert.equal(
+    KirokuEngine.buildExternalSourceUrlForCandidate({ mal: 20, category: 'Аниме' }),
+    'https://shikimori.one/animes/20'
+  );
+  assert.equal(
+    KirokuEngine.buildExternalSourceUrlForCandidate({ mal: 2, category: 'Манга' }),
+    'https://shikimori.one/mangas/2'
+  );
+  assert.equal(
+    KirokuEngine.buildExternalSourceUrlForCandidate({ mdId: 'abc-123', category: 'Манга' }),
+    'https://mangadex.org/title/abc-123'
+  );
+  assert.equal(
+    KirokuEngine.buildExternalSourceUrlForCandidate({ url: 'https://example.com/custom', mal: 1 }),
+    'https://example.com/custom'
+  );
+});
+
 
 
 

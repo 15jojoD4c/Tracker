@@ -6224,7 +6224,14 @@ let cropDone = null;
 const MODAL_STACK_ORDER = ['cropModal', 'dlgModal', 'charPopupModal', 'aboutSiteModal', 'themeModal', 'dataModal', 'profModal', 'sequelsModal', 'statsModal', 'addModal', 'detailModal', 'rndModal', 'franchiseModal'];
 
 function getOpenModalsInStackOrder() {
-  return MODAL_STACK_ORDER.map(id => $(id)).filter(m => m && m.style.display && m.style.display !== 'none');
+  const open = MODAL_STACK_ORDER.map(id => $(id)).filter(m => m && m.style.display && m.style.display !== 'none');
+  const rndIdx = open.findIndex(m => m.id === 'rndModal' && m.classList.contains('over-dlg'));
+  if (rndIdx > 0) {
+    const [rndEl] = open.splice(rndIdx, 1);
+    const cropIdx = open.findIndex(m => m.id === 'cropModal');
+    open.splice(cropIdx >= 0 ? cropIdx + 1 : 0, 0, rndEl);
+  }
+  return open;
 }
 
 let _ignoreModalPopTimer = null;
@@ -6239,6 +6246,7 @@ function hideModalElement(modalElOrId, fromPopState = false) {
   const m = typeof modalElOrId === 'string' ? $(modalElOrId) : modalElOrId;
   if (!m || !m.style.display || m.style.display === 'none') return;
   m.style.display = 'none';
+  if (m.id === 'rndModal') m.classList.remove('over-dlg');
   const remaining = getOpenModalsInStackOrder();
   if (!fromPopState && remaining.length === 0 && history.state && history.state.modal) {
     popModalHistorySafely();
@@ -8901,6 +8909,13 @@ function openDetail(id) {
 
   $('deleteItemBtn').style.display = '';
   const isManualItem = isManualItemEditable(i);
+  const canBindToBase = Boolean(
+    isManualItem
+    || (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.hasExternalCatalogIdPure === 'function'
+      ? !KirokuEngine.hasExternalCatalogIdPure(i)
+      : (typeof hasExternalCatalogId === 'function' ? !hasExternalCatalogId(i) : false))
+  );
+  if ($('bindToBaseBtn')) $('bindToBaseBtn').style.display = canBindToBase ? '' : 'none';
   $('editItemBtn').style.display = isManualItem ? '' : 'none';
 
   detailExtra(id);
@@ -8920,6 +8935,18 @@ function openDetail(id) {
 
 
 
+if ($('bindToBaseBtn')) {
+  $('bindToBaseBtn').onclick = () => {
+    const i = items.find(x => String(x.id) === String(curId));
+    if (!i || typeof openSingleItemMatchPickerModal !== 'function') return;
+    openSingleItemMatchPickerModal(i, null, bindRes => {
+      const target = bindRes && bindRes.targetItem ? bindRes.targetItem : items.find(x => String(x.id) === String(i.id));
+      if (target && $('detailModal') && $('detailModal').style.display !== 'none') {
+        openDetail(target.id);
+      }
+    });
+  };
+}
 $('editItemBtn').onclick = () => {
   const i = items.find(x => String(x.id) === String(curId));
   if (!i || !isManualItemEditable(i)) return;

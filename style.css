@@ -191,6 +191,7 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 #detailModal .mc>*{grid-column:2;min-width:0}
 #detailModal #detailPoster{grid-column:1;grid-row:1/11;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:var(--rad);align-self:start;background:#1c2029}
 #detailModal #detailCharsSec,#detailModal #detailExtra,#detailModal .mc>.mb:last-child{grid-column:1/-1}
+#detailModal .mc>.mb:last-child>.row{justify-content:flex-end}
 #detailDescription{font-size:13.5px;line-height:1.55;color:#d1d5db;background:var(--inp);padding:12px 14px;border-radius:var(--rad);white-space:pre-wrap;border:1px solid var(--bd)}
 #addModal .mc{max-width:640px;overflow-x:hidden}
 
@@ -201,6 +202,14 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 .af{background:var(--inp);border:1px dashed var(--bd);border-radius:var(--rad);padding:12px;display:flex;flex-direction:column;gap:8px}
 .u-res-row{display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:var(--rad-sm);background:var(--inp)}
 .u-res-row img{width:44px;height:62px;object-fit:cover;border-radius:6px;background:#1c2029;flex-shrink:0;display:block}
+#rndModal.over-dlg{z-index:1650!important}
+.cand-preview-poster-btn{background:none;border:0;padding:0;margin:0;cursor:pointer;flex-shrink:0;border-radius:6px;overflow:hidden;position:relative;transition:transform .14s ease,box-shadow .14s ease}
+.cand-preview-poster-btn:hover,.cand-preview-poster-btn:focus-visible{transform:scale(1.04);box-shadow:0 0 0 2px var(--ac);outline:none}
+.cand-preview-title-btn{background:none;border:0;padding:0;margin:0;color:var(--tx);font:inherit;font-weight:700;text-align:left;cursor:pointer;line-height:1.3;display:inline-block;transition:color .14s ease}
+.cand-preview-title-btn:hover,.cand-preview-title-btn:focus-visible{color:var(--ach);text-decoration:underline;outline:none}
+.cand-row-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.cand-preview-eye-btn{padding:5px 8px;font-size:12px;line-height:1.1;white-space:nowrap}
+.manual-banner-bind-btn{padding:6px 11px;font-size:12px;white-space:nowrap}
 #posterPreview{height:70px;border-radius:var(--rad-sm);background:#222633}
 .sr{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--rad-sm);background:var(--inp);border:1px solid var(--bd);font-size:13px;margin:4px 0}
 .sr-val{font-weight:700;color:#fff;white-space:nowrap;font-size:12.5px}

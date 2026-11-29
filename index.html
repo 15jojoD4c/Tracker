@@ -23,12 +23,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261237" as="script">
-<link rel="preload" href="./app_core.js?v=20261237" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261237" as="script">
-<link rel="preload" href="./app.js?v=20261237" as="script">
-<link rel="stylesheet" href="./style.css?v=20261237">
-<link rel="stylesheet" href="./mobile.css?v=20261237" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261238" as="script">
+<link rel="preload" href="./app_core.js?v=20261238" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261238" as="script">
+<link rel="preload" href="./app.js?v=20261238" as="script">
+<link rel="stylesheet" href="./style.css?v=20261238">
+<link rel="stylesheet" href="./mobile.css?v=20261238" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -304,6 +304,7 @@
           <button class="hyb-st-tab" data-st="Отложено" type="button">Отложено (0)</button>
           <button class="hyb-st-tab" data-st="Брошено" type="button">Брошено (0)</button>
           <button class="hyb-st-tab" data-st="Любимое" id="favStatusTabBtn" type="button">Любимое (0)</button>
+          <button class="hyb-st-tab" data-st="__fav_chars__" id="favCharsTabBtn" type="button">Любимые персонажи (0)</button>
           <button class="hyb-st-tab" data-st="__review__" id="reviewTabBtn" type="button" style="display:none">Разобрать (0)</button>
         </div>
         <div class="row col-stats-wrap" style="gap:6px">
@@ -325,6 +326,9 @@
 
       <!-- Панель «📥 Разобрать» -->
       <div id="reviewItemsBox" class="pb" style="display:none;margin-bottom:16px"></div>
+
+      <!-- Вкладка «Любимые персонажи» -->
+      <div id="favCharsViewBox" class="fav-chars-panel" style="display:none"></div>
 
       <!-- Блок Списка/Сетки коллекции (как на Скриншоте 1) -->
       <div id="profColWrap">
@@ -348,7 +352,7 @@
             <div class="toolbar-more-pop" id="colMorePop">
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Сортировка списка</label>
                 <select id="sortSelect" style="width:100%">
-                  <option value="dateDesc">Сортировать: сначала новые</option>
+                  <option value="dateDesc">Сортировать: по последнему действию</option>
                   <option value="dateAsc">Сначала старые</option>
                   <option value="titleAsc">По алфавиту (А-Я)</option>
                   <option value="ratingDesc">По моей оценке</option>
@@ -813,11 +817,18 @@
 </div></div>
 
 <div id="posterLightboxModal" role="dialog" aria-label="Просмотр постера">
-  <img id="posterLightboxImg" src="" alt="Постер" referrerpolicy="no-referrer">
+  <div class="poster-lb-stage" id="posterLightboxStage">
+    <img id="posterLightboxImg" src="" alt="Постер" referrerpolicy="no-referrer" draggable="false">
+  </div>
   <div class="poster-lb-bar" onclick="event.stopPropagation()">
-    <span id="posterLightboxTitle" style="font-size:13.5px;font-weight:600;color:#f1f3f9;max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></span>
-    <a id="posterLightboxOrigLink" class="btn btn-s" target="_blank" rel="noopener" style="padding:5px 12px;font-size:12px;text-decoration:none">↗ Открыть оригинал</a>
-    <button type="button" class="btn btn-s" id="posterLightboxCloseBtn" style="padding:5px 12px;font-size:12px">✕ Закрыть</button>
+    <span id="posterLightboxTitle" class="poster-lb-title"></span>
+    <div class="poster-lb-zoom-group" role="group" aria-label="Масштаб постера">
+      <button type="button" class="btn btn-s poster-lb-zbtn" id="posterLightboxZoomOutBtn" aria-label="Уменьшить постер" title="Уменьшить (−)">−</button>
+      <button type="button" class="btn btn-s poster-lb-zpct" id="posterLightboxZoomResetBtn" aria-label="Сбросить масштаб до 100%" title="Сбросить масштаб (100%)">100%</button>
+      <button type="button" class="btn btn-s poster-lb-zbtn" id="posterLightboxZoomInBtn" aria-label="Увеличить постер" title="Увеличить (+)">+</button>
+    </div>
+    <a id="posterLightboxOrigLink" class="btn btn-s poster-lb-act" target="_blank" rel="noopener">↗ Открыть оригинал</a>
+    <button type="button" class="btn btn-s poster-lb-act" id="posterLightboxCloseBtn">✕ Закрыть</button>
   </div>
 </div>
 
@@ -856,7 +867,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261237";
+const APP_VER = "20261238";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

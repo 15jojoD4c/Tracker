@@ -244,8 +244,50 @@ body[data-pview="profile"] #myListsBlock,
 body[data-pview="profile"] .hyb-subtabs-bar,
 body[data-pview="profile"] #profColWrap,
 body[data-pview="profile"] #reviewItemsBox,
+body[data-pview="profile"] #favCharsViewBox,
 body[data-pview="profile"] #catalogLinkProgressBar {
   display: none !important;
+}
+
+.fav-chars-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 10px !important;
+}
+.fav-chars-hdr {
+  gap: 8px !important;
+}
+.fav-chars-search {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  width: 100% !important;
+  flex: 1 1 100% !important;
+}
+.fav-char-info {
+  padding: 8px 9px 10px !important;
+}
+.fav-char-name {
+  font-size: 12.5px !important;
+}
+#posterLightboxModal {
+  padding: 10px 10px calc(12px + env(safe-area-inset-bottom, 0px)) !important;
+  gap: 8px !important;
+}
+#posterLightboxImg {
+  max-width: 96vw !important;
+  max-height: calc(100vh - 140px) !important;
+}
+.poster-lb-bar {
+  border-radius: 16px !important;
+  padding: 8px 10px !important;
+  gap: 6px !important;
+  width: 100%;
+  max-width: 96vw !important;
+}
+.poster-lb-title {
+  flex: 1 1 100%;
+  max-width: 100% !important;
+  text-align: center;
+  font-size: 12.5px !important;
 }
 
 /* Вкладки статусов коллекции + иконка статистики в одну строку на мобильных (Идея №2) */

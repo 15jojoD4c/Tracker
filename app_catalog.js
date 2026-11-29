@@ -1992,7 +1992,15 @@ function profStrips() {
   const favChars = prof.favChars || [];
   if (favChars.length) {
     const card = el('div', 'anix-sec-card');
-    card.append(el('h4', 'sec', `🌟 Мои любимые герои (${favChars.length})`));
+    const hdr = el('div', 'prof-strip-hdr');
+    hdr.append(el('h4', 'sec', `🌟 Мои любимые герои (${favChars.length})`));
+    const allBtn = el('button', 'btn btn-s prof-strip-all-btn', 'Все →');
+    allBtn.type = 'button';
+    allBtn.onclick = () => {
+      if (typeof openFavCharsTab === 'function') openFavCharsTab();
+    };
+    hdr.append(allBtn);
+    card.append(hdr);
     const w = el('div', 'strip');
     favChars.forEach(fc => {
       const m = el('div', 'mini'), im = el('img');
@@ -4236,6 +4244,8 @@ async function quickAdd(r, targetStatus = 'В планах') {
     const prevFav = !!existing.fav;
     const prevComp = existing.completedAt || 0;
     const prevWatched = num(existing.watchedEps);
+    const prevUpdatedAt = existing.updatedAt || 0;
+    const prevLastActionAt = existing.lastActionAt || 0;
     applyCatalogMatchToItem(existing, r, true);
     if (isFavPick) {
       existing.fav = !existing.fav;
@@ -4250,6 +4260,8 @@ async function quickAdd(r, targetStatus = 'В планах') {
       else if (resolvedSt === 'В планах') existing.completedAt = 0;
     }
     if (typeof syncItemProgressOnStatusChange === 'function') syncItemProgressOnStatusChange(existing, existing.status);
+    existing.lastActionAt = Date.now();
+    existing.updatedAt = existing.lastActionAt;
     cloudSave(existing);
     profCloud(true);
     refresh({ itemId: existing.id });
@@ -4266,6 +4278,8 @@ async function quickAdd(r, targetStatus = 'В планах') {
           existing.fav = prevFav;
           existing.completedAt = prevComp;
           existing.watchedEps = prevWatched;
+          existing.updatedAt = prevUpdatedAt;
+          existing.lastActionAt = prevLastActionAt;
           cloudSave(existing);
           refresh({ itemId: existing.id });
         }
@@ -4279,9 +4293,12 @@ async function quickAdd(r, targetStatus = 'В планах') {
   adding.add(ak);
   try {
     const newItemId = newId();
+    const addedNow = Date.now();
     const it = fix({
       id: newItemId, _docId: (user && user.uid ? user.uid + '_' : '') + newItemId,
-      addedAt: Date.now(),
+      addedAt: addedNow,
+      updatedAt: addedNow,
+      lastActionAt: addedNow,
       kind: 'title',
       isAdult: Boolean(r.isAdult),
       needsReview: false,
@@ -4324,6 +4341,8 @@ async function quickAdd(r, targetStatus = 'В планах') {
     }
     if (typeof syncItemProgressOnStatusChange === 'function') syncItemProgressOnStatusChange(it, it.status);
     if (has(r)) { cgMarks(); return items.find(i => same(i, r)); }
+    it.lastActionAt = Date.now();
+    it.updatedAt = it.lastActionAt;
     items.push(it); refresh(); cloudSave(it); profCloud(true);
     const addedStLbl = getStatusLabelForCategory(it.status, it.category);
     toast(`Добавлено (${isFavPick ? '❤ Любимое · ' + addedStLbl : addedStLbl}): ${it.title}`, false, {label: 'Отменить', fn: () => removeItem(it.id)});

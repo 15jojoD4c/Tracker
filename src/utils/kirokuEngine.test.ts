@@ -3907,6 +3907,81 @@ test('Step 3: extractCleanAlternativeTitles deduplicates Western movies and retu
   );
 });
 
+test('Step 4: getItemLastActivityTs and compareCollectionItems sort newly added and recently edited titles to the top while keeping pinned items first', () => {
+  const olderPlanned = { id: 1001, title: 'Охотник х Охотник', addedAt: 1700000000000, updatedAt: 1700000000000, rating: '' };
+  const newerAdded = { id: 1002, title: 'Магическая битва', addedAt: 1710000000000, updatedAt: 1710000000000, rating: '8' };
+  const pinnedItem = { id: 900, title: 'Стальной алхимик', addedAt: 1690000000000, pin: true, rating: '10' };
+
+  // Initially: pinned first, then newerAdded, then olderPlanned
+  const initialOrder = [olderPlanned, pinnedItem, newerAdded].sort((a, b) => KirokuEngine.compareCollectionItems(a, b, 'dateDesc'));
+  assert.deepEqual(initialOrder.map(x => x.id), [900, 1002, 1001]);
+
+  // After user changes status on olderPlanned -> lastActionAt/updatedAt bumps -> it rises directly above newerAdded (still below pinned!)
+  const editedOlder = { ...olderPlanned, status: 'Просмотрено/Прочитано', updatedAt: 1720000000000, lastActionAt: 1720000000000 };
+  const afterEditOrder = [editedOlder, pinnedItem, newerAdded].sort((a, b) => KirokuEngine.compareCollectionItems(a, b, 'dateDesc'));
+  assert.deepEqual(afterEditOrder.map(x => x.id), [900, 1001, 1002]);
+
+  // Legacy item with only timestamp*1000 id (no addedAt/updatedAt) still produces valid bornTs
+  const legacyIdItem = { id: 1715000000000 * 1000 + 42, title: 'Наруто' };
+  assert.equal(KirokuEngine.getItemLastActivityTs(legacyIdItem), 1715000000000);
+
+  // dateAsc puts oldest activity first (after pinned)
+  const ascOrder = [editedOlder, pinnedItem, newerAdded].sort((a, b) => KirokuEngine.compareCollectionItems(a, b, 'dateAsc'));
+  assert.deepEqual(ascOrder.map(x => x.id), [900, 1002, 1001]);
+
+  // ratingDesc breaks equal-rating ties by latest activity
+  const r1 = { id: 1, title: 'A', rating: '9', updatedAt: 1000 };
+  const r2 = { id: 2, title: 'B', rating: '9', updatedAt: 5000 };
+  assert.deepEqual([r1, r2].sort((a, b) => KirokuEngine.compareCollectionItems(a, b, 'ratingDesc')).map(x => x.id), [2, 1]);
+});
+
+test('Step 4: toggleFavoriteCharacter and normalizeFavCharacterEntry manage favorite characters with case-insensitive dedup and newest-first order', () => {
+  const gon = { name: 'Гон Фрикс', enName: 'Gon Freecss', img: 'https://img/gon.jpg', vaName: 'Мэгуми Хан', role: 'MAIN', sourceTitle: 'Охотник х Охотник' };
+  const killua = { name: 'Киллуа Золдик', enName: 'Killua Zoldyck', img: 'https://img/killua.jpg', role: 'supporting' };
+
+  const step1 = KirokuEngine.toggleFavoriteCharacter([], gon);
+  assert.equal(step1.added, true);
+  assert.equal(step1.list.length, 1);
+  assert.equal(step1.list[0].role, 'MAIN');
+  assert.equal(step1.list[0].sourceTitle, 'Охотник х Охотник');
+
+  // Adding second character puts newest first and normalizes role
+  const step2 = KirokuEngine.toggleFavoriteCharacter(step1.list, killua);
+  assert.equal(step2.added, true);
+  assert.deepEqual(step2.list.map((c: { enName: string }) => c.enName), ['Killua Zoldyck', 'Gon Freecss']);
+  assert.equal(step2.list[0].role, 'SUPPORTING');
+
+  // Case-insensitive toggle removes existing entry cleanly
+  const step3 = KirokuEngine.toggleFavoriteCharacter(step2.list, { enName: 'gon freecss', name: 'Gon' });
+  assert.equal(step3.added, false);
+  assert.deepEqual(step3.list.map((c: { enName: string }) => c.enName), ['Killua Zoldyck']);
+});
+
+test('Step 4: computePosterZoomScale and clampPosterPanOffset handle wheel, +/- buttons, double-click toggle, pinch factor, bounds, and pan clamping', () => {
+  // Wheel without Ctrl: deltaY < 0 zooms in, deltaY > 0 zooms out
+  assert.equal(KirokuEngine.computePosterZoomScale(1, { mode: 'wheel', deltaY: -100 }), 1.2);
+  assert.equal(KirokuEngine.computePosterZoomScale(1.2, { mode: 'wheel', deltaY: 100 }), 1);
+
+  // + / - / reset / toggle buttons
+  assert.equal(KirokuEngine.computePosterZoomScale(1, 'in'), 1.35);
+  assert.equal(KirokuEngine.computePosterZoomScale(1, 'out'), 0.65);
+  assert.equal(KirokuEngine.computePosterZoomScale(2.4, 'reset'), 1);
+  assert.equal(KirokuEngine.computePosterZoomScale(1, 'toggle'), 2);
+  assert.equal(KirokuEngine.computePosterZoomScale(2, 'toggle'), 1);
+
+  // Pinch factor & min/max bounds [0.5, 4]
+  assert.equal(KirokuEngine.computePosterZoomScale(1.5, { mode: 'factor', factor: 1.5 }), 2.25);
+  assert.equal(KirokuEngine.computePosterZoomScale(3.9, 'in'), 4);
+  assert.equal(KirokuEngine.computePosterZoomScale(0.55, 'out'), 0.5);
+
+  // Pan clamping: scale <= 1 always resets to (0, 0); zoomed image clamps to stage bounds
+  assert.deepEqual(KirokuEngine.clampPosterPanOffset(120, -80, 1, 1200, 800, 400, 600), { tx: 0, ty: 0 });
+  const pan2x = KirokuEngine.clampPosterPanOffset(999, -999, 2, 1200, 800, 400, 600);
+  assert.equal(pan2x.tx, 0); // 400*2 = 800 <= 1200 -> horizontally centered
+  assert.equal(pan2x.ty, -240); // (600*2 - 800)/2 + 40 = 240
+});
+
+
 
 
 

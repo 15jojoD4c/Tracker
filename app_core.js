@@ -4268,6 +4268,7 @@ function resetSessionMemoryState() {
   if (typeof selSet !== 'undefined') selSet.clear();
   if (typeof reviewSelSet !== 'undefined') reviewSelSet.clear();
   if ($('reviewItemsBox')) { $('reviewItemsBox').replaceChildren(); $('reviewItemsBox').style.display = 'none'; }
+  if ($('favCharsViewBox')) { $('favCharsViewBox').replaceChildren(); $('favCharsViewBox').style.display = 'none'; }
 }
 
 $('logoutBtn').onclick = async () => {
@@ -4790,10 +4791,18 @@ function syncHybridStatusTabsUI() {
     'Брошено': 'Брошено',
     'Любимое': 'Любимое'
   };
-  const specialOpen = $('reviewItemsBox')?.style.display !== 'none';
+  const revOpen = $('reviewItemsBox')?.style.display !== 'none';
+  const favCharsOpen = $('favCharsViewBox')?.style.display !== 'none';
+  const specialOpen = revOpen || favCharsOpen;
+  const favCharsCount = Array.isArray(prof.favChars) ? prof.favChars.length : 0;
   document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
     const st = btn.dataset.st;
     if (st === '__review__') return;
+    if (st === '__fav_chars__') {
+      btn.textContent = `Любимые персонажи (${favCharsCount})`;
+      btn.classList.toggle('on', favCharsOpen);
+      return;
+    }
     btn.textContent = `${labels[st] || st} (${counts[st] || 0})`;
     btn.classList.toggle('on', curSt === st && !specialOpen);
   });
@@ -4925,6 +4934,7 @@ function buildCardProgressUI(pc, info, i) {
           })();
       if (!res.changed) return;
       target.updatedAt = nowMs;
+      target.lastActionAt = nowMs;
       cloudSave(target);
       refresh();
       const targetDoneLbl = getStatusLabelForCategory('Просмотрено/Прочитано', target.category);
@@ -4972,6 +4982,7 @@ function buildCardProgressUI(pc, info, i) {
       _cardProgressLastTapMs.set(itemIdKey, nowMs);
       target.watchedEps = act.next;
       target.updatedAt = nowMs;
+      target.lastActionAt = nowMs;
       triggerCardProgressBump(target.id);
       cloudSave(target);
       refresh({ itemId: target.id });
@@ -5107,7 +5118,9 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
       return;
     }
     if (res.changed) {
-      target.updatedAt = Date.now();
+      const nowTs = Date.now();
+      target.updatedAt = nowTs;
+      target.lastActionAt = nowTs;
       cloudSave(target);
       refresh({ itemId: target.id });
       if (res.reachedTotal) {
@@ -5576,15 +5589,20 @@ function render(appendMore = false) {
       (tg === 'Все' || (i.tags || []).some(t => t.toLowerCase() === tg)) &&
       itemMatchesCollectionListFilter(i, lf);
   }).sort((a, b) => {
-    if (so === 'dateAsc') return a.id - b.id;
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.compareCollectionItems === 'function') {
+      return KirokuEngine.compareCollectionItems(a, b, so);
+    }
+    const pinDiff = (b.pin ? 1 : 0) - (a.pin ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+    const actTs = x => Math.max(Number(x.lastActionAt) || 0, Number(x.updatedAt) || 0, Number(x.addedAt) || 0, born(x));
+    if (so === 'dateAsc') return (actTs(a) - actTs(b)) || (a.id - b.id);
     if (so === 'titleAsc') return a.title.localeCompare(b.title, 'ru');
-    if (so === 'ratingDesc') return num(b.rating) - num(a.rating);
-    if (so === 'extDesc') return num(b.extRating) - num(a.extRating);
-    if (so === 'yearDesc') return num(b.year) - num(a.year);
-    if (so === 'yearAsc') return (num(a.year) || 9999) - (num(b.year) || 9999);
-    return b.id - a.id;
+    if (so === 'ratingDesc') return (num(b.rating) - num(a.rating)) || (actTs(b) - actTs(a));
+    if (so === 'extDesc') return (num(b.extRating) - num(a.extRating)) || (actTs(b) - actTs(a));
+    if (so === 'yearDesc') return (num(b.year) - num(a.year)) || (actTs(b) - actTs(a));
+    if (so === 'yearAsc') return ((num(a.year) || 9999) - (num(b.year) || 9999)) || (actTs(b) - actTs(a));
+    return (actTs(b) - actTs(a)) || (b.id - a.id);
   });
-  list.sort((a, b) => (b.pin ? 1 : 0) - (a.pin ? 1 : 0));
   lastList = list;
   renderChips();
   setTimeout(selPaint, 0);
@@ -5661,7 +5679,7 @@ $('searchInput').addEventListener('input', () => {
   render(false);
 }));
 
-// Переключение табов статусов в коллекции (включая «📥 Разобрать»)
+// Переключение табов статусов в коллекции (включая «Любимые персонажи» и «📥 Разобрать»)
 document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
   btn.onclick = () => {
     if (document.body.dataset.pview !== 'collection' && typeof applyMainTabView === 'function') {
@@ -5669,6 +5687,7 @@ document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
     }
     const st = btn.dataset.st;
     if (st === '__review__') {
+      if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
       document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(b => b.classList.toggle('on', b === btn));
       if ($('reviewItemsBox')) {
         $('reviewItemsBox').style.display = 'block';
@@ -5677,7 +5696,18 @@ document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
       $('profColWrap').style.display = 'none';
       return;
     }
+    if (st === '__fav_chars__') {
+      if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+      $('profColWrap').style.display = 'none';
+      if ($('favCharsViewBox')) {
+        $('favCharsViewBox').style.display = 'block';
+        if (typeof renderFavCharsTab === 'function') renderFavCharsTab();
+      }
+      syncHybridStatusTabsUI();
+      return;
+    }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+    if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
     $('profColWrap').style.display = '';
     $('statusFilter').value = st;
     render(false);
@@ -7344,6 +7374,7 @@ function renderMyListsFolderBlock() {
       applyMainTabView('collection');
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+    if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
     $('profColWrap').style.display = '';
     $('listFilter').value = ($('listFilter').value === SYSTEM_MANUAL_LIST_KEY) ? 'Все' : SYSTEM_MANUAL_LIST_KEY;
     syncListFilterActionButtons();
@@ -7379,6 +7410,7 @@ function renderMyListsFolderBlock() {
         applyMainTabView('collection');
       }
       if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+      if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
       $('profColWrap').style.display = '';
       $('listFilter').value = ($('listFilter').value.toLowerCase() === lowKey) ? 'Все' : lowKey;
       syncListFilterActionButtons();
@@ -7850,9 +7882,12 @@ $('saveItemBtn').onclick = async () => {
     const oldRec = editId ? items.find(x => x.id === Number(editId)) : null;
     let finalPoster = posterValue || ($('inputPoster')?.value || '').trim();
     if (finalPoster.startsWith('//')) finalPoster = 'https:' + finalPoster;
+    const nowActionTs = Date.now();
     const it = {
       id: editId ? Number(editId) : newId(),
-      addedAt: oldRec?.addedAt || (editId ? born(oldRec || {}) : Date.now()) || Date.now(),
+      addedAt: oldRec?.addedAt || (editId ? born(oldRec || {}) : nowActionTs) || nowActionTs,
+      updatedAt: nowActionTs,
+      lastActionAt: nowActionTs,
       kind: 'title',
       title, category,
       subKind: category === 'Манга' ? $('inputKind').value : '',
@@ -8290,6 +8325,8 @@ function openDetail(id) {
     $('detailStatus').textContent = lbl + (i.fav ? ' · ❤ Любимое' : '');
     $('detailStatus').dataset.s = i.status;
     renderEpisodeProgressControl($('detailProgressWrap'), i);
+    i.lastActionAt = Date.now();
+    i.updatedAt = i.lastActionAt;
     cloudSave(i); profCloud(true); refresh({ itemId: i.id }); toast('Статус изменён: ' + lbl);
   };
 
@@ -8431,6 +8468,8 @@ function openDetail(id) {
         if (!i.completedAt) i.completedAt = Date.now();
         syncItemProgressOnStatusChange(i, i.status);
       }
+      i.lastActionAt = Date.now();
+      i.updatedAt = i.lastActionAt;
       cloudSave(i); profCloud(true); refresh({ itemId: i.id }); syncDetailQuickState();
       toast(i.fav ? `Добавлено в «❤ Любимое» и «${getStatusLabelForCategory(i.status, i.category)}»!` : 'Убрано из «❤ Любимое»');
     };
@@ -8453,6 +8492,8 @@ function openDetail(id) {
         if (!i.completedAt) i.completedAt = Date.now();
         syncItemProgressOnStatusChange(i, i.status);
       }
+      i.lastActionAt = Date.now();
+      i.updatedAt = i.lastActionAt;
       cloudSave(i); profCloud(true); refresh({ itemId: i.id }); syncDetailQuickState();
       toast(`${isReadItem ? 'Перечитано раз' : 'Пересмотров'}: ${i.rewatchCount}`, false, {
         label: '↩ Отменить',

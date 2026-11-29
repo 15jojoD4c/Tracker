@@ -3023,11 +3023,11 @@ function renderAnixartHeroAndCategoryCards() {
   const qcBox = $('hybQuickCounters');
   if (qcBox) {
     qcBox.replaceChildren();
-    const addQc = (val, lbl, onClickFn = null) => {
+    const addQc = (val, lbl, onClickFn = null, tipText = '') => {
       const d = el('div', 'hyb-qc-item' + (onClickFn ? ' clickable' : ''));
       d.append(el('b', null, String(val)), el('span', null, lbl));
       if (onClickFn) {
-        d.title = 'Нажми, чтобы открыть «Любимое»';
+        d.title = tipText || 'Нажми, чтобы открыть';
         d.onclick = onClickFn;
       }
       qcBox.append(d);
@@ -3038,11 +3038,16 @@ function renderAnixartHeroAndCategoryCards() {
     addQc(favCount, 'в любимом', () => {
       applyMainTabView('collection');
       if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+      if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
       $('profColWrap').style.display = '';
       $('statusFilter').value = 'Любимое';
       render(false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
-    });
+    }, 'Нажми, чтобы открыть «Любимое»');
+    const favCharsCount = Array.isArray(prof.favChars) ? prof.favChars.length : 0;
+    addQc(favCharsCount, pluralRu(favCharsCount, 'любимый персонаж', 'любимых персонажа', 'любимых персонажей'), () => {
+      if (typeof openFavCharsTab === 'function') openFavCharsTab();
+    }, 'Нажми, чтобы открыть вкладку «Любимые персонажи»');
     addQc(ratedCount, pluralRu(ratedCount, 'оценка', 'оценки', 'оценок'));
   }
 
@@ -3117,6 +3122,7 @@ function renderAnixartHeroAndCategoryCards() {
         card.onclick = () => {
           applyMainTabView('collection');
           if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+          if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
           $('profColWrap').style.display = '';
           $('statusFilter').value = def.st;
           render(false);
@@ -3250,33 +3256,204 @@ async function openCharacterPopup(ch) {
 
   const favBtn = $('favCharToggleBtn');
   if (favBtn) {
-    const favs = prof.favChars || [];
-    const key = ch.enName || ch.name;
-    const isFav = favs.some(f => f.enName === key);
+    const favs = Array.isArray(prof.favChars) ? prof.favChars : [];
+    const getKey = x => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getFavCharacterKey === 'function')
+      ? KirokuEngine.getFavCharacterKey(x)
+      : String(x?.enName || x?.name || '').trim().toLowerCase();
+    const key = getKey(ch);
+    const isFav = Boolean(key && favs.some(f => getKey(f) === key));
     favBtn.textContent = isFav ? '💔 Убрать из любимых персонажей' : '❤ Добавить персонажа в любимые';
     favBtn.onclick = () => {
-      
-      prof.favChars = prof.favChars || [];
-      if (prof.favChars.some(f => f.enName === key)) {
-        prof.favChars = prof.favChars.filter(f => f.enName !== key);
-        toast(`Персонаж «${ch.name}» убран из любимых`);
+      prof.favChars = Array.isArray(prof.favChars) ? prof.favChars : [];
+      const payload = {
+        name: $('charPopRuName').textContent || ch.name,
+        enName: ch.enName || ch.name,
+        img: ch.img || FALL,
+        vaName: $('charPopVaRu').textContent || ch.vaName || '',
+        vaEn: ch.vaEn || ch.vaName || '',
+        vaImg: ch.vaImg || '',
+        role: ch.role || 'MAIN',
+        isLiveActor: Boolean(ch.isLiveActor),
+        sourceTitle: ch.sourceTitle || ''
+      };
+      let wasAdded = false;
+      if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.toggleFavoriteCharacter === 'function') {
+        const res = KirokuEngine.toggleFavoriteCharacter(prof.favChars, payload);
+        prof.favChars = res.list;
+        wasAdded = res.added;
+      } else if (prof.favChars.some(f => getKey(f) === key)) {
+        prof.favChars = prof.favChars.filter(f => getKey(f) !== key);
+        wasAdded = false;
       } else {
-        prof.favChars.push({
-          name: $('charPopRuName').textContent || ch.name,
-          enName: key,
-          img: ch.img || FALL,
-          vaName: $('charPopVaRu').textContent || ch.vaName || '',
-          vaEn: ch.vaName || '',
-          vaImg: ch.vaImg || '',
-          role: ch.role || 'MAIN'
-        });
-        toast(`Персонаж «${$('charPopRuName').textContent || ch.name}» добавлен на полку «Мои любимые герои»!`);
+        prof.favChars.unshift({ ...payload, addedAt: Date.now() });
+        wasAdded = true;
       }
-      profCloud(); refresh(); openCharacterPopup(ch);
+      if (wasAdded) {
+        toast(`Персонаж «${payload.name}» добавлен в «Любимые персонажи»!`);
+      } else {
+        toast(`Персонаж «${ch.name || payload.name}» убран из любимых`);
+      }
+      profCloud();
+      refresh();
+      if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
+      if ($('favCharsViewBox')?.style.display !== 'none') renderFavCharsTab();
+      openCharacterPopup(ch);
     };
   }
 }
 if ($('charPopCloseBtn')) $('charPopCloseBtn').onclick = () => hideModalElement('charPopupModal');
+
+let _favCharsSearchQuery = '';
+function renderFavCharsTab() {
+  const box = $('favCharsViewBox');
+  if (!box) return;
+  const allFavs = Array.isArray(prof.favChars) ? prof.favChars.filter(Boolean) : [];
+  const q = _favCharsSearchQuery.trim().toLowerCase();
+  const filtered = q
+    ? allFavs.filter(fc =>
+        String(fc.name || '').toLowerCase().includes(q)
+        || String(fc.enName || '').toLowerCase().includes(q)
+        || String(fc.vaName || '').toLowerCase().includes(q)
+        || String(fc.sourceTitle || '').toLowerCase().includes(q)
+      )
+    : allFavs;
+
+  box.replaceChildren();
+  const hdr = el('div', 'fav-chars-hdr');
+  const hdrLeft = el('div', 'fav-chars-hdr-left');
+  hdrLeft.append(
+    el('h3', null, 'Любимые персонажи'),
+    el('span', 'fav-chars-cnt', allFavs.length ? `${filtered.length}${q ? ' из ' + allFavs.length : ''}` : 'Пока пусто')
+  );
+  hdr.append(hdrLeft);
+
+  if (allFavs.length > 6 || _favCharsSearchQuery) {
+    const searchInp = el('input', 'fav-chars-search');
+    searchInp.type = 'text';
+    searchInp.placeholder = 'Поиск по имени, сэйю или тайтлу...';
+    searchInp.value = _favCharsSearchQuery;
+    searchInp.oninput = () => {
+      _favCharsSearchQuery = searchInp.value;
+      const pos = searchInp.selectionStart || searchInp.value.length;
+      renderFavCharsTab();
+      const reInp = box.querySelector('.fav-chars-search');
+      if (reInp) {
+        reInp.focus();
+        try { reInp.setSelectionRange(pos, pos); } catch (e) {}
+      }
+    };
+    hdr.append(searchInp);
+  }
+  box.append(hdr);
+
+  if (!allFavs.length) {
+    const empty = el('div', 'fav-chars-empty');
+    empty.append(
+      el('div', 'fav-chars-empty-ic', '🌟'),
+      el('p', null, 'Здесь появятся ваши любимые персонажи. Откройте страницу любого аниме, манги, фильма или сериала, нажмите на карточку героя и выберите «Добавить персонажа в любимые».')
+    );
+    const goCatBtn = el('button', 'btn btn-s', 'Открыть каталог');
+    goCatBtn.type = 'button';
+    goCatBtn.onclick = () => applyMainTabView('catalog');
+    empty.append(goCatBtn);
+    box.append(empty);
+    return;
+  }
+
+  if (!filtered.length) {
+    const empty = el('div', 'fav-chars-empty');
+    empty.append(el('p', null, `По запросу «${_favCharsSearchQuery.trim()}» ничего не найдено.`));
+    const clrBtn = el('button', 'btn btn-s', 'Сбросить поиск');
+    clrBtn.type = 'button';
+    clrBtn.onclick = () => { _favCharsSearchQuery = ''; renderFavCharsTab(); };
+    empty.append(clrBtn);
+    box.append(empty);
+    return;
+  }
+
+  const gridBox = el('div', 'fav-chars-grid');
+  filtered.forEach(fc => {
+    const card = el('div', 'fav-char-card');
+    const art = el('div', 'fav-char-art');
+    const img = el('img');
+    img.loading = 'lazy';
+    img.alt = fc.name || fc.enName || 'Персонаж';
+    applyPosterImg(img, fc.img, null);
+    art.append(img);
+
+    const isMain = String(fc.role || 'MAIN').toUpperCase() === 'MAIN';
+    art.append(el('span', 'fav-char-role' + (isMain ? ' is-main' : ''), isMain ? 'Главный' : 'Второстепенный'));
+
+    const rmBtn = el('button', 'fav-char-rm', '✕');
+    rmBtn.type = 'button';
+    rmBtn.title = 'Убрать из любимых персонажей';
+    rmBtn.setAttribute('aria-label', `Убрать персонажа ${fc.name || fc.enName || ''} из любимых`);
+    rmBtn.onclick = e => {
+      e.stopPropagation();
+      const snap = Array.isArray(prof.favChars) ? prof.favChars.slice() : [];
+      const key = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getFavCharacterKey === 'function')
+        ? KirokuEngine.getFavCharacterKey(fc)
+        : String(fc.enName || fc.name || '').trim().toLowerCase();
+      prof.favChars = snap.filter(item => {
+        const itemKey = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getFavCharacterKey === 'function')
+          ? KirokuEngine.getFavCharacterKey(item)
+          : String(item?.enName || item?.name || '').trim().toLowerCase();
+        return itemKey !== key;
+      });
+      profCloud();
+      renderFavCharsTab();
+      if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
+      if (typeof profStats === 'function') profStats();
+      toast(`Персонаж «${fc.name || fc.enName}» убран из любимых`, false, {
+        label: 'Отменить',
+        fn: () => {
+          prof.favChars = snap;
+          profCloud();
+          renderFavCharsTab();
+          if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
+          if (typeof profStats === 'function') profStats();
+        }
+      });
+    };
+    art.append(rmBtn);
+
+    const info = el('div', 'fav-char-info');
+    info.append(el('div', 'fav-char-name', fc.name || fc.enName || 'Персонаж'));
+    if (fc.enName && fc.enName !== fc.name) {
+      info.append(el('div', 'fav-char-en', fc.enName));
+    }
+    if (fc.vaName) {
+      info.append(el('div', 'fav-char-va', `🎙 ${fc.vaName}`));
+    }
+    if (fc.sourceTitle) {
+      info.append(el('div', 'fav-char-src', fc.sourceTitle));
+    }
+
+    card.append(art, info);
+    card.onclick = () => openCharacterPopup(fc);
+    gridBox.append(card);
+  });
+  box.append(gridBox);
+}
+
+function openFavCharsTab() {
+  if (document.body.dataset.pview !== 'collection') {
+    applyMainTabView('collection');
+  }
+  if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
+  if ($('profColWrap')) $('profColWrap').style.display = 'none';
+  if ($('favCharsViewBox')) {
+    $('favCharsViewBox').style.display = 'block';
+    renderFavCharsTab();
+  }
+  if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
+  try {
+    $('favCharsTabBtn')?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  } catch (e) {}
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+window.renderFavCharsTab = renderFavCharsTab;
+window.openFavCharsTab = openFavCharsTab;
 
 class CharacterSeiyuuManager {
   static cache = new Map();
@@ -3822,7 +3999,7 @@ class CharacterSeiyuuManager {
           if (ch.vaImg) { const vw = el('div', 'j-va-avatar'), vi = el('img'); vi.loading = 'lazy'; applyPosterImg(vi, ch.vaImg, null); vw.append(vi); art.append(vw); }
           c.append(art, el('div', 'j-char-name', ch.name));
           if (ch.vaName) c.append(el('div', 'j-va-name', ch.vaName));
-          c.onclick = () => { if (track._wasDragged && track._wasDragged()) return; openCharacterPopup(ch); };
+          c.onclick = () => { if (track._wasDragged && track._wasDragged()) return; openCharacterPopup({ ...ch, sourceTitle: item?.title || '' }); };
           track.append(c);
         });
       };
@@ -5610,11 +5787,84 @@ async function downloadProfilePngBusinessCard() {
 }
 if ($('downloadPngCardBtn')) $('downloadPngCardBtn').onclick = downloadProfilePngBusinessCard;
 
-// ---------- Полноэкранное открытие постеров и фото по клику (в маленьком окне тайтла и на полной странице) ----------
+// ---------- Полноэкранное открытие постеров и фото по клику с масштабированием (колёсико, + / -, перетаскивание, пинч) ----------
 function getHighResPosterUrl(src) {
   if (!src || src === FALL) return FALL;
   // Для TMDB автоматически подгружаем более высокое разрешение при открытии постера
   return String(src).replace('/w342/', '/w780/').replace('/w185/', '/w500/');
+}
+
+const _posterLbState = {
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  dragging: false,
+  dragMoved: false,
+  startX: 0,
+  startY: 0,
+  origTx: 0,
+  origTy: 0,
+  pinchDist: 0,
+  pinchStartScale: 1
+};
+
+function applyPosterLightboxTransform() {
+  const img = $('posterLightboxImg');
+  const stage = $('posterLightboxStage');
+  if (!img) return;
+  const sw = stage ? stage.clientWidth : window.innerWidth;
+  const sh = stage ? stage.clientHeight : window.innerHeight;
+  const iw = img.offsetWidth || img.clientWidth || 0;
+  const ih = img.offsetHeight || img.clientHeight || 0;
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.clampPosterPanOffset === 'function') {
+    const clamped = KirokuEngine.clampPosterPanOffset(_posterLbState.tx, _posterLbState.ty, _posterLbState.scale, sw, sh, iw, ih);
+    _posterLbState.tx = clamped.tx;
+    _posterLbState.ty = clamped.ty;
+  } else if (_posterLbState.scale <= 1.001) {
+    _posterLbState.tx = 0;
+    _posterLbState.ty = 0;
+  }
+  img.style.transform = `translate3d(${_posterLbState.tx}px, ${_posterLbState.ty}px, 0) scale(${_posterLbState.scale})`;
+  img.classList.toggle('is-zoomed', _posterLbState.scale > 1.01);
+  img.classList.toggle('is-dragging', _posterLbState.dragging);
+  const pctBtn = $('posterLightboxZoomResetBtn');
+  if (pctBtn) pctBtn.textContent = `${Math.round(_posterLbState.scale * 100)}%`;
+  const outBtn = $('posterLightboxZoomOutBtn');
+  if (outBtn) outBtn.disabled = _posterLbState.scale <= 0.501;
+  const inBtn = $('posterLightboxZoomInBtn');
+  if (inBtn) inBtn.disabled = _posterLbState.scale >= 3.999;
+}
+
+function resetPosterLightboxZoom() {
+  _posterLbState.scale = 1;
+  _posterLbState.tx = 0;
+  _posterLbState.ty = 0;
+  _posterLbState.dragging = false;
+  _posterLbState.dragMoved = false;
+  _posterLbState.pinchDist = 0;
+  applyPosterLightboxTransform();
+}
+
+function updatePosterLightboxZoom(actionOrDelta) {
+  const nextScale = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computePosterZoomScale === 'function')
+    ? KirokuEngine.computePosterZoomScale(_posterLbState.scale, actionOrDelta)
+    : (() => {
+        let s = _posterLbState.scale;
+        if (actionOrDelta === 'reset') s = 1;
+        else if (actionOrDelta === 'in') s += 0.35;
+        else if (actionOrDelta === 'out') s -= 0.35;
+        else if (actionOrDelta === 'toggle') s = s > 1.05 ? 1 : 2;
+        else if (typeof actionOrDelta === 'number') s += (actionOrDelta < 0 ? 0.2 : -0.2);
+        else if (actionOrDelta && actionOrDelta.mode === 'factor') s *= (Number(actionOrDelta.factor) || 1);
+        else if (actionOrDelta && typeof actionOrDelta.deltaY === 'number') s += (actionOrDelta.deltaY < 0 ? 0.2 : -0.2);
+        return Math.round(Math.max(0.5, Math.min(4, s)) * 100) / 100;
+      })();
+  _posterLbState.scale = nextScale;
+  if (nextScale <= 1.001) {
+    _posterLbState.tx = 0;
+    _posterLbState.ty = 0;
+  }
+  applyPosterLightboxTransform();
 }
 
 function openPosterLightbox(src, titleText = '') {
@@ -5628,6 +5878,8 @@ function openPosterLightbox(src, titleText = '') {
   delete img.dataset.posterStep;
   delete img.dataset.posterFailed;
   delete img.dataset.rawPoster;
+  resetPosterLightboxZoom();
+  img.onload = () => applyPosterLightboxTransform();
   img.onerror = () => {
     if (img.src !== src && src && src !== FALL) {
       img.onerror = () => handlePosterImgError(img, src, null);
@@ -5637,47 +5889,175 @@ function openPosterLightbox(src, titleText = '') {
     }
   };
   img.src = hiRes;
-  if (ttl) ttl.textContent = titleText || 'Постер';
+  if (ttl) ttl.textContent = String(titleText || 'Постер').replace(/[▾▴]\s*$/, '').trim() || 'Постер';
   if (lnk) {
     lnk.href = hiRes;
     lnk.style.display = hiRes.startsWith('data:') ? 'none' : '';
   }
   modal.classList.add('open');
+  document.documentElement.style.overflow = 'hidden';
 }
 
 function closePosterLightbox() {
   $('posterLightboxModal')?.classList.remove('open');
+  resetPosterLightboxZoom();
+  document.documentElement.style.overflow = '';
 }
 
-if ($('posterLightboxModal')) {
-  $('posterLightboxModal').onclick = e => {
-    if (e.target === $('posterLightboxCloseBtn')) {
-      closePosterLightbox();
-    } else if (e.target === $('posterLightboxModal') && _lastMouseDownTarget === $('posterLightboxModal')) {
-      closePosterLightbox();
-    }
-  };
+{
+  const lbModal = $('posterLightboxModal');
+  const lbStage = $('posterLightboxStage');
+  const lbImg = $('posterLightboxImg');
+  if (lbModal) {
+    lbModal.onclick = e => {
+      if (_posterLbState.dragMoved) {
+        _posterLbState.dragMoved = false;
+        return;
+      }
+      if (e.target === $('posterLightboxCloseBtn')) {
+        closePosterLightbox();
+      } else if (
+        (e.target === lbModal || e.target === lbStage)
+        && (_lastMouseDownTarget === lbModal || _lastMouseDownTarget === lbStage)
+      ) {
+        closePosterLightbox();
+      }
+    };
+    lbModal.addEventListener('wheel', e => {
+      if (!lbModal.classList.contains('open')) return;
+      e.preventDefault();
+      updatePosterLightboxZoom({ mode: 'wheel', deltaY: e.deltaY });
+    }, { passive: false });
+  }
+  if ($('posterLightboxZoomInBtn')) $('posterLightboxZoomInBtn').onclick = () => updatePosterLightboxZoom('in');
+  if ($('posterLightboxZoomOutBtn')) $('posterLightboxZoomOutBtn').onclick = () => updatePosterLightboxZoom('out');
+  if ($('posterLightboxZoomResetBtn')) $('posterLightboxZoomResetBtn').onclick = () => updatePosterLightboxZoom('reset');
+  if ($('posterLightboxCloseBtn')) $('posterLightboxCloseBtn').onclick = closePosterLightbox;
+
+  if (lbImg) {
+    lbImg.addEventListener('dblclick', e => {
+      e.stopPropagation();
+      updatePosterLightboxZoom('toggle');
+    });
+    lbImg.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'touch') return;
+      if (_posterLbState.scale <= 1.01) return;
+      e.preventDefault();
+      _posterLbState.dragging = true;
+      _posterLbState.dragMoved = false;
+      _posterLbState.startX = e.clientX;
+      _posterLbState.startY = e.clientY;
+      _posterLbState.origTx = _posterLbState.tx;
+      _posterLbState.origTy = _posterLbState.ty;
+      try { lbImg.setPointerCapture(e.pointerId); } catch (err) {}
+      applyPosterLightboxTransform();
+    });
+    lbImg.addEventListener('pointermove', e => {
+      if (!_posterLbState.dragging) return;
+      const dx = e.clientX - _posterLbState.startX;
+      const dy = e.clientY - _posterLbState.startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) _posterLbState.dragMoved = true;
+      _posterLbState.tx = _posterLbState.origTx + dx;
+      _posterLbState.ty = _posterLbState.origTy + dy;
+      applyPosterLightboxTransform();
+    });
+    const endPointerDrag = e => {
+      if (!_posterLbState.dragging) return;
+      _posterLbState.dragging = false;
+      try { lbImg.releasePointerCapture(e.pointerId); } catch (err) {}
+      applyPosterLightboxTransform();
+    };
+    lbImg.addEventListener('pointerup', endPointerDrag);
+    lbImg.addEventListener('pointercancel', endPointerDrag);
+  }
+
+  if (lbStage) {
+    const touchDist = touches => {
+      const dx = touches[0].clientX - touches[1].clientX;
+      const dy = touches[0].clientY - touches[1].clientY;
+      return Math.hypot(dx, dy);
+    };
+    lbStage.addEventListener('touchstart', e => {
+      if (!lbModal?.classList.contains('open')) return;
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        _posterLbState.dragging = false;
+        _posterLbState.pinchDist = touchDist(e.touches);
+        _posterLbState.pinchStartScale = _posterLbState.scale;
+      } else if (e.touches.length === 1 && _posterLbState.scale > 1.01) {
+        _posterLbState.dragging = true;
+        _posterLbState.dragMoved = false;
+        _posterLbState.startX = e.touches[0].clientX;
+        _posterLbState.startY = e.touches[0].clientY;
+        _posterLbState.origTx = _posterLbState.tx;
+        _posterLbState.origTy = _posterLbState.ty;
+      }
+    }, { passive: false });
+    lbStage.addEventListener('touchmove', e => {
+      if (!lbModal?.classList.contains('open')) return;
+      if (e.touches.length === 2 && _posterLbState.pinchDist > 0) {
+        e.preventDefault();
+        const curDist = touchDist(e.touches);
+        const factor = curDist / _posterLbState.pinchDist;
+        const base = _posterLbState.pinchStartScale;
+        _posterLbState.scale = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computePosterZoomScale === 'function')
+          ? KirokuEngine.computePosterZoomScale(base, { mode: 'factor', factor })
+          : Math.round(Math.max(0.5, Math.min(4, base * factor)) * 100) / 100;
+        applyPosterLightboxTransform();
+      } else if (e.touches.length === 1 && _posterLbState.dragging) {
+        e.preventDefault();
+        const dx = e.touches[0].clientX - _posterLbState.startX;
+        const dy = e.touches[0].clientY - _posterLbState.startY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) _posterLbState.dragMoved = true;
+        _posterLbState.tx = _posterLbState.origTx + dx;
+        _posterLbState.ty = _posterLbState.origTy + dy;
+        applyPosterLightboxTransform();
+      }
+    }, { passive: false });
+    lbStage.addEventListener('touchend', e => {
+      if (e.touches.length < 2) _posterLbState.pinchDist = 0;
+      if (e.touches.length === 0 && _posterLbState.dragging) {
+        _posterLbState.dragging = false;
+        applyPosterLightboxTransform();
+      }
+    });
+  }
 }
-if ($('posterLightboxCloseBtn')) $('posterLightboxCloseBtn').onclick = closePosterLightbox;
+
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && $('posterLightboxModal')?.classList.contains('open')) {
+  if (!$('posterLightboxModal')?.classList.contains('open')) return;
+  if (e.key === 'Escape') {
     closePosterLightbox();
+  } else if (e.key === '+' || e.key === '=') {
+    e.preventDefault();
+    updatePosterLightboxZoom('in');
+  } else if (e.key === '-' || e.key === '_') {
+    e.preventDefault();
+    updatePosterLightboxZoom('out');
+  } else if (e.key === '0') {
+    e.preventDefault();
+    updatePosterLightboxZoom('reset');
   }
 });
 
 // Делегированный обработчик клика по постерам в маленьких окнах (#detailPoster, #rndPoster, #charPopPoster, #posterPreview) и на полной странице (.tp-poster)
+const _readCleanLightboxHeading = elNode => {
+  if (!elNode) return '';
+  const mainSpan = elNode.querySelector && elNode.querySelector('.title-alt-text');
+  return String((mainSpan ? mainSpan.textContent : elNode.textContent) || '').trim();
+};
 document.addEventListener('click', e => {
   const t = e.target;
   if (!t || t.tagName !== 'IMG') return;
   if (t.id === 'detailPoster') {
     e.stopPropagation();
-    openPosterLightbox(t.src, $('detailTitle')?.textContent || 'Постер');
+    openPosterLightbox(t.src, _readCleanLightboxHeading($('detailTitle')) || 'Постер');
   } else if (t.id === 'rndPoster') {
     e.stopPropagation();
-    openPosterLightbox(t.src, $('rndTitle')?.textContent || 'Постер');
+    openPosterLightbox(t.src, _readCleanLightboxHeading($('rndTitle')) || 'Постер');
   } else if (t.classList.contains('tp-poster')) {
     e.stopPropagation();
-    const h1 = document.querySelector('#titlePageView h1')?.textContent || 'Постер';
+    const h1 = _readCleanLightboxHeading(document.querySelector('#titlePageView h1')) || 'Постер';
     openPosterLightbox(t.src, h1);
   } else if (t.id === 'charPopPoster') {
     e.stopPropagation();
@@ -6259,6 +6639,7 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
   const subtabsBar = document.querySelector('.hyb-subtabs-bar');
   const colWrap = $('profColWrap');
   const revBox = $('reviewItemsBox');
+  const favCharsBox = $('favCharsViewBox');
   const isCol = mode === 'collection';
   document.body.dataset.pview = mode;
   if (shellEl) shellEl.style.display = isCol ? 'none' : '';
@@ -6266,6 +6647,7 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
   if (listsBlock) listsBlock.style.display = isCol ? '' : 'none';
   if (subtabsBar) subtabsBar.style.display = isCol ? '' : 'none';
   if (revBox) revBox.style.display = 'none';
+  if (favCharsBox) favCharsBox.style.display = 'none';
   if (colWrap) colWrap.style.display = isCol ? '' : 'none';
   if (isCol) syncHybridStatusTabsUI();
 
@@ -6364,8 +6746,15 @@ let _profileViewDirty = false;
 function refresh(opts = {}) {
   const pview = document.body.dataset.pview || '';
   if (opts && opts.itemId != null) {
-    updateSingleItemCardInDOM(opts.itemId);
-    syncHybridStatusTabsUI();
+    const curSort = $('sortSelect')?.value || 'dateDesc';
+    const curStFilter = $('statusFilter')?.value || 'Все';
+    const needsResortOrRefilter = curSort === 'dateDesc' || curSort === 'dateAsc' || curSort === 'ratingDesc' || curStFilter !== 'Все';
+    if (needsResortOrRefilter) {
+      render(false);
+    } else {
+      updateSingleItemCardInDOM(opts.itemId);
+      syncHybridStatusTabsUI();
+    }
     catCounts();
     refreshTags();
     refreshLists();
@@ -6436,6 +6825,7 @@ function refresh(opts = {}) {
     _profileViewDirty = true;
   }
   if ($('reviewItemsBox')?.style.display !== 'none') renderReviewItemsTab();
+  if ($('favCharsViewBox')?.style.display !== 'none') renderFavCharsTab();
 }
 
 // Синхронизация прокрутки (включая тач-блокировку фона, мобильный свайп вниз для закрытия шторок и кнопки закрытия)

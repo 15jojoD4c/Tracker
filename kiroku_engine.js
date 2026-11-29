@@ -5282,6 +5282,166 @@
     return out;
   }
 
+  // --- Шаг 4: Сортировка коллекции по дате последнего действия, любимые персонажи и зум постера ---
+  function getItemLastActivityTs(item) {
+    if (!item || typeof item !== 'object') return 0;
+    const toTs = v => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const rawId = toTs(item.id);
+    const bornTs = rawId > 1e14 ? Math.floor(rawId / 1000) : (rawId > 1e11 && rawId < 1e13 ? rawId : 0);
+    return Math.max(
+      toTs(item.lastActionAt),
+      toTs(item.updatedAt),
+      toTs(item.addedAt),
+      bornTs
+    );
+  }
+
+  function compareCollectionItems(a, b, sortMode = 'dateDesc') {
+    const pinDiff = (b && b.pin ? 1 : 0) - (a && a.pin ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+
+    const mode = String(sortMode || 'dateDesc');
+    const idA = Number(a?.id) || 0;
+    const idB = Number(b?.id) || 0;
+    const tsA = getItemLastActivityTs(a);
+    const tsB = getItemLastActivityTs(b);
+    const numVal = v => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    if (mode === 'dateAsc') {
+      if (tsA !== tsB) return tsA - tsB;
+      return idA - idB;
+    }
+    if (mode === 'titleAsc') {
+      return String(a?.title || '').localeCompare(String(b?.title || ''), 'ru');
+    }
+    if (mode === 'ratingDesc') {
+      const diff = numVal(b?.rating) - numVal(a?.rating);
+      if (diff !== 0) return diff;
+    } else if (mode === 'extDesc') {
+      const diff = numVal(b?.extRating) - numVal(a?.extRating);
+      if (diff !== 0) return diff;
+    } else if (mode === 'yearDesc') {
+      const diff = numVal(b?.year) - numVal(a?.year);
+      if (diff !== 0) return diff;
+    } else if (mode === 'yearAsc') {
+      const diff = (numVal(a?.year) || 9999) - (numVal(b?.year) || 9999);
+      if (diff !== 0) return diff;
+    }
+
+    if (tsB !== tsA) return tsB - tsA;
+    if (idB !== idA) return idB - idA;
+    return String(a?.title || '').localeCompare(String(b?.title || ''), 'ru');
+  }
+
+  function getFavCharacterKey(ch) {
+    if (!ch || typeof ch !== 'object') return '';
+    return String(ch.enName || ch.name || '').trim().toLowerCase();
+  }
+
+  function normalizeFavCharacterEntry(ch) {
+    if (!ch || typeof ch !== 'object') return null;
+    const name = String(ch.name || ch.enName || '').trim();
+    const enName = String(ch.enName || ch.name || '').trim();
+    if (!name && !enName) return null;
+    const entry = {
+      name: name || enName,
+      enName: enName || name,
+      img: String(ch.img || '').trim(),
+      vaName: String(ch.vaName || '').trim(),
+      vaEn: String(ch.vaEn || '').trim(),
+      vaImg: String(ch.vaImg || '').trim(),
+      role: String(ch.role || 'MAIN').trim().toUpperCase() === 'SUPPORTING' ? 'SUPPORTING' : 'MAIN'
+    };
+    if (ch.isLiveActor) entry.isLiveActor = true;
+    const srcTitle = String(ch.sourceTitle || '').trim();
+    if (srcTitle) entry.sourceTitle = srcTitle;
+    const addedAt = Number(ch.addedAt);
+    entry.addedAt = Number.isFinite(addedAt) && addedAt > 0 ? addedAt : Date.now();
+    return entry;
+  }
+
+  function toggleFavoriteCharacter(list, ch) {
+    const arr = Array.isArray(list) ? list.filter(Boolean) : [];
+    const key = getFavCharacterKey(ch);
+    if (!key) return { list: arr.slice(), added: false, entry: null };
+    const exists = arr.some(f => getFavCharacterKey(f) === key);
+    if (exists) {
+      return {
+        list: arr.filter(f => getFavCharacterKey(f) !== key),
+        added: false,
+        entry: null
+      };
+    }
+    const entry = normalizeFavCharacterEntry(ch);
+    if (!entry) return { list: arr.slice(), added: false, entry: null };
+    return {
+      list: [entry, ...arr],
+      added: true,
+      entry
+    };
+  }
+
+  function computePosterZoomScale(currentScale, actionOrDelta, opts = {}) {
+    const min = Number.isFinite(Number(opts.min)) ? Number(opts.min) : 0.5;
+    const max = Number.isFinite(Number(opts.max)) ? Number(opts.max) : 4;
+    const wheelStep = Number.isFinite(Number(opts.wheelStep)) ? Number(opts.wheelStep) : 0.2;
+    const buttonStep = Number.isFinite(Number(opts.buttonStep)) ? Number(opts.buttonStep) : 0.35;
+    const cur = Number.isFinite(Number(currentScale)) && Number(currentScale) > 0 ? Number(currentScale) : 1;
+
+    let next = cur;
+    if (actionOrDelta === 'reset') {
+      next = 1;
+    } else if (actionOrDelta === 'in') {
+      next = cur + buttonStep;
+    } else if (actionOrDelta === 'out') {
+      next = cur - buttonStep;
+    } else if (actionOrDelta === 'toggle') {
+      next = cur > 1.05 ? 1 : 2;
+    } else if (typeof actionOrDelta === 'number') {
+      if (actionOrDelta < 0) next = cur + wheelStep;
+      else if (actionOrDelta > 0) next = cur - wheelStep;
+    } else if (actionOrDelta && typeof actionOrDelta === 'object') {
+      if (actionOrDelta.mode === 'factor') {
+        const factor = Number(actionOrDelta.factor);
+        if (Number.isFinite(factor) && factor > 0) next = cur * factor;
+      } else {
+        const dy = Number(actionOrDelta.deltaY) || 0;
+        if (dy < 0) next = cur + wheelStep;
+        else if (dy > 0) next = cur - wheelStep;
+      }
+    }
+
+    const clamped = Math.max(min, Math.min(max, next));
+    return Math.round(clamped * 100) / 100;
+  }
+
+  function clampPosterPanOffset(tx, ty, scale, stageW, stageH, imgW, imgH) {
+    const s = Number(scale) || 1;
+    if (s <= 1.001) return { tx: 0, ty: 0 };
+    const sw = Math.max(0, Number(stageW) || 0);
+    const sh = Math.max(0, Number(stageH) || 0);
+    const iw = Math.max(0, Number(imgW) || 0);
+    const ih = Math.max(0, Number(imgH) || 0);
+    const margin = 40;
+    const maxX = iw > 0 && sw > 0 ? Math.max(0, (iw * s - sw) / 2 + (iw * s > sw ? margin : 0)) : 0;
+    const maxY = ih > 0 && sh > 0 ? Math.max(0, (ih * s - sh) / 2 + (ih * s > sh ? margin : 0)) : 0;
+    const clamp = (v, lim) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || lim <= 0) return 0;
+      return Math.round(Math.max(-lim, Math.min(lim, n)));
+    };
+    return {
+      tx: clamp(tx, maxX),
+      ty: clamp(ty, maxY)
+    };
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -5442,7 +5602,14 @@
     resolveTitleRatingDisplay,
     formatTitleRatingLine,
     normalizeAltTitleComparisonKey,
-    extractCleanAlternativeTitles
+    extractCleanAlternativeTitles,
+    getItemLastActivityTs,
+    compareCollectionItems,
+    getFavCharacterKey,
+    normalizeFavCharacterEntry,
+    toggleFavoriteCharacter,
+    computePosterZoomScale,
+    clampPosterPanOffset
   };
 
   if (typeof module !== 'undefined' && module.exports) {

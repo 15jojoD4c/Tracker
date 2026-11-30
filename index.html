@@ -24,12 +24,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261270" as="script">
-<link rel="preload" href="./app_core.js?v=20261270" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261270" as="script">
-<link rel="preload" href="./app.js?v=20261270" as="script">
-<link rel="stylesheet" href="./style.css?v=20261270">
-<link rel="stylesheet" href="./mobile.css?v=20261270" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261275" as="script">
+<link rel="preload" href="./app_core.js?v=20261275" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261275" as="script">
+<link rel="preload" href="./app.js?v=20261275" as="script">
+<link rel="stylesheet" href="./style.css?v=20261275">
+<link rel="stylesheet" href="./mobile.css?v=20261275" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -103,13 +103,6 @@
 
     <!-- Вкладка 1: КАТАЛОГ -->
     <div id="catalogView">
-      <div class="filters" id="cgCats" style="display:none">
-        <button class="tb" data-g="Все" type="button">Все</button>
-        <button class="tb on" data-g="Аниме" type="button">Аниме</button>
-        <button class="tb" data-g="Кино и сериалы" type="button">Фильмы и сериалы</button>
-        <button class="tb" data-g="Манга" type="button">Манга</button>
-        <button class="tb" data-g="Ранобэ" type="button">Ранобэ</button>
-      </div>
       <div class="cg-feed-meta-bar">
         <span id="cgSourceCaption" class="cg-source-badge">AniList · Сейчас актуально</span>
       </div>
@@ -318,9 +311,6 @@
           <button class="btn btn-s" id="colStatsBtn" type="button" style="font-size:12.5px;padding:7px 12px" title="Полная статистика" aria-label="Полная статистика"><span class="col-stats-ic" aria-hidden="true">📊</span><span class="col-stats-lbl"> Полная статистика</span></button>
         </div>
       </div>
-
-      <div id="profRing" style="display:none"><span id="profRingTxt">0%</span></div>
-      <span id="profTimeSummary" style="display:none"></span>
 
       <!-- Полоса прогресса фонового связывания с каталогом -->
       <div id="catalogLinkProgressBar" class="link-progress-bar">
@@ -622,7 +612,6 @@
   <div class="row" style="justify-content:center">
     <button class="btn" id="rndAdd" type="button">＋ В планы</button>
     <button class="btn btn-s" id="openFullPageFromRndBtn" type="button">📖 Полная страница ↗</button>
-    <button class="btn btn-s" id="rndEdit" type="button" style="display:none">✎ Настроить</button>
     <button class="btn btn-s" id="rndMore" type="button">🎲 Ещё</button>
     <button class="btn btn-s" id="rndClose" type="button">Закрыть</button>
   </div>
@@ -943,7 +932,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261270";
+const APP_VER = "20261275";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

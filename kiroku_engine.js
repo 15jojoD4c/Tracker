@@ -971,65 +971,6 @@
     return true;
   }
 
-  function doesFavoriteFranchiseMatchCategory(fr, opts) {
-    if (!fr || typeof fr !== 'object') return false;
-    const {
-      cat = 'Всё',
-      videoSubKind = 'Все',
-      kinoCategories = ['Фильм', 'Сериал', 'Мультфильм']
-    } = opts || {};
-    if (cat === 'Всё') return true;
-    const mainCat = String(fr.category || '').trim();
-    const parts = Array.isArray(fr.parts) ? fr.parts : [];
-    const matchesCatName = c => {
-      if (!c) return false;
-      if (cat === 'Кино и сериалы') {
-        return kinoCategories.includes(c) && (videoSubKind === 'Все' || c === videoSubKind);
-      }
-      return c === cat;
-    };
-    if (matchesCatName(mainCat)) return true;
-    return parts.some(p => p && matchesCatName(String(p.category || '').trim()));
-  }
-
-  function filterFavoriteFranchisesForView(favFranchises, opts) {
-    const arr = Array.isArray(favFranchises) ? favFranchises.filter(Boolean) : [];
-    if (!arr.length) return [];
-    const {
-      q = '',
-      cat = 'Всё',
-      videoSubKind = 'Все',
-      kinoCategories = ['Фильм', 'Сериал', 'Мультфильм'],
-      ongOnly = false,
-      finOnly = false,
-      progFilter = 'all',
-      tag = 'Все',
-      listFilter = 'Все'
-    } = opts || {};
-
-    // Если активны узкие фильтры прогресса/подборок/выхода тайтлов — отдельные карточки франшиз скрываем, если фильтр им не применим
-    if (ongOnly || finOnly || (progFilter && progFilter !== 'all') || (listFilter && listFilter !== 'Все')) {
-      return [];
-    }
-    if (tag && tag !== 'Все') {
-      return [];
-    }
-
-    const ql = String(q || '').trim().toLowerCase().replace(/ё/g, 'е');
-    return arr.filter(rawFr => {
-      if (!doesFavoriteFranchiseMatchCategory(rawFr, { cat, videoSubKind, kinoCategories })) return false;
-      if (!ql) return true;
-      const tNorm = String(rawFr.title || '').toLowerCase().replace(/ё/g, 'е');
-      if (tNorm.includes(ql)) return true;
-      const parts = Array.isArray(rawFr.parts) ? rawFr.parts : [];
-      return parts.some(p => {
-        const pt = String(p?.title || '').toLowerCase().replace(/ё/g, 'е');
-        const pe = String(p?.titleEn || '').toLowerCase().replace(/ё/g, 'е');
-        return pt.includes(ql) || pe.includes(ql);
-      });
-    });
-  }
-
   // Подсчёт статусных вкладок («Все», «Смотрю/Читаю», «В планах», «Просмотрено/Прочитано», «Отложено», «Брошено», «Любимое», «Разобрать»)
   // строго в рамках выбранной категории/подкатегории
   function computeCategoryStatusCounts(itemsList, opts) {
@@ -1061,18 +1002,11 @@
       if (i.needsReview) reviewCount++;
     }
 
-    const matchedFavFranchises = Array.isArray(opts?.favFranchises)
-      ? opts.favFranchises.filter(fr => doesFavoriteFranchiseMatchCategory(fr, opts))
-      : [];
-    const favFranchisesCount = matchedFavFranchises.length;
-    counts['Любимое'] += favFranchisesCount;
-
     return {
       counts,
       reviewCount,
       total: list.length,
-      favTitlesCount,
-      favFranchisesCount
+      favTitlesCount
     };
   }
 
@@ -2092,7 +2026,8 @@
     if (pickNum(item.aniId)) snap.aniId = pickNum(item.aniId);
     if (pickNum(item.mal)) snap.mal = pickNum(item.mal);
     if (pickNum(item.shikiId)) snap.shikiId = pickNum(item.shikiId);
-    if (pickNum(item.tmdb)) snap.tmdb = pickNum(item.tmdb);
+    const tmdbVal = typeof item.tmdb === 'number' ? pickNum(item.tmdb) : pickStr(item.tmdb, 40);
+    if (tmdbVal) snap.tmdb = tmdbVal;
     if (pickStr(item.mdId, 80)) snap.mdId = pickStr(item.mdId, 80);
     const en = pickStr(item.titleEn || item.en, 260);
     if (en) { snap.titleEn = en; snap.en = en; }
@@ -2368,6 +2303,42 @@
   }
 
   const READ_CATEGORIES_SET = new Set(['манга', 'ранобэ', 'манхва', 'маньхуа', 'комикс', 'комиксы', 'додзинси', 'doujinshi', 'doujin', 'новелла', 'ваншот']);
+
+  function normTitleStr(s) {
+    if (!s) return '';
+    return String(s)
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[\(\[](?:(?:мини-)?сериал|тв-?1|tv-?1|1\s*сезон|season\s*1|тв|tv|\d{4})[\)\]]/gi, ' ')
+      .replace(/[«»"'„“”‘’`´:;.,!?~—–\-_/\\|()[\]{}]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function extractSeasonPartMarker(s) {
+    const raw = String(s || '').toLowerCase().replace(/ё/g, 'е');
+    let season = '', part = '', fmt = '';
+    const mS = raw.match(/(?:^|[^a-zа-я0-9])(?:сезон|season|s|тв|tv)\s*[-:]?\s*(\d{1,2})(?=$|[^a-zа-я0-9])/i)
+      || raw.match(/(?:^|[^a-zа-я0-9])(\d{1,2})\s*(?:сезон|season|nd\s+season|rd\s+season|th\s+season)(?=$|[^a-zа-я0-9])/i);
+    if (mS && Number(mS[1]) > 1) season = 's' + Number(mS[1]);
+    const mP = raw.match(/(?:^|[^a-zа-я0-9])(?:часть|part|cour)\s*[-:]?\s*(\d{1,2})(?=$|[^a-zа-я0-9])/i)
+      || raw.match(/(?:^|[^a-zа-я0-9])(\d{1,2})\s*(?:часть|part)(?=$|[^a-zа-я0-9])/i);
+    if (mP && Number(mP[1]) > 1) part = 'p' + Number(mP[1]);
+    const mFmt = raw.match(/(?:^|[^a-zа-я0-9])(gekijouban|theatrical|полнометраж[а-я]*|фильм|movie|tv\s*special|спецвыпуск[а-я]*|recap|рекап|спешл|special|ova|oad|ona)(?:\s*(\d{1,2}))?(?=$|[^a-zа-я0-9])/i);
+    if (mFmt) {
+      const tok = mFmt[1].replace(/\s+/g, ' ').trim();
+      let normFmt = tok;
+      if (/^(?:gekijouban|theatrical|полнометраж|movie|фильм)/.test(tok)) normFmt = 'фильм';
+      else if (/^(?:tv special|спецвыпуск|recap|рекап|special|спешл)/.test(tok)) normFmt = 'спешл';
+      else if (/^(?:ova|oad)$/.test(tok)) normFmt = 'ova';
+      else if (tok === 'ona') normFmt = 'ona';
+      fmt = normFmt + (mFmt[2] || '');
+    }
+    const mTrail = raw.match(/(?:\s|:)(ii|iii|iv|v|2|3|4|5)\s*$/i);
+    const romanMap = { ii: '2', iii: '3', iv: '4', v: '5' };
+    const trail = mTrail ? (romanMap[mTrail[1].toLowerCase()] || mTrail[1]) : '';
+    return [season || (trail ? 's' + trail : ''), part, fmt].filter(Boolean).join('_');
+  }
 
   function isReadCategory(category) {
     const key = String(category || '').trim().toLowerCase();
@@ -4267,27 +4238,6 @@
       delete out.avatar;
       strippedAvatar = true;
     }
-    if (measure(out) > limit && Array.isArray(out.favFranchises)) {
-      out.favFranchises = out.favFranchises.map(fr => {
-        if (!fr || typeof fr !== 'object') return fr;
-        const nextFr = { ...fr };
-        if (typeof nextFr.poster === 'string' && nextFr.poster.startsWith('data:')) {
-          nextFr.poster = '';
-        }
-        if (Array.isArray(nextFr.parts)) {
-          nextFr.parts = nextFr.parts.map(pt => {
-            if (!pt || typeof pt !== 'object') return pt;
-            const nextPt = { ...pt };
-            if (typeof nextPt.poster === 'string' && nextPt.poster.startsWith('data:')) {
-              nextPt.poster = '';
-            }
-            if (nextPt.desc) delete nextPt.desc;
-            return nextPt;
-          });
-        }
-        return nextFr;
-      });
-    }
 
     return {
       payload: out,
@@ -4674,11 +4624,16 @@
   function stripEditionSuffixesForSearch(raw) {
     let s = String(raw || '').trim();
     if (!s) return '';
-    // Убираем суффиксы изданий/версий (расширенная, режиссёрская, полная, IMAX, 4K, Director's Cut, Extended Edition и т.д.)
-    s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:расширенная|режисс[её]рская|полная|театральная|специальная|обновл[её]нная|альтернативная|нецензурная)\s+(?:версия|редакция|издание)(?:\s*\))?\s*$/i, '');
-    s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:extended|director'?s|theatrical|special|ultimate|collector'?s|unrated|uncut|remastered|imax|final)(?:\s+(?:edition|cut|version|release))?(?:\s*\))?\s*$/i, '');
-    s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:4k|uhd|3d|hd|hdr|remaster)(?:\s*\))?\s*$/i, '');
-    return s.replace(/[\s.,:;—–\-]+$/, '').trim();
+    // Убираем суффиксы изданий/версий и качества (включая составные вроде "Director's Cut 4K" или "Расширенная версия 4K")
+    for (let pass = 0; pass < 3; pass++) {
+      const prev = s;
+      s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:4k|uhd|3d|hd|hdr|remaster)(?:\s*\))?\s*$/i, '');
+      s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:расширенная|режисс[её]рская|полная|театральная|специальная|обновл[её]нная|альтернативная|нецензурная)\s+(?:версия|редакция|издание)(?:\s*\))?\s*$/i, '');
+      s = s.replace(/(?:[\s.,:;—–\-]+|\s*\(\s*)(?:extended|director'?s|theatrical|special|ultimate|collector'?s|unrated|uncut|remastered|imax|final)(?:\s+(?:edition|cut|version|release))?(?:\s*\))?\s*$/i, '');
+      s = s.replace(/[\s.,:;—–\-]+$/, '').trim();
+      if (s === prev) break;
+    }
+    return s;
   }
 
   function extractNumberedMovieQueryInfo(item) {
@@ -6676,193 +6631,6 @@
     return { kind: 'franchise', label: 'Франшиза', count: rawCount };
   }
 
-  function getFavFranchiseKey(fr) {
-    if (!fr || typeof fr !== 'object') return '';
-    const explicitKey = String(fr.key || '').trim();
-    if (/^(tmdbc|fk|canon|ft|custom):/i.test(explicitKey)) {
-      return explicitKey.toLowerCase();
-    }
-    const tmdbColId = String(fr.tmdbCollectionId || '').trim();
-    if (tmdbColId) return 'tmdbc:' + tmdbColId.toLowerCase();
-    const fk = String(fr.franchiseKey || '').trim().toLowerCase();
-    if (fk) return 'fk:' + fk;
-
-    const rawTitle = String(fr.title || fr.name || '').trim();
-    if (!rawTitle) return '';
-    const cat = String(fr.category || '').trim();
-    const mf = (cat === 'Манга' || cat === 'Ранобэ') ? 'read' : (String(fr.mediaFamily || '').trim() || 'watch');
-    const normTitle = _normFranchiseKey(rawTitle);
-    if (!normTitle) return '';
-    return `ft:${normTitle}:${mf}`;
-  }
-
-  function normalizeFavFranchisePart(rawPart) {
-    if (!rawPart || typeof rawPart !== 'object') return null;
-    const title = String(rawPart.title || rawPart.titleRu || rawPart.en || rawPart.titleEn || rawPart.romaji || '').trim();
-    const titleEn = String(rawPart.titleEn || rawPart.en || rawPart.romaji || '').trim();
-    if (!title && !titleEn) return null;
-
-    const out = {
-      title: title || titleEn
-    };
-    if (titleEn && titleEn !== out.title) out.titleEn = titleEn;
-    const cat = String(rawPart.category || '').trim();
-    if (cat) out.category = cat;
-    const fmt = String(rawPart.format || '').trim();
-    if (fmt) out.format = fmt;
-    const yr = Number(rawPart.year);
-    if (Number.isFinite(yr) && yr >= 1900 && yr <= 2100) out.year = String(Math.trunc(yr));
-    else if (typeof rawPart.year === 'string' && /^\d{4}$/.test(rawPart.year.trim())) out.year = rawPart.year.trim();
-
-    if (Number(rawPart.aniId) > 0) out.aniId = Number(rawPart.aniId);
-    if (Number(rawPart.mal) > 0) out.mal = Number(rawPart.mal);
-    if (rawPart.shikiId != null && String(rawPart.shikiId).trim()) out.shikiId = String(rawPart.shikiId).trim();
-    if (rawPart.tmdb != null && String(rawPart.tmdb).trim()) out.tmdb = String(rawPart.tmdb).trim();
-    if (rawPart.mdId != null && String(rawPart.mdId).trim()) out.mdId = String(rawPart.mdId).trim();
-
-    const poster = String(rawPart.poster || '').trim();
-    if (poster && !poster.startsWith('data:')) out.poster = poster;
-    const ext = Number(rawPart.extRating ?? rawPart.ext);
-    if (Number.isFinite(ext) && ext > 0) out.extRating = ext.toFixed(1).replace(/\.0$/, '');
-    const relType = String(rawPart.relationType || '').trim();
-    if (relType) out.relationType = relType;
-    const url = String(rawPart.url || '').trim();
-    if (url) out.url = url;
-    const src = String(rawPart.src || '').trim();
-    if (src) out.src = src;
-    const desc = String(rawPart.desc || '').trim();
-    if (desc) out.desc = desc.slice(0, 240);
-    return out;
-  }
-
-  function normalizeFavFranchiseEntry(raw) {
-    if (!raw || typeof raw !== 'object') return null;
-    const title = String(raw.title || raw.name || '').trim();
-    if (!title) return null;
-
-    const rawParts = Array.isArray(raw.parts)
-      ? raw.parts
-      : (Array.isArray(raw.items) ? raw.items : []);
-    const normParts = [];
-    const seenPartKeys = new Set();
-    for (const p of rawParts) {
-      const np = normalizeFavFranchisePart(p);
-      if (!np) continue;
-      const pk = np.tmdb
-        ? 'tmdb:' + np.tmdb
-        : (np.aniId ? 'ani:' + np.aniId : (np.mal ? 'mal:' + np.mal : (_normFranchiseKey(np.title) + ':' + (np.year || ''))));
-      if (seenPartKeys.has(pk)) continue;
-      seenPartKeys.add(pk);
-      normParts.push(np);
-      if (normParts.length >= 40) break;
-    }
-
-    const cat = String(raw.category || normParts[0]?.category || '').trim() || 'Фильм';
-    const mediaFamily = (cat === 'Манга' || cat === 'Ранобэ') ? 'read' : (String(raw.mediaFamily || '').trim() || 'watch');
-    const explicitKey = getFavFranchiseKey({ ...raw, title, category: cat, mediaFamily });
-    if (!explicitKey) return null;
-
-    const years = normParts.map(p => Number(p.year) || 0).filter(y => y >= 1900 && y <= 2100);
-    const yrMin = years.length ? Math.min(...years) : (Number(raw.yearMin) >= 1900 ? Number(raw.yearMin) : 0);
-    const yrMax = years.length ? Math.max(...years) : (Number(raw.yearMax) >= 1900 ? Number(raw.yearMax) : 0);
-
-    const partCount = Math.max(normParts.length, Number(raw.partCount || raw.count) || 0);
-    const customScope = String(raw.customScope || '').trim().toLowerCase();
-    const explicitScopeOverride = ['trilogy', 'duology', 'franchise'].includes(customScope) ? customScope : '';
-    const scopeInfo = resolveFranchiseScopeInfo(partCount || 1, explicitScopeOverride);
-
-    const rawPoster = String(raw.poster || '').trim();
-    const poster = (rawPoster && !rawPoster.startsWith('data:'))
-      ? rawPoster
-      : (normParts.find(p => p.poster)?.poster || '');
-
-    const entry = {
-      key: explicitKey,
-      title,
-      category: cat,
-      mediaFamily,
-      poster,
-      scopeKind: scopeInfo.kind,
-      scopeLabel: scopeInfo.label,
-      partCount: Math.max(1, partCount || normParts.length || 1),
-      parts: normParts,
-      addedAt: Number.isFinite(Number(raw.addedAt)) && Number(raw.addedAt) > 0 ? Number(raw.addedAt) : Date.now()
-    };
-    if (customScope && ['auto', 'trilogy', 'duology', 'franchise'].includes(customScope)) {
-      entry.customScope = customScope;
-    }
-    if (yrMin > 0) entry.yearMin = yrMin;
-    if (yrMax > 0) entry.yearMax = yrMax;
-    if (raw.tmdbCollectionId != null && String(raw.tmdbCollectionId).trim()) {
-      entry.tmdbCollectionId = String(raw.tmdbCollectionId).trim();
-    }
-    if (raw.franchiseKey != null && String(raw.franchiseKey).trim()) {
-      entry.franchiseKey = String(raw.franchiseKey).trim();
-    }
-    const note = String(raw.note || '').trim();
-    if (note) entry.note = note.slice(0, 300);
-    return entry;
-  }
-
-  function findMatchingFavoriteFranchise(list, target) {
-    const arr = Array.isArray(list) ? list.filter(Boolean) : [];
-    if (!target || typeof target !== 'object' || !arr.length) return null;
-    const tKey = getFavFranchiseKey(target);
-    const tColId = String(target.tmdbCollectionId || '').trim();
-    const tNormTitle = _normFranchiseKey(target.title || target.name || '');
-
-    for (const f of arr) {
-      const fKey = getFavFranchiseKey(f);
-      if (tKey && fKey && fKey === tKey) return f;
-      if (tColId && String(f.tmdbCollectionId || '').trim() === tColId) return f;
-      if (tNormTitle && _normFranchiseKey(f.title || '') === tNormTitle) {
-        const fMf = f.mediaFamily || ((f.category === 'Манга' || f.category === 'Ранобэ') ? 'read' : 'watch');
-        const tMf = target.mediaFamily || ((target.category === 'Манга' || target.category === 'Ранобэ') ? 'read' : 'watch');
-        if (!target.category || !f.category || fMf === tMf) return f;
-      }
-    }
-    return null;
-  }
-
-  function toggleFavoriteFranchise(list, frPayload) {
-    const arr = Array.isArray(list) ? list.filter(Boolean) : [];
-    const existing = findMatchingFavoriteFranchise(arr, frPayload);
-    if (existing) {
-      const exKey = getFavFranchiseKey(existing);
-      return {
-        list: arr.filter(f => getFavFranchiseKey(f) !== exKey),
-        added: false,
-        entry: null
-      };
-    }
-    const entry = normalizeFavFranchiseEntry(frPayload);
-    if (!entry) return { list: arr.slice(), added: false, entry: null };
-    return {
-      list: [entry, ...arr],
-      added: true,
-      entry
-    };
-  }
-
-  function upsertFavoriteFranchise(list, frPayload, replaceKey = '') {
-    const arr = Array.isArray(list) ? list.filter(Boolean) : [];
-    const entry = normalizeFavFranchiseEntry(frPayload);
-    if (!entry) return { list: arr.slice(), updated: false, entry: null };
-    const oldKey = String(replaceKey || '').trim().toLowerCase();
-    const targetIdx = arr.findIndex(f => {
-      const k = getFavFranchiseKey(f);
-      return (oldKey && k === oldKey) || k === entry.key;
-    });
-    if (targetIdx >= 0) {
-      const prev = arr[targetIdx];
-      const merged = { ...entry, addedAt: prev.addedAt || entry.addedAt };
-      const next = arr.slice();
-      next[targetIdx] = merged;
-      return { list: next, updated: true, entry: merged };
-    }
-    return { list: [entry, ...arr], updated: false, entry };
-  }
-
   function computePosterZoomScale(currentScale, actionOrDelta, opts = {}) {
     const min = Number.isFinite(Number(opts.min)) ? Number(opts.min) : 0.5;
     const max = Number.isFinite(Number(opts.max)) ? Number(opts.max) : 4;
@@ -7573,7 +7341,7 @@
     const valid = [];
     for (let i = 0; i < rawEntries.length; i++) {
       const [k, v] = rawEntries[i];
-      if (!k || k.startsWith('d') || typeof v !== 'string') continue;
+      if (!k || k.startsWith('d_') || typeof v !== 'string') continue;
       const trimmed = v.trim();
       if (!trimmed || trimmed.length > maxValueLen) continue;
       valid.push([k, trimmed]);
@@ -8154,12 +7922,6 @@
     toggleFavoriteCharacter,
     resolveFavCharacterSourceTarget,
     resolveFranchiseScopeInfo,
-    getFavFranchiseKey,
-    normalizeFavFranchisePart,
-    normalizeFavFranchiseEntry,
-    findMatchingFavoriteFranchise,
-    toggleFavoriteFranchise,
-    upsertFavoriteFranchise,
     createHostCircuitBreaker,
     buildProxyFallbackPosterUrl,
     pruneRuCacheEntries,
@@ -8175,8 +7937,6 @@
     extractFranchiseRootInfo,
     groupItemsByFranchise,
     computeFranchiseStats,
-    doesFavoriteFranchiseMatchCategory,
-    filterFavoriteFranchisesForView,
     resolveGithubRepoUrl,
     hasExternalCatalogIdPure,
     isItemEligibleForAutoCatalogLink,
@@ -8197,7 +7957,9 @@
     areCatalogHistorySnapshotsEquivalent,
     parseCharacterExtendedInfo,
     splitCharacterSpoilerSegments,
-    formatCharacterBirthdayRu
+    formatCharacterBirthdayRu,
+    normTitleStr,
+    extractSeasonPartMarker
   };
 
   if (typeof module !== 'undefined' && module.exports) {

@@ -820,68 +820,19 @@ test('resolveFranchiseScopeInfo classifies дилогия, трилогия, ф�
   assert.deepEqual(KirokuEngine.resolveFranchiseScopeInfo(3, 'franchise'), { kind: 'franchise', label: 'Франшиза', count: 3 });
 });
 
-test('normalizeFavFranchiseEntry, toggleFavoriteFranchise, and upsertFavoriteFranchise manage franchises cleanly', () => {
-  const hobbitPayload = {
-    title: 'Хоббит и Средиземье',
-    category: 'Фильм',
-    tmdbCollectionId: '121938',
-    parts: [
-      { title: 'Хоббит: Нежданное путешествие', year: '2012', tmdb: 'movie/49051', category: 'Фильм', poster: 'https://example.com/1.jpg' },
-      { title: 'Хоббит: Пустошь Смауга', year: '2013', tmdb: 'movie/57158', category: 'Фильм' },
-      { title: 'Хоббит: Битва пяти воинств', year: '2014', tmdb: 'movie/122917', category: 'Фильм' },
-      { title: 'Хоббит: Битва пяти воинств', year: '2014', tmdb: 'movie/122917', category: 'Фильм' }
-    ]
-  };
-  const added = KirokuEngine.toggleFavoriteFranchise([], hobbitPayload);
-  assert.equal(added.added, true);
-  assert.equal(added.list.length, 1);
-  assert.equal(added.entry.scopeLabel, 'Трилогия');
-  assert.equal(added.entry.partCount, 3);
-  assert.equal(added.entry.parts.length, 3);
-  assert.equal(added.entry.yearMin, 2012);
-  assert.equal(added.entry.yearMax, 2014);
-  assert.equal(added.entry.poster, 'https://example.com/1.jpg');
-
-  const updated = KirokuEngine.upsertFavoriteFranchise(added.list, {
-    ...added.entry,
-    parts: [
-      ...added.entry.parts,
-      { title: 'Властелин колец: Братство Кольца', year: '2001', tmdb: 'movie/120', category: 'Фильм' },
-      { title: 'Властелин колец: Две крепости', year: '2002', tmdb: 'movie/121', category: 'Фильм' },
-      { title: 'Властелин колец: Возвращение короля', year: '2003', tmdb: 'movie/122', category: 'Фильм' }
-    ]
-  }, added.entry.key);
-  assert.equal(updated.updated, true);
-  assert.equal(updated.entry.partCount, 6);
-  assert.equal(updated.entry.scopeLabel, 'Франшиза');
-  assert.equal(updated.entry.yearMin, 2001);
-  assert.equal(updated.entry.yearMax, 2014);
-
-  const matched = KirokuEngine.findMatchingFavoriteFranchise(updated.list, { tmdbCollectionId: '121938' });
-  assert.equal(matched?.title, 'Хоббит и Средиземье');
-
-  const removed = KirokuEngine.toggleFavoriteFranchise(updated.list, { tmdbCollectionId: '121938' });
-  assert.equal(removed.added, false);
-  assert.equal(removed.list.length, 0);
-});
-
-test('sanitizeProfilePayloadForFirestoreLimit strips oversized base64 posters from favFranchises only when exceeding limit', () => {
+test('sanitizeProfilePayloadForFirestoreLimit strips oversized base64 cover and avatar when exceeding limit', () => {
   const bigDataUrl = 'data:image/png;base64,' + 'A'.repeat(20000);
   const payload = {
     name: 'Tester',
-    favFranchises: [
-      {
-        key: 'ft:test:watch',
-        title: 'Test Franchise',
-        poster: bigDataUrl,
-        parts: [{ title: 'Part 1', poster: bigDataUrl, desc: 'Short' }]
-      }
-    ]
+    cover: bigDataUrl,
+    avatar: bigDataUrl
   };
   const safe = KirokuEngine.sanitizeProfilePayloadForFirestoreLimit(payload, 12000);
-  assert.equal(safe.payload.favFranchises[0].poster, '');
-  assert.equal(safe.payload.favFranchises[0].parts[0].poster, '');
-  assert.equal(safe.payload.favFranchises[0].parts[0].desc, undefined);
+  assert.equal(safe.strippedCover, true);
+  assert.equal(safe.strippedAvatar, true);
+  assert.equal(safe.payload.cover, undefined);
+  assert.equal(safe.payload.avatar, undefined);
+  assert.equal(safe.payload.name, 'Tester');
 });
 
 test('groupItemsByFranchise isolates unrelated Судьба/Fate titles, separates anime from read/screen, and groups Fate entries via franchiseKey/relatedIds', () => {
@@ -912,69 +863,7 @@ test('groupItemsByFranchise isolates unrelated Судьба/Fate titles, separat
   }
 });
 
-test('computeCategoryStatusCounts and filterFavoriteFranchisesForView count each favorite franchise as 1 item inside Любимое and filter cleanly', () => {
-  const sampleItems = [
-    { id: 1, title: 'Властелин колец: Братство Кольца', category: 'Фильм', status: 'Просмотрено/Прочитано', fav: true },
-    { id: 2, title: 'Стальной алхимик', category: 'Аниме', status: 'Просмотрено/Прочитано', fav: true },
-    { id: 3, title: 'Хоббит: Нежданное путешествие', category: 'Фильм', status: 'В планах', fav: false }
-  ];
-  const favFranchises = [
-    {
-      key: 'tmdbc:121938',
-      title: 'Трилогия Хоббит',
-      category: 'Фильм',
-      partCount: 3,
-      parts: [
-        { title: 'Хоббит: Нежданное путешествие', year: '2012', category: 'Фильм' },
-        { title: 'Хоббит: Пустошь Смауга', year: '2013', category: 'Фильм' },
-        { title: 'Хоббит: Битва пяти воинств', year: '2014', category: 'Фильм' }
-      ]
-    },
-    {
-      key: 'fk:shiki:fate',
-      title: 'Fate (Судьба)',
-      category: 'Аниме',
-      partCount: 6,
-      parts: [{ title: 'Fate/stay night', year: '2006', category: 'Аниме' }]
-    }
-  ];
-
-  const allCounts = KirokuEngine.computeCategoryStatusCounts(sampleItems, {
-    cat: 'Всё',
-    favFranchises
-  });
-  assert.equal(allCounts.favTitlesCount, 2);
-  assert.equal(allCounts.favFranchisesCount, 2);
-  assert.equal(allCounts.counts['Любимое'], 4);
-  assert.equal(allCounts.counts['Все'], 3);
-
-  const kinoMovieCounts = KirokuEngine.computeCategoryStatusCounts(sampleItems, {
-    cat: 'Кино и сериалы',
-    videoSubKind: 'Фильм',
-    favFranchises
-  });
-  assert.equal(kinoMovieCounts.favTitlesCount, 1);
-  assert.equal(kinoMovieCounts.favFranchisesCount, 1);
-  assert.equal(kinoMovieCounts.counts['Любимое'], 2);
-
-  const ranobeCounts = KirokuEngine.computeCategoryStatusCounts(sampleItems, {
-    cat: 'Ранобэ',
-    favFranchises
-  });
-  assert.equal(ranobeCounts.favFranchisesCount, 0);
-  assert.equal(ranobeCounts.counts['Любимое'], 0);
-
-  // Search filters inside favFranchises by franchise title AND part title
-  const byPart = KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { q: 'пустошь смауга', cat: 'Всё' });
-  assert.equal(byPart.length, 1);
-  assert.equal(byPart[0].key, 'tmdbc:121938');
-
-  // Narrow title-specific filters hide franchise cards cleanly
-  assert.equal(KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { cat: 'Всё', ongOnly: true }).length, 0);
-  assert.equal(KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { cat: 'Всё', listFilter: 'Подборка 1' }).length, 0);
-});
-
-test('computeCategoryStatusCounts counts only favorited titles in Любимое without favorite franchises', () => {
+test('computeCategoryStatusCounts counts only favorited titles in Любимое across categories', () => {
   const sampleItems = [
     { id: 1, title: 'Властелин колец: Братство Кольца', category: 'Фильм', status: 'Просмотрено/Прочитано', fav: true },
     { id: 2, title: 'Стальной алхимик', category: 'Аниме', status: 'Просмотрено/Прочитано', fav: true },
@@ -983,7 +872,7 @@ test('computeCategoryStatusCounts counts only favorited titles in Любимое
   const countsAll = KirokuEngine.computeCategoryStatusCounts(sampleItems, { cat: 'Всё' });
   assert.equal(countsAll.counts['Любимое'], 2);
   assert.equal(countsAll.favTitlesCount, 2);
-  assert.equal(countsAll.favFranchisesCount, 0);
+  assert.equal(countsAll.counts['Все'], 3);
 
   const countsAnime = KirokuEngine.computeCategoryStatusCounts(sampleItems, { cat: 'Аниме' });
   assert.equal(countsAnime.counts['Любимое'], 1);
@@ -1007,3 +896,275 @@ test('deduplicateFranchiseParts merges Shikimori and AniList duplicates sharing 
   assert.equal(deduped.length, 1);
   assert.equal(deduped[0].mal, 2994);
 });
+
+test('pruneRuCacheEntries excludes only d_ description keys while preserving other d-prefixed keys', () => {
+  const pruned = KirokuEngine.pruneRuCacheEntries({
+    d_550: 'Длинное описание фильма',
+    death_note: 'Тетрадь смерти',
+    demon_slayer: 'Клинок, рассекающий демонов',
+    naruto: 'Наруто'
+  });
+  assert.equal(pruned.d_550, undefined);
+  assert.equal(pruned.death_note, 'Тетрадь смерти');
+  assert.equal(pruned.demon_slayer, 'Клинок, рассекающий демонов');
+  assert.equal(pruned.naruto, 'Наруто');
+});
+
+test('serializeTitlePageSnapshot preserves both string and numeric TMDB IDs across reload', () => {
+  const movieSnap = JSON.parse(KirokuEngine.serializeTitlePageSnapshot({
+    title: 'Бойцовский клуб',
+    category: 'Фильм',
+    tmdb: 'movie/550'
+  }));
+  assert.equal(movieSnap.tmdb, 'movie/550');
+
+  const tvSnap = JSON.parse(KirokuEngine.serializeTitlePageSnapshot({
+    title: 'Игра престолов',
+    category: 'Сериал',
+    tmdb: 'tv/1399'
+  }));
+  assert.equal(tvSnap.tmdb, 'tv/1399');
+
+  const numSnap = JSON.parse(KirokuEngine.serializeTitlePageSnapshot({
+    title: 'Начало',
+    category: 'Фильм',
+    tmdb: 27205
+  }));
+  assert.equal(numSnap.tmdb, 27205);
+});
+
+test('normTitleStr and extractSeasonPartMarker normalize titles and separate seasons, parts, and movies', () => {
+  assert.equal(KirokuEngine.normTitleStr('«Ёжик в тумане» (1975)'), 'ежик в тумане');
+  assert.equal(KirokuEngine.normTitleStr('Атака титанов (ТВ-1)'), 'атака титанов');
+  assert.equal(KirokuEngine.extractSeasonPartMarker('Атака титанов 2 сезон'), 's2');
+  assert.equal(KirokuEngine.extractSeasonPartMarker('Атака титанов 3 сезон — Часть 2'), 's3_p2');
+  assert.equal(KirokuEngine.extractSeasonPartMarker('Магическая битва: Фильм 0'), 'фильм0');
+  assert.equal(KirokuEngine.extractSeasonPartMarker('Наруто OVA 3'), 's3_ova3');
+  assert.equal(KirokuEngine.extractSeasonPartMarker('Охотник х Охотник'), '');
+});
+
+test('mergeDirtyItemWithRemote and mergeCloudListWithDirtyLocal preserve newer edits and non-empty offline fields', () => {
+  const localNewer = { id: 1, title: 'Берсерк', status: 'Просмотрено/Прочитано', updatedAt: 5000, dirty: true };
+  const remoteOlder = { id: 1, title: 'Берсерк', status: 'Смотрю/Читаю', poster: 'https://img.example/berserk.jpg', mal: 33, updatedAt: 2000 };
+  const r1 = KirokuEngine.mergeDirtyItemWithRemote(localNewer, remoteOlder);
+  assert.equal(r1.winner, 'local');
+  assert.equal(r1.needsPush, true);
+  assert.equal(r1.item.status, 'Просмотрено/Прочитано');
+  assert.equal(r1.item.poster, 'https://img.example/berserk.jpg');
+  assert.equal(r1.item.mal, 33);
+
+  const localOfflineNote = { id: 2, title: 'Наруто', status: 'В планах', note: 'Смотреть в оригинале', rating: 9, lists: ['Любимые сёнэны'], updatedAt: 1000, dirty: true };
+  const remoteNewer = { id: 2, title: 'Наруто', status: 'Смотрю/Читаю', updatedAt: 4000 };
+  const r2 = KirokuEngine.mergeDirtyItemWithRemote(localOfflineNote, remoteNewer);
+  assert.equal(r2.winner, 'merged');
+  assert.equal(r2.needsPush, true);
+  assert.equal(r2.item.status, 'Смотрю/Читаю');
+  assert.equal(r2.item.note, 'Смотреть в оригинале');
+  assert.equal(r2.item.rating, 9);
+  assert.deepEqual(r2.item.lists, ['Любимые сёнэны']);
+
+  const mergedList = KirokuEngine.mergeCloudListWithDirtyLocal(
+    [remoteOlder, remoteNewer],
+    [localNewer, localOfflineNote, { id: 3, title: 'Новый локальный', dirty: true, updatedAt: 6000 }]
+  );
+  assert.equal(mergedList.items.length, 3);
+  assert.equal(mergedList.localWinsCount, 1);
+  assert.equal(mergedList.mergedCount, 1);
+  assert.equal(mergedList.addedLocalCount, 1);
+  assert.equal(mergedList.dirtyStillPendingCount, 3);
+});
+
+test('mergeProfileDocsForSync merges dirty local profile with remote sync meta and custom list order', () => {
+  const localProf = { name: 'LocalName', customLists: ['Избранное', 'Комедии'], listMeta: { 'Комедии': { color: '#ff0000' } } };
+  const remoteProf = { name: 'RemoteName', colChunkCount: 3, colRev: 42, customLists: ['Драмы', 'Избранное'], listMeta: { 'Драмы': { color: '#00ff00' } }, avatar: 'https://img/av.jpg' };
+
+  const dirtyRes = KirokuEngine.mergeProfileDocsForSync(localProf, remoteProf, { hasLocalDirtyProf: true });
+  assert.equal(dirtyRes.profile.name, 'LocalName');
+  assert.equal(dirtyRes.profile.colChunkCount, 3);
+  assert.equal(dirtyRes.profile.colRev, 42);
+  assert.equal(dirtyRes.profile.avatar, 'https://img/av.jpg');
+  assert.deepEqual(dirtyRes.profile.customLists, ['Избранное', 'Комедии', 'Драмы']);
+
+  const cleanRes = KirokuEngine.mergeProfileDocsForSync({ avatar: 'data:image/png;base64,abc' }, { name: 'CloudUser', colRev: 50 }, { hasLocalDirtyProf: false });
+  assert.equal(cleanRes.profile.name, 'CloudUser');
+  assert.equal(cleanRes.profile.avatar, 'data:image/png;base64,abc');
+  assert.equal(cleanRes.restoredVisuals, true);
+});
+
+test('resolveSyncIndicatorState and computePendingAutoRetryPlan cover offline, pending queue, quota, and retry caps', () => {
+  const pendingState = KirokuEngine.resolveSyncIndicatorState({ pendingTotal: 4, pendingBreakdown: 'тайтлов: 3, удалений: 1' });
+  assert.equal(pendingState.action, 'flush_pending');
+  assert.equal(pendingState.mobileBadgeCount, 4);
+
+  const offlineState = KirokuEngine.resolveSyncIndicatorState({ isOnline: false, pendingTotal: 2 });
+  assert.equal(offlineState.action, 'show_banner');
+  assert.equal(offlineState.mobileBadgeCount, 2);
+
+  const syncedState = KirokuEngine.resolveSyncIndicatorState({ pendingTotal: 0, lastSyncLabel: '12:00' });
+  assert.equal(syncedState.action, 'force_sync');
+  assert.ok(syncedState.tooltip.includes('12:00'));
+
+  const retry0 = KirokuEngine.computePendingAutoRetryPlan({ isCloudUser: true, hasPendingChanges: true, attemptCount: 0 });
+  assert.equal(retry0.shouldSchedule, true);
+  assert.equal(retry0.delayMs, 5000);
+  assert.equal(retry0.nextAttempt, 1);
+
+  const retryBlocked = KirokuEngine.computePendingAutoRetryPlan({ isCloudUser: true, hasPendingChanges: true, isQuotaBlocked: true, attemptCount: 0 });
+  assert.equal(retryBlocked.shouldSchedule, false);
+  assert.equal(retryBlocked.reason, 'quota_blocked');
+
+  const retryMax = KirokuEngine.computePendingAutoRetryPlan({ isCloudUser: true, hasPendingChanges: true, attemptCount: 10 });
+  assert.equal(retryMax.shouldSchedule, false);
+  assert.equal(retryMax.reason, 'max_attempts_reached');
+});
+
+test('collectReplacedItemDeleteIds captures removed IDs and uid-prefixed doc IDs on replaceAll import', () => {
+  const prev = [
+    { id: 10, _docId: 'u1_10' },
+    { id: 20, _docId: 'custom_20' },
+    { id: 30 }
+  ];
+  const next = [{ id: 10 }, { id: 99 }];
+  const delIds = KirokuEngine.collectReplacedItemDeleteIds(prev, next, 'u1');
+  assert.equal(delIds.includes('10'), false);
+  assert.equal(delIds.includes('u1_10'), false);
+  assert.equal(delIds.includes('20'), true);
+  assert.equal(delIds.includes('custom_20'), true);
+  assert.equal(delIds.includes('u1_20'), true);
+  assert.equal(delIds.includes('30'), true);
+  assert.equal(delIds.includes('u1_30'), true);
+});
+
+test('scoreAndClassifyImportCatalogMatch accepts exact matches and blocks mismatched year or unrelated short titles', () => {
+  const exactRes = KirokuEngine.scoreAndClassifyImportCatalogMatch(
+    { title: 'Тетрадь смерти', titleOrig: 'Death Note', year: '2006', category: 'Аниме', format: 'TV' },
+    [
+      { title: 'Тетрадь смерти', en: 'Death Note', year: '2006', category: 'Аниме', format: 'TV', mal: 1535 },
+      { title: 'Тетрадь смерти: Переписывание', en: 'Death Note: Relight', year: '2007', category: 'Аниме', format: 'SPECIAL', mal: 2994 }
+    ]
+  );
+  assert.equal(exactRes.confident, true);
+  assert.equal(exactRes.match.mal, 1535);
+
+  const wrongRes = KirokuEngine.scoreAndClassifyImportCatalogMatch(
+    { title: 'Так говорил', year: '2020', category: 'Аниме' },
+    [{ title: 'Озорная Такаги', en: 'Karakai Jouzu no Takagi-san', year: '2018', category: 'Аниме', mal: 35860 }]
+  );
+  assert.equal(wrongRes.confident, false);
+});
+
+test('stripEditionSuffixesForSearch and extractNumberedMovieQueryInfo clean edition tags and detect franchise movie numbers', () => {
+  assert.equal(KirokuEngine.stripEditionSuffixesForSearch('Властелин колец: Братство кольца (Расширенная версия)'), 'Властелин колец: Братство кольца');
+  assert.equal(KirokuEngine.stripEditionSuffixesForSearch('Blade Runner - Director\'s Cut 4K'), 'Blade Runner');
+
+  const movieInfo = KirokuEngine.extractNumberedMovieQueryInfo({ title: 'Наруто 6', year: '2009', category: 'Аниме', format: 'MOVIE' });
+  assert.ok(movieInfo);
+  assert.equal(movieInfo.baseTitle, 'Наруто');
+  assert.equal(movieInfo.movieNum, 6);
+  assert.equal(movieInfo.year, 2009);
+
+  assert.equal(KirokuEngine.extractNumberedMovieQueryInfo({ title: 'Наруто 2 сезон', year: '2007', category: 'Аниме', format: 'TV' }), null);
+});
+
+test('planManualItemBindToCatalog handles both merging into an existing official item and upgrading a unique manual item', () => {
+  const sysManual = KirokuEngine.SYSTEM_MANUAL_LIST_KEY;
+  const official = { id: 1, title: 'Бойцовский клуб', category: 'Фильм', tmdb: 'movie/550', status: 'В планах', poster: 'https://img/fc.jpg', lists: ['Классика'] };
+  const manualDup = { id: 2, _docId: 'u1_2', title: 'Бойцовский клуб', category: 'Фильм', isManual: true, status: 'Просмотрено/Прочитано', rating: 10, completedAt: '2025-05-01', lists: [sysManual] };
+  const catalogMatch = { title: 'Бойцовский клуб', category: 'Фильм', tmdb: 'movie/550', poster: 'https://img/fc.jpg', year: '1999' };
+
+  const mergePlan = KirokuEngine.planManualItemBindToCatalog([official, manualDup], manualDup, catalogMatch, { nowTs: 9999 });
+  assert.equal(mergePlan.action, 'merge');
+  assert.equal(mergePlan.nextItems.length, 1);
+  assert.equal(mergePlan.targetItem.status, 'Просмотрено/Прочитано');
+  assert.equal(mergePlan.targetItem.rating, 10);
+  assert.equal(mergePlan.targetItem.isManual, false);
+  assert.deepEqual(mergePlan.removedRawIds, ['2']);
+
+  const uniqueManual = { id: 5, title: 'Начало', category: 'Фильм', isManual: true, status: 'Смотрю/Читаю', lists: [sysManual, 'Фантастика'] };
+  const upgradePlan = KirokuEngine.planManualItemBindToCatalog([uniqueManual], uniqueManual, { title: 'Начало', category: 'Фильм', tmdb: 'movie/27205', poster: 'https://img/inc.jpg', year: '2010' }, { nowTs: 9999 });
+  assert.equal(upgradePlan.action, 'upgrade');
+  assert.equal(upgradePlan.nextItems.length, 1);
+  assert.equal(upgradePlan.targetItem.tmdb, 'movie/27205');
+  assert.equal(upgradePlan.targetItem.isManual, false);
+  assert.equal(upgradePlan.targetItem.lists.includes(sysManual), false);
+  assert.equal(upgradePlan.targetItem.lists.includes('Фантастика'), true);
+});
+
+test('isExactCrossSourceDuplicate, clusterDuplicateItemGroups, and splitDuplicateGroupsByAutoEligibility separate exact duplicates from conflicting or fuzzy items', () => {
+  const a = { id: 1, title: 'Тетрадь смерти', titleOrig: 'Death Note', year: '2006', category: 'Аниме', format: 'TV', shikiId: '1535', mal: 1535 };
+  const b = { id: 2, title: 'Death Note', titleEn: 'Death Note', year: '2006', category: 'Аниме', format: 'TV', aniId: 1535, mal: 1535 };
+  const c = { id: 3, title: 'Attack on Titan', titleOrig: 'Shingeki no Kyojin', year: '2013', category: 'Аниме', format: 'TV', eps: 25 };
+  const d = { id: 4, title: 'Атака титанов', titleOrig: 'Shingeki no Kyojin', year: '2013', category: 'Аниме', format: 'TV', eps: 25 };
+  const season2 = { id: 5, title: 'Атака титанов 2 сезон', titleOrig: 'Shingeki no Kyojin Season 2', year: '2017', category: 'Аниме', format: 'TV', eps: 12 };
+
+  assert.equal(KirokuEngine.isExactCrossSourceDuplicate(a, b).reason, 'shared_id');
+  assert.equal(KirokuEngine.isExactCrossSourceDuplicate(c, d).reason, 'orig_year_type');
+  assert.equal(KirokuEngine.isExactCrossSourceDuplicate(c, season2).isDuplicate, false);
+
+  const groups = KirokuEngine.clusterDuplicateItemGroups([a, b, c, d, season2], () => false);
+  assert.equal(groups.length, 2);
+
+  const split = KirokuEngine.splitDuplicateGroupsByAutoEligibility([
+    ...groups,
+    [{ id: 10, title: 'Фильм А', tmdb: 'movie/1' }, { id: 11, title: 'Фильм А', tmdb: 'movie/2' }]
+  ]);
+  assert.equal(split.autoGroups.length, 2);
+  assert.equal(split.manualGroups.length, 1);
+});
+
+test('pickHigherPriorityMergedStatus keeps completed and active progress statuses over dropped or planned', () => {
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Отложено', 'Просмотрено/Прочитано'), 'Просмотрено/Прочитано');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Просмотрено/Прочитано', 'Брошено'), 'Просмотрено/Прочитано');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('В планах', 'Смотрю/Читаю'), 'Смотрю/Читаю');
+  assert.equal(KirokuEngine.pickHigherPriorityMergedStatus('Брошено', 'Отложено'), 'Отложено');
+});
+
+test('createHostCircuitBreaker and buildProxyFallbackPosterUrl switch blocked hosts cleanly without VPN', () => {
+  const cb = KirokuEngine.createHostCircuitBreaker({ baseCooldownMs: 10000, failureThreshold: 2 });
+  assert.equal(cb.canTry('wsrv.nl', 1000), true);
+  cb.recordFailure('wsrv.nl', { nowMs: 1000 });
+  assert.equal(cb.canTry('wsrv.nl', 1001), true);
+  cb.recordFailure('wsrv.nl', { nowMs: 1002 });
+  assert.equal(cb.canTry('wsrv.nl', 5000), false);
+  assert.equal(cb.canTry('wsrv.nl', 15000), true);
+  cb.recordSuccess('wsrv.nl');
+  assert.equal(cb.getState('wsrv.nl', 15000).failures, 0);
+
+  const tmdbUrl = 'https://image.tmdb.org/t/p/w500/abc.jpg';
+  assert.ok(KirokuEngine.buildProxyFallbackPosterUrl(tmdbUrl, { wsrvBlocked: false }).startsWith('https://wsrv.nl/?url='));
+  assert.equal(KirokuEngine.buildProxyFallbackPosterUrl(tmdbUrl, { wsrvBlocked: true }), 'https://imagetmdb.com/t/p/w500/abc.jpg');
+
+  const shikiUrl = 'https://shikimori.one/system/animes/original/1.jpg';
+  assert.equal(KirokuEngine.buildProxyFallbackPosterUrl(shikiUrl, { wsrvBlocked: true }), 'https://i0.wp.com/shikimori.one/system/animes/original/1.jpg');
+});
+
+test('evaluateBackupReminderState triggers only when backup is missing, stale, or behind by many items', () => {
+  const now = 100 * 24 * 60 * 60 * 1000;
+  assert.equal(KirokuEngine.evaluateBackupReminderState({ itemCount: 4, lastBackupTs: 0, nowMs: now }).due, false);
+  assert.equal(KirokuEngine.evaluateBackupReminderState({ itemCount: 12, lastBackupTs: 0, nowMs: now }).reason, 'no_backup_yet');
+  assert.equal(KirokuEngine.evaluateBackupReminderState({ itemCount: 50, lastBackupTs: now - 5 * 86400000, lastBackupCount: 45, nowMs: now }).due, false);
+  assert.equal(KirokuEngine.evaluateBackupReminderState({ itemCount: 50, lastBackupTs: now - 35 * 86400000, lastBackupCount: 50, nowMs: now }).reason, 'stale_time');
+  assert.equal(KirokuEngine.evaluateBackupReminderState({ itemCount: 80, lastBackupTs: now - 2 * 86400000, lastBackupCount: 50, nowMs: now }).reason, 'many_new_items');
+});
+
+test('matchesCollectionProgressFilter separates in_progress and unfinished items accurately', () => {
+  const watching = { status: 'Смотрю/Читаю', watchedEps: 4, eps: 12 };
+  const pausedPartial = { status: 'Отложено', watchedEps: 5, eps: 24 };
+  const pausedZero = { status: 'Отложено', watchedEps: 0, eps: 24 };
+  const completed = { status: 'Просмотрено/Прочитано', watchedEps: 12, eps: 12 };
+  const droppedPartial = { status: 'Брошено', watchedEps: 3, eps: 12 };
+
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(watching, 'in_progress'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(pausedPartial, 'in_progress'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(pausedZero, 'in_progress'), false);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(droppedPartial, 'in_progress'), false);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(completed, 'in_progress'), false);
+
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(watching, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(pausedZero, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(droppedPartial, 'unfinished'), true);
+  assert.equal(KirokuEngine.matchesCollectionProgressFilter(completed, 'unfinished'), false);
+});
+
+
+

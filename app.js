@@ -2695,56 +2695,61 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
     saveUncertainMatchesCache();
 
     window._userInitiatedDelete = true;
-    items = deduplicateListByIdAndCleanupCloud(plan.nextItems, false);
-    const liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
-    if (liveTarget) {
-      liveTarget.dirty = true;
-      if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
-        await enrichItemsByMalIdsBatch([liveTarget]);
+    let liveTarget = plan.targetItem;
+    try {
+      items = deduplicateListByIdAndCleanupCloud(plan.nextItems, false);
+      liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
+      if (liveTarget) {
+        liveTarget.dirty = true;
+        if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
+          await enrichItemsByMalIdsBatch([liveTarget]);
+        }
       }
-    }
-    flushLocalItemsNow(false);
+      flushLocalItemsNow(false);
 
-    if (!opts.skipCloudNow && user && !user.isLocal && auth.currentUser) {
-      if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-        try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-        setSync();
-      } else {
-        try {
-          let savedViaChunks = false;
-          if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-            const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-            const ok = await chunkWriter(user.uid, items, { throwOnError: false });
-            if (ok) {
-              savedViaChunks = true;
+      if (!opts.skipCloudNow && user && !user.isLocal && auth.currentUser) {
+        if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
+          try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+          setSync();
+        } else {
+          try {
+            let savedViaChunks = false;
+            if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
+              const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
+              const ok = await chunkWriter(user.uid, items, { throwOnError: false });
+              if (ok) {
+                savedViaChunks = true;
+                if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+                  removePendingDeletes(removedDocIds, user.uid);
+                }
+              } else {
+                try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+                setSync();
+                savedViaChunks = true;
+              }
+            }
+            if (!savedViaChunks) {
+              const b = writeBatch(db);
+              if (liveTarget) {
+                const { docId, payload } = prepareTitleForCloud(liveTarget, user.uid);
+                b.set(doc(db, 'items', docId), payload);
+              }
+              removedDocIds.forEach(dId => b.delete(doc(db, 'items', dId)));
+              await track(b.commit());
               if (removedDocIds.length && typeof removePendingDeletes === 'function') {
                 removePendingDeletes(removedDocIds, user.uid);
               }
-            } else {
-              try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-              setSync();
-              savedViaChunks = true;
+              if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
             }
+          } catch (cloudErr) {
+            if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
           }
-          if (!savedViaChunks) {
-            const b = writeBatch(db);
-            if (liveTarget) {
-              const { docId, payload } = prepareTitleForCloud(liveTarget, user.uid);
-              b.set(doc(db, 'items', docId), payload);
-            }
-            removedDocIds.forEach(dId => b.delete(doc(db, 'items', dId)));
-            await track(b.commit());
-            if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-              removePendingDeletes(removedDocIds, user.uid);
-            }
-            if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
-          }
-        } catch (cloudErr) {
-          if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
         }
       }
+      return { ...plan, targetItem: liveTarget };
+    } finally {
+      setTimeout(() => { window._userInitiatedDelete = false; }, 1500);
     }
-    return { ...plan, targetItem: liveTarget };
   }
 
   if (plan.action === 'upgrade') {
@@ -6260,7 +6265,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         card.onclick = () => {
           if (curMatch && activeSeasonsMeta.length && typeof KirokuEngine !== 'undefined' && KirokuEngine.seasonEpToWatchedEps) {
             if (isItemProgressLocked(curMatch)) {
-              toast(`В статусе «${getStatusLabelForCategory(target.status, target.category)}» прогресс зафиксирован. Смените статус для выбора сезона.`);
+              toast(`В статусе «${getStatusLabelForCategory(curMatch.status, curMatch.category)}» прогресс зафиксирован. Смените статус для выбора сезона.`);
               return;
             }
             const nextW = KirokuEngine.seasonEpToWatchedEps(sNum, 1, activeSeasonsMeta);
@@ -8597,7 +8602,8 @@ window.addEventListener('popstate', e => {
     if ($('posterLightboxModal')?.classList.contains('open')) return false;
     if ($('qaFloatMenu')?.classList.contains('open')) return false;
     if ($('hdrMobSizeWrap')?.classList.contains('open')) return false;
-    if (document.querySelector('.cg-filter-sheet.open, .cat-dd.open, .toolbar-more-wrap.open, .pick-menu-wrap.open, .hyb-more-wrap.open')) return false;
+    if ($('cgModeSheetBackdrop')?.style.display === 'flex') return false;
+    if (document.querySelector('#cgFilters.fopen, .cat-dd-wrap.open, .toolbar-more-pop.open, .pick-menu-pop.open, .hyb-more-pop.open')) return false;
     if (!target || !target.closest) return false;
     if (target.closest('input, textarea, select, [contenteditable], #selbar, .cg-hero-wrap, .jutsu-track, .hyb-list-cards-row')) return false;
     if (findHorizontalScroller(target)) return false;

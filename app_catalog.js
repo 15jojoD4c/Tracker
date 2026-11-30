@@ -1543,7 +1543,11 @@ function fillForm(r) {
   $('inputTitleOrig').value = r.orig || '';
   $('inputAlt').value = r.alt || '';
   $('inputCategory').value = r.category;
-  $('inputKind').value = r.subKind || r.kind || 'Манга';
+  const kindSel = $('inputKind');
+  if (kindSel) {
+    const kindCand = r.subKind || r.kind || 'Манга';
+    kindSel.value = [...kindSel.options].some(o => o.value === kindCand) ? kindCand : 'Манга';
+  }
   $('inputYear').value = r.year;
   $('inputExtRating').value = r.ext;
   $('inputExtSrc').value = r.src || '';
@@ -2042,11 +2046,6 @@ function profStrips() {
 }
 
 function profStats() {
-  const vis = getVisibleItems();
-  const activeCount = vis.length;
-  const pct = activeCount ? Math.round(vis.filter(isCompletedItem).length / activeCount * 100) : 0;
-  if ($('profRing')) $('profRing').style.setProperty('--p', pct);
-  if ($('profRingTxt')) $('profRingTxt').textContent = pct + '%';
   profStrips();
 }
 if ($('hybMoreBtn')) {
@@ -2742,7 +2741,6 @@ function renderCatalogSubKindBar() {
       wrap.classList.remove('open', 'hover-hold');
       cg.g = gVal;
       cg.feedSeedPage = 1;
-      document.querySelectorAll('#cgCats .tb').forEach(x => x.classList.toggle('on', x.dataset.g === gVal));
       cgGenres();
       cgLoad(true);
     };
@@ -3056,7 +3054,9 @@ function cgGenres() {
           const next = st === 1 ? -1 : 0;
           if (next === 0) cgTagState.delete(valKey);
           else cgTagState.set(valKey, next);
-          cgGenres();
+          rebuildSelectedStrip();
+          renderTabsAndChips();
+          updateActiveFiltersCounterUI();
           scheduleCgLoad(320);
         };
         selectedStrip.append(chip);
@@ -5189,12 +5189,6 @@ async function cgLoad(reset) {
   }
 }
 
-document.querySelectorAll('#cgCats .tb').forEach(b => b.onclick = () => {
-  document.querySelectorAll('#cgCats .tb').forEach(x => x.classList.toggle('on', x === b));
-  cg.g = b.dataset.g;
-  cg.feedSeedPage = 1;
-  cgGenres(); cgLoad(true);
-});
 ['cgMode', 'cgKind', 'cgLen', 'cgCountry'].forEach(id => {
   if ($(id)) $(id).onchange = () => { cg.feedSeedPage = 1; updateActiveFiltersCounterUI(); cgLoad(true); };
 });
@@ -5372,7 +5366,6 @@ function restoreCatalogHistorySnapshot(snap) {
   }
   cg.g = s.g || 'Аниме';
   cg.feedSeedPage = 1;
-  document.querySelectorAll('#cgCats .tb').forEach(x => x.classList.toggle('on', x.dataset.g === cg.g));
 
   const qVal = String(s.q || '').trim();
   if ($('cgSearch')) $('cgSearch').value = qVal;
@@ -5450,7 +5443,6 @@ function openCatalogByTag(rawTagLabel, itemCat, fromHistory = false) {
 
   cg.g = targetSec;
   cg.feedSeedPage = 1;
-  document.querySelectorAll('#cgCats .tb').forEach(x => x.classList.toggle('on', x.dataset.g === targetSec));
   cgTagState.clear();
   cgTagState.set(resolvedKey, 1);
   if (resolvedKey === 'g:Hentai' && $('cgAge')?.value === 'no') {
@@ -5891,7 +5883,6 @@ function showPreview(r, rnd, opts = {}) {
   $('rndLink').href = extUrl || '#';
   $('rndLink').style.display = extUrl ? '' : 'none';
   $('rndMore').style.display = (rnd && !overDialog) ? '' : 'none';
-  if ($('rndEdit')) $('rndEdit').style.display = 'none';
   if ($('rndAdd')) $('rndAdd').style.display = overDialog ? 'none' : '';
   if ($('openFullPageFromRndBtn')) $('openFullPageFromRndBtn').style.display = overDialog ? 'none' : '';
   if ($('rndClose')) $('rndClose').textContent = overDialog ? '← Назад к выбору' : 'Закрыть';
@@ -5960,7 +5951,6 @@ async function cgThree() {
 $('cgThree').onclick = cgThree;
 $('cgRand').onclick = cgRandom;
 $('rndMore').onclick = cgRandom;
-$('rndEdit').onclick = () => { closeAll(true); openAdd(null); fillForm(rndR); if (rndR.tmdb) tmdbExtra(rndR).catch(() => {}); };
 $('rndAdd').onclick = e => {
   e.stopPropagation();
   openQuickAddStatusMenu($('rndAdd'), rndR, () => syncRndAddBtnUI(rndR));

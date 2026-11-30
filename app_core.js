@@ -322,7 +322,7 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
         imgEl.dataset.posterCandIdx = String(candidates.length);
         imgEl.dataset.posterStep = '3';
         imgEl.dataset.fallbackPosters = JSON.stringify([...candidates, jUrl]);
-        imgEl.src = jUrl;
+        imgEl.src = safePosterUrl(jUrl);
       } else {
         _finalizePosterFailure(imgEl);
       }
@@ -410,7 +410,7 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
         if (typeof itemRef === 'object') itemRef.poster = jUrl;
         imgEl.dataset.rawPoster = jUrl;
         imgEl.dataset.fallbackPosters = JSON.stringify([jUrl]);
-        imgEl.src = jUrl;
+        imgEl.src = safePosterUrl(jUrl);
       }
     });
   } else if (!raw && itemRef?.tmdb && /^(movie|tv)\/\d+$/i.test(String(itemRef.tmdb)) && ['Фильм', 'Сериал', 'Мультфильм'].includes(itemRef?.category)) {
@@ -888,33 +888,8 @@ let selMode = false;
 const selSet = new Set();
 const reviewSelSet = new Set();
 const uncertainMatchesQueue = [];
-const isReadCategory = c => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isReadCategory === 'function')
-  ? KirokuEngine.isReadCategory(c)
-  : (c === 'Манга' || c === 'Ранобэ' || c === 'Манхва' || c === 'Маньхуа' || c === 'Комикс' || c === 'Комиксы' || c === 'Додзинси' || c === 'Новелла' || c === 'Ваншот');
-function getStatusLabelForCategory(st, c) {
-  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getStatusLabelForCategory === 'function') {
-    return KirokuEngine.getStatusLabelForCategory(st, c);
-  }
-  if (!st) return '';
-  const catNorm = String(c || '').trim().toLowerCase();
-  const isAll = !catNorm || catNorm === 'всё' || catNorm === 'все' || catNorm === 'all';
-  if (st === 'Смотрю/Читаю') {
-    if (isReadCategory(c)) return 'Читаю';
-    if (isAll) return 'Смотрю / Читаю';
-    return 'Смотрю';
-  }
-  if (st === 'Просмотрено/Прочитано') {
-    if (isReadCategory(c)) return 'Прочитано';
-    if (isAll) return 'Просмотрено / Прочитано';
-    return 'Просмотрено';
-  }
-  if (st === 'Пересматриваю') {
-    if (isReadCategory(c)) return 'Перечитываю';
-    if (isAll) return 'Пересматриваю / Перечитываю';
-    return 'Пересматриваю';
-  }
-  return st;
-}
+const isReadCategory = c => KirokuEngine.isReadCategory(c);
+const getStatusLabelForCategory = (st, c) => KirokuEngine.getStatusLabelForCategory(st, c);
 function formatAddedDateRu(it) {
   const ts = Number(it?.addedAt) || born(it);
   return ts ? new Date(ts).toLocaleDateString('ru-RU') : '';
@@ -1237,7 +1212,7 @@ const profSaveLocal = (immediate = false) => {
     const uid = (user && user.uid) || 'local_user';
     const lsData = prepareProfForLocal(prof);
     const json = JSON.stringify(lsData);
-    const cacheSig = uid + '|' + json + '|' + (prof.avatar || '').length + '|' + (prof.coverImg || '').length;
+    const cacheSig = uid + '|' + json + '|' + (prof.avatar || '').length + '|' + (prof.cover || '').length;
     if (!immediate && cacheSig === _lastLocalSavedProfJson) return;
     _lastLocalSavedProfJson = cacheSig;
 
@@ -4420,43 +4395,9 @@ const sameCat = (a, b) => {
   return false;
 };
 
-// Нормализация названия для точного поиска дубликатов: ё->е, удаление кавычек/скобок/знаков препинания
-function normTitleStr(s) {
-  if (!s) return '';
-  return String(s)
-    .toLowerCase()
-    .replace(/ё/g, 'е')
-    .replace(/[\(\[](?:(?:мини-)?сериал|тв-?1|tv-?1|1\s*сезон|season\s*1|тв|tv|\d{4})[\)\]]/gi, ' ')
-    .replace(/[«»"'„“”‘’`´:;.,!?~—–\-_/\\|()[\]{}]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-// Извлечение маркера сезона / части / ТВ / Фильма / OVA / Спешла, чтобы НЕ склеивать разные сезоны и фильмы одной франшизы при импорте
-function extractSeasonPartMarker(s) {
-  const raw = String(s || '').toLowerCase().replace(/ё/g, 'е');
-  let season = '', part = '', fmt = '';
-  const mS = raw.match(/(?:^|[^a-zа-я0-9])(?:сезон|season|s|тв|tv)\s*[-:]?\s*(\d{1,2})(?=$|[^a-zа-я0-9])/i)
-    || raw.match(/(?:^|[^a-zа-я0-9])(\d{1,2})\s*(?:сезон|season|nd\s+season|rd\s+season|th\s+season)(?=$|[^a-zа-я0-9])/i);
-  if (mS && Number(mS[1]) > 1) season = 's' + Number(mS[1]);
-  const mP = raw.match(/(?:^|[^a-zа-я0-9])(?:часть|part|cour)\s*[-:]?\s*(\d{1,2})(?=$|[^a-zа-я0-9])/i)
-    || raw.match(/(?:^|[^a-zа-я0-9])(\d{1,2})\s*(?:часть|part)(?=$|[^a-zа-я0-9])/i);
-  if (mP && Number(mP[1]) > 1) part = 'p' + Number(mP[1]);
-  const mFmt = raw.match(/(?:^|[^a-zа-я0-9])(gekijouban|theatrical|полнометраж[а-я]*|фильм|movie|tv\s*special|спецвыпуск[а-я]*|recap|рекап|спешл|special|ova|oad|ona)(?:\s*(\d{1,2}))?(?=$|[^a-zа-я0-9])/i);
-  if (mFmt) {
-    const tok = mFmt[1].replace(/\s+/g, ' ').trim();
-    let normFmt = tok;
-    if (/^(?:gekijouban|theatrical|полнометраж|movie|фильм)/.test(tok)) normFmt = 'фильм';
-    else if (/^(?:tv special|спецвыпуск|recap|рекап|special|спешл)/.test(tok)) normFmt = 'спешл';
-    else if (/^(?:ova|oad)$/.test(tok)) normFmt = 'ova';
-    else if (tok === 'ona') normFmt = 'ona';
-    fmt = normFmt + (mFmt[2] || '');
-  }
-  const mTrail = raw.match(/(?:\s|:)(ii|iii|iv|v|2|3|4|5)\s*$/i);
-  const romanMap = { ii: '2', iii: '3', iv: '4', v: '5' };
-  const trail = mTrail ? (romanMap[mTrail[1].toLowerCase()] || mTrail[1]) : '';
-  return [season || (trail ? 's' + trail : ''), part, fmt].filter(Boolean).join('_');
-}
+// Делегирование нормализации названия и маркера сезона/части в чистое ядро KirokuEngine
+const normTitleStr = s => KirokuEngine.normTitleStr(s);
+const extractSeasonPartMarker = s => KirokuEngine.extractSeasonPartMarker(s);
 
 const splitAltNames = altStr => String(altStr || '').split(/[,;|\n]+|\s+\/\s+/).map(s => s.trim()).filter(Boolean);
 
@@ -7060,7 +7001,7 @@ function saveRuCacheLocal(immediate = false) {
     try {
       const trimmed = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pruneRuCacheEntries === 'function')
         ? KirokuEngine.pruneRuCacheEntries(RUC, { maxEntries: 300, maxBytes: 100 * 1024 })
-        : Object.fromEntries(Object.entries(RUC).filter(([k, v]) => v && !k.startsWith('d') && typeof v === 'string').slice(-300));
+        : Object.fromEntries(Object.entries(RUC).filter(([k, v]) => v && !k.startsWith('d_') && typeof v === 'string').slice(-300));
       localStorage.setItem('ruCache', JSON.stringify(trimmed));
     } catch (e) {}
   };
@@ -7551,6 +7492,10 @@ function openImageCropperModal(file, targetW, targetH, quality = 0.78, titleText
         canvas.width = previewW;
         canvas.height = previewH;
         const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          imgData(file, targetW, targetH, quality).then(resolve, reject);
+          return;
+        }
 
         let zoom = 1, panX = 0, panY = 0, dragging = false, startX = 0, startY = 0;
         zoomInp.value = '1';
@@ -7635,6 +7580,7 @@ function openImageCropperModal(file, targetW, targetH, quality = 0.78, titleText
           outCanvas.width = targetW;
           outCanvas.height = targetH;
           const outCtx = outCanvas.getContext('2d');
+          if (!outCtx) { finish(null); return; }
           const ratio = targetW / previewW;
           const baseScale = Math.max(previewW / im.width, previewH / im.height) * zoom;
           const drawW = im.width * baseScale * ratio;

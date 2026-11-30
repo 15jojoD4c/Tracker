@@ -127,8 +127,8 @@ async function resolveRuSearchPlan(qStr, type, o = {}, extSignal = null) {
                 ? 'manhua'
                 : 'manga,manhwa,manhua,one_shot,doujin';
       const qSh = isAnime
-        ? 'query($s:String,$c:Boolean,$k:AnimeKindString){animes(search:$s,limit:12,censored:$c,kind:$k){id malId name russian english synonyms kind score}}'
-        : 'query($s:String,$c:Boolean,$k:MangaKindString){mangas(search:$s,limit:12,censored:$c,kind:$k){id malId name russian english synonyms kind score}}';
+        ? 'query($s:String,$c:Boolean,$k:AnimeKindString){animes(search:$s,limit:12,censored:$c,kind:$k){id malId name russian english synonyms kind score franchise}}'
+        : 'query($s:String,$c:Boolean,$k:MangaKindString){mangas(search:$s,limit:12,censored:$c,kind:$k){id malId name russian english synonyms kind score franchise}}';
       const dSh = await shikiGraphQL(qSh, { s: rawQ, c: o.ad === false, k: shikiKind }, extSignal);
       const rawNodes = Array.isArray(dSh?.[field]) ? dSh[field] : [];
       if (rawNodes.length) {
@@ -235,12 +235,30 @@ function mapAniListMediaNode(m, type = 'ANIME') {
     }
     return t.name;
   });
+  const relEdges = Array.isArray(m.relations?.edges) ? m.relations.edges : [];
+  const relatedIds = [];
+  const seenRelId = new Set();
+  for (const edge of relEdges) {
+    const rt = String(edge?.relationType || '').toUpperCase();
+    if (!rt || rt === 'CHARACTER' || rt === 'OTHER') continue;
+    const rn = edge?.node;
+    if (!rn || (type && rn.type && rn.type !== type)) continue;
+    if (Number(rn.id) > 0) {
+      const kAni = 'ani:' + String(rn.id);
+      if (!seenRelId.has(kAni)) { seenRelId.add(kAni); relatedIds.push(kAni); }
+    }
+    if (Number(rn.idMal) > 0) {
+      const kMal = 'mal:' + String(rn.idMal);
+      if (!seenRelId.has(kMal)) { seenRelId.add(kMal); relatedIds.push(kMal); }
+    }
+  }
   return {
     aniId: m.id || 0, mal: m.idMal || 0, isAdult: !!m.isAdult, format: m.format || '',
     banner: m.bannerImage || '',
     upcoming: m.status === 'NOT_YET_RELEASED',
     trailerId: (m.trailer && m.trailer.site === 'youtube') ? cleanYoutubeId(m.trailer.id) : '',
     rawGenres: m.genres || [], rawTags: normalizedAniRawTags,
+    relatedIds: relatedIds.length ? relatedIds : undefined,
     vols: m.volumes || 0, eps: m.episodes || m.chapters || 0, airedEps: (m.nextAiringEpisode && Number(m.nextAiringEpisode.episode) > 1) ? (Number(m.nextAiringEpisode.episode) - 1) : 0, dur: m.duration || 0,
     title: main, en: t.english || '', romaji: t.romaji || '', orig: t.native || '', alt,
     author: type === 'ANIME' ? (pick(/Original Creator/i) || pick(/Director/i)) : (pick(/Story/i) || pick(/Art/i)),
@@ -421,6 +439,7 @@ function buildShikiGraphQLVars(search, type, o = {}) {
     order: orderMap[sortVal] || 'popularity'
   };
   if (search) vars.search = String(search);
+  if (o.franchise) vars.franchise = String(o.franchise);
   if (o.idMal) vars.ids = String(o.idMal);
   else if (Array.isArray(o.idMalIn) && o.idMalIn.length) vars.ids = o.idMalIn.join(',');
 
@@ -643,7 +662,8 @@ function mapShikimoriGraphQLNode(d, type, isNovelHint = false, queryHint = null)
     _shikiSuspiciousYaoiOnly: suspiciousYaoiOnly,
     category: catName,
     kind: subK || catName,
-    subKind: subK
+    subKind: subK,
+    franchiseKey: d.franchise ? ('shiki:' + String(d.franchise).trim().toLowerCase()) : ''
   };
 }
 
@@ -978,13 +998,13 @@ async function _shikiDirectOnly(search, type, o = {}, extSignal = null) {
   const isNovel = o.format === 'NOVEL';
   const field = isAnime ? 'animes' : 'mangas';
   const typeDefs = isAnime
-    ? '$page:PositiveInt,$limit:PositiveInt,$order:OrderEnum,$kind:AnimeKindString,$status:AnimeStatusString,$season:SeasonString,$score:Int,$genre:String,$censored:Boolean,$search:String,$ids:String'
-    : '$page:PositiveInt,$limit:PositiveInt,$order:OrderEnum,$kind:MangaKindString,$status:MangaStatusString,$season:SeasonString,$score:Int,$genre:String,$censored:Boolean,$search:String,$ids:String';
-  const argPass = 'page:$page,limit:$limit,order:$order,kind:$kind,status:$status,season:$season,score:$score,genre:$genre,censored:$censored,search:$search,ids:$ids';
+    ? '$page:PositiveInt,$limit:PositiveInt,$order:OrderEnum,$kind:AnimeKindString,$status:AnimeStatusString,$season:SeasonString,$score:Int,$genre:String,$censored:Boolean,$search:String,$ids:String,$franchise:String'
+    : '$page:PositiveInt,$limit:PositiveInt,$order:OrderEnum,$kind:MangaKindString,$status:MangaStatusString,$season:SeasonString,$score:Int,$genre:String,$censored:Boolean,$search:String,$ids:String,$franchise:String';
+  const argPass = 'page:$page,limit:$limit,order:$order,kind:$kind,status:$status,season:$season,score:$score,genre:$genre,censored:$censored,search:$search,ids:$ids,franchise:$franchise';
   const extraFields = isAnime
     ? 'episodes episodesAired duration origin rating studios{name} videos{url kind}'
     : 'chapters volumes publishers{name}';
-  const gql = `query(${typeDefs}){${field}(${argPass}){id malId name russian english japanese synonyms kind status score airedOn{year month day} releasedOn{year month day} isCensored genres{id name russian} description poster{originalUrl mainUrl} ${extraFields}}}`;
+  const gql = `query(${typeDefs}){${field}(${argPass}){id malId name russian english japanese synonyms franchise kind status score airedOn{year month day} releasedOn{year month day} isCensored genres{id name russian} description poster{originalUrl mainUrl} ${extraFields}}}`;
 
   const incAll = [...(o.genre || []), ...(o.tag || [])];
   const hasShoujoAi = incAll.some(t => t === 'Shoujo Ai' || t === "Girls' Love" || t === 'Girls Love');
@@ -1126,7 +1146,7 @@ async function _anilistRaw(search, type, o = {}) {
     if (ruPlan.bestEnQuery) search = ruPlan.bestEnQuery;
   }
   const { g, gn, tg, tgn, minTagRank, adOverride, ppOverride, yuriMode } = normalizeAniListGenresAndTags(o);
-  const gql = 'query($s:String,$id:Int,$idMal:Int,$idMalIn:[Int],$t:MediaType,$p:Int,$pp:Int,$so:[MediaSort],$st:MediaStatus,$f:MediaFormat,$fn:MediaFormat,$c:CountryCode,$ad:Boolean,$pg:Int,$g:[String],$gn:[String],$sg:FuzzyDateInt,$sl:FuzzyDateInt,$ag:Int,$pl:Int,$el:Int,$eg:Int,$cl:Int,$cg:Int,$se:MediaSeason,$sy:Int,$tg:[String],$tgn:[String],$mtr:Int){Page(page:$p,perPage:$pp){media(search:$s,id:$id,idMal:$idMal,idMal_in:$idMalIn,type:$t,sort:$so,status:$st,format:$f,format_not:$fn,countryOfOrigin:$c,isAdult:$ad,popularity_greater:$pg,genre_in:$g,genre_not_in:$gn,startDate_greater:$sg,startDate_lesser:$sl,averageScore_greater:$ag,popularity_lesser:$pl,episodes_lesser:$el,episodes_greater:$eg,chapters_lesser:$cl,chapters_greater:$cg,season:$se,seasonYear:$sy,tag_in:$tg,tag_not_in:$tgn,minimumTagRank:$mtr){id idMal isAdult format siteUrl countryOfOrigin bannerImage trailer{id site} title{romaji english native} synonyms coverImage{large} description(asHtml:false) startDate{year month day} endDate{year month day} nextAiringEpisode{episode} averageScore episodes duration chapters volumes genres tags{name rank isMediaSpoiler} status source studios(isMain:true){nodes{name}} staff(perPage:12){edges{role node{name{full}}}}}}}';
+  const gql = 'query($s:String,$id:Int,$idMal:Int,$idMalIn:[Int],$t:MediaType,$p:Int,$pp:Int,$so:[MediaSort],$st:MediaStatus,$f:MediaFormat,$fn:MediaFormat,$c:CountryCode,$ad:Boolean,$pg:Int,$g:[String],$gn:[String],$sg:FuzzyDateInt,$sl:FuzzyDateInt,$ag:Int,$pl:Int,$el:Int,$eg:Int,$cl:Int,$cg:Int,$se:MediaSeason,$sy:Int,$tg:[String],$tgn:[String],$mtr:Int){Page(page:$p,perPage:$pp){media(search:$s,id:$id,idMal:$idMal,idMal_in:$idMalIn,type:$t,sort:$so,status:$st,format:$f,format_not:$fn,countryOfOrigin:$c,isAdult:$ad,popularity_greater:$pg,genre_in:$g,genre_not_in:$gn,startDate_greater:$sg,startDate_lesser:$sl,averageScore_greater:$ag,popularity_lesser:$pl,episodes_lesser:$el,episodes_greater:$eg,chapters_lesser:$cl,chapters_greater:$cg,season:$se,seasonYear:$sy,tag_in:$tg,tag_not_in:$tgn,minimumTagRank:$mtr){id idMal isAdult format siteUrl countryOfOrigin bannerImage trailer{id site} title{romaji english native} synonyms coverImage{large} description(asHtml:false) startDate{year month day} endDate{year month day} nextAiringEpisode{episode} averageScore episodes duration chapters volumes genres tags{name rank isMediaSpoiler} status source studios(isMain:true){nodes{name}} staff(perPage:12){edges{role node{name{full}}}} relations{edges{relationType node{id idMal type}}}}}}';
   const baseVars = { id: o.id || undefined, idMal: o.idMal || undefined, idMalIn: o.idMalIn || undefined, t: type, p: o.page || 1, pp: ppOverride || o.per || 10, so: o.sort || ['SEARCH_MATCH'], st: o.status, f: o.format, fn: o.fn, c: o.country, ad: adOverride, pg: o.pg, g, gn, sg: o.sg, sl: o.sl, ag: o.ag, pl: o.pl, el: o.el, eg: o.eg, cl: o.cl, cg: o.cg, se: o.se, sy: o.sy, tg, tgn, mtr: minTagRank };
   try {
     if (ruPlan && (o.page || 1) === 1 && !o.id && !o.idMal && !o.idMalIn && ruPlan.malIds.length) {
@@ -1169,7 +1189,7 @@ async function _anilistDirectOnly(search, type, o = {}, extSignal = null) {
     if (ruPlan.bestEnQuery) search = ruPlan.bestEnQuery;
   }
   const { g, gn, tg, tgn, minTagRank, adOverride, ppOverride, yuriMode } = normalizeAniListGenresAndTags(o);
-  const gql = 'query($s:String,$id:Int,$idMal:Int,$idMalIn:[Int],$t:MediaType,$p:Int,$pp:Int,$so:[MediaSort],$st:MediaStatus,$f:MediaFormat,$fn:MediaFormat,$c:CountryCode,$ad:Boolean,$pg:Int,$g:[String],$gn:[String],$sg:FuzzyDateInt,$sl:FuzzyDateInt,$ag:Int,$pl:Int,$el:Int,$eg:Int,$cl:Int,$cg:Int,$se:MediaSeason,$sy:Int,$tg:[String],$tgn:[String],$mtr:Int){Page(page:$p,perPage:$pp){media(search:$s,id:$id,idMal:$idMal,idMal_in:$idMalIn,type:$t,sort:$so,status:$st,format:$f,format_not:$fn,countryOfOrigin:$c,isAdult:$ad,popularity_greater:$pg,genre_in:$g,genre_not_in:$gn,startDate_greater:$sg,startDate_lesser:$sl,averageScore_greater:$ag,popularity_lesser:$pl,episodes_lesser:$el,episodes_greater:$eg,chapters_lesser:$cl,chapters_greater:$cg,season:$se,seasonYear:$sy,tag_in:$tg,tag_not_in:$tgn,minimumTagRank:$mtr){id idMal isAdult format siteUrl countryOfOrigin bannerImage trailer{id site} title{romaji english native} synonyms coverImage{large} description(asHtml:false) startDate{year month day} endDate{year month day} nextAiringEpisode{episode} averageScore episodes duration chapters volumes genres tags{name rank isMediaSpoiler} status source studios(isMain:true){nodes{name}} staff(perPage:12){edges{role node{name{full}}}}}}}';
+  const gql = 'query($s:String,$id:Int,$idMal:Int,$idMalIn:[Int],$t:MediaType,$p:Int,$pp:Int,$so:[MediaSort],$st:MediaStatus,$f:MediaFormat,$fn:MediaFormat,$c:CountryCode,$ad:Boolean,$pg:Int,$g:[String],$gn:[String],$sg:FuzzyDateInt,$sl:FuzzyDateInt,$ag:Int,$pl:Int,$el:Int,$eg:Int,$cl:Int,$cg:Int,$se:MediaSeason,$sy:Int,$tg:[String],$tgn:[String],$mtr:Int){Page(page:$p,perPage:$pp){media(search:$s,id:$id,idMal:$idMal,idMal_in:$idMalIn,type:$t,sort:$so,status:$st,format:$f,format_not:$fn,countryOfOrigin:$c,isAdult:$ad,popularity_greater:$pg,genre_in:$g,genre_not_in:$gn,startDate_greater:$sg,startDate_lesser:$sl,averageScore_greater:$ag,popularity_lesser:$pl,episodes_lesser:$el,episodes_greater:$eg,chapters_lesser:$cl,chapters_greater:$cg,season:$se,seasonYear:$sy,tag_in:$tg,tag_not_in:$tgn,minimumTagRank:$mtr){id idMal isAdult format siteUrl countryOfOrigin bannerImage trailer{id site} title{romaji english native} synonyms coverImage{large} description(asHtml:false) startDate{year month day} endDate{year month day} nextAiringEpisode{episode} averageScore episodes duration chapters volumes genres tags{name rank isMediaSpoiler} status source studios(isMain:true){nodes{name}} staff(perPage:12){edges{role node{name{full}}}} relations{edges{relationType node{id idMal type}}}}}}';
   const reqTimeout = (search || o.id || o.idMal) ? 4500 : 3200;
   const baseVars = { id: o.id || undefined, idMal: o.idMal || undefined, idMalIn: o.idMalIn || undefined, t: type, p: o.page || 1, pp: ppOverride || o.per || 24, so: o.sort || ['POPULARITY_DESC'], st: o.status, f: o.format, fn: o.fn, c: o.country, ad: adOverride, pg: o.pg, g, gn, sg: o.sg, sl: o.sl, ag: o.ag, pl: o.pl, el: o.el, eg: o.eg, cl: o.cl, cg: o.cg, se: o.se, sy: o.sy, tg, tgn, mtr: minTagRank };
 
@@ -1482,6 +1502,7 @@ async function tmdbInfo(r) {
     isAnimatedSeries,
     trailerId,
     imdbId: d.external_ids?.imdb_id || '',
+    tmdbCollectionId: d.belongs_to_collection?.id ? String(d.belongs_to_collection.id) : '',
     endDate: normMeta ? normMeta.endDate : (d.last_air_date || ''),
     endYear: normMeta ? normMeta.endYear : (d.last_air_date ? String(d.last_air_date).slice(0, 4) : ''),
     banner: d.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : ''
@@ -3374,6 +3395,11 @@ function enrichCatalogCardInPlace(target, src) {
   if (!target.mdId && src.mdId) target.mdId = src.mdId;
   if (!target.tmdb && src.tmdb) target.tmdb = src.tmdb;
   if (!target.imdbId && src.imdbId) target.imdbId = src.imdbId;
+  if (!target.franchiseKey && src.franchiseKey) target.franchiseKey = src.franchiseKey;
+  if (!target.tmdbCollectionId && src.tmdbCollectionId) target.tmdbCollectionId = src.tmdbCollectionId;
+  if (Array.isArray(src.relatedIds) && src.relatedIds.length) {
+    target.relatedIds = [...new Set([...(Array.isArray(target.relatedIds) ? target.relatedIds : []), ...src.relatedIds])];
+  }
 
   // Сбор и объединение запасных постеров со всех баз (AniList, MAL/Jikan, MangaDex, Shikimori, TMDB) с выбором лучшего постера
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickBestPosterForMergedItem === 'function') {
@@ -3471,6 +3497,30 @@ function enrichCatalogCardInPlace(target, src) {
   if (!src._fromShikiFallback) target._fromShikiFallback = false;
 }
 
+const _isStrongCatalogDedupKey = k => (
+  k.startsWith('mal_') || k.startsWith('ani_') || k.startsWith('md_') || k.startsWith('tmdb_') || k.startsWith('imdb_')
+);
+
+function findCatalogDedupHit(r, keyMap, fallbackList) {
+  const keys = getCatalogItemDedupKeys(r);
+  for (const k of keys) {
+    if (!keyMap.has(k)) continue;
+    const candidate = keyMap.get(k);
+    if (!candidate) continue;
+    if (_isStrongCatalogDedupKey(k) || same(candidate, r)) {
+      return { existing: candidate, keys };
+    }
+  }
+  const bySame = Array.isArray(fallbackList) ? (fallbackList.find(ex => same(ex, r)) || null) : null;
+  return { existing: bySame, keys };
+}
+
+function registerCatalogDedupKeys(r, keys, keyMap) {
+  for (const k of keys) {
+    if (!keyMap.has(k)) keyMap.set(k, r);
+  }
+}
+
 function interleaveAndDedupCatalogLists(lists) {
   const out = [];
   const keyMap = new Map();
@@ -3479,17 +3529,10 @@ function interleaveAndDedupCatalogLists(lists) {
     for (const arr of lists) {
       const r = arr && arr[idx];
       if (!r) continue;
-      const keys = getCatalogItemDedupKeys(r);
-      let existingCard = null;
-      for (const k of keys) {
-        if (keyMap.has(k)) { existingCard = keyMap.get(k); break; }
-      }
-      if (!existingCard) {
-        existingCard = out.find(ex => same(ex, r)) || null;
-      }
+      const { existing: existingCard, keys } = findCatalogDedupHit(r, keyMap, out);
       if (existingCard) {
         enrichCatalogCardInPlace(existingCard, r);
-        keys.forEach(k => { if (!keyMap.has(k)) keyMap.set(k, existingCard); });
+        registerCatalogDedupKeys(existingCard, keys, keyMap);
         continue;
       }
       if (!Array.isArray(r.posterFallbacks)) {
@@ -3497,7 +3540,7 @@ function interleaveAndDedupCatalogLists(lists) {
       }
       if (r.src && !Array.isArray(r.mergedSources)) r.mergedSources = [r.src];
       out.push(r);
-      keys.forEach(k => keyMap.set(k, r));
+      registerCatalogDedupKeys(r, keys, keyMap);
     }
   }
   return out;
@@ -4375,6 +4418,9 @@ async function quickAdd(r, targetStatus = 'В планах') {
       trailerId: r.trailerId || '',
       shikiId: Number(r.shikiId) || 0,
       mdId: r.mdId || '',
+      franchiseKey: r.franchiseKey || '',
+      tmdbCollectionId: r.tmdbCollectionId || '',
+      relatedIds: Array.isArray(r.relatedIds) && r.relatedIds.length ? r.relatedIds.slice(0, 24) : undefined,
       tmdbGenreIds: Array.isArray(r.tmdbGenreIds) && r.tmdbGenreIds.length ? r.tmdbGenreIds.slice() : undefined,
       origLang: r.origLang || r.originalLanguage || undefined,
       originCountry: Array.isArray(r.originCountry) && r.originCountry.length ? r.originCountry.slice() : undefined,
@@ -4905,9 +4951,112 @@ function rerenderCatalogGridFromSeen() {
 }
 window.rerenderCatalogGridFromSeen = rerenderCatalogGridFromSeen;
 
-const cgSeenKeys = new Set();
+const cgSeenKeys = new Map();
 let cgSeenItems = [];
 let _cgBusy = false;
+const _shikiFranchiseExpCache = new Map();
+let _cgExpandedShikiKeys = new Set();
+
+async function expandCatalogSeenFranchisesIfNeeded(token, signal = null) {
+  if (!cg.groupFranchises || !cg.q || token !== cg.t || (signal && signal.aborted)) return;
+  if (typeof isShikiGraphQLBlockedNow === 'function' && isShikiGraphQLBlockedNow()) return;
+  if (!Array.isArray(cgSeenItems) || !cgSeenItems.length) return;
+  if (cg.g === 'Кино и сериалы' || cg.g === 'Фильм' || cg.g === 'Сериал') return;
+
+  const slugScores = new Map();
+  cgSeenItems.forEach((item, idx) => {
+    if (!item || typeof item.franchiseKey !== 'string') return;
+    if (!item.franchiseKey.startsWith('shiki:')) return;
+    const slug = item.franchiseKey.slice(6).trim().toLowerCase();
+    if (!slug) return;
+    if (cg.g === 'Аниме' && item.category !== 'Аниме') return;
+    if (cg.g === 'Манга' && item.category !== 'Манга') return;
+    if (cg.g === 'Ранобэ' && item.category !== 'Ранобэ') return;
+    const mType = item.category === 'Аниме' ? 'ANIME' : 'MANGA';
+    const pairKey = mType + '|' + slug;
+    const cur = slugScores.get(pairKey) || { mType, slug, score: 0, firstIdx: idx };
+    cur.score += idx < 6 ? 3 : 1;
+    slugScores.set(pairKey, cur);
+  });
+  if (!slugScores.size) return;
+
+  const ageMode = $('cgAge')?.value || '';
+  const adFlag = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveAdultFilterFlag === 'function')
+    ? KirokuEngine.resolveAdultFilterFlag(ageMode)
+    : (ageMode === 'only' ? true : ageMode === 'no' ? false : undefined);
+
+  const topTargets = [...slugScores.values()]
+    .sort((a, b) => (b.score - a.score) || (a.firstIdx - b.firstIdx))
+    .slice(0, 2);
+
+  let changed = false;
+  for (const target of topTargets) {
+    if (token !== cg.t || (signal && signal.aborted)) return;
+    const expKey = `${target.mType}|${target.slug}|${ageMode}`;
+    if (_cgExpandedShikiKeys.has(expKey)) continue;
+    _cgExpandedShikiKeys.add(expKey);
+
+    let fullList = null;
+    const cachedHit = _shikiFranchiseExpCache.get(expKey);
+    if (cachedHit && (Date.now() - cachedHit.t) < 6e5 && Array.isArray(cachedHit.v)) {
+      fullList = cachedHit.v.map(x => ({ ...x }));
+    } else {
+      try {
+        const p1 = await _shikiDirectOnly('', target.mType, {
+          franchise: target.slug,
+          page: 1,
+          per: 50,
+          ad: adFlag,
+          sort: ['POPULARITY_DESC']
+        }, signal);
+        if (token !== cg.t || (signal && signal.aborted)) return;
+        let combined = Array.isArray(p1) ? p1 : [];
+        if (combined.length >= 50) {
+          const p2 = await _shikiDirectOnly('', target.mType, {
+            franchise: target.slug,
+            page: 2,
+            per: 50,
+            ad: adFlag,
+            sort: ['POPULARITY_DESC']
+          }, signal).catch(() => []);
+          if (token !== cg.t || (signal && signal.aborted)) return;
+          if (Array.isArray(p2) && p2.length) {
+            combined = interleaveAndDedupCatalogLists([combined, p2]);
+          }
+        }
+        fullList = combined;
+        if (fullList.length) {
+          _shikiFranchiseExpCache.set(expKey, { t: Date.now(), v: fullList.map(x => ({ ...x })) });
+          if (_shikiFranchiseExpCache.size > 40) {
+            _shikiFranchiseExpCache.delete(_shikiFranchiseExpCache.keys().next().value);
+          }
+        }
+      } catch (err) {
+        fullList = [];
+      }
+    }
+
+    if (!Array.isArray(fullList) || !fullList.length) continue;
+    for (const r of fullList) {
+      if (!r || !verifyCatalogItemMatchesFilters(r) || !cgPass(r)) continue;
+      const { existing, keys } = findCatalogDedupHit(r, cgSeenKeys, cgSeenItems);
+      if (existing) {
+        enrichCatalogCardInPlace(existing, r);
+        registerCatalogDedupKeys(existing, keys, cgSeenKeys);
+        changed = true;
+      } else {
+        registerCatalogDedupKeys(r, keys, cgSeenKeys);
+        cgSeenItems.push(r);
+        changed = true;
+      }
+    }
+  }
+
+  if (changed && token === cg.t && !(signal && signal.aborted)) {
+    rerenderCatalogGridFromSeen();
+    ruCards();
+  }
+}
 
 async function cgLoad(reset) {
   window._cgInCreatorView = false;
@@ -4929,6 +5078,7 @@ async function cgLoad(reset) {
     cg.page = 1;
     cgSeenKeys.clear();
     cgSeenItems = [];
+    _cgExpandedShikiKeys = new Set();
     renderCatalogHeroSkeleton();
     cgGrid.replaceChildren(...Array.from({length: 12}, () => createCatalogCardSkeleton()));
     $('cgMore').style.display = 'none';
@@ -4947,10 +5097,9 @@ async function cgLoad(reset) {
       if (t !== cg.t || signal.aborted) return;
       const vis = res.filter(r => {
         if (!cgPass(r)) return false;
-        const keys = getCatalogItemDedupKeys(r);
-        if (keys.some(k => cgSeenKeys.has(k))) return false;
-        if (cgSeenItems.some(ex => same(ex, r))) return false;
-        keys.forEach(k => cgSeenKeys.add(k));
+        const { existing, keys } = findCatalogDedupHit(r, cgSeenKeys, cgSeenItems);
+        if (existing) return false;
+        registerCatalogDedupKeys(r, keys, cgSeenKeys);
         cgSeenItems.push(r);
         return true;
       });
@@ -4971,6 +5120,10 @@ async function cgLoad(reset) {
     cgMarks();
     if (reset) {
       renderCatalogHeroSlider(firstBatchVis);
+    }
+    if (cg.groupFranchises && cg.q) {
+      await expandCatalogSeenFranchisesIfNeeded(t, signal);
+      if (t !== cg.t || signal.aborted) return;
     }
     if (reset && !shown) {
       const isVideo = cg.g === 'Кино и сериалы' || cg.g === 'Фильм' || cg.g === 'Сериал';
@@ -5095,6 +5248,9 @@ if ($('cgFranchiseBtn')) {
     e.currentTarget.setAttribute('aria-pressed', cg.groupFranchises ? 'true' : 'false');
     updateActiveFiltersCounterUI();
     rerenderCatalogGridFromSeen();
+    if (cg.groupFranchises && cg.q) {
+      expandCatalogSeenFranchisesIfNeeded(cg.t, _cgAbortCtrl?.signal || null).catch(() => {});
+    }
   };
 }
 let cgY;

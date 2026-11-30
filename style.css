@@ -482,7 +482,7 @@ html[data-theme=white] .tp-hero-art-bg::after{background:linear-gradient(90deg,#
 .anix-type-card .meta{margin:0;line-height:1.35;overflow-wrap:anywhere}
 
 body[data-pview="collection"] .hyb-profile-shell,body[data-pview="collection"] #profAnixartExtrasSec{display:none!important}
-body[data-pview="profile"] #myListsBlock,body[data-pview="profile"] .hyb-subtabs-bar,body[data-pview="profile"] #profColWrap,body[data-pview="profile"] #reviewItemsBox,body[data-pview="profile"] #favSectionTabs,body[data-pview="profile"] #favCharsViewBox,body[data-pview="profile"] #favFranchisesViewBox,body[data-pview="profile"] #catalogLinkProgressBar{display:none!important}
+body[data-pview="profile"] #myListsBlock,body[data-pview="profile"] .hyb-subtabs-bar,body[data-pview="profile"] #profColWrap,body[data-pview="profile"] #reviewItemsBox,body[data-pview="profile"] #favSectionTabs,body[data-pview="profile"] #favCharsViewBox,body[data-pview="profile"] #catalogLinkProgressBar{display:none!important}
 .tp-specs-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:6px 24px;margin:14px 0 12px;padding:10px 0 6px;border-top:1px solid rgba(255,255,255,.08)}
 .tp-spec-box{background:transparent;border:0;border-bottom:1px solid rgba(255,255,255,.06);border-radius:0;padding:5px 0 8px;min-width:0}
 .tp-spec-box[data-spec="cast"],.tp-spec-box[data-spec="schedule"]{grid-column:1/-1}
@@ -1003,6 +1003,26 @@ html[data-theme=white] .stats-acc-cnt {
 }
 .fav-subtabs-bar .hyb-st-tab {
   flex: 0 1 auto;
+}
+.fav-subtabs-bar .fav-fr-add-inline-btn {
+  margin-left: auto;
+  border: 1px dashed rgba(139, 92, 246, 0.55);
+  color: var(--ach, #c4b5fd);
+  background: rgba(124, 58, 237, 0.12);
+}
+.fav-subtabs-bar .fav-fr-add-inline-btn:hover {
+  border-color: var(--ac);
+  background: rgba(124, 58, 237, 0.24);
+  color: #fff;
+}
+html[data-theme=white] .fav-subtabs-bar .fav-fr-add-inline-btn {
+  color: var(--ac);
+  background: rgba(124, 58, 237, 0.08);
+  border-color: rgba(124, 58, 237, 0.35);
+}
+html[data-theme=white] .fav-subtabs-bar .fav-fr-add-inline-btn:hover {
+  background: rgba(124, 58, 237, 0.16);
+  color: #14161f;
 }
 .fav-char-src {
   font-size: 11px;
@@ -2975,6 +2995,19 @@ html[data-theme=white] .alt-name-copy:hover {
 }
 .grid.list .card.is-franchise .pc {
   box-shadow: 0 -2px 0 -1px rgba(124, 92, 255, 0.34);
+}
+.card.is-fav-franchise .fav-fr-card-scope {
+  background: rgba(124, 58, 237, 0.9);
+  color: #fff;
+  border-color: rgba(196, 181, 253, 0.45);
+}
+.card.is-fav-franchise .fav-fr-card-scope.is-duology {
+  background: rgba(14, 116, 144, 0.9);
+  border-color: rgba(103, 232, 249, 0.4);
+}
+.card.is-fav-franchise .fav-fr-card-scope.is-franchise {
+  background: rgba(30, 41, 59, 0.92);
+  border-color: rgba(167, 139, 250, 0.45);
 }
 .fr-modal-kicker {
   font-size: 11.5px;

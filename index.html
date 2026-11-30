@@ -24,12 +24,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261268" as="script">
-<link rel="preload" href="./app_core.js?v=20261268" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261268" as="script">
-<link rel="preload" href="./app.js?v=20261268" as="script">
-<link rel="stylesheet" href="./style.css?v=20261268">
-<link rel="stylesheet" href="./mobile.css?v=20261268" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261269" as="script">
+<link rel="preload" href="./app_core.js?v=20261269" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261269" as="script">
+<link rel="preload" href="./app.js?v=20261269" as="script">
+<link rel="stylesheet" href="./style.css?v=20261269">
+<link rel="stylesheet" href="./mobile.css?v=20261269" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -338,14 +338,11 @@
       <div id="favSectionTabs" class="fav-subtabs-bar" style="display:none" role="tablist" aria-label="Раздел Любимое">
         <button class="hyb-st-tab on" id="favTitlesTabBtn" data-fav-sub="titles" type="button" role="tab" aria-selected="true">❤ Любимые тайтлы (0)</button>
         <button class="hyb-st-tab" id="favCharsTabBtn" data-fav-sub="chars" type="button" role="tab" aria-selected="false">🌟 Любимые персонажи (0)</button>
-        <button class="hyb-st-tab" id="favFranchisesTabBtn" data-fav-sub="franchises" type="button" role="tab" aria-selected="false">📚 Любимые франшизы (0)</button>
+        <button class="hyb-st-tab fav-fr-add-inline-btn" id="favFrQuickAddBtn" type="button" style="display:none" title="Добавить трилогию или франшизу в «Любимые тайтлы»">＋ Франшиза</button>
       </div>
 
       <!-- Вкладка «Любимые персонажи» -->
       <div id="favCharsViewBox" class="fav-chars-panel" style="display:none"></div>
-
-      <!-- Вкладка «Любимые франшизы» -->
-      <div id="favFranchisesViewBox" class="fav-chars-panel" style="display:none"></div>
 
       <!-- Блок Списка/Сетки коллекции (как на Скриншоте 1) -->
       <div id="profColWrap">
@@ -997,7 +994,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261268";
+const APP_VER = "20261269";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

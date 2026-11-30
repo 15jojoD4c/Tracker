@@ -884,5 +884,96 @@ test('sanitizeProfilePayloadForFirestoreLimit strips oversized base64 posters fr
   assert.equal(safe.payload.favFranchises[0].parts[0].desc, undefined);
 });
 
+test('groupItemsByFranchise isolates unrelated Судьба/Fate titles, separates anime from read/screen, and groups Fate entries via franchiseKey/relatedIds', () => {
+  const dataset = [
+    { id: 1, title: 'Судьба', titleEn: 'Sudba', year: '1977', category: 'Фильм', tmdb: 'movie/90001' },
+    { id: 2, title: 'Судьба: Сага Винкс', titleEn: 'Fate: The Winx Saga', year: '2021', category: 'Сериал', tmdb: 'tv/90002' },
+    { id: 3, title: 'Судьба', titleEn: 'Unmei', year: '2020', category: 'Аниме', shikiId: 49684, mal: 49684 },
+    { id: 4, title: 'Судьба: Аркадия', titleEn: 'Unmei no Arcadia', year: '2022', category: 'Аниме', franchiseKey: 'shiki:unmei_arcadia', shikiId: 54360, mal: 54360 },
+    { id: 5, title: 'Судьба: Ночь схватки', titleEn: 'Fate/stay night', year: '2006', category: 'Аниме', franchiseKey: 'shiki:fate', shikiId: 356, mal: 356 },
+    { id: 6, title: 'Судьба/Начало', titleEn: 'Fate/Zero', year: '2011', category: 'Аниме', franchiseKey: 'shiki:fate', shikiId: 10087, mal: 10087 },
+    { id: 7, title: 'Сегодняшнее меню для семьи Эмии', titleEn: 'Emiya-san Chi no Kyou no Gohan', year: '2018', category: 'Аниме', relatedIds: ['mal:10087'], shikiId: 37033, mal: 37033 },
+    { id: 8, title: 'Судьба/Странная подделка', titleEn: 'Fate/strange Fake', year: '2023', category: 'Манга', franchiseKey: 'shiki:fate', shikiId: 9008, mal: 9008 }
+  ];
+
+  const res = KirokuEngine.groupItemsByFranchise(dataset);
+  const fateAnimeGroup = res.groups.find((g: { items: Array<{ id: number }> }) => g.items.some(it => it.id === 5));
+  assert.ok(fateAnimeGroup, 'Expected Fate anime group');
+  assert.deepEqual(
+    fateAnimeGroup.items.map((x: { id: number }) => x.id).sort((a: number, b: number) => a - b),
+    [5, 6, 7]
+  );
+
+  // 1977 movie, Winx Saga, Unmei, Unmei Arcadia, and Fate manga must stay separate singletons
+  for (const isolatedId of [1, 2, 3, 4, 8]) {
+    const grp = res.groups.find((g: { items: Array<{ id: number }> }) => g.items.some(it => it.id === isolatedId));
+    assert.ok(grp, `Expected group for item ${isolatedId}`);
+    assert.equal(grp.items.length, 1, `Item ${isolatedId} should not merge into another franchise`);
+  }
+});
+
+test('computeCategoryStatusCounts and filterFavoriteFranchisesForView count each favorite franchise as 1 item inside Любимое and filter cleanly', () => {
+  const sampleItems = [
+    { id: 1, title: 'Властелин колец: Братство Кольца', category: 'Фильм', status: 'Просмотрено/Прочитано', fav: true },
+    { id: 2, title: 'Стальной алхимик', category: 'Аниме', status: 'Просмотрено/Прочитано', fav: true },
+    { id: 3, title: 'Хоббит: Нежданное путешествие', category: 'Фильм', status: 'В планах', fav: false }
+  ];
+  const favFranchises = [
+    {
+      key: 'tmdbc:121938',
+      title: 'Трилогия Хоббит',
+      category: 'Фильм',
+      partCount: 3,
+      parts: [
+        { title: 'Хоббит: Нежданное путешествие', year: '2012', category: 'Фильм' },
+        { title: 'Хоббит: Пустошь Смауга', year: '2013', category: 'Фильм' },
+        { title: 'Хоббит: Битва пяти воинств', year: '2014', category: 'Фильм' }
+      ]
+    },
+    {
+      key: 'fk:shiki:fate',
+      title: 'Fate (Судьба)',
+      category: 'Аниме',
+      partCount: 6,
+      parts: [{ title: 'Fate/stay night', year: '2006', category: 'Аниме' }]
+    }
+  ];
+
+  const allCounts = KirokuEngine.computeCategoryStatusCounts(sampleItems, {
+    cat: 'Всё',
+    favFranchises
+  });
+  assert.equal(allCounts.favTitlesCount, 2);
+  assert.equal(allCounts.favFranchisesCount, 2);
+  assert.equal(allCounts.counts['Любимое'], 4);
+  assert.equal(allCounts.counts['Все'], 3);
+
+  const kinoMovieCounts = KirokuEngine.computeCategoryStatusCounts(sampleItems, {
+    cat: 'Кино и сериалы',
+    videoSubKind: 'Фильм',
+    favFranchises
+  });
+  assert.equal(kinoMovieCounts.favTitlesCount, 1);
+  assert.equal(kinoMovieCounts.favFranchisesCount, 1);
+  assert.equal(kinoMovieCounts.counts['Любимое'], 2);
+
+  const ranobeCounts = KirokuEngine.computeCategoryStatusCounts(sampleItems, {
+    cat: 'Ранобэ',
+    favFranchises
+  });
+  assert.equal(ranobeCounts.favFranchisesCount, 0);
+  assert.equal(ranobeCounts.counts['Любимое'], 0);
+
+  // Search filters inside favFranchises by franchise title AND part title
+  const byPart = KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { q: 'пустошь смауга', cat: 'Всё' });
+  assert.equal(byPart.length, 1);
+  assert.equal(byPart[0].key, 'tmdbc:121938');
+
+  // Narrow title-specific filters hide franchise cards cleanly
+  assert.equal(KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { cat: 'Всё', ongOnly: true }).length, 0);
+  assert.equal(KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { cat: 'Всё', listFilter: 'Подборка 1' }).length, 0);
+});
+
+
 
 

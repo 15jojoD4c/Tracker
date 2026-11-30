@@ -4340,7 +4340,6 @@ function resetSessionMemoryState() {
   if (typeof reviewSelSet !== 'undefined') reviewSelSet.clear();
   if ($('reviewItemsBox')) { $('reviewItemsBox').replaceChildren(); $('reviewItemsBox').style.display = 'none'; }
   if ($('favCharsViewBox')) { $('favCharsViewBox').replaceChildren(); $('favCharsViewBox').style.display = 'none'; }
-  if ($('favFranchisesViewBox')) { $('favFranchisesViewBox').replaceChildren(); $('favFranchisesViewBox').style.display = 'none'; }
   if ($('favSectionTabs')) $('favSectionTabs').style.display = 'none';
 }
 
@@ -4469,7 +4468,7 @@ function extractSeasonPartMarker(s) {
   return [season || (trail ? 's' + trail : ''), part, fmt].filter(Boolean).join('_');
 }
 
-const splitAltNames = altStr => String(altStr || '').split(/[,;/|]+/).map(s => s.trim()).filter(Boolean);
+const splitAltNames = altStr => String(altStr || '').split(/[,;|\n]+|\s+\/\s+/).map(s => s.trim()).filter(Boolean);
 
 // Кэширование нормализованных названий и маркеров в WeakMap для исключения повторных вызовов normTitleStr
 const _itemNormMetaCache = new WeakMap();
@@ -4818,6 +4817,7 @@ function matchesSelectedCategory(i) {
 function syncHybridStatusTabsUI() {
   const vis = getVisibleItems();
   const curSt = $('statusFilter').value;
+  const favFranchisesList = Array.isArray(prof.favFranchises) ? prof.favFranchises.filter(Boolean) : [];
 
   const computed = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCategoryStatusCounts === 'function')
     ? KirokuEngine.computeCategoryStatusCounts(vis, {
@@ -4827,10 +4827,14 @@ function syncHybridStatusTabsUI() {
         videoSubKind,
         kinoCategories: KINO,
         getMangaSubKind,
-        getAnimeSubKind
+        getAnimeSubKind,
+        favFranchises: favFranchisesList
       })
     : (() => {
         const catVis = vis.filter(matchesSelectedCategory);
+        const favFrCnt = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.doesFavoriteFranchiseMatchCategory === 'function')
+          ? favFranchisesList.filter(fr => KirokuEngine.doesFavoriteFranchiseMatchCategory(fr, { cat, videoSubKind, kinoCategories: KINO })).length
+          : favFranchisesList.length;
         return {
           counts: {
             'Все': catVis.length,
@@ -4839,7 +4843,7 @@ function syncHybridStatusTabsUI() {
             'Просмотрено/Прочитано': catVis.filter(i => i.status === 'Просмотрено/Прочитано').length,
             'Отложено': catVis.filter(i => i.status === 'Отложено').length,
             'Брошено': catVis.filter(i => i.status === 'Брошено').length,
-            'Любимое': catVis.filter(i => i.fav).length
+            'Любимое': catVis.filter(i => i.fav).length + favFrCnt
           },
           reviewCount: catVis.filter(i => i.needsReview).length
         };
@@ -4871,11 +4875,9 @@ function syncHybridStatusTabsUI() {
   };
   const revOpen = $('reviewItemsBox')?.style.display !== 'none';
   const favCharsOpen = $('favCharsViewBox')?.style.display !== 'none';
-  const favFranchisesOpen = $('favFranchisesViewBox')?.style.display !== 'none';
-  const specialOpen = revOpen || favCharsOpen || favFranchisesOpen;
-  const inFavSection = !revOpen && (curSt === 'Любимое' || favCharsOpen || favFranchisesOpen);
+  const specialOpen = revOpen || favCharsOpen;
+  const inFavSection = !revOpen && (curSt === 'Любимое' || favCharsOpen);
   const favCharsCount = Array.isArray(prof.favChars) ? prof.favChars.length : 0;
-  const favFranchisesCount = Array.isArray(prof.favFranchises) ? prof.favFranchises.length : 0;
   const favTitlesCount = counts['Любимое'] || 0;
   document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
     const st = btn.dataset.st;
@@ -4894,8 +4896,8 @@ function syncHybridStatusTabsUI() {
   const favTitlesBtn = $('favTitlesTabBtn');
   if (favTitlesBtn) {
     favTitlesBtn.textContent = `❤ Любимые тайтлы (${favTitlesCount})`;
-    favTitlesBtn.classList.toggle('on', inFavSection && !favCharsOpen && !favFranchisesOpen);
-    favTitlesBtn.setAttribute('aria-selected', inFavSection && !favCharsOpen && !favFranchisesOpen ? 'true' : 'false');
+    favTitlesBtn.classList.toggle('on', inFavSection && !favCharsOpen);
+    favTitlesBtn.setAttribute('aria-selected', inFavSection && !favCharsOpen ? 'true' : 'false');
   }
   const favCharsBtn = $('favCharsTabBtn');
   if (favCharsBtn) {
@@ -4903,11 +4905,9 @@ function syncHybridStatusTabsUI() {
     favCharsBtn.classList.toggle('on', inFavSection && favCharsOpen);
     favCharsBtn.setAttribute('aria-selected', inFavSection && favCharsOpen ? 'true' : 'false');
   }
-  const favFrBtn = $('favFranchisesTabBtn');
-  if (favFrBtn) {
-    favFrBtn.textContent = `📚 Любимые франшизы (${favFranchisesCount})`;
-    favFrBtn.classList.toggle('on', inFavSection && favFranchisesOpen);
-    favFrBtn.setAttribute('aria-selected', inFavSection && favFranchisesOpen ? 'true' : 'false');
+  const favQuickAddBtn = $('favFrQuickAddBtn');
+  if (favQuickAddBtn) {
+    favQuickAddBtn.style.display = (inFavSection && !favCharsOpen) ? '' : 'none';
   }
   document.querySelectorAll('#hybListCardsRow .hyb-lcard').forEach(card => {
     card.classList.toggle('active', card.dataset.st === curSt && !specialOpen);
@@ -5702,6 +5702,100 @@ function createFranchiseCollectionCardNode(group, renderMeta = null) {
   return card;
 }
 
+function createFavoriteFranchiseCardNode(rawFr, renderMeta = null) {
+  const fr = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeFavFranchiseEntry === 'function')
+    ? (KirokuEngine.normalizeFavFranchiseEntry(rawFr) || rawFr)
+    : rawFr;
+  const parts = Array.isArray(fr.parts) ? fr.parts : [];
+  const partCount = Math.max(parts.length, Number(fr.partCount || fr.count) || 1);
+  const scopeInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveFranchiseScopeInfo === 'function')
+    ? KirokuEngine.resolveFranchiseScopeInfo({ ...fr, partCount, parts })
+    : { kind: partCount === 3 ? 'trilogy' : (partCount === 2 ? 'duology' : 'franchise'), label: partCount === 3 ? 'Трилогия' : (partCount === 2 ? 'Дилогия' : 'Франшиза'), count: partCount };
+
+  const card = el('div', 'card is-franchise is-fav-franchise');
+  card.dataset.favFrKey = String(fr.key || '');
+  card._favFranchise = fr;
+
+  const pc = el('div', 'pc');
+  const img = el('img');
+  const imgStrategy = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getCardImageLoadingStrategy === 'function')
+    ? KirokuEngine.getCardImageLoadingStrategy(renderMeta?.index || 0, {
+        isAppend: Boolean(renderMeta?.isAppend),
+        isMobile: Boolean(renderMeta?.isMobile)
+      })
+    : { loading: 'lazy', decoding: 'async', fetchPriority: 'auto', animateEntrance: !renderMeta?.isAppend };
+  img.loading = imgStrategy.loading;
+  img.decoding = imgStrategy.decoding;
+  if ('fetchPriority' in img) img.fetchPriority = imgStrategy.fetchPriority;
+  if (!imgStrategy.animateEntrance) card.classList.add('card-no-anim');
+  const bestPoster = fr.poster || (parts.find(p => p?.poster)?.poster) || '';
+  applyPosterImg(img, bestPoster, { category: fr.category || 'Фильм' });
+
+  const ov = el('div', 'ov');
+  const partsPreview = parts.slice(0, 4).map(p => p.title).filter(Boolean).join(' · ') + (parts.length > 4 ? ` и ещё ${parts.length - 4}` : '');
+  ov.append(el('p', null, partsPreview || 'Нажмите, чтобы открыть список частей франшизы.'));
+
+  const partsLabel = formatFranchisePartsCountRu(partCount);
+  const countBadge = el('div', 'fr-count-badge', `📚 ${partsLabel}`);
+  countBadge.title = `${scopeInfo.label} · ${partsLabel}`;
+
+  const scopeBadge = el('div', `status fav-fr-card-scope is-${scopeInfo.kind}`, scopeInfo.label);
+  scopeBadge.dataset.s = 'Любимое';
+
+  pc.append(img, ov, countBadge, scopeBadge);
+
+  const rightBadges = el('div', 'pc-badges-right');
+  const hb = el('div', 'fav-heart-badge', '❤');
+  hb.title = `${scopeInfo.label} в «Любимых тайтлах»`;
+  rightBadges.append(hb);
+  pc.append(rightBadges);
+
+  const info = el('div', 'ci');
+  const row = el('div', 'cm');
+  const yrSpan = fr.yearMin && fr.yearMax && fr.yearMin !== fr.yearMax
+    ? `${fr.yearMin}–${fr.yearMax}`
+    : (fr.yearMin ? String(fr.yearMin) : '');
+  const metaParts = [yrSpan, fr.category || '', partsLabel].filter(Boolean).join(' • ');
+  const maxExt = parts.reduce((mx, p) => Math.max(mx, num(p?.extRating || p?.ext)), 0);
+  const scoreEl = el('span', 'star', maxExt > 0 ? `★ ${maxExt.toFixed(1).replace(/\.0$/, '')}` : '');
+  if (!maxExt) scoreEl.style.display = 'none';
+  row.append(el('span', null, metaParts), scoreEl);
+
+  const subMeta = el('div', 'fr-sub-meta', partsPreview || `${scopeInfo.label} (${partsLabel})`);
+  const descSnip = el('div', 'list-desc-snip', partsPreview);
+  const bd = el('div', 'bd2');
+  const st2 = el('div', 'status', scopeInfo.label);
+  st2.dataset.s = 'Любимое';
+  bd.append(st2, el('span', 'chip', `📚 ${partsLabel}`), el('span', 'chip', '❤ В любимом'));
+
+  info.append(
+    Object.assign(el('h3', 'title', fr.title || 'Франшиза'), { title: `${fr.title || 'Франшиза'} (${scopeInfo.label} · ${partsLabel})` }),
+    row,
+    subMeta,
+    descSnip,
+    bd
+  );
+  card.append(pc, info);
+  card.tabIndex = 0;
+  card.setAttribute('aria-label', `${fr.title || 'Франшиза'} — ${scopeInfo.label}, ${partsLabel}`);
+  card.onclick = () => {
+    if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
+    openFranchiseModal({
+      ...fr,
+      favKey: fr.key,
+      items: parts,
+      count: partCount
+    }, 'favorite');
+  };
+  card.onkeydown = e => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      card.click();
+    }
+  };
+  return card;
+}
+
 function buildFavFranchisePayloadFromGroup(group) {
   if (!group || typeof group !== 'object') return null;
   const rawParts = Array.isArray(group.parts)
@@ -5780,7 +5874,7 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     const isFav = Boolean(existingFav);
     favBtn.classList.toggle('is-fav', isFav);
     favBtn.textContent = isFav ? '❤ В любимых' : '🤍 В любимые';
-    favBtn.title = isFav ? 'Убрать франшизу из «Любимых франшиз»' : 'Добавить всю франшизу в «Любимые франшизы» без добавления тайтлов в коллекцию';
+    favBtn.title = isFav ? 'Убрать франшизу из «Любимых тайтлов»' : 'Добавить всю франшизу в «Любимые тайтлы» без добавления отдельных частей в коллекцию';
     favBtn.onclick = () => {
       if (!payload || typeof KirokuEngine === 'undefined' || typeof KirokuEngine.toggleFavoriteFranchise !== 'function') return;
       const snap = Array.isArray(prof.favFranchises) ? prof.favFranchises.slice() : [];
@@ -5788,22 +5882,20 @@ function renderFranchiseModalContent(group, mode = 'collection') {
       prof.favFranchises = res.list;
       profCloud();
       if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
-      if (typeof renderFavFranchisesTab === 'function' && $('favFranchisesViewBox')?.style.display !== 'none') {
-        renderFavFranchisesTab();
-      }
+      if ($('statusFilter')?.value === 'Любимое' && typeof render === 'function') render(false);
       if (typeof profStats === 'function') profStats();
       if (mode === 'favorite' && !res.added) {
         hideModalElement('franchiseModal', false);
       } else {
         renderFranchiseModalContent(group, mode);
       }
-      toast(res.added ? `Франшиза «${group.title}» добавлена в любимые` : `Франшиза «${group.title}» убрана из любимых`, false, !res.added ? {
+      toast(res.added ? `Франшиза «${group.title}» добавлена в «Любимые тайтлы»` : `Франшиза «${group.title}» убрана из любимых`, false, !res.added ? {
         label: 'Отменить',
         fn: () => {
           prof.favFranchises = snap;
           profCloud();
           if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
-          if (typeof renderFavFranchisesTab === 'function' && $('favFranchisesViewBox')?.style.display !== 'none') renderFavFranchisesTab();
+          if ($('statusFilter')?.value === 'Любимое' && typeof render === 'function') render(false);
           if (typeof profStats === 'function') profStats();
         }
       } : null);
@@ -6089,7 +6181,23 @@ function render(appendMore = false) {
     if ($('countInfo')) $('countInfo').textContent = '';
     return grid.append(el('div', 'msg', 'Загружаем...'));
   }
-  if (!visItems.length) {
+
+  const q = $('searchInput').value.toLowerCase().trim(), st = $('statusFilter').value, tg = $('tagFilter').value, so = $('sortSelect').value, lf = $('listFilter').value;
+  const matchedFavFrs = (st === 'Любимое' && !xf && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterFavoriteFranchisesForView === 'function')
+    ? KirokuEngine.filterFavoriteFranchisesForView(prof.favFranchises, {
+        q,
+        cat,
+        videoSubKind,
+        kinoCategories: KINO,
+        ongOnly,
+        finOnly,
+        progFilter,
+        tag: tg,
+        listFilter: lf
+      })
+    : [];
+
+  if (!visItems.length && !matchedFavFrs.length) {
     lastList = [];
     if ($('countInfo')) $('countInfo').textContent = '';
     renderChips();
@@ -6160,7 +6268,6 @@ function render(appendMore = false) {
     r.append(a, c); m.append(r);
     return grid.append(m);
   }
-  const q = $('searchInput').value.toLowerCase().trim(), st = $('statusFilter').value, tg = $('tagFilter').value, so = $('sortSelect').value, lf = $('listFilter').value;
   const list = visItems.filter(i => {
     const stMatch = st === 'Все' ? true
       : st === 'Любимое' ? !!i.fav
@@ -6199,10 +6306,38 @@ function render(appendMore = false) {
     && typeof KirokuEngine !== 'undefined'
     && typeof KirokuEngine.groupItemsByFranchise === 'function'
   );
+  const buildFavFrWrapper = fr => {
+    const parts = Array.isArray(fr.parts) ? fr.parts : [];
+    const maxExt = parts.reduce((mx, p) => Math.max(mx, num(p?.extRating || p?.ext)), 0);
+    const ts = Number(fr.addedAt) || 0;
+    return {
+      _entryKind: 'favFranchise',
+      _favFr: fr,
+      id: 0,
+      pin: false,
+      title: fr.title || 'Франшиза',
+      addedAt: ts,
+      updatedAt: ts,
+      lastActionAt: ts,
+      rating: 0,
+      extRating: maxExt,
+      year: fr.yearMin || ''
+    };
+  };
   let renderEntries = list;
+  const favFrWrappers = matchedFavFrs.map(buildFavFrWrapper);
   if (canGroupFranchises) {
     const grouped = KirokuEngine.groupItemsByFranchise(list);
-    const sortedGroups = grouped.groups.slice().sort((a, b) => {
+    let combined = grouped.groups.slice();
+    if (favFrWrappers.length) {
+      favFrWrappers.forEach(fw => {
+        const dupInGrouped = (typeof KirokuEngine.findMatchingFavoriteFranchise === 'function')
+          ? grouped.groups.some(g => g.isFranchise && KirokuEngine.findMatchingFavoriteFranchise([fw._favFr], g))
+          : false;
+        if (!dupInGrouped) combined.push(fw);
+      });
+    }
+    const sortedGroups = combined.sort((a, b) => {
       if (typeof KirokuEngine.compareCollectionItems === 'function') {
         return KirokuEngine.compareCollectionItems(a, b, so);
       }
@@ -6213,14 +6348,28 @@ function render(appendMore = false) {
     const shownG = Math.min(currentRenderLimit, sortedGroups.length);
     const frWord = pluralRu(sortedGroups.length, 'франшиза', 'франшизы', 'франшиз');
     const titWord = pluralRu(list.length, 'тайтл', 'тайтла', 'тайтлов');
-    $('countInfo').textContent = `Показано: ${shownG} из ${sortedGroups.length} ${frWord} (${list.length} ${titWord}${list.length !== visItems.length ? `, всего: ${visItems.length}` : ''})`;
+    $('countInfo').textContent = matchedFavFrs.length > 0
+      ? `Показано: ${shownG} из ${sortedGroups.length} (тайтлов: ${list.length}, любимых франшиз: ${matchedFavFrs.length})`
+      : `Показано: ${shownG} из ${sortedGroups.length} ${frWord} (${list.length} ${titWord}${list.length !== visItems.length ? `, всего: ${visItems.length}` : ''})`;
   } else {
-    lastGroupedList = [];
-    const visFrCount = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function' && visItems.length > 0)
-      ? KirokuEngine.groupItemsByFranchise(visItems).totalFranchises
-      : 0;
-    const frHint = visFrCount > 0 && visFrCount < visItems.length ? `, франшиз: ${visFrCount}` : '';
-    $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, list.length)} из ${list.length} (всего: ${visItems.length}${frHint})`;
+    if (favFrWrappers.length) {
+      renderEntries = [...list, ...favFrWrappers].sort((a, b) => {
+        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.compareCollectionItems === 'function') {
+          return KirokuEngine.compareCollectionItems(a, b, so);
+        }
+        return (Number(b.lastActionAt) || 0) - (Number(a.lastActionAt) || 0);
+      });
+      lastGroupedList = renderEntries;
+      const favFrPartsTotal = matchedFavFrs.reduce((s, f) => s + Math.max(Array.isArray(f.parts) ? f.parts.length : 0, Number(f.partCount) || 1), 0);
+      $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, renderEntries.length)} из ${renderEntries.length} (тайтлов: ${list.length}, франшиз: ${matchedFavFrs.length} · частей во франшизах: ${favFrPartsTotal})`;
+    } else {
+      lastGroupedList = [];
+      const visFrCount = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function' && visItems.length > 0)
+        ? KirokuEngine.groupItemsByFranchise(visItems).totalFranchises
+        : 0;
+      const frHint = visFrCount > 0 && visFrCount < visItems.length ? `, франшиз: ${visFrCount}` : '';
+      $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, list.length)} из ${list.length} (всего: ${visItems.length}${frHint})`;
+    }
   }
 
   const xb = $('xfBtn');
@@ -6250,9 +6399,11 @@ function render(appendMore = false) {
   const isMobileVp = window.innerWidth <= 768;
   const frag = document.createDocumentFragment();
   slice.forEach((entry, idx) => {
-    const node = (canGroupFranchises && entry && entry.isFranchise)
-      ? createFranchiseCollectionCardNode(entry, { index: idx, isAppend, isMobile: isMobileVp })
-      : createCollectionCardNode(canGroupFranchises ? entry.items[0] : entry, { index: idx, isAppend, isMobile: isMobileVp });
+    const node = (entry && entry._entryKind === 'favFranchise')
+      ? createFavoriteFranchiseCardNode(entry._favFr, { index: idx, isAppend, isMobile: isMobileVp })
+      : (canGroupFranchises && entry && entry.isFranchise)
+        ? createFranchiseCollectionCardNode(entry, { index: idx, isAppend, isMobile: isMobileVp })
+        : createCollectionCardNode(canGroupFranchises ? entry.items[0] : entry, { index: idx, isAppend, isMobile: isMobileVp });
     if (!isAppend && idx < 12) node.style.setProperty('--card-i', String(idx));
     frag.append(node);
   });
@@ -6275,7 +6426,7 @@ if ($('colLoadMoreBtn')) {
   };
   if ('IntersectionObserver' in window) {
     const io = new IntersectionObserver(entries => {
-      const totalAvail = colGroupFranchises ? lastGroupedList.length : lastList.length;
+      const totalAvail = lastGroupedList.length ? lastGroupedList.length : lastList.length;
       if (entries[0]?.isIntersecting && totalAvail > currentRenderLimit) {
         currentRenderLimit += getActiveRenderPageSize();
         render(true);
@@ -6307,7 +6458,6 @@ document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
     const st = btn.dataset.st;
     if (st === '__review__') {
       if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
-      if ($('favFranchisesViewBox')) $('favFranchisesViewBox').style.display = 'none';
       if ($('favSectionTabs')) $('favSectionTabs').style.display = 'none';
       document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(b => b.classList.toggle('on', b === btn));
       if ($('reviewItemsBox')) {
@@ -6319,7 +6469,6 @@ document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
     if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
-    if ($('favFranchisesViewBox')) $('favFranchisesViewBox').style.display = 'none';
     $('profColWrap').style.display = '';
     $('statusFilter').value = st;
     render(false);
@@ -6333,7 +6482,6 @@ if ($('favTitlesTabBtn')) {
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
     if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
-    if ($('favFranchisesViewBox')) $('favFranchisesViewBox').style.display = 'none';
     $('profColWrap').style.display = '';
     $('statusFilter').value = 'Любимое';
     render(false);
@@ -6350,33 +6498,11 @@ if ($('favCharsTabBtn')) {
       applyMainTabView('collection');
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
-    if ($('favFranchisesViewBox')) $('favFranchisesViewBox').style.display = 'none';
     $('profColWrap').style.display = 'none';
     $('statusFilter').value = 'Любимое';
     if ($('favCharsViewBox')) {
       $('favCharsViewBox').style.display = 'block';
       if (typeof renderFavCharsTab === 'function') renderFavCharsTab();
-    }
-    syncHybridStatusTabsUI();
-  };
-}
-
-if ($('favFranchisesTabBtn')) {
-  $('favFranchisesTabBtn').onclick = () => {
-    if (typeof openFavFranchisesTab === 'function') {
-      openFavFranchisesTab();
-      return;
-    }
-    if (document.body.dataset.pview !== 'collection' && typeof applyMainTabView === 'function') {
-      applyMainTabView('collection');
-    }
-    if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
-    if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
-    $('profColWrap').style.display = 'none';
-    $('statusFilter').value = 'Любимое';
-    if ($('favFranchisesViewBox')) {
-      $('favFranchisesViewBox').style.display = 'block';
-      if (typeof renderFavFranchisesTab === 'function') renderFavFranchisesTab();
     }
     syncHybridStatusTabsUI();
   };
@@ -8349,7 +8475,6 @@ function renderMyListsFolderBlock() {
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
     if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
-    if ($('favFranchisesViewBox')) $('favFranchisesViewBox').style.display = 'none';
     $('profColWrap').style.display = '';
     $('listFilter').value = ($('listFilter').value === SYSTEM_MANUAL_LIST_KEY) ? 'Все' : SYSTEM_MANUAL_LIST_KEY;
     syncListFilterActionButtons();
@@ -8386,7 +8511,6 @@ function renderMyListsFolderBlock() {
       }
       if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
       if ($('favCharsViewBox')) $('favCharsViewBox').style.display = 'none';
-      if ($('favFranchisesViewBox')) $('favFranchisesViewBox').style.display = 'none';
       $('profColWrap').style.display = '';
       $('listFilter').value = ($('listFilter').value.toLowerCase() === lowKey) ? 'Все' : lowKey;
       syncListFilterActionButtons();

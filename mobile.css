@@ -260,7 +260,6 @@ body[data-pview="profile"] #profColWrap,
 body[data-pview="profile"] #reviewItemsBox,
 body[data-pview="profile"] #favSectionTabs,
 body[data-pview="profile"] #favCharsViewBox,
-body[data-pview="profile"] #favFranchisesViewBox,
 body[data-pview="profile"] #catalogLinkProgressBar {
   display: none !important;
 }
@@ -359,6 +358,14 @@ body[data-pview="collection"] .hyb-subtabs-bar {
   padding: 3px 8px !important;
   font-size: 11px !important;
   white-space: nowrap !important;
+}
+
+.fav-subtabs-bar {
+  gap: 5px !important;
+}
+
+.fav-subtabs-bar .fav-fr-add-inline-btn {
+  margin-left: auto;
 }
 
 .hyb-subtabs-bar > .row,

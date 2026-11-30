@@ -974,6 +974,36 @@ test('computeCategoryStatusCounts and filterFavoriteFranchisesForView count each
   assert.equal(KirokuEngine.filterFavoriteFranchisesForView(favFranchises, { cat: 'Всё', listFilter: 'Подборка 1' }).length, 0);
 });
 
+test('computeCategoryStatusCounts counts only favorited titles in Любимое without favorite franchises', () => {
+  const sampleItems = [
+    { id: 1, title: 'Властелин колец: Братство Кольца', category: 'Фильм', status: 'Просмотрено/Прочитано', fav: true },
+    { id: 2, title: 'Стальной алхимик', category: 'Аниме', status: 'Просмотрено/Прочитано', fav: true },
+    { id: 3, title: 'Хоббит: Нежданное путешествие', category: 'Фильм', status: 'В планах', fav: false }
+  ];
+  const countsAll = KirokuEngine.computeCategoryStatusCounts(sampleItems, { cat: 'Всё' });
+  assert.equal(countsAll.counts['Любимое'], 2);
+  assert.equal(countsAll.favTitlesCount, 2);
+  assert.equal(countsAll.favFranchisesCount, 0);
 
+  const countsAnime = KirokuEngine.computeCategoryStatusCounts(sampleItems, { cat: 'Аниме' });
+  assert.equal(countsAnime.counts['Любимое'], 1);
+  assert.equal(countsAnime.counts['Все'], 1);
+});
 
+test('compareCollectionItems keeps most recently updated/actioned titles at top while honoring pins', () => {
+  const older = { id: 1, title: 'Старый тайтл', addedAt: 1000, updatedAt: 1000, lastActionAt: 1000 };
+  const editedLater = { id: 2, title: 'Обновлённый тайтл', addedAt: 500, updatedAt: 5000, lastActionAt: 5000 };
+  const pinned = { id: 3, title: 'Закреплённый', addedAt: 100, updatedAt: 100, lastActionAt: 100, pin: true };
+  const sorted = [older, editedLater, pinned].sort((a, b) => KirokuEngine.compareCollectionItems(a, b, 'dateDesc'));
+  assert.deepEqual(sorted.map(x => x.id), [3, 2, 1]);
+});
 
+test('deduplicateFranchiseParts merges Shikimori and AniList duplicates sharing mal id cleanly', () => {
+  const parts = [
+    { id: 101, title: 'Тетрадь смерти: Переписывание', year: '2007', category: 'Аниме', mal: 2994, shikiId: '2994', status: 'Просмотрено/Прочитано', rating: '9', poster: 'https://shiki.example/1.jpg' },
+    { id: 102, title: 'Death Note: Relight', year: '2007', category: 'Аниме', mal: 2994, aniId: 2994, status: 'В планах', extRating: '7.8', poster: 'https://ani.example/1.jpg' }
+  ];
+  const deduped = KirokuEngine.deduplicateFranchiseParts(parts);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].mal, 2994);
+});

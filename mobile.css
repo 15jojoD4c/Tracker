@@ -269,10 +269,6 @@ body[data-pview="profile"] #catalogLinkProgressBar {
 .fav-chars-hdr-actions .fav-chars-search {
   flex: 1 1 auto !important;
 }
-.fr-modal-head-actions .fr-fav-toggle-btn {
-  padding: 6px 10px;
-  font-size: 12px;
-}
 
 .fav-chars-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
@@ -358,14 +354,6 @@ body[data-pview="collection"] .hyb-subtabs-bar {
   padding: 3px 8px !important;
   font-size: 11px !important;
   white-space: nowrap !important;
-}
-
-.fav-subtabs-bar {
-  gap: 5px !important;
-}
-
-.fav-subtabs-bar .fav-fr-add-inline-btn {
-  margin-left: auto;
 }
 
 .hyb-subtabs-bar > .row,

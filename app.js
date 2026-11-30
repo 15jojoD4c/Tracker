@@ -346,8 +346,7 @@ window.exportData = () => {
       customLists: prof.customLists || [], listMeta: prof.listMeta || {},
       manualFolderName: prof.manualFolderName || '',
       manualFolderMeta: prof.manualFolderMeta || null,
-      favChars: prof.favChars || [],
-      favFranchises: prof.favFranchises || []
+      favChars: prof.favChars || []
     },
     items: myOwnItems.map(({userId, _docId, _knownStatusFromImport, lastLinkAttempt, badgeCharImg, badgeCharName, ...r}) => r)
   };
@@ -685,7 +684,6 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     if (profBackup.manualFolderName && !prof.manualFolderName) prof.manualFolderName = profBackup.manualFolderName;
     if (profBackup.manualFolderMeta && !prof.manualFolderMeta) prof.manualFolderMeta = profBackup.manualFolderMeta;
     if (profBackup.favChars && (!prof.favChars || !prof.favChars.length)) prof.favChars = profBackup.favChars;
-    if (profBackup.favFranchises && (!prof.favFranchises || !prof.favFranchises.length)) prof.favFranchises = profBackup.favFranchises;
     if (profBackup.equippedMedals && (!prof.equippedMedals || !prof.equippedMedals.length)) prof.equippedMedals = profBackup.equippedMedals;
     if (profBackup.theme !== undefined && profBackup.theme !== null && prof.theme == null) prof.theme = profBackup.theme;
     if (profBackup.acc !== undefined && profBackup.acc !== null && prof.acc == null) prof.acc = Number(profBackup.acc) || 0;
@@ -3580,22 +3578,8 @@ function renderReviewItemsTab() {
 function renderStatusAndCategoryBanner() {
   const banner = $('statusSummaryBanner'); if (!banner) return;
   const vis = getVisibleItems();
-  const q = ($('searchInput')?.value || '').toLowerCase().trim();
-  const st = $('statusFilter').value, tg = $('tagFilter')?.value || 'Все', lf = $('listFilter').value;
-  const matchedFavFrs = (st === 'Любимое' && !xf && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterFavoriteFranchisesForView === 'function')
-    ? KirokuEngine.filterFavoriteFranchisesForView(prof.favFranchises, {
-        q,
-        cat,
-        videoSubKind,
-        kinoCategories: KINO,
-        ongOnly,
-        finOnly,
-        progFilter,
-        tag: tg,
-        listFilter: lf
-      })
-    : [];
-  if (!vis.length && !matchedFavFrs.length) { banner.style.display = 'none'; return; }
+  const st = $('statusFilter').value, lf = $('listFilter').value;
+  if (!vis.length) { banner.style.display = 'none'; return; }
   banner.style.display = 'flex'; banner.replaceChildren();
   const left = el('div'), right = el('div', 'status-summary-metrics');
   const stDisp = st === 'Все' ? '' : getStatusLabelForCategory(st, cat);
@@ -3604,10 +3588,6 @@ function renderStatusAndCategoryBanner() {
   left.append(el('b', null, `📊 Статистика выборки (${stLbl}${lLbl})`), el('div', 'meta', 'Учитываются произведения внутри выбранного фильтра'));
   const addP = (l, v) => { const p = el('span', 'status-metric-pill'); p.append(document.createTextNode(l + ': '), el('b', null, v)); right.append(p); };
   addP('Тайтлов', String(lastList.length));
-  if (matchedFavFrs.length > 0) {
-    const favPartsTotal = matchedFavFrs.reduce((s, f) => s + Math.max(Array.isArray(f?.parts) ? f.parts.length : 0, Number(f?.partCount) || 0), 0);
-    addP('❤ Любимых франшиз', `${matchedFavFrs.length}${favPartsTotal > 0 ? ` (${favPartsTotal} ч.)` : ''}`);
-  }
   if (lastList.length > 0 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
     const frCnt = KirokuEngine.groupItemsByFranchise(lastList).totalFranchises;
     if (frCnt > 0 && frCnt < lastList.length) addP('📚 Франшиз', String(frCnt));
@@ -3648,16 +3628,7 @@ function renderAnixartHeroAndCategoryCards() {
   const totalEpisodes = completed.filter(i => i.category === 'Аниме' || i.category === 'Сериал').reduce((s, i) => s + getItemEpisodesCount(i), 0);
   const totalChapters = [...doneManga, ...doneRanobe].reduce((s, i) => s + num(i.eps), 0);
   const totalVolumes = [...doneManga, ...doneRanobe].reduce((s, i) => s + num(i.vols), 0);
-  const favFrMatchedForProf = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterFavoriteFranchisesForView === 'function')
-    ? KirokuEngine.filterFavoriteFranchisesForView(prof.favFranchises, {
-        cat: typeof cat !== 'undefined' ? cat : 'Всё',
-        videoSubKind: typeof videoSubKind !== 'undefined' ? videoSubKind : 'Все',
-        kinoCategories: KINO
-      })
-    : (Array.isArray(prof.favFranchises) ? prof.favFranchises.filter(Boolean) : []);
-  const favFrVisCount = favFrMatchedForProf.length;
-  const favTitlesCount = vis.filter(i => i.fav).length;
-  const favCount = favTitlesCount + favFrVisCount;
+  const favCount = vis.filter(i => i.fav).length;
   const ratedCount = vis.filter(i => num(i.rating) > 0).length;
 
   // Плашка «СЕЙЧАС СМОТРЮ» / «СЕЙЧАС ЧИТАЮ» на обложке с правильными единицами (сер. / гл. / мин.) и крестиком скрытия
@@ -3794,27 +3765,14 @@ function renderAnixartHeroAndCategoryCards() {
       if (def.st === 'Просмотрено/Прочитано' && frStats.completedFranchises > 0 && frStats.completedFranchises < count) {
         return `${base} · ${frStats.completedFranchises} фр.`;
       }
-      if (def.st === 'Любимое' && favFrVisCount > 0) {
-        return `${base} · ${favFrVisCount} фр.`;
-      }
       return base;
     };
     const computedDefs = LIST_DEFS.map(def => {
       const matched = vis.filter(def.flt);
-      let posterItems = matched.filter(x => isValidPosterUrl(x.poster)).slice(0, 3);
-      if (def.st === 'Любимое' && posterItems.length < 3 && favFrMatchedForProf.length) {
-        const extraPosters = favFrMatchedForProf
-          .map(f => {
-            const pUrl = isValidPosterUrl(f.poster) ? f.poster : (Array.isArray(f.parts) ? (f.parts.find(p => isValidPosterUrl(p?.poster))?.poster || '') : '');
-            return pUrl ? { poster: pUrl, category: f.category || 'Фильм' } : null;
-          })
-          .filter(Boolean);
-        posterItems = [...posterItems, ...extraPosters].slice(0, 3);
-      }
-      const totalCount = def.st === 'Любимое' ? (matched.length + favFrVisCount) : matched.length;
-      return { def, count: totalCount, posterItems };
+      const posterItems = matched.filter(x => isValidPosterUrl(x.poster)).slice(0, 3);
+      return { def, count: matched.length, posterItems };
     });
-    const collageSig = [profStLabels.watching, profStLabels.completed, String(favFrVisCount), ...computedDefs.map(d => d.posterItems.map(x => x.poster).join(','))].join('|');
+    const collageSig = [profStLabels.watching, profStLabels.completed, ...computedDefs.map(d => d.posterItems.map(x => x.poster).join(','))].join('|');
     if (cardsRow.dataset.collageSig === collageSig && cardsRow.children.length === LIST_DEFS.length) {
       computedDefs.forEach(({ def, count }, idx) => {
         const card = cardsRow.children[idx];
@@ -4533,243 +4491,6 @@ function openFavCharsTab() {
 }
 window.renderFavCharsTab = renderFavCharsTab;
 window.openFavCharsTab = openFavCharsTab;
-
-let _favFrEditorParts = [];
-let _favFrEditorMeta = { tmdbCollectionId: '', franchiseKey: '' };
-
-function formatFranchisePartsCountShortRu(cnt) {
-  const n = Math.max(0, Number(cnt) || 0);
-  return `${n} ${pluralRu(n, 'часть', 'части', 'частей')}`;
-}
-
-if ($('favFrQuickAddBtn')) {
-  $('favFrQuickAddBtn').onclick = () => openFavFranchiseModal(null);
-}
-
-function renderFavFrPartsEditorList() {
-  const listEl = $('favFrPartsEditorList');
-  const cntEl = $('favFrPartsCountLbl');
-  if (cntEl) cntEl.textContent = String(_favFrEditorParts.length);
-  if (!listEl) return;
-  listEl.replaceChildren();
-  if (!_favFrEditorParts.length) {
-    const hint = el('div', 'meta', 'Пока нет добавленных частей. Найдите серию выше или добавьте части вручную ниже.');
-    hint.style.cssText = 'font-size:12px;padding:4px 2px';
-    listEl.append(hint);
-    return;
-  }
-  _favFrEditorParts.forEach((p, idx) => {
-    const chip = el('div', 'fav-fr-part-chip');
-    const labelTxt = `${idx + 1}. ${p.title}${p.year ? ` (${p.year})` : ''}`;
-    chip.append(el('span', 'fav-fr-part-chip-txt', labelTxt));
-    const rm = el('button', 'fav-fr-part-chip-rm', '✕');
-    rm.type = 'button';
-    rm.setAttribute('aria-label', `Удалить часть ${p.title}`);
-    rm.onclick = () => {
-      _favFrEditorParts.splice(idx, 1);
-      renderFavFrPartsEditorList();
-    };
-    chip.append(rm);
-    listEl.append(chip);
-  });
-}
-
-function openFavFranchiseModal(editEntry = null) {
-  const modal = $('favFranchiseModal');
-  if (!modal) return;
-  const isEdit = Boolean(editEntry && (editEntry.key || editEntry.title));
-  if ($('favFrFormTitle')) $('favFrFormTitle').textContent = isEdit ? 'Редактировать любимую франшизу' : 'Добавить любимую франшизу';
-  if ($('favFrEditKey')) $('favFrEditKey').value = isEdit ? (editEntry.key || '') : '';
-  if ($('favFrTitleInp')) $('favFrTitleInp').value = editEntry?.title || '';
-  if ($('favFrCategorySel')) $('favFrCategorySel').value = editEntry?.category || 'Фильм';
-  if ($('favFrScopeSel')) $('favFrScopeSel').value = editEntry?.customScope || 'auto';
-  if ($('favFrPosterInp')) $('favFrPosterInp').value = editEntry?.poster || '';
-  if ($('favFrSearchInp')) $('favFrSearchInp').value = '';
-  if ($('favFrSearchResults')) {
-    $('favFrSearchResults').replaceChildren();
-    $('favFrSearchResults').style.display = 'none';
-  }
-  _favFrEditorParts = Array.isArray(editEntry?.parts)
-    ? editEntry.parts.map(p => ({ ...p }))
-    : (Array.isArray(editEntry?.items) ? editEntry.items.map(p => ({ ...p })) : []);
-  _favFrEditorMeta = {
-    tmdbCollectionId: editEntry?.tmdbCollectionId ? String(editEntry.tmdbCollectionId) : '',
-    franchiseKey: editEntry?.franchiseKey ? String(editEntry.franchiseKey) : ''
-  };
-  renderFavFrPartsEditorList();
-  modal.style.display = 'flex';
-  setTimeout(() => $('favFrTitleInp')?.focus(), 40);
-}
-window.openFavFranchiseModal = openFavFranchiseModal;
-
-async function searchFavFranchiseCollections() {
-  const q = ($('favFrSearchInp')?.value || '').trim();
-  const resBox = $('favFrSearchResults');
-  if (!q || !resBox) return;
-  resBox.style.display = 'flex';
-  resBox.replaceChildren(el('div', 'meta', 'Ищем серии фильмов на TMDB…'));
-  try {
-    const tk = typeof getActiveTmdbKey === 'function' ? getActiveTmdbKey() : '';
-    const data = await fetchTmdbJson(
-      `https://api.themoviedb.org/3/search/collection?api_key=${encodeURIComponent(tk)}&query=${encodeURIComponent(q)}&language=ru-RU`,
-      6000
-    );
-    const cols = Array.isArray(data?.results) ? data.results.slice(0, 8) : [];
-    resBox.replaceChildren();
-    if (!cols.length) {
-      resBox.append(el('div', 'meta', 'Серии фильмов не найдены. Вы можете ввести название и части вручную ниже.'));
-      return;
-    }
-    cols.forEach(c => {
-      const row = el('div', 'fav-fr-search-row');
-      const im = el('img');
-      applyPosterImg(im, c.poster_path ? 'https://image.tmdb.org/t/p/w185' + c.poster_path : '', { category: 'Фильм' });
-      const info = el('div');
-      info.style.minWidth = '0';
-      info.append(
-        el('div', 'fav-char-name', c.name || 'Коллекция'),
-        el('div', 'fav-char-en', 'TMDB Серия фильмов')
-      );
-      const acts = el('div', 'fav-fr-search-acts');
-
-      const applyCollectionParts = async (appendMode) => {
-        try {
-          const detail = await fetchTmdbJson(
-            `https://api.themoviedb.org/3/collection/${c.id}?api_key=${encodeURIComponent(tk)}&language=ru-RU`,
-            6000
-          );
-          const rawParts = Array.isArray(detail?.parts) ? detail.parts : [];
-          const sorted = [...rawParts].sort((a, b) => String(a.release_date || '9999').localeCompare(String(b.release_date || '9999')));
-          const mapped = sorted.map(p => ({
-            title: p.title || p.original_title || 'Фильм',
-            titleEn: p.original_title || p.title || '',
-            year: p.release_date ? String(p.release_date).slice(0, 4) : '',
-            format: 'MOVIE',
-            category: 'Фильм',
-            tmdb: 'movie/' + p.id,
-            poster: p.poster_path ? 'https://image.tmdb.org/t/p/w342' + p.poster_path : '',
-            extRating: p.vote_count ? (Number(p.vote_average) || 0).toFixed(1) : '',
-            src: 'TMDB',
-            url: 'https://www.themoviedb.org/movie/' + p.id
-          }));
-          if (appendMode) {
-            const existingKeys = new Set(_favFrEditorParts.map(x => String(x.tmdb || x.title).toLowerCase()));
-            mapped.forEach(mp => {
-              if (!existingKeys.has(String(mp.tmdb || mp.title).toLowerCase())) {
-                _favFrEditorParts.push(mp);
-              }
-            });
-            if (!$('favFrTitleInp').value.trim()) $('favFrTitleInp').value = detail?.name || c.name || '';
-          } else {
-            $('favFrTitleInp').value = detail?.name || c.name || '';
-            $('favFrCategorySel').value = 'Фильм';
-            const colPoster = detail?.poster_path
-              ? 'https://image.tmdb.org/t/p/w500' + detail.poster_path
-              : (c.poster_path ? 'https://image.tmdb.org/t/p/w500' + c.poster_path : (mapped[0]?.poster || ''));
-            if (colPoster) $('favFrPosterInp').value = colPoster;
-            _favFrEditorParts = mapped;
-            _favFrEditorMeta.tmdbCollectionId = String(c.id);
-          }
-          renderFavFrPartsEditorList();
-          toast(appendMode ? `Добавлено частей: ${mapped.length}` : `Загружено частей: ${mapped.length}`);
-        } catch (err) {
-          toast('Не удалось загрузить части серии');
-        }
-      };
-
-      const pickBtn = el('button', 'btn btn-p', 'Выбрать');
-      pickBtn.type = 'button';
-      pickBtn.style.cssText = 'padding:5px 9px;font-size:11.5px';
-      pickBtn.onclick = () => applyCollectionParts(false);
-
-      const appendBtn = el('button', 'btn btn-s', '＋ К текущим');
-      appendBtn.type = 'button';
-      appendBtn.style.cssText = 'padding:5px 9px;font-size:11.5px';
-      appendBtn.title = 'Объединить части с уже добавленными (например, Хоббит + Властелин колец)';
-      appendBtn.onclick = () => applyCollectionParts(true);
-
-      acts.append(pickBtn, appendBtn);
-      row.append(im, info, acts);
-      resBox.append(row);
-    });
-  } catch (e) {
-    resBox.replaceChildren(el('div', 'meta', 'Ошибка поиска TMDB. Можно заполнить поля вручную ниже.'));
-  }
-}
-
-if ($('closeFavFrTopBtn')) $('closeFavFrTopBtn').onclick = () => hideModalElement('favFranchiseModal');
-if ($('cancelFavFrBtn')) $('cancelFavFrBtn').onclick = () => hideModalElement('favFranchiseModal');
-if ($('favFrSearchBtn')) $('favFrSearchBtn').onclick = () => searchFavFranchiseCollections();
-if ($('favFrSearchInp')) {
-  $('favFrSearchInp').onkeydown = e => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      searchFavFranchiseCollections();
-    }
-  };
-}
-if ($('favFrAddPartBtn')) {
-  $('favFrAddPartBtn').onclick = () => {
-    const t = ($('favFrAddPartTitleInp')?.value || '').trim();
-    const y = ($('favFrAddPartYearInp')?.value || '').trim();
-    if (!t) {
-      toast('Введите название части франшизы');
-      $('favFrAddPartTitleInp')?.focus();
-      return;
-    }
-    _favFrEditorParts.push({
-      title: t,
-      year: y,
-      category: $('favFrCategorySel')?.value || 'Фильм'
-    });
-    if ($('favFrAddPartTitleInp')) $('favFrAddPartTitleInp').value = '';
-    if ($('favFrAddPartYearInp')) $('favFrAddPartYearInp').value = '';
-    renderFavFrPartsEditorList();
-  };
-}
-if ($('saveFavFrBtn')) {
-  $('saveFavFrBtn').onclick = () => {
-    const title = ($('favFrTitleInp')?.value || '').trim();
-    if (!title) {
-      toast('Введите название франшизы');
-      $('favFrTitleInp')?.focus();
-      return;
-    }
-    const editKey = ($('favFrEditKey')?.value || '').trim();
-    const pendingPartTitle = ($('favFrAddPartTitleInp')?.value || '').trim();
-    const pendingPartYear = ($('favFrAddPartYearInp')?.value || '').trim();
-    const parts = _favFrEditorParts.slice();
-    if (pendingPartTitle) {
-      parts.push({
-        title: pendingPartTitle,
-        year: pendingPartYear,
-        category: $('favFrCategorySel')?.value || 'Фильм'
-      });
-    }
-    const payload = {
-      key: editKey || '',
-      title,
-      category: $('favFrCategorySel')?.value || 'Фильм',
-      customScope: $('favFrScopeSel')?.value || 'auto',
-      poster: ($('favFrPosterInp')?.value || '').trim(),
-      tmdbCollectionId: _favFrEditorMeta.tmdbCollectionId || '',
-      franchiseKey: _favFrEditorMeta.franchiseKey || '',
-      parts
-    };
-    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.upsertFavoriteFranchise === 'function') {
-      const res = KirokuEngine.upsertFavoriteFranchise(prof.favFranchises, payload, editKey);
-      prof.favFranchises = res.list;
-    } else {
-      prof.favFranchises = [payload, ...(Array.isArray(prof.favFranchises) ? prof.favFranchises : [])];
-    }
-    profCloud();
-    hideModalElement('favFranchiseModal');
-    if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
-    if ($('statusFilter')?.value === 'Любимое' && typeof render === 'function') render(false);
-    if (typeof profStats === 'function') profStats();
-    toast(editKey ? `Франшиза «${title}» обновлена` : `Франшиза «${title}» добавлена в «Любимые тайтлы»`);
-  };
-}
 
 class CharacterSeiyuuManager {
   static cache = new Map();
@@ -5917,10 +5638,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const franchiseSec = el('div'); franchiseSec.style.marginTop = '20px'; franchiseSec.style.display = isManualFp ? 'none' : 'block';
   const franchiseHdrRow = el('div', 'tp-fr-hdr-row');
   const franchiseHdr = el('h3', null, '🌳 Франшиза и порядок просмотра');
-  const tpFrFavBtn = el('button', 'btn btn-s tp-fr-fav-btn');
-  tpFrFavBtn.type = 'button';
-  tpFrFavBtn.style.display = 'none';
-  franchiseHdrRow.append(franchiseHdr, tpFrFavBtn);
+  franchiseHdrRow.append(franchiseHdr);
   const relGrid = el('div', 'tp-rel-grid');
   if (!isManualFp) {
     for (let i = 0; i < 3; i++) {
@@ -6492,85 +6210,11 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     if (isTvSeasonsList) {
       franchiseHdr.textContent = '📺 Сезоны и порядок просмотра';
       if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Сезоны (${relEdges.length})`;
-      tpFrFavBtn.style.display = 'none';
     } else {
       if (mediaMeta?.franchiseTitle) {
         franchiseHdr.textContent = `🌳 Франшиза: ${mediaMeta.franchiseTitle}`;
       }
       if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Франшиза (${relEdges.length})`;
-
-      const nonCurrentParts = [];
-      const selfAdded = Boolean(mediaMeta?.tmdbCollectionId);
-      if (!selfAdded && (activeItem.title || activeItem.titleEn)) {
-        nonCurrentParts.push({
-          title: activeItem.title || activeItem.titleEn,
-          titleEn: activeItem.titleEn || activeItem.en || '',
-          year: activeItem.year || '',
-          format: activeItem.format || '',
-          category: activeItem.category || 'Аниме',
-          tmdb: activeItem.tmdb || '',
-          aniId: Number(activeItem.aniId) || 0,
-          mal: Number(activeItem.mal) || 0,
-          poster: activeItem.poster || '',
-          extRating: activeItem.extRating || activeItem.ext || ''
-        });
-      }
-      relEdges.forEach(edge => {
-        const nd = edge?.node;
-        if (!nd || nd.type === 'TMDB_SEASON') return;
-        const tStr = nd.title?.english || nd.title?.romaji || nd.title?.russian || '';
-        const catStr = nd.type === 'TMDB_MOVIE' ? 'Фильм' : (nd.type === 'ANIME' ? 'Аниме' : (nd.format === 'NOVEL' ? 'Ранобэ' : 'Манга'));
-        nonCurrentParts.push({
-          title: tStr || 'Часть',
-          titleEn: nd.title?.romaji || '',
-          year: nd.startDate?.year ? String(nd.startDate.year) : '',
-          format: nd.format || '',
-          category: catStr,
-          tmdb: nd.tmdb || '',
-          aniId: nd.type !== 'TMDB_MOVIE' ? (Number(nd.id) || 0) : 0,
-          mal: Number(nd.idMal) || 0,
-          poster: isValidPosterUrl(nd.coverImage?.large) ? nd.coverImage.large : '',
-          extRating: nd.averageScore ? (nd.averageScore / 10).toFixed(1) : ''
-        });
-      });
-
-      if (nonCurrentParts.length >= 2) {
-        const frScope = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveFranchiseScopeInfo === 'function')
-          ? KirokuEngine.resolveFranchiseScopeInfo(nonCurrentParts.length)
-          : { label: nonCurrentParts.length === 3 ? 'Трилогия' : 'Франшиза' };
-        const frPayload = {
-          title: mediaMeta?.franchiseTitle || activeItem.title || activeItem.titleEn || 'Франшиза',
-          category: activeItem.category || nonCurrentParts[0]?.category || 'Фильм',
-          tmdbCollectionId: mediaMeta?.tmdbCollectionId || '',
-          poster: activeItem.poster || nonCurrentParts.find(p => p.poster)?.poster || '',
-          partCount: nonCurrentParts.length,
-          parts: nonCurrentParts
-        };
-        const syncTpFrBtn = () => {
-          const matched = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.findMatchingFavoriteFranchise === 'function')
-            ? KirokuEngine.findMatchingFavoriteFranchise(prof.favFranchises, frPayload)
-            : null;
-          tpFrFavBtn.style.display = 'inline-flex';
-          tpFrFavBtn.classList.toggle('is-fav', Boolean(matched));
-          tpFrFavBtn.textContent = matched
-            ? `❤ ${frScope.label} в любимом`
-            : `🤍 ${frScope.label} в любимые`;
-        };
-        syncTpFrBtn();
-        tpFrFavBtn.onclick = () => {
-          if (typeof KirokuEngine === 'undefined' || typeof KirokuEngine.toggleFavoriteFranchise !== 'function') return;
-          const res = KirokuEngine.toggleFavoriteFranchise(prof.favFranchises, frPayload);
-          prof.favFranchises = res.list;
-          profCloud();
-          syncTpFrBtn();
-          if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
-          if ($('statusFilter')?.value === 'Любимое' && typeof render === 'function') render(false);
-          if (typeof profStats === 'function') profStats();
-          toast(res.added
-            ? `«${frPayload.title}» (${frScope.label}) добавлена в «Любимые тайтлы»`
-            : `«${frPayload.title}» убрана из «Любимых тайтлов»`);
-        };
-      }
     }
     franchiseSec.style.display = 'block';
     const ORDER_WEIGHT = { PREQUEL: 1, PARENT: 2, SEQUEL: 3, SIDE_STORY: 4, SPIN_OFF: 5, ADAPTATION: 6, SUMMARY: 7, ALTERNATIVE: 8 };

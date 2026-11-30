@@ -1004,26 +1004,6 @@ html[data-theme=white] .stats-acc-cnt {
 .fav-subtabs-bar .hyb-st-tab {
   flex: 0 1 auto;
 }
-.fav-subtabs-bar .fav-fr-add-inline-btn {
-  margin-left: auto;
-  border: 1px dashed rgba(139, 92, 246, 0.55);
-  color: var(--ach, #c4b5fd);
-  background: rgba(124, 58, 237, 0.12);
-}
-.fav-subtabs-bar .fav-fr-add-inline-btn:hover {
-  border-color: var(--ac);
-  background: rgba(124, 58, 237, 0.24);
-  color: #fff;
-}
-html[data-theme=white] .fav-subtabs-bar .fav-fr-add-inline-btn {
-  color: var(--ac);
-  background: rgba(124, 58, 237, 0.08);
-  border-color: rgba(124, 58, 237, 0.35);
-}
-html[data-theme=white] .fav-subtabs-bar .fav-fr-add-inline-btn:hover {
-  background: rgba(124, 58, 237, 0.16);
-  color: #14161f;
-}
 .fav-char-src {
   font-size: 11px;
   color: var(--mu);
@@ -1134,122 +1114,6 @@ html[data-theme=white] .char-pop-src-btn:hover {
   gap: 8px;
   flex-wrap: wrap;
 }
-.fav-fr-card .fav-char-art {
-  aspect-ratio: 2 / 3;
-}
-.fav-fr-scope-badge {
-  position: absolute;
-  left: 8px;
-  top: 8px;
-  padding: 3px 8px;
-  border-radius: 7px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  background: rgba(15, 18, 28, 0.88);
-  color: #f8fafc;
-  border: 1px solid rgba(167, 139, 250, 0.42);
-  backdrop-filter: blur(6px);
-}
-.fav-fr-scope-badge.is-trilogy {
-  background: rgba(124, 58, 237, 0.9);
-  border-color: rgba(196, 181, 253, 0.45);
-}
-.fav-fr-scope-badge.is-duology {
-  background: rgba(14, 116, 144, 0.9);
-  border-color: rgba(103, 232, 249, 0.4);
-}
-.fav-fr-parts-badge {
-  position: absolute;
-  left: 8px;
-  bottom: 8px;
-  padding: 3px 8px;
-  border-radius: 7px;
-  font-size: 11px;
-  font-weight: 700;
-  background: rgba(10, 12, 20, 0.86);
-  color: #e2e8f0;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-}
-.fav-fr-meta-line {
-  font-size: 11.5px;
-  color: var(--mu);
-  line-height: 1.35;
-}
-.fav-fr-search-res {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-  max-height: 220px;
-  overflow-y: auto;
-  padding: 6px;
-  border-radius: var(--rad);
-  border: 1px solid var(--bd);
-  background: rgba(255, 255, 255, 0.02);
-}
-.fav-fr-search-row {
-  display: grid;
-  grid-template-columns: 36px minmax(0, 1fr) auto;
-  gap: 8px;
-  align-items: center;
-  padding: 5px 6px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(255, 255, 255, 0.03);
-}
-.fav-fr-search-row img {
-  width: 36px;
-  height: 52px;
-  object-fit: cover;
-  border-radius: 5px;
-  background: #1c2029;
-}
-.fav-fr-search-acts {
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-.fav-fr-parts-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 185px;
-  overflow-y: auto;
-  padding: 2px 0;
-}
-.fav-fr-part-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 9px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid var(--bd);
-  font-size: 12.5px;
-}
-.fav-fr-part-chip-txt {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.fav-fr-part-chip-rm {
-  flex-shrink: 0;
-  border: 0;
-  background: transparent;
-  color: var(--mu);
-  cursor: pointer;
-  font-size: 13px;
-  padding: 2px 5px;
-  border-radius: 6px;
-}
-.fav-fr-part-chip-rm:hover {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.14);
-}
 .fr-modal-kicker-row {
   display: flex;
   align-items: center;
@@ -1273,11 +1137,6 @@ html[data-theme=white] .char-pop-src-btn:hover {
   gap: 6px;
   flex-shrink: 0;
 }
-.fr-fav-toggle-btn.is-fav {
-  border-color: rgba(236, 72, 153, 0.55);
-  background: rgba(236, 72, 153, 0.14);
-  color: #f9a8d4;
-}
 .tp-fr-hdr-row {
   display: flex;
   align-items: center;
@@ -1288,16 +1147,6 @@ html[data-theme=white] .char-pop-src-btn:hover {
 }
 .tp-fr-hdr-row h3 {
   margin: 0 !important;
-}
-.tp-fr-fav-btn.is-fav {
-  border-color: rgba(236, 72, 153, 0.55);
-  background: rgba(236, 72, 153, 0.15);
-  color: #f9a8d4;
-}
-html[data-theme=white] .fr-fav-toggle-btn.is-fav,
-html[data-theme=white] .tp-fr-fav-btn.is-fav {
-  color: #be185d;
-  background: rgba(236, 72, 153, 0.1);
 }
 html[data-theme=white] .fr-modal-scope-badge {
   color: #5b21b6;
@@ -2995,19 +2844,6 @@ html[data-theme=white] .alt-name-copy:hover {
 }
 .grid.list .card.is-franchise .pc {
   box-shadow: 0 -2px 0 -1px rgba(124, 92, 255, 0.34);
-}
-.card.is-fav-franchise .fav-fr-card-scope {
-  background: rgba(124, 58, 237, 0.9);
-  color: #fff;
-  border-color: rgba(196, 181, 253, 0.45);
-}
-.card.is-fav-franchise .fav-fr-card-scope.is-duology {
-  background: rgba(14, 116, 144, 0.9);
-  border-color: rgba(103, 232, 249, 0.4);
-}
-.card.is-fav-franchise .fav-fr-card-scope.is-franchise {
-  background: rgba(30, 41, 59, 0.92);
-  border-color: rgba(167, 139, 250, 0.45);
 }
 .fr-modal-kicker {
   font-size: 11.5px;

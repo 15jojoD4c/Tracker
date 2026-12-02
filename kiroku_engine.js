@@ -121,6 +121,8 @@
       localRev = 0,
       itemsCount = 0,
       remoteColCount = null,
+      remoteClearedRev = 0,
+      localAckClearedRev = 0,
       lastFullSyncAt = 0,
       initialProfileHandled = false,
       now = Date.now(),
@@ -134,9 +136,16 @@
     }
 
     const revChanged = Boolean(remoteColRev && Number(remoteColRev) > Number(localRev || 0));
+    const clearedOnOtherDevice = Boolean(
+      remoteClearedRev
+      && Number(remoteClearedRev) > Number(localAckClearedRev || 0)
+      && (remoteColCount === null || Number(remoteColCount) === 0)
+      && itemsCount > 0
+    );
     const emptyNeedPull = itemsCount === 0 && (remoteColCount === null || Number(remoteColCount) > 0 || !lastFullSyncAt);
 
     if (emptyNeedPull) return true;
+    if (clearedOnOtherDevice) return true;
     if (revChanged) return true;
     if (!initialProfileHandled) {
       const cacheStale = !lastFullSyncAt || (now - Number(lastFullSyncAt)) > reconcileMs;
@@ -600,6 +609,222 @@
       return { allowed: false, reason: 'empty_overwrite_blocked' };
     }
     return { allowed: true, reason: 'ok' };
+  }
+
+  function evaluateServerRevBeforeChunkWrite(opts) {
+    const {
+      skipServerRevCheck = false,
+      forceAllowOverwrite = false,
+      serverExists = false,
+      serverFromCache = false,
+      remoteColRev = 0,
+      remoteClearedRev = 0,
+      remoteColCount = null,
+      remoteWriter = '',
+      localKnownRev = 0,
+      localAckClearedRev = 0,
+      sessionWriter = ''
+    } = opts || {};
+    if (skipServerRevCheck || forceAllowOverwrite) {
+      return { action: 'proceed', reason: 'skipped' };
+    }
+    if (serverFromCache) {
+      return { action: 'abort_unverified', reason: 'cached_profile_snapshot' };
+    }
+    if (!serverExists) {
+      return { action: 'proceed', reason: 'no_remote_profile' };
+    }
+    const rRev = Number(remoteColRev || 0);
+    const lRev = Number(localKnownRev || 0);
+    const rCleared = Number(remoteClearedRev || 0);
+    const lAckCleared = Number(localAckClearedRev || 0);
+    const rWriter = String(remoteWriter || '').trim();
+    const sWriter = String(sessionWriter || '').trim();
+    const otherWriter = !sWriter || rWriter !== sWriter;
+    const clearedUnacked = Boolean(
+      rCleared > 0
+      && rCleared > lAckCleared
+      && (remoteColCount === null || Number(remoteColCount) === 0)
+      && otherWriter
+    );
+    if (clearedUnacked || (rRev > lRev && otherWriter)) {
+      return {
+        action: 'sync_before_write',
+        reason: clearedUnacked ? 'remote_cleared_unacked' : 'remote_newer_from_other_writer',
+        remoteColRev: rRev,
+        localKnownRev: lRev,
+        remoteClearedRev: rCleared
+      };
+    }
+    return { action: 'proceed', reason: 'up_to_date' };
+  }
+
+  function computeCollectionWriteRevState(opts) {
+    const {
+      nowMs = Date.now(),
+      currentColRev = 0,
+      currentClearedRev = 0,
+      localAckClearedRev = 0,
+      itemCount = 0,
+      explicitEmptyAllowed = false,
+      forceAllowOverwrite = false,
+      knownCloudCount = null
+    } = opts || {};
+    const revVal = Math.max(
+      1,
+      Number(nowMs) || 0,
+      (Number(currentColRev) || 0) + 1,
+      (Number(currentClearedRev) || 0) + 1
+    );
+    const prevCleared = Math.max(0, Number(currentClearedRev) || 0, Number(localAckClearedRev) || 0);
+    const cnt = Math.max(0, Number(itemCount) || 0);
+    if (cnt === 0) {
+      const explicitClear = Boolean(explicitEmptyAllowed || forceAllowOverwrite);
+      const colClearedRev = explicitClear
+        ? revVal
+        : (knownCloudCount === 0 ? (prevCleared > 0 ? prevCleared : revVal) : prevCleared);
+      return {
+        colRev: revVal,
+        colClearedRev,
+        isAuthoritativeClear: Boolean(colClearedRev > 0)
+      };
+    }
+    return {
+      colRev: revVal,
+      colClearedRev: prevCleared,
+      isAuthoritativeClear: false
+    };
+  }
+
+  function evaluateEmptyCloudReconciliation(opts) {
+    const {
+      prevCount = 0,
+      ownListCount = 0,
+      explicitEmptyLocal = false,
+      profFromServer = false,
+      snapFromCache = false,
+      remoteColCount = null,
+      remoteColRev = 0,
+      remoteClearedRev = 0,
+      localAckClearedRev = 0
+    } = opts || {};
+    const prev = Math.max(0, Number(prevCount) || 0);
+    const own = Math.max(0, Number(ownListCount) || 0);
+    const rColRev = Math.max(0, Number(remoteColRev) || 0);
+    const rClearedRev = Math.max(0, Number(remoteClearedRev) || 0);
+    const lAckCleared = Math.max(0, Number(localAckClearedRev) || 0);
+
+    if (own > 0) {
+      return {
+        action: 'apply_non_empty',
+        reason: 'non_empty_cloud_or_dirty',
+        forceResetLocal: false,
+        shouldClearDirtyChunksFlag: false,
+        ackClearedRev: rClearedRev > lAckCleared ? rClearedRev : 0,
+        updateSyncMetaColRev: true
+      };
+    }
+
+    if (explicitEmptyLocal) {
+      return {
+        action: 'apply_empty',
+        reason: 'explicit_empty_local',
+        forceResetLocal: true,
+        shouldClearDirtyChunksFlag: false,
+        ackClearedRev: Math.max(rClearedRev, lAckCleared),
+        updateSyncMetaColRev: true
+      };
+    }
+
+    const rColCnt = remoteColCount === null || remoteColCount === undefined ? null : Number(remoteColCount);
+    const hasConfirmedClearMarker = Boolean(
+      profFromServer
+      && !snapFromCache
+      && rColCnt === 0
+      && rClearedRev > 0
+      && rClearedRev >= rColRev
+    );
+
+    if (hasConfirmedClearMarker && rClearedRev > lAckCleared) {
+      return {
+        action: 'apply_remote_clear',
+        reason: 'remote_cleared_marker',
+        forceResetLocal: true,
+        shouldClearDirtyChunksFlag: true,
+        ackClearedRev: rClearedRev,
+        updateSyncMetaColRev: true
+      };
+    }
+
+    if (prev === 0) {
+      if (hasConfirmedClearMarker) {
+        return {
+          action: 'apply_remote_clear',
+          reason: 'already_acked_remote_clear',
+          forceResetLocal: true,
+          shouldClearDirtyChunksFlag: true,
+          ackClearedRev: rClearedRev,
+          updateSyncMetaColRev: true
+        };
+      }
+      return {
+        action: 'restore_safety_or_empty',
+        reason: 'no_clear_marker_prev_empty',
+        forceResetLocal: false,
+        shouldClearDirtyChunksFlag: false,
+        ackClearedRev: 0,
+        updateSyncMetaColRev: true
+      };
+    }
+
+    return {
+      action: 'keep_local_protect',
+      reason: 'empty_without_clear_marker',
+      forceResetLocal: false,
+      shouldClearDirtyChunksFlag: false,
+      ackClearedRev: 0,
+      updateSyncMetaColRev: false
+    };
+  }
+
+  function evaluateChunkPermissionDeniedAction(opts) {
+    const {
+      errorCode = '',
+      errorMessage = '',
+      colStorageV2Active = false,
+      alreadyRetriedWithFreshToken = false
+    } = opts || {};
+    const combined = (String(errorCode || '') + ' ' + String(errorMessage || '')).toLowerCase();
+    const isPermissionDenied =
+      combined.includes('permission-denied')
+      || combined.includes('permission_denied')
+      || combined.includes('insufficient permissions');
+    if (!isPermissionDenied) {
+      return {
+        isPermissionDenied: false,
+        shouldRefreshTokenRetry: false,
+        shouldDisableChunkStorage: false,
+        shouldClearChunksDirtyFlag: false,
+        shouldFallbackToLegacy: false
+      };
+    }
+    if (!alreadyRetriedWithFreshToken) {
+      return {
+        isPermissionDenied: true,
+        shouldRefreshTokenRetry: true,
+        shouldDisableChunkStorage: false,
+        shouldClearChunksDirtyFlag: false,
+        shouldFallbackToLegacy: false
+      };
+    }
+    const v2Active = Boolean(colStorageV2Active);
+    return {
+      isPermissionDenied: true,
+      shouldRefreshTokenRetry: false,
+      shouldDisableChunkStorage: !v2Active,
+      shouldClearChunksDirtyFlag: !v2Active,
+      shouldFallbackToLegacy: !v2Active
+    };
   }
 
   // Разбиение чанков на несколько writeBatch-пакетов с безопасным запасом ниже 10 МиБ лимита Firestore
@@ -3171,6 +3396,37 @@
     };
   }
 
+  function evaluateFirebaseAppCheckBootstrap(opts = {}) {
+    if (opts.offlineFallback) {
+      return {
+        enabled: false,
+        reason: 'offline_fallback',
+        siteKey: '',
+        providerMode: '',
+        isTokenAutoRefreshEnabled: false
+      };
+    }
+    const rawKey = String(opts.siteKey || '').trim();
+    if (!rawKey || /^(YOUR_|REPLACE_|TEST_|PLACEHOLDER|TODO|CHANGEME)/i.test(rawKey) || rawKey.length < 20 || /\s/.test(rawKey)) {
+      return {
+        enabled: false,
+        reason: 'missing_or_placeholder_site_key',
+        siteKey: '',
+        providerMode: '',
+        isTokenAutoRefreshEnabled: false
+      };
+    }
+    const rawMode = String(opts.mode || '').trim().toLowerCase();
+    const providerMode = rawMode === 'recaptcha-enterprise' ? 'recaptcha-enterprise' : 'recaptcha-v3';
+    return {
+      enabled: true,
+      reason: 'configured',
+      siteKey: rawKey,
+      providerMode,
+      isTokenAutoRefreshEnabled: opts.isTokenAutoRefreshEnabled !== false
+    };
+  }
+
   // Маршруты API TMDB: прямой домен + проверенные зеркала (работают в РФ без VPN и с CORS)
   const TMDB_API_ROUTES = [
     { id: 'direct', origin: 'https://api.themoviedb.org/3', kind: 'direct' },
@@ -3197,12 +3453,72 @@
     return m ? m[1] : '';
   }
 
+  function extractTmdbApiKeyFromUrl(targetUrl) {
+    const raw = String(targetUrl || '').trim();
+    if (!raw) return '';
+    const m = raw.match(/[?&]api_key=([^&#]*)/i);
+    if (!m) return '';
+    try {
+      return decodeURIComponent(m[1] || '').trim();
+    } catch (e) {
+      return String(m[1] || '').trim();
+    }
+  }
+
+  function replaceTmdbApiKeyInPath(relPath, apiKey = '', stripKey = false) {
+    let raw = String(relPath || '').trim();
+    if (!raw) return '';
+    if (stripKey) {
+      raw = raw.replace(/([?&])api_key=[^&#]*(&?)/gi, (full, sep, trailingAmp) => {
+        if (sep === '?') return trailingAmp ? '?' : '';
+        return trailingAmp ? '&' : '';
+      });
+      raw = raw.replace(/[?&]+$/, '');
+      return raw;
+    }
+    const cleanKey = String(apiKey || '').trim();
+    if (!cleanKey) return raw;
+    const encoded = encodeURIComponent(cleanKey);
+    if (/[?&]api_key=/i.test(raw)) {
+      return raw.replace(/([?&]api_key=)[^&#]*/gi, `$1${encoded}`);
+    }
+    return raw + (raw.includes('?') ? '&' : '?') + 'api_key=' + encoded;
+  }
+
+  function normalizeCustomTmdbProxyOrigin(rawUrl) {
+    const raw = String(rawUrl || '').trim().replace(/\/+$/, '');
+    if (!raw) return '';
+    const m = raw.match(/^(https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^\s?#]*)?|http:\/\/localhost(?::\d+)?(?:\/[^\s?#]*)?|http:\/\/127\.0\.0\.1(?::\d+)?(?:\/[^\s?#]*)?)$/i);
+    return m ? m[1].replace(/\/+$/, '') : '';
+  }
+
   function buildTmdbTransportCandidates(targetUrl, opts = {}) {
     const relPath = extractTmdbApiRelativePath(targetUrl);
+    const mirrorApiKey = String(opts.mirrorApiKey || '').trim();
+    const directApiKey = String(opts.directApiKey || '').trim();
+    const urlApiKey = extractTmdbApiKeyFromUrl(targetUrl);
+    const effectiveDirectKey = directApiKey || urlApiKey;
+    const hasPersonalKey = typeof opts.personalKeyUsed === 'boolean'
+      ? opts.personalKeyUsed
+      : Boolean(effectiveDirectKey && mirrorApiKey && effectiveDirectKey !== mirrorApiKey);
+    const proxyOrigin = normalizeCustomTmdbProxyOrigin(opts.proxyOrigin);
+
     if (!relPath) {
       const clean = String(targetUrl || '').trim();
-      return clean ? [{ id: 'direct', url: clean, kind: 'direct' }] : [];
+      if (!clean) return [];
+      const isDirectDomain = /^https?:\/\/api\.themoviedb\.org\/3(\/|$)/i.test(clean);
+      const finalUrl = (!isDirectDomain && mirrorApiKey)
+        ? replaceTmdbApiKeyInPath(clean, mirrorApiKey, false)
+        : (isDirectDomain && directApiKey ? replaceTmdbApiKeyInPath(clean, directApiKey, false) : clean);
+      if (!isDirectDomain && hasPersonalKey && !mirrorApiKey) return [];
+      return [{
+        id: isDirectDomain ? 'direct' : 'custom',
+        url: finalUrl,
+        kind: isDirectDomain ? 'direct' : 'mirror',
+        usesPersonalKey: Boolean(isDirectDomain && hasPersonalKey && (!mirrorApiKey || effectiveDirectKey !== mirrorApiKey))
+      }];
     }
+
     const preferredId = String(opts.preferredId || '').trim();
     const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
     const blocked = opts.blockedUntil || {};
@@ -3212,11 +3528,47 @@
       return (Number(blocked[id]) || 0) > nowMs;
     };
 
-    const all = TMDB_API_ROUTES.map(r => ({
-      id: r.id,
-      url: r.origin + relPath,
-      kind: r.kind
-    }));
+    const routes = [];
+    if (proxyOrigin) {
+      routes.push({ id: 'proxy', origin: proxyOrigin, kind: 'proxy' });
+    }
+    TMDB_API_ROUTES.forEach(r => routes.push(r));
+
+    const all = [];
+    for (const r of routes) {
+      if (r.kind === 'proxy') {
+        const strippedPath = replaceTmdbApiKeyInPath(relPath, '', true);
+        all.push({
+          id: r.id,
+          url: r.origin + strippedPath,
+          kind: 'proxy',
+          usesPersonalKey: false
+        });
+      } else if (r.kind === 'direct') {
+        const directPath = directApiKey
+          ? replaceTmdbApiKeyInPath(relPath, directApiKey, false)
+          : relPath;
+        all.push({
+          id: r.id,
+          url: r.origin + directPath,
+          kind: 'direct',
+          usesPersonalKey: Boolean(hasPersonalKey && effectiveDirectKey && (!mirrorApiKey || effectiveDirectKey !== mirrorApiKey))
+        });
+      } else {
+        if (hasPersonalKey && !mirrorApiKey) {
+          continue;
+        }
+        const mirrorPath = mirrorApiKey
+          ? replaceTmdbApiKeyInPath(relPath, mirrorApiKey, false)
+          : relPath;
+        all.push({
+          id: r.id,
+          url: r.origin + mirrorPath,
+          kind: r.kind,
+          usesPersonalKey: false
+        });
+      }
+    }
 
     const available = all.filter(c => !isBlocked(c.id));
     const pool = available.length ? available : all;
@@ -3229,6 +3581,45 @@
       }
     }
     return pool;
+  }
+
+  function evaluateTmdbInvalidKeyOutcome(opts = {}) {
+    const isInvalidKey = Boolean(opts.isInvalidKey);
+    const usesPersonalKey = Boolean(opts.usesPersonalKey);
+    const hasOtherCandidates = Boolean(opts.hasOtherCandidates);
+    const alreadyRetriedDefaultKey = Boolean(opts.alreadyRetriedDefaultKey);
+    const routeKind = String(opts.routeKind || 'direct');
+
+    if (!isInvalidKey) {
+      return {
+        shouldDeleteStoredPersonalKey: false,
+        shouldWarnPersonalKey: false,
+        shouldWarnDefaultKey: false,
+        shouldAbortOtherCandidates: false,
+        shouldRetryWithDefaultKey: false,
+        markRouteFailed: true
+      };
+    }
+
+    if (usesPersonalKey) {
+      return {
+        shouldDeleteStoredPersonalKey: false,
+        shouldWarnPersonalKey: true,
+        shouldWarnDefaultKey: false,
+        shouldAbortOtherCandidates: false,
+        shouldRetryWithDefaultKey: !alreadyRetriedDefaultKey,
+        markRouteFailed: false
+      };
+    }
+
+    return {
+      shouldDeleteStoredPersonalKey: false,
+      shouldWarnPersonalKey: false,
+      shouldWarnDefaultKey: !hasOtherCandidates && routeKind !== 'proxy',
+      shouldAbortOtherCandidates: false,
+      shouldRetryWithDefaultKey: false,
+      markRouteFailed: true
+    };
   }
 
   function validateTmdbApiPayload(data) {
@@ -3994,6 +4385,104 @@
     };
   }
 
+  function evaluateLogoutPreFlightPlan(opts) {
+    const {
+      hasUser = true,
+      isLocalUser = false,
+      pendingTotal = 0,
+      dirtyItems = 0,
+      pendingDeletes = 0,
+      dirtyProf = false,
+      dirtyChunks = false,
+      hasPendingTimers = false,
+      isOnline = true,
+      isCloudBlocked = false,
+      itemCount = 0
+    } = opts || {};
+
+    if (!hasUser) {
+      return {
+        mode: 'none',
+        needsPrompt: false,
+        hasPendingQueue: false,
+        canAttemptFlush: false,
+        canDownloadBackup: false,
+        shouldFlushLocalBeforeKeepLogout: false,
+        warnBeforeWipeUnsynced: false
+      };
+    }
+
+    const total = Math.max(0, Number(pendingTotal) || 0)
+      || (Math.max(0, Number(dirtyItems) || 0) + Math.max(0, Number(pendingDeletes) || 0) + (dirtyProf ? 1 : 0) + (dirtyChunks ? 1 : 0));
+    const itemsCnt = Math.max(0, Number(itemCount) || 0);
+
+    if (isLocalUser) {
+      return {
+        mode: 'local_confirm',
+        needsPrompt: true,
+        hasPendingQueue: false,
+        canAttemptFlush: false,
+        canDownloadBackup: itemsCnt > 0,
+        shouldFlushLocalBeforeKeepLogout: Boolean(hasPendingTimers || itemsCnt > 0),
+        warnBeforeWipeUnsynced: false
+      };
+    }
+
+    const hasPendingQueue = total > 0;
+    return {
+      mode: hasPendingQueue ? 'cloud_pending' : 'cloud_clean',
+      needsPrompt: true,
+      hasPendingQueue,
+      canAttemptFlush: Boolean(hasPendingQueue && isOnline && !isCloudBlocked),
+      canDownloadBackup: itemsCnt > 0,
+      shouldFlushLocalBeforeKeepLogout: Boolean(hasPendingTimers || hasPendingQueue || itemsCnt > 0),
+      warnBeforeWipeUnsynced: hasPendingQueue
+    };
+  }
+
+  function collectUserLocalCacheKeysToPurge(uid) {
+    const effUid = String(uid || '').trim();
+    if (!effUid) return { localStorageKeys: [], idbKeys: [] };
+    const localStorageKeys = [
+      'items_' + effUid,
+      'items_' + effUid + '_meta',
+      'prof_' + effUid,
+      'profDirty_' + effUid,
+      'colChunksDirty_' + effUid,
+      'explicitEmptyDelete_' + effUid,
+      'pendingCloudDeletes_' + effUid,
+      'cloudSyncMeta_' + effUid,
+      'cloudQuotaUntil_' + effUid,
+      'lastCloudSync_' + effUid,
+      'safetyBackup_' + effUid,
+      'lastImportMeta_' + effUid,
+      'linkAttemptsMap_' + effUid,
+      'uncertainMatchesCache_' + effUid,
+      'catalogLinkPending_' + effUid,
+      'cloudHadSynced_' + effUid,
+      'localMigrateDeclined_' + effUid,
+      'localMigrateDone_' + effUid,
+      'schemaMigratedV3_' + effUid,
+      'schemaMigratedV4_' + effUid
+    ];
+    const idbKeys = [
+      'items_' + effUid,
+      'items_' + effUid + '_meta',
+      'prof_' + effUid,
+      'explicitEmptyDelete_' + effUid,
+      'pendingCloudDeletes_' + effUid,
+      'cloudSyncMeta_' + effUid,
+      'safetyBackup_' + effUid,
+      'lastImportMeta_' + effUid,
+      'uncertainMatchesCache_' + effUid
+    ];
+    if (effUid === 'local_user') {
+      localStorageKeys.push('localItems', 'localItems_meta', 'offlineItemsCache');
+      idbKeys.push('localItems', 'localItems_meta');
+    }
+    return { localStorageKeys, idbKeys };
+  }
+
   // --- A3: Надёжная синхронизация профиля, подборок и пользовательских настроек ---
   const VALID_PROFILE_THEMES = new Set(['', 'black', 'white', 'neon', 'mocha']);
   const VALID_CARD_STYLES = new Set(['', 'sharp', 'minimal']);
@@ -4168,7 +4657,7 @@
       ...rem
     } = remRaw;
 
-    const SYNC_META_KEYS = ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'schemaMigratedV4'];
+    const SYNC_META_KEYS = ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'];
 
     if (hasLocalDirtyProf) {
       const merged = { ...loc };
@@ -7593,6 +8082,82 @@
     }
   }
 
+  function collectWipeTargetDocIds(opts) {
+    const {
+      uid = '',
+      chunkCount = 0,
+      queriedDocIds = [],
+      localItems = []
+    } = opts || {};
+    const targetUid = String(uid || '').trim();
+    if (!targetUid) return [];
+    const docIds = new Set(['prof_' + targetUid, 'prof_rucache_' + targetUid]);
+    const maxChunks = Math.max(Number(chunkCount) || 0, 6);
+    for (let i = 0; i < maxChunks; i++) {
+      docIds.add(`prof_col_${targetUid}_${i}`);
+    }
+    for (const qId of (Array.isArray(queriedDocIds) ? queriedDocIds : [])) {
+      if (qId) docIds.add(String(qId));
+    }
+    for (const it of (Array.isArray(localItems) ? localItems : [])) {
+      if (!it) continue;
+      if (it._docId) docIds.add(String(it._docId));
+      if (it.id !== undefined && it.id !== null) docIds.add(`${targetUid}_${it.id}`);
+    }
+    return [...docIds].filter(Boolean);
+  }
+
+  async function executeStrictCloudWipe(opts) {
+    const {
+      uid = '',
+      chunkCount = 0,
+      localItems = [],
+      queryOwnServerDocs,
+      deleteDocIdsInBatches
+    } = opts || {};
+    if (!uid) throw new Error('Не указан uid для очистки облака');
+    if (typeof queryOwnServerDocs !== 'function' || typeof deleteDocIdsInBatches !== 'function') {
+      throw new Error('executeStrictCloudWipe requires queryOwnServerDocs and deleteDocIdsInBatches');
+    }
+
+    const readVerified = async () => {
+      const res = await queryOwnServerDocs();
+      if (!res || res.fromCache) {
+        const cacheErr = new Error('Не удалось получить актуальный ответ сервера Firestore для проверки документов.');
+        cacheErr.code = 'unavailable';
+        throw cacheErr;
+      }
+      return Array.isArray(res.docIds) ? [...new Set(res.docIds.filter(Boolean).map(String))] : [];
+    };
+
+    const initialServerIds = await readVerified();
+    const allIds = collectWipeTargetDocIds({
+      uid,
+      chunkCount,
+      queriedDocIds: initialServerIds,
+      localItems
+    });
+    if (allIds.length) {
+      await deleteDocIdsInBatches(allIds);
+    }
+
+    let remainingIds = await readVerified();
+    if (remainingIds.length) {
+      await deleteDocIdsInBatches(remainingIds);
+      remainingIds = await readVerified();
+      if (remainingIds.length) {
+        const leftoverErr = new Error(`В облаке остались неудалённые документы (${remainingIds.length} шт.). Удаление аккаунта прервано.`);
+        leftoverErr.code = 'incomplete-wipe';
+        throw leftoverErr;
+      }
+    }
+
+    return {
+      deletedCount: allIds.length,
+      verifiedEmpty: true
+    };
+  }
+
 
   function pickHigherPriorityMergedStatus(statusA, statusB) {
     const rank = st => {
@@ -7849,6 +8414,10 @@
     resolveBestTitleDescription,
     filterAndListCollections,
     canWriteCollectionChunksToCloud,
+    evaluateServerRevBeforeChunkWrite,
+    computeCollectionWriteRevState,
+    evaluateEmptyCloudReconciliation,
+    evaluateChunkPermissionDeniedAction,
     splitChunksIntoBatches,
     splitOperationsIntoBatches,
     pickFresherLocalItems,
@@ -7937,10 +8506,15 @@
     resolveEmptyCollectionUiState,
     evaluateFirebaseRecoveryReload,
     buildCloudDiagnosticsProfileProbe,
+    evaluateFirebaseAppCheckBootstrap,
     TMDB_API_ROUTES,
     TMDB_IMAGE_MIRROR_HOSTS,
     extractTmdbApiRelativePath,
+    extractTmdbApiKeyFromUrl,
+    replaceTmdbApiKeyInPath,
+    normalizeCustomTmdbProxyOrigin,
     buildTmdbTransportCandidates,
+    evaluateTmdbInvalidKeyOutcome,
     validateTmdbApiPayload,
     extractTmdbImagePath,
     buildTmdbPosterMirrorUrls,
@@ -7964,6 +8538,8 @@
     hasUncommittedCollectionMutations,
     shouldReconcileBeforeCloudFlush,
     computePageExitFlushPlan,
+    evaluateLogoutPreFlightPlan,
+    collectUserLocalCacheKeysToPurge,
     extractNormalizedProfileSettings,
     orderCustomListsForDisplay,
     renameCustomListInOrder,
@@ -8003,6 +8579,8 @@
     planPostWriteDeleteDocIds,
     filterPendingDeletesAgainstActiveItems,
     executeReplaceAllWriteBeforeDelete,
+    collectWipeTargetDocIds,
+    executeStrictCloudWipe,
     pickHigherPriorityMergedStatus,
     stripEditionSuffixesForSearch,
     extractNumberedMovieQueryInfo,

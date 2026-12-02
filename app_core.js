@@ -1,5 +1,5 @@
 // === ЧАСТЬ 1: Ядро, облако Firebase, авторизация, темы, профиль и карточки коллекции (app_core.js) ===
-// Ключ TMDB по умолчанию
+// Публичный резервный ключ TMDB (используется на зеркалах без VPN и при отсутствии серверного прокси или личного ключа)
 const DEFAULT_TMDB_KEY = "ff768a3ef9a051ab90138e3a560e43e8";
 
 // Защита от XSS (экранирование пользовательских строк при вставке)
@@ -432,16 +432,16 @@ function safeCssBgUrl(u) {
   return `url("${clean.replace(/["\\()\r\n]/g, '')}")`;
 }
 
-const firebaseConfig = {
-  apiKey: "AIzaSyCBBC6gBLvCV7Jx1C8NaMheXwqqKPvpnt8",
-  authDomain: "mymediatracker-6e179.firebaseapp.com",
-  projectId: "mymediatracker-6e179",
-  storageBucket: "mymediatracker-6e179.firebasestorage.app",
-  messagingSenderId: "642718397694",
-  appId: "1:642718397694:web:7a4e175ed593cc364961af",
-  measurementId: "G-NKNYFSP981"
-};
+const firebaseConfig = (typeof window !== 'undefined' && window.__FIREBASE_CONFIG__ && typeof window.__FIREBASE_CONFIG__ === 'object')
+  ? window.__FIREBASE_CONFIG__
+  : null;
+if (!firebaseConfig || !firebaseConfig.projectId) {
+  throw new Error('Firebase config missing (window.__FIREBASE_CONFIG__)');
+}
 const app = initializeApp(firebaseConfig);
+if (typeof window !== 'undefined' && typeof window.__initFirebaseAppCheck === 'function' && !window.__FIREBASE_OFFLINE_FALLBACK) {
+  Promise.resolve(window.__initFirebaseAppCheck(app)).catch(() => {});
+}
 const auth = getAuth(app);
 const db = (() => {
   try {
@@ -487,10 +487,13 @@ function dlgOpen(build, okLabel, danger, getVal) {
       res(v);
     };
     dlgDone = done;
-    if ($('dlgCancel')) $('dlgCancel').style.display = '';
+    const ok = $('dlgOk');
+    const cancel = $('dlgCancel');
+    if (ok) { ok.style.display = ''; ok.disabled = false; ok.textContent = okLabel; ok.className = 'btn' + (danger ? ' btn-d' : ''); }
+    if (cancel) { cancel.style.display = ''; cancel.disabled = false; }
     build();
-    const ok = $('dlgOk'); ok.textContent = okLabel; ok.className = 'btn' + (danger ? ' btn-d' : '');
-    ok.onclick = () => done(getVal()); $('dlgCancel').onclick = () => done(null);
+    ok.onclick = () => done(getVal());
+    cancel.onclick = () => done(null);
     m.style.display = 'flex';
   });
 }
@@ -2057,6 +2060,7 @@ let _resumeReconcileInFlight = false;
 let _resumeReconcileQueued = null;
 
 async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hiddenDurationMs = 0) {
+  if (window._accountDeletionInProgress) return;
   if (!user || user.isLocal || !effUid || !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || isCloudQuotaBlocked() || !auth.currentUser) return;
   if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
 
@@ -2112,9 +2116,17 @@ async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hidd
         const localSyncMeta = getCloudSyncMeta(effUid);
         const localRev = Number(localSyncMeta.colRev || prof.colRev || 0);
         const remoteRev = Number(pd.colRev || 0);
+        const remoteClearedRev = Number(pd.colClearedRev || 0);
+        const localAckClearedRev = Number(localSyncMeta.ackClearedRev || 0);
+        const remoteColCount = pd.colCount != null ? Number(pd.colCount) : null;
         const remoteWriter = String(pd.colChunkWriter || '');
         applyServerProfileDocToLocal(effUid, pd, false);
-        if (remoteRev > localRev && remoteWriter !== SESSION_WRITER_ID) {
+        const remoteClearedUnacked = Boolean(
+          remoteClearedRev > 0
+          && remoteClearedRev > localAckClearedRev
+          && (remoteColCount === null || remoteColCount === 0)
+        );
+        if ((remoteClearedUnacked || remoteRev > localRev) && remoteWriter !== SESSION_WRITER_ID) {
           remoteNewerFromOtherDevice = true;
         }
       }
@@ -2127,9 +2139,9 @@ async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hidd
     if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
     if (remoteNewerFromOtherDevice) {
       // syncItemsFromCloud сам объединит удалённые правки с локальными dirty/pendingDeletes и отправит результат в облако!
-      await syncItemsFromCloud(effUid, true);
+      await syncItemsFromCloud(effUid, true, { profFromServer: true });
     } else if (plan.action === 'reconcile_then_flush') {
-      const ok = await flushPendingCloudChanges(false);
+      const ok = await flushPendingCloudChanges(false, { skipServerRevCheck: true });
       if (!ok && navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(effUid);
     } else if (plan.action === 'pull_if_remote_newer') {
       recordLastCloudSyncTimestamp(effUid);
@@ -2401,6 +2413,7 @@ function buildCleanProfPayloadForCloud(uid, allowCoverToast = true) {
 }
 
 async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
+  if (window._accountDeletionInProgress) return false;
   if (!uid || !user || user.isLocal || !isChunkStorageEnabled()) return false;
   const itemsArr = Array.isArray(listToPack) ? listToPack : [];
 
@@ -2439,7 +2452,105 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
     return false;
   }
 
-  const packSnapshot = itemsArr.slice();
+  let packSnapshot = itemsArr.slice();
+  if (!opts.skipServerRevCheck && !opts.forceAllowOverwrite) {
+    try {
+      const pSnap = await readDocResilient(doc(db, 'items', 'prof_' + uid), true, CLOUD_READ_SDK_TIMEOUT_MS);
+      const decision = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateServerRevBeforeChunkWrite === 'function')
+        ? KirokuEngine.evaluateServerRevBeforeChunkWrite({
+            skipServerRevCheck: Boolean(opts.skipServerRevCheck),
+            forceAllowOverwrite: Boolean(opts.forceAllowOverwrite),
+            serverExists: Boolean(pSnap && pSnap.exists()),
+            serverFromCache: Boolean(pSnap && pSnap.metadata?.fromCache),
+            remoteColRev: pSnap && pSnap.exists() ? Number(pSnap.data()?.colRev || 0) : 0,
+            remoteClearedRev: pSnap && pSnap.exists() ? Number(pSnap.data()?.colClearedRev || 0) : 0,
+            remoteColCount: pSnap && pSnap.exists() && pSnap.data()?.colCount != null ? Number(pSnap.data().colCount) : null,
+            remoteWriter: pSnap && pSnap.exists() ? String(pSnap.data()?.colChunkWriter || '') : '',
+            localKnownRev: Number(syncMeta?.colRev || prof?.colRev || 0),
+            localAckClearedRev: Number(syncMeta?.ackClearedRev || 0),
+            sessionWriter: SESSION_WRITER_ID
+          })
+        : { action: 'proceed' };
+
+      if (decision.action === 'abort_unverified') {
+        try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
+        if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
+        setSync();
+        if (opts.throwOnError) {
+          const cacheErr = new Error('Не удалось проверить актуальность версии коллекции на сервере.');
+          cacheErr.code = 'unavailable';
+          throw cacheErr;
+        }
+        return false;
+      }
+
+      if (decision.action === 'sync_before_write') {
+        const pd = pSnap.data();
+        const profConfirmedFromServer = Boolean(pSnap && pSnap.exists() && !pSnap.metadata?.fromCache);
+        applyServerProfileDocToLocal(uid, pd, !profConfirmedFromServer);
+        const syncedOk = await syncItemsFromCloud(uid, true, { deferPostSyncPush: true, profFromServer: profConfirmedFromServer });
+        if (!syncedOk || isInitialCloudSyncBlocked(uid)) {
+          try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
+          if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
+          setSync();
+          if (opts.throwOnError) {
+            const syncErr = new Error('На другом устройстве есть более новые изменения — не удалось завершить сверку перед записью.');
+            syncErr.code = 'unavailable';
+            throw syncErr;
+          }
+          return false;
+        }
+        if (itemsArr !== items && itemsArr.length && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.mergeCloudListWithDirtyLocal === 'function') {
+          const reMerged = KirokuEngine.mergeCloudListWithDirtyLocal(items, itemsArr);
+          items = deduplicateListByIdAndCleanupCloud(reMerged.items.map(fix), false);
+        }
+        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterUnpackedItemsByDeletes === 'function') {
+          items = KirokuEngine.filterUnpackedItemsByDeletes(items, getPendingDeletes(uid), window._recentlyDeletedIds, uid);
+        }
+        packSnapshot = items.slice();
+        if (
+          packSnapshot.length === 0
+          && !explicitEmptyAllowed
+          && !opts.forceAllowOverwrite
+          && Number(prof?.colCount || 0) === 0
+          && Number(prof?.colClearedRev || 0) >= Number(prof?.colRev || 0)
+        ) {
+          const staleDeletes = getPendingDeletes(uid);
+          if (staleDeletes.length) removePendingDeletes(staleDeletes, uid);
+          try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
+          setExplicitEmptyDeletePending(uid, false);
+          flushLocalItemsNow(true);
+          recordLastCloudSyncTimestamp(uid);
+          resetPendingQueueAutoRetry();
+          setSync();
+          return true;
+        }
+      }
+    } catch (probeErr) {
+      const probePermPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateChunkPermissionDeniedAction === 'function')
+        ? KirokuEngine.evaluateChunkPermissionDeniedAction({
+            errorCode: probeErr?.code,
+            errorMessage: probeErr?.message,
+            colStorageV2Active: Boolean(prof?.colStorageV2 || Number(prof?.colChunkCount || 0) > 0),
+            alreadyRetriedWithFreshToken: Boolean(opts._tokenRefreshedRetry)
+          })
+        : { isPermissionDenied: String(probeErr?.code || '').toLowerCase().includes('permission-denied'), shouldRefreshTokenRetry: !opts._tokenRefreshedRetry && String(probeErr?.code || '').toLowerCase().includes('permission-denied') };
+      if (probePermPlan.shouldRefreshTokenRetry && typeof auth !== 'undefined' && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+        try {
+          await withCloudTimeout(auth.currentUser.getIdToken(true), 6000);
+          if (user && !user.isLocal && user.uid === uid && !window._accountDeletionInProgress) {
+            return await saveCollectionChunksToCloud(uid, listToPack, { ...opts, _tokenRefreshedRetry: true });
+          }
+        } catch (refreshErr) {}
+      }
+      try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
+      if (!opts.silent) handleCloudError(probeErr, true);
+      else if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
+      if (opts.throwOnError) throw probeErr;
+      return false;
+    }
+  }
+
   const committedIds = new Set();
   const committedTsMap = new Map();
   const committedPendingDeletes = getPendingDeletes(uid);
@@ -2452,7 +2563,24 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
   });
   const chunks = KirokuEngine.packCollectionChunks(packSnapshot);
   const prevCount = Math.max(0, Number(prof.colChunkCount || 0));
-  const revVal = Date.now();
+  const latestSyncMeta = getCloudSyncMeta(uid);
+  const writeRevState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCollectionWriteRevState === 'function')
+    ? KirokuEngine.computeCollectionWriteRevState({
+        nowMs: Date.now(),
+        currentColRev: Number(prof?.colRev || latestSyncMeta?.colRev || 0),
+        currentClearedRev: Number(prof?.colClearedRev || latestSyncMeta?.colClearedRev || 0),
+        localAckClearedRev: Number(latestSyncMeta?.ackClearedRev || 0),
+        itemCount: packSnapshot.length,
+        explicitEmptyAllowed,
+        forceAllowOverwrite: Boolean(opts.forceAllowOverwrite),
+        knownCloudCount
+      })
+    : {
+        colRev: Date.now(),
+        colClearedRev: packSnapshot.length === 0 ? Date.now() : Number(prof?.colClearedRev || 0)
+      };
+  const revVal = writeRevState.colRev;
+  const nextColClearedRev = Number(writeRevState.colClearedRev || 0);
   try {
     // 1. Готовим батчи чанков, список лишних старых чанков и метаданные профиля prof_${uid}
     const chunkBatches = (typeof KirokuEngine !== 'undefined' && KirokuEngine.splitChunksIntoBatches)
@@ -2487,6 +2615,7 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
       colChunkWriter: SESSION_WRITER_ID,
       colRev: revVal,
       colCount: packSnapshot.length,
+      ...(nextColClearedRev > 0 ? { colClearedRev: nextColClearedRev } : {}),
       schemaMigratedV4: true
     });
     const profMetaBytes = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.utf8ByteLength === 'function')
@@ -2559,17 +2688,23 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
     prof.colChunkWriter = SESSION_WRITER_ID;
     prof.colRev = revVal;
     prof.colCount = packSnapshot.length;
+    if (nextColClearedRev > 0) prof.colClearedRev = nextColClearedRev;
     prof.schemaMigratedV4 = true;
+    const prevAckClearedRev = Number(getCloudSyncMeta(uid)?.ackClearedRev || 0);
     setCloudSyncMeta({
       colRev: revVal,
       colCount: packSnapshot.length,
+      ...(nextColClearedRev > 0 ? {
+        colClearedRev: nextColClearedRev,
+        ackClearedRev: Math.max(prevAckClearedRev, nextColClearedRev)
+      } : {}),
       lastFullSyncAt: Date.now(),
       schemaMigratedV4: true
     }, uid);
     setExplicitEmptyDeletePending(uid, false);
     if (effectiveExtraProf) {
       try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
-      _lastSavedProfJson = JSON.stringify({ ...effectiveExtraProf, lastVisit: 0, colRev: 0, colCount: 0 });
+      _lastSavedProfJson = JSON.stringify({ ...effectiveExtraProf, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
     }
     if (committedPendingDeletes.length) {
       removePendingDeletes(committedPendingDeletes, uid);
@@ -2620,15 +2755,48 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
     }
     return true;
   } catch (err) {
-    const code = String(err?.code || '').toLowerCase();
-    if (code.includes('permission-denied')) {
+    const permPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateChunkPermissionDeniedAction === 'function')
+      ? KirokuEngine.evaluateChunkPermissionDeniedAction({
+          errorCode: err?.code,
+          errorMessage: err?.message,
+          colStorageV2Active: Boolean(prof?.colStorageV2 || Number(prof?.colChunkCount || 0) > 0),
+          alreadyRetriedWithFreshToken: Boolean(opts._tokenRefreshedRetry)
+        })
+      : (() => {
+          const code = String(err?.code || '').toLowerCase();
+          const isPd = code.includes('permission-denied') || code.includes('permission_denied');
+          const v2Active = Boolean(prof?.colStorageV2 || Number(prof?.colChunkCount || 0) > 0);
+          return {
+            isPermissionDenied: isPd,
+            shouldRefreshTokenRetry: isPd && !opts._tokenRefreshedRetry,
+            shouldDisableChunkStorage: isPd && Boolean(opts._tokenRefreshedRetry) && !v2Active,
+            shouldClearChunksDirtyFlag: isPd && Boolean(opts._tokenRefreshedRetry) && !v2Active,
+            shouldFallbackToLegacy: isPd && Boolean(opts._tokenRefreshedRetry) && !v2Active
+          };
+        })();
+
+    if (permPlan.shouldRefreshTokenRetry && typeof auth !== 'undefined' && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+      try {
+        await withCloudTimeout(auth.currentUser.getIdToken(true), 6000);
+        if (user && !user.isLocal && user.uid === uid && !window._accountDeletionInProgress) {
+          return await saveCollectionChunksToCloud(uid, listToPack, { ...opts, _tokenRefreshedRetry: true });
+        }
+      } catch (refreshErr) {}
+    }
+
+    if (permPlan.shouldDisableChunkStorage) {
       _chunkStorageDenied = true;
-      try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
+      if (permPlan.shouldClearChunksDirtyFlag) {
+        try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
+      }
+      setSync();
       return false;
     }
+
     try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
     if (!opts.silent) handleCloudError(err, true);
     else if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
+    setSync();
     if (opts.throwOnError) throw err;
     return false;
   }
@@ -2705,6 +2873,7 @@ function runSerializedChunkWrite(uid, listSnapshot, opts = {}) {
 }
 
 function scheduleChunkCloudSync(immediate = false) {
+  if (window._accountDeletionInProgress) return Promise.resolve(false);
   if (!user || user.isLocal || !isChunkStorageEnabled()) return Promise.resolve(false);
   const uid = user.uid;
   const hasRealChanges = immediate || items.some(x => x && x.dirty) || getPendingDeletes(uid).length > 0;
@@ -2743,33 +2912,73 @@ function scheduleChunkCloudSync(immediate = false) {
   });
 }
 
-function scheduleColRevBump() {
+function scheduleColRevBump(bumpOpts = {}) {
+  if (window._accountDeletionInProgress) return;
   if (!user || user.isLocal) return;
   if (!isInitialCloudSyncDone(user.uid) || isInitialCloudSyncBlocked(user.uid)) return;
-  const nextRev = Date.now();
+  const uid = user.uid;
+  const syncMeta = getCloudSyncMeta(uid);
+  const explicitClear = Boolean(
+    items.length === 0
+    && (bumpOpts.isExplicitEmptyClear || window._explicitEmptyAllowed || isExplicitEmptyDeletePending(uid))
+  );
+  const writeRevState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCollectionWriteRevState === 'function')
+    ? KirokuEngine.computeCollectionWriteRevState({
+        nowMs: Date.now(),
+        currentColRev: Number(prof?.colRev || syncMeta?.colRev || 0),
+        currentClearedRev: Number(prof?.colClearedRev || syncMeta?.colClearedRev || 0),
+        localAckClearedRev: Number(syncMeta?.ackClearedRev || 0),
+        itemCount: items.length,
+        explicitEmptyAllowed: explicitClear,
+        forceAllowOverwrite: explicitClear,
+        knownCloudCount: prof?.colCount != null ? Number(prof.colCount) : null
+      })
+    : {
+        colRev: Date.now(),
+        colClearedRev: explicitClear ? Date.now() : Number(prof?.colClearedRev || 0)
+      };
+  const nextRev = writeRevState.colRev;
+  const nextClearedRev = Number(writeRevState.colClearedRev || 0);
   prof.colRev = nextRev;
   prof.colCount = items.length;
+  if (nextClearedRev > 0) prof.colClearedRev = nextClearedRev;
   prof.colChunkWriter = SESSION_WRITER_ID;
-  setCloudSyncMeta({ colRev: nextRev, colCount: items.length, lastFullSyncAt: Date.now() }, user.uid);
+  setCloudSyncMeta({
+    colRev: nextRev,
+    colCount: items.length,
+    ...(nextClearedRev > 0 ? {
+      colClearedRev: nextClearedRev,
+      ackClearedRev: Math.max(Number(syncMeta?.ackClearedRev || 0), nextClearedRev)
+    } : {}),
+    lastFullSyncAt: Date.now()
+  }, uid);
   profSaveLocal();
   if (isChunkStorageEnabled() && prof.colStorageV2) {
     return;
   }
   if (isCloudWriteBlocked()) {
-    try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}
+    try { localStorage.setItem('profDirty_' + uid, '1'); } catch (e) {}
     return;
   }
   clearTimeout(_colRevBumpTimer);
   _colRevBumpTimer = setTimeout(() => {
-    if (isCloudWriteBlocked() || !isInitialCloudSyncDone(user.uid) || isInitialCloudSyncBlocked(user.uid)) return;
+    if (!user || user.isLocal || user.uid !== uid) return;
+    if (isCloudWriteBlocked() || !isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return;
     const revVal = Number(prof.colRev || Date.now());
-    setCloudSyncMeta({ colRev: revVal, colCount: items.length, lastFullSyncAt: Date.now() }, user.uid);
-    setDoc(doc(db, 'items', 'prof_' + user.uid), {
-      kind: 'profile',
-      isProfile: true,
-      userId: user.uid,
+    const clearedVal = Number(prof.colClearedRev || 0);
+    setCloudSyncMeta({
       colRev: revVal,
       colCount: items.length,
+      ...(clearedVal > 0 ? { colClearedRev: clearedVal } : {}),
+      lastFullSyncAt: Date.now()
+    }, uid);
+    setDoc(doc(db, 'items', 'prof_' + uid), {
+      kind: 'profile',
+      isProfile: true,
+      userId: uid,
+      colRev: revVal,
+      colCount: items.length,
+      ...(clearedVal > 0 ? { colClearedRev: clearedVal } : {}),
       colChunkWriter: SESSION_WRITER_ID,
       schemaMigratedV4: Boolean(prof.schemaMigratedV4)
     }, { merge: true }).catch(err => handleCloudError(err, true));
@@ -2777,6 +2986,7 @@ function scheduleColRevBump() {
 }
 
 const profCloud = (onlyWatchingCheck = false) => {
+  if (window._accountDeletionInProgress) return Promise.resolve(false);
   if (!user) return Promise.resolve(false);
   if (!prof.createdAt) {
     const fbTime = !user.isLocal && user.metadata?.creationTime ? new Date(user.metadata.creationTime).getTime() : 0;
@@ -2809,7 +3019,7 @@ const profCloud = (onlyWatchingCheck = false) => {
       return Promise.resolve(false);
     }
     const cleanProfPayload = buildCleanProfPayloadForCloud(uid, true);
-    const profFingerprint = JSON.stringify({ ...cleanProfPayload, lastVisit: 0, colRev: 0, colCount: 0 });
+    const profFingerprint = JSON.stringify({ ...cleanProfPayload, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
     if (profFingerprint === _lastSavedProfJson) {
       try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
       setSync();
@@ -2843,7 +3053,7 @@ const _cloudSaveChains = new Map();
 const _localPendingWrites = new Map();
 
 const cloudSave = it => {
-  if (!it) return Promise.resolve();
+  if (!it || window._accountDeletionInProgress) return Promise.resolve();
   it.updatedAt = Date.now();
   fix(it);
   if (!user || user.isLocal) {
@@ -3071,7 +3281,8 @@ async function checkMigrateLocalItemsToCloud(manual = false) {
   }
 }
 
-async function flushPendingCloudChanges(showToast = false) {
+async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
+  if (window._accountDeletionInProgress) return false;
   if (!user || user.isLocal || isCloudWriteBlocked()) return false;
   const uid = user.uid;
   if (!isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return false;
@@ -3098,7 +3309,8 @@ async function flushPendingCloudChanges(showToast = false) {
       const ok = await runSerializedChunkWrite(uid, items, {
         silent: !showToast,
         throwOnError: false,
-        extraProfPayload
+        extraProfPayload,
+        skipServerRevCheck: Boolean(flushOpts?.skipServerRevCheck)
       });
       if (ok) {
         if (pendingDeletes.length) removePendingDeletes(pendingDeletes, uid);
@@ -3198,6 +3410,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
     try {
       let ownList = null;
       let loadedFromChunks = false;
+      let profConfirmedFromServer = Boolean(syncOpts && syncOpts.profFromServer);
       const pendingDeletesArr = getPendingDeletes(effUid);
 
       // 1. Быстрая загрузка из компактных чанков (1–2 чтения Firestore на 500+ тайтлов вместо 500 чтений!)
@@ -3214,11 +3427,25 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
           }
         } else {
           try {
-            const unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
-              prefetchedChunks: syncOpts.prefetchedChunks,
-              token: syncOpts.token || '',
-              fastRest: Boolean(syncOpts.fastRest || items.length === 0)
-            });
+            let unpacked = null;
+            try {
+              unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
+                prefetchedChunks: syncOpts.prefetchedChunks,
+                token: syncOpts.token || '',
+                fastRest: Boolean(syncOpts.fastRest || items.length === 0)
+              });
+            } catch (firstChunkErr) {
+              const firstCode = String(firstChunkErr?.code || '').toLowerCase();
+              if (firstCode.includes('permission-denied') && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+                const freshTok = await withCloudTimeout(auth.currentUser.getIdToken(true), 6000).catch(() => '');
+                unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
+                  token: freshTok || syncOpts.token || '',
+                  fastRest: Boolean(syncOpts.fastRest || items.length === 0)
+                });
+              } else {
+                throw firstChunkErr;
+              }
+            }
             if (Array.isArray(unpacked)) {
               // Фильтруем распакованные чанки по pendingDeletes и _recentlyDeletedIds, чтобы удалённые офлайн тайтлы не воскресали!
               const filteredUnpacked = (typeof KirokuEngine !== 'undefined' && KirokuEngine.filterUnpackedItemsByDeletes)
@@ -3229,8 +3456,9 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
             }
           } catch (chunkErr) {
             const code = String(chunkErr?.code || '').toLowerCase();
-            if (code.includes('permission-denied')) _chunkStorageDenied = true;
-            else if (
+            if (code.includes('permission-denied')) {
+              if (!prof.colStorageV2) _chunkStorageDenied = true;
+            } else if (
               isQuotaError(chunkErr)
               || (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldFallbackAfterCloudReadError === 'function' && !KirokuEngine.shouldFallbackAfterCloudReadError(chunkErr))
             ) {
@@ -3268,6 +3496,9 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
           : null;
         if (recoveredProfDoc && (!_cloudProfLoaded || (!snapFromCache && Number(recoveredProfDoc.colRev || 0) > Number(prof.colRev || 0)))) {
           applyServerProfileDocToLocal(effUid, recoveredProfDoc, snapFromCache);
+        }
+        if (recoveredProfDoc && !snapFromCache) {
+          profConfirmedFromServer = true;
         }
 
         // Если в ответе userId==effUid уже есть чанки prof_col_*, распаковываем их только если набор чанков полный!
@@ -3379,9 +3610,58 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
         ownList = KirokuEngine.preserveLocalUploadedPostersOnCloudMerge(ownList, items);
       }
 
+      const syncMetaBefore = getCloudSyncMeta(effUid);
       const explicitEmpty = Boolean(window._explicitEmptyAllowed || isExplicitEmptyDeletePending(effUid));
       const prevCount = items.length;
-      if (!explicitEmpty && prevCount === 0 && ownList.length === 0) {
+      if (
+        !profConfirmedFromServer
+        && !snapFromCache
+        && ownList.length === 0
+        && prevCount > 0
+        && Number(prof.colCount || 0) === 0
+        && Number(prof.colClearedRev || 0) > Number(syncMetaBefore.ackClearedRev || 0)
+        && navigator.onLine
+        && !isCloudQuotaBlocked()
+      ) {
+        try {
+          const verifyProfSnap = await readDocResilient(doc(db, 'items', 'prof_' + effUid), true, CLOUD_READ_SDK_TIMEOUT_MS, { token: syncOpts.token || '' });
+          if (verifyProfSnap && verifyProfSnap.exists() && !verifyProfSnap.metadata?.fromCache) {
+            applyServerProfileDocToLocal(effUid, verifyProfSnap.data(), false);
+            profConfirmedFromServer = true;
+          }
+        } catch (verifyProfErr) {}
+      }
+
+      const emptyPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateEmptyCloudReconciliation === 'function')
+        ? KirokuEngine.evaluateEmptyCloudReconciliation({
+            prevCount,
+            ownListCount: ownList.length,
+            explicitEmptyLocal: explicitEmpty,
+            profFromServer: profConfirmedFromServer,
+            snapFromCache,
+            remoteColCount: prof.colCount != null ? Number(prof.colCount) : null,
+            remoteColRev: Number(prof.colRev || 0),
+            remoteClearedRev: Number(prof.colClearedRev || 0),
+            localAckClearedRev: Number(syncMetaBefore.ackClearedRev || 0)
+          })
+        : {
+            action: ownList.length > 0 ? 'apply_non_empty' : (explicitEmpty ? 'apply_empty' : (prevCount === 0 ? 'restore_safety_or_empty' : 'keep_local_protect')),
+            forceResetLocal: Boolean(explicitEmpty && ownList.length === 0),
+            shouldClearDirtyChunksFlag: false,
+            ackClearedRev: 0,
+            updateSyncMetaColRev: !(!explicitEmpty && prevCount > 0 && ownList.length === 0)
+          };
+
+      if (emptyPlan.action === 'apply_empty' || emptyPlan.action === 'apply_remote_clear') {
+        items = [];
+        loaded = true;
+        if (emptyPlan.shouldClearDirtyChunksFlag) {
+          try { localStorage.removeItem('colChunksDirty_' + effUid); } catch (e) {}
+          if (pendingDeletesArr.length) removePendingDeletes(pendingDeletesArr, effUid);
+        }
+        if (explicitEmpty) setExplicitEmptyDeletePending(effUid, false);
+        saveLocalItems(true);
+      } else if (emptyPlan.action === 'restore_safety_or_empty') {
         const sb = await idbVault.get(getUidStorageKey('safetyBackup'));
         if (Array.isArray(sb) && sb.length > 0 && items.length === 0) {
           items = deduplicateListByIdAndCleanupCloud(sb.filter(isTitleDoc).map(fix), false);
@@ -3392,7 +3672,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
           items = [];
           loaded = true;
         }
-      } else if (!explicitEmpty && prevCount > 0 && ownList.length === 0) {
+      } else if (emptyPlan.action === 'keep_local_protect') {
         loaded = true;
       } else {
         items = ownList;
@@ -3403,9 +3683,15 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       // Первичная облачная синхронизация успешно завершена и слита с локальными dirty-правками — снимаем блокировку записи чанков
       markInitialCloudSyncDone(effUid);
 
+      const nextAckClearedRev = Math.max(
+        Number(syncMetaBefore.ackClearedRev || 0),
+        Number(emptyPlan.ackClearedRev || 0)
+      );
       setCloudSyncMeta({
         lastFullSyncAt: Date.now(),
-        colRev: Number(prof.colRev || 0),
+        ...(emptyPlan.updateSyncMetaColRev ? { colRev: Number(prof.colRev || 0) } : {}),
+        ...(Number(prof.colClearedRev || 0) > 0 ? { colClearedRev: Number(prof.colClearedRev || 0) } : {}),
+        ...(nextAckClearedRev > 0 ? { ackClearedRev: nextAckClearedRev } : {}),
         colCount: items.length
       }, effUid);
 
@@ -3417,12 +3703,14 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       } catch (e) {}
 
       // Если загрузили старым способом (500 отдельных доков), 1 раз упаковываем в компактные чанки, чтобы все будущие загрузки стоили 1–2 чтения!
-      if (!loadedFromChunks && isChunkStorageEnabled() && items.length > 0 && !isCloudWriteBlocked()) {
-        const extraProfPayload = hasDirtyProf ? buildCleanProfPayloadForCloud(effUid, false) : null;
-        const packedOk = await runSerializedChunkWrite(effUid, items, { silent: true, extraProfPayload }).catch(() => false);
-        if (packedOk && pendingDeletesArr.length) removePendingDeletes(pendingDeletesArr, effUid);
-      } else if (dirtyMergedNeedsPush > 0 || pendingDeletesArr.length || hasDirtyChunks || hasDirtyProf) {
-        await flushPendingCloudChanges(false);
+      if (!syncOpts?.deferPostSyncPush) {
+        if (!loadedFromChunks && isChunkStorageEnabled() && items.length > 0 && !isCloudWriteBlocked()) {
+          const extraProfPayload = hasDirtyProf ? buildCleanProfPayloadForCloud(effUid, false) : null;
+          const packedOk = await runSerializedChunkWrite(effUid, items, { silent: true, extraProfPayload, skipServerRevCheck: true }).catch(() => false);
+          if (packedOk && pendingDeletesArr.length) removePendingDeletes(pendingDeletesArr, effUid);
+        } else if (dirtyMergedNeedsPush > 0 || pendingDeletesArr.length || hasDirtyChunks || hasDirtyProf) {
+          await flushPendingCloudChanges(false, { skipServerRevCheck: true });
+        }
       }
 
       if (!profTried) {
@@ -3572,7 +3860,7 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
       }
       if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
       // Сначала загружаем и сливаем облако с локальными dirty-правками, затем гарантируем отправку оставшейся очереди
-      const manualSyncOk = await syncItemsFromCloud(effUid, true, { prefetchedChunks, token: cachedToken, fastRest: true });
+      const manualSyncOk = await syncItemsFromCloud(effUid, true, { prefetchedChunks, token: cachedToken, fastRest: true, profFromServer: serverProfReadOk });
       if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
       const serverConfirmed = Boolean(
         manualSyncOk
@@ -3666,7 +3954,13 @@ async function hydrateLocalSessionView(uObj) {
 
     await hydratePendingDeletesFromIdb(effUid);
     let cachedLocal = await loadLocalItemsAsync(effUid);
-    if (!cachedLocal.length && !isExplicitEmptyDeletePending(effUid)) {
+    const hydrateSyncMeta = getCloudSyncMeta(effUid);
+    const hydrateClearedEmpty = Boolean(
+      Number(hydrateSyncMeta.colClearedRev || 0) > 0
+      && Number(hydrateSyncMeta.ackClearedRev || 0) >= Number(hydrateSyncMeta.colClearedRev || 0)
+      && Number(hydrateSyncMeta.colCount || 0) === 0
+    );
+    if (!cachedLocal.length && !isExplicitEmptyDeletePending(effUid) && !hydrateClearedEmpty) {
       const sb = await idbVault.get('safetyBackup_' + effUid);
       if (Array.isArray(sb) && sb.length) cachedLocal = sb.filter(isTitleDoc).map(fix);
     }
@@ -3710,7 +4004,7 @@ function applyServerProfileDocToLocal(effUid, pd, isFromCache = false) {
     const localCoverColBackup = prof.coverColor || 0;
     const { isProfile, kind: _k, userId: _u, _docId, statsSummary, friends: _fr, ...rest } = pd;
     if (hasLocalDirtyProf) {
-      ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'schemaMigratedV4'].forEach(k => {
+      ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'].forEach(k => {
         if (rest[k] !== undefined) prof[k] = rest[k];
       });
       if ((!Array.isArray(prof.customLists) || !prof.customLists.length) && Array.isArray(rest.customLists) && rest.customLists.length) {
@@ -3738,7 +4032,7 @@ function applyServerProfileDocToLocal(effUid, pd, isFromCache = false) {
   if (!hasLocalDirtyProf) {
     const safeProfSnapshot = stripUndefinedDeep({ ...prof, kind: 'profile', isProfile: true, userId: effUid });
     delete safeProfSnapshot.email; delete safeProfSnapshot.ownerEmail; delete safeProfSnapshot.statsSummary; delete safeProfSnapshot.friends;
-    _lastSavedProfJson = JSON.stringify({ ...safeProfSnapshot, lastVisit: 0, colRev: 0, colCount: 0 });
+    _lastSavedProfJson = JSON.stringify({ ...safeProfSnapshot, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
   }
   profSaveLocal(true);
   if (restoredVisuals && !isCloudWriteBlocked() && !isFromCache) profCloud();
@@ -3803,7 +4097,7 @@ async function forcePullProfileAndCollectionFromServer(effUid, sessionToken) {
     await Promise.allSettled(specChunkTasks);
   }
   if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
-  const syncedOk = await syncItemsFromCloud(effUid, true, { prefetchedChunks, token: cachedToken, fastRest: isColdEmpty });
+  const syncedOk = await syncItemsFromCloud(effUid, true, { prefetchedChunks, token: cachedToken, fastRest: isColdEmpty, profFromServer: serverProfReadOk });
   if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
   if (!syncedOk || !isInitialCloudSyncDone(effUid) || isInitialCloudSyncBlocked(effUid)) return false;
   const profConfirmedFromServer = Boolean(serverProfReadOk || (_cloudProfLoaded && !cloudAccessError));
@@ -3944,6 +4238,7 @@ function scheduleInitialCloudLoadRetry(effUid, sessionToken, onDone) {
 }
 
 function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = false) {
+  if (window._accountDeletionInProgress) return;
   if (!effUid || sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
   // Перед созданием нового onSnapshot гарантированно отписываем предыдущий слушатель
   if (unsub) { unsub(); unsub = null; }
@@ -3975,12 +4270,14 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
 
       const localSyncMeta = getCloudSyncMeta(effUid);
       let remoteColRev = 0;
+      let remoteClearedRev = 0;
       let remoteColCount = null;
 
       if (pSnap.exists()) {
         const pd = pSnap.data();
         applyServerProfileDocToLocal(effUid, pd, isFromCache);
         remoteColRev = Number(pd.colRev || 0);
+        remoteClearedRev = Number(pd.colClearedRev || 0);
         remoteColCount = (pd.colCount != null) ? Number(pd.colCount) : null;
       } else {
         // Если снимок пришёл из локального кэша и документа профиля ещё нет — при пустой коллекции и онлайне принудительно читаем с сервера!
@@ -4010,6 +4307,7 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
 
       const lastFullSyncAt = Number(localSyncMeta.lastFullSyncAt || 0);
       const localRev = Number(localSyncMeta.colRev || 0);
+      const localAckClearedRev = Number(localSyncMeta.ackClearedRev || 0);
       const remoteWriter = pSnap.exists() ? String(pSnap.data()?.colChunkWriter || '') : '';
       const hasPendingWrites = Boolean(pSnap.metadata && pSnap.metadata.hasPendingWrites);
       const shouldPull = typeof KirokuEngine !== 'undefined'
@@ -4021,6 +4319,8 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
             localRev,
             itemsCount: items.length,
             remoteColCount,
+            remoteClearedRev,
+            localAckClearedRev,
             lastFullSyncAt,
             initialProfileHandled,
             reconcileMs: 7 * 24 * 3600 * 1000
@@ -4035,7 +4335,7 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
           setSync();
           render();
         }
-        const syncedOk = await syncItemsFromCloud(effUid, wasEmpty);
+        const syncedOk = await syncItemsFromCloud(effUid, wasEmpty, { profFromServer: !isFromCache && pSnap.exists() });
         if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
         const serverConfirmedEmpty = !isFromCache && Number(prof.colCount || 0) === 0 && Number(prof.colChunkCount || 0) === 0;
         const fullyLoaded = Boolean(syncedOk && isInitialCloudSyncDone(effUid) && !isInitialCloudSyncBlocked(effUid) && (items.length > 0 || serverConfirmedEmpty));
@@ -4284,8 +4584,10 @@ $('emailResetBtn').onclick = async () => {
 };
 
 function resetSessionMemoryState() {
+  window._accountDeletionInProgress = false;
   window._explicitEmptyAllowed = false;
   window._migrationRetriedOnEmpty = false;
+  _chunkStorageDenied = false;
   _initialCloudSyncDoneUid = '';
   _initialCloudSyncBlockedUid = '';
   _cloudSyncInFlight = null;
@@ -4308,7 +4610,72 @@ function resetSessionMemoryState() {
   if ($('favSectionTabs')) $('favSectionTabs').style.display = 'none';
 }
 
-$('logoutBtn').onclick = async () => {
+async function suspendCloudSyncForAccountDeletion() {
+  window._accountDeletionInProgress = true;
+  _cloudSessionToken++;
+  if (unsub) {
+    try { unsub(); } catch (e) {}
+    unsub = null;
+  }
+  stopInitialCloudSyncRetries();
+  resetPendingQueueAutoRetry();
+  clearTimeout(_colRevBumpTimer);
+  _colRevBumpTimer = 0;
+  if (_chunkSyncTimer) {
+    clearTimeout(_chunkSyncTimer);
+    _chunkSyncTimer = 0;
+  }
+  if (_chunkSyncTimerResolve) {
+    const prevResolve = _chunkSyncTimerResolve;
+    _chunkSyncTimerResolve = null;
+    try { prevResolve(false); } catch (e) {}
+  }
+  if (typeof uiT !== 'undefined' && uiT) {
+    clearTimeout(uiT);
+    uiT = 0;
+  }
+  clearTimeout(_saveLocalItemsTimer);
+  _saveLocalItemsTimer = 0;
+  clearTimeout(_profLocalTimer);
+  _profLocalTimer = 0;
+  if (typeof _cloudSaveTimers !== 'undefined' && _cloudSaveTimers.size) {
+    _cloudSaveTimers.forEach(entry => {
+      try { clearTimeout(entry.timer); } catch (e) {}
+      try { entry.resolve(false); } catch (e) {}
+    });
+    _cloudSaveTimers.clear();
+  }
+  await Promise.allSettled([_chunkSyncInFlight, _cloudSyncInFlight, _initialCloudAttemptInFlight].filter(Boolean));
+}
+
+function resumeCloudSyncAfterAbortedAccountDeletion(uid) {
+  window._accountDeletionInProgress = false;
+  if (!uid || !user || user.isLocal || user.uid !== uid || !auth.currentUser) return;
+  if (!unsub && _activeCloudSessionUid === uid && typeof attachCloudProfileListener === 'function') {
+    attachCloudProfileListener(uid, _cloudSessionToken, isInitialCloudSyncDone(uid));
+  }
+}
+
+async function performAccountLogoutCleanup({ wipeLocal = false, targetUid = '' } = {}) {
+  clearTimeout(_saveLocalItemsTimer);
+  _saveLocalItemsTimer = 0;
+  clearTimeout(uiT);
+  uiT = 0;
+  clearTimeout(_colRevBumpTimer);
+  _colRevBumpTimer = 0;
+  clearTimeout(_chunkSyncTimer);
+  _chunkSyncTimer = 0;
+
+  if (!wipeLocal && targetUid) {
+    if (_localItemsDirty) flushLocalItemsNow(false);
+    profSaveLocal(true);
+  }
+  _localItemsDirty = false;
+
+  if (typeof closeAll === 'function') {
+    try { closeAll(true); } catch (e) {}
+  }
+
   try {
     localStorage.removeItem('useLocalMode');
     localStorage.removeItem('lastCloudUid');
@@ -4316,6 +4683,7 @@ $('logoutBtn').onclick = async () => {
     localStorage.removeItem('lastCloudName');
     sessionStorage.removeItem('kiroku_open_title_v1');
   } catch (e) {}
+
   _cloudSessionToken++;
   if (unsub) { unsub(); unsub = null; }
   _activeCloudSessionUid = '';
@@ -4326,9 +4694,231 @@ $('logoutBtn').onclick = async () => {
   resetSessionMemoryState();
   resetProfObjectToDefault();
   user = null; items = []; loaded = false;
+
+  if (wipeLocal && targetUid) {
+    if (typeof window.purgeUserLocalCaches === 'function') {
+      try { await window.purgeUserLocalCaches(targetUid); } catch (e) {}
+    } else if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectUserLocalCacheKeysToPurge === 'function') {
+      const p = KirokuEngine.collectUserLocalCacheKeysToPurge(targetUid);
+      p.localStorageKeys.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+      await Promise.allSettled(p.idbKeys.map(k => idbVault.del(k)));
+    }
+  }
+
   renderCloudStatusBanner();
   try { await signOut(auth); } catch (e) {}
-  $('appScreen').style.display = 'none'; $('authScreen').style.display = 'flex';
+  $('appScreen').style.display = 'none';
+  $('authScreen').style.display = 'flex';
+  if (wipeLocal) toast('Выход выполнен, локальные данные на этом устройстве очищены.');
+}
+
+function showLogoutPreFlightDialog(plan, pendingCounts) {
+  return new Promise(resolve => {
+    if (dlgDone) dlgDone(null);
+    const m = $('dlgModal');
+    const okBtn = $('dlgOk');
+    const cancelBtn = $('dlgCancel');
+    let settled = false;
+    const done = val => {
+      if (dlgDone !== done || settled) return;
+      settled = true;
+      dlgDone = null;
+      if (okBtn) okBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      hideModalElement(m);
+      resolve(val);
+    };
+    dlgDone = done;
+
+    const titleEl = $('dlgTitle');
+    const textEl = $('dlgText');
+    const bodyEl = $('dlgBody');
+    bodyEl.replaceChildren();
+
+    if (okBtn) { okBtn.style.display = ''; okBtn.disabled = false; }
+    if (cancelBtn) { cancelBtn.style.display = ''; cancelBtn.disabled = false; cancelBtn.textContent = 'Отмена'; }
+
+    const wipeWrap = el('label', null);
+    wipeWrap.style.cssText = 'display:flex;flex-wrap:nowrap;gap:10px;align-items:flex-start;cursor:pointer;font-size:13px;line-height:1.4;user-select:none';
+    const wipeChk = document.createElement('input');
+    wipeChk.type = 'checkbox';
+    wipeChk.id = 'logoutWipeLocalChk';
+    wipeChk.style.cssText = 'margin:2px 0 0;flex-shrink:0;width:16px;height:16px';
+    const wipeText = el('span', null, plan.mode === 'local_confirm'
+      ? 'Стереть локальную коллекцию и настройки на этом устройстве'
+      : 'Стереть локальный кэш этого аккаунта на данном устройстве (для общего ПК/телефона)');
+    wipeText.style.cssText = 'flex:1;min-width:0';
+    wipeWrap.append(wipeChk, wipeText);
+
+    const statusBox = el('div', 'meta');
+    statusBox.id = 'logoutSyncStatus';
+    statusBox.style.cssText = 'display:none;font-size:12.5px;line-height:1.45;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
+
+    const extraRow = el('div', 'row');
+    extraRow.style.cssText = 'gap:8px;flex-wrap:wrap';
+
+    let backupBtn = null;
+    if (plan.canDownloadBackup && typeof window.exportData === 'function') {
+      backupBtn = el('button', 'btn btn-s', '💾 Скачать бэкап (JSON)');
+      backupBtn.type = 'button';
+      backupBtn.onclick = () => {
+        try {
+          window.exportData();
+          statusBox.style.display = 'block';
+          statusBox.style.color = 'var(--ok, #4ade80)';
+          statusBox.textContent = '✓ Резервная копия (.json) скачана.';
+        } catch (e) {}
+      };
+      extraRow.append(backupBtn);
+    }
+
+    let skipFlushBtn = null;
+    let confirmUnsafeWipe = false;
+
+    if (plan.mode === 'cloud_pending') {
+      const breakdown = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
+        ? KirokuEngine.formatPendingQueueBreakdownRu(pendingCounts)
+        : `несинхронизированные изменения (${pendingCounts.total})`;
+      titleEl.textContent = 'Несинхронизированные изменения';
+      textEl.textContent = `В очереди перед выходом: ${breakdown}.\nЛучше отправить их в облако до выхода, чтобы они сразу появились на других устройствах.`;
+
+      skipFlushBtn = el('button', 'btn btn-s', 'Выйти без отправки');
+      skipFlushBtn.type = 'button';
+      skipFlushBtn.onclick = () => {
+        if (wipeChk.checked && !confirmUnsafeWipe) {
+          confirmUnsafeWipe = true;
+          skipFlushBtn.className = 'btn btn-d';
+          skipFlushBtn.textContent = '⚠ Точно стереть неотправленное?';
+          statusBox.style.display = 'block';
+          statusBox.style.color = 'var(--red, #f87171)';
+          statusBox.textContent = 'Несинхронизированные правки ещё не в облаке — при очистке устройства они будут потеряны! Нажми ещё раз для подтверждения или сними галочку.';
+          return;
+        }
+        done({ wipeLocal: wipeChk.checked, skippedFlush: true });
+      };
+      extraRow.append(skipFlushBtn);
+
+      wipeChk.onchange = () => {
+        confirmUnsafeWipe = false;
+        if (skipFlushBtn) {
+          skipFlushBtn.className = 'btn btn-s';
+          skipFlushBtn.textContent = 'Выйти без отправки';
+        }
+        if (wipeChk.checked) {
+          statusBox.style.display = 'block';
+          statusBox.style.color = 'var(--sub)';
+          statusBox.textContent = 'Локальные данные будут удалены с этого устройства только после успешной отправки очереди.';
+        } else if (statusBox.textContent.includes('Локальные данные будут удалены')) {
+          statusBox.style.display = 'none';
+        }
+      };
+
+      okBtn.textContent = 'Отправить в облако и выйти';
+      okBtn.className = 'btn';
+      okBtn.onclick = async () => {
+        okBtn.disabled = true;
+        cancelBtn.disabled = true;
+        if (skipFlushBtn) skipFlushBtn.disabled = true;
+        if (backupBtn) backupBtn.disabled = true;
+        statusBox.style.display = 'block';
+        statusBox.style.color = 'var(--sub)';
+        statusBox.textContent = '⏳ Отправка изменений в облако...';
+        let flushedOk = false;
+        try {
+          flushedOk = await triggerOneClickPendingFlush();
+        } catch (e) {
+          flushedOk = false;
+        }
+        if (settled || dlgDone !== done) return;
+        const leftNow = getUnsyncedPendingCounts();
+        if (flushedOk && leftNow.total === 0) {
+          done({ wipeLocal: wipeChk.checked, flushed: true });
+          return;
+        }
+        okBtn.disabled = false;
+        cancelBtn.disabled = false;
+        if (skipFlushBtn) skipFlushBtn.disabled = false;
+        if (backupBtn) backupBtn.disabled = false;
+        okBtn.textContent = '🔄 Повторить отправку';
+        statusBox.style.color = 'var(--red, #f87171)';
+        statusBox.textContent = navigator.onLine
+          ? 'Не удалось отправить все изменения в облако. Повтори попытку, скачай бэкап (JSON) или нажми «Выйти без отправки» (кэш останется в браузере).'
+          : 'Нет подключения к сети. Подключи интернет, скачай бэкап (JSON) или нажми «Выйти без отправки» (кэш останется в браузере).';
+      };
+    } else if (plan.mode === 'local_confirm') {
+      titleEl.textContent = 'Выход из локального режима';
+      textEl.textContent = 'Коллекция хранится только в памяти этого браузера. Ты можешь выйти к экрану входа с сохранением записей или стереть локальные данные на общем устройстве.';
+      const syncBtnLook = () => {
+        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть данные' : 'Выйти к экрану входа';
+        okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
+      };
+      wipeChk.onchange = syncBtnLook;
+      syncBtnLook();
+      okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
+    } else {
+      titleEl.textContent = 'Выход из аккаунта';
+      textEl.textContent = 'Все изменения синхронизированы с облаком.\nЕсли ты на общем устройстве, отметь очистку локального кэша ниже.';
+      const syncBtnLook = () => {
+        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть кэш' : 'Выйти';
+        okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
+      };
+      wipeChk.onchange = syncBtnLook;
+      syncBtnLook();
+      okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
+    }
+
+    bodyEl.append(wipeWrap);
+    if (extraRow.children.length) bodyEl.append(extraRow);
+    bodyEl.append(statusBox);
+    cancelBtn.onclick = () => done(null);
+    m.style.display = 'flex';
+  });
+}
+
+let _logoutFlowInFlight = false;
+$('logoutBtn').onclick = async () => {
+  if (_logoutFlowInFlight) return;
+  _logoutFlowInFlight = true;
+  try {
+    const targetUid = (user && user.uid) ? String(user.uid) : '';
+    const isLocalUser = Boolean(!user || user.isLocal);
+    const pendingCounts = (!isLocalUser && typeof getUnsyncedPendingCounts === 'function')
+      ? getUnsyncedPendingCounts()
+      : { dirtyItems: 0, pendingDeletes: 0, dirtyProf: false, dirtyChunks: false, total: 0 };
+    const hasPendingTimers = Boolean(
+      _localItemsDirty
+      || _saveLocalItemsTimer
+      || uiT
+      || _chunkSyncTimer
+      || _colRevBumpTimer
+    );
+    const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateLogoutPreFlightPlan === 'function')
+      ? KirokuEngine.evaluateLogoutPreFlightPlan({
+          hasUser: Boolean(user),
+          isLocalUser,
+          pendingTotal: pendingCounts.total,
+          dirtyItems: pendingCounts.dirtyItems,
+          pendingDeletes: pendingCounts.pendingDeletes,
+          dirtyProf: pendingCounts.dirtyProf,
+          dirtyChunks: pendingCounts.dirtyChunks,
+          hasPendingTimers,
+          isOnline: navigator.onLine,
+          isCloudBlocked: Boolean(typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()),
+          itemCount: items.length
+        })
+      : { mode: pendingCounts.total > 0 ? 'cloud_pending' : (isLocalUser ? 'local_confirm' : 'cloud_clean'), needsPrompt: Boolean(user) };
+
+    if (!plan.needsPrompt || plan.mode === 'none') {
+      await performAccountLogoutCleanup({ wipeLocal: false, targetUid });
+      return;
+    }
+
+    const choice = await showLogoutPreFlightDialog(plan, pendingCounts);
+    if (!choice) return;
+    await performAccountLogoutCleanup({ wipeLocal: Boolean(choice.wipeLocal), targetUid });
+  } finally {
+    _logoutFlowInFlight = false;
+  }
 };
 
 let _appStarted = false;
@@ -7330,6 +7920,7 @@ const flushPendingUiProfileSync = () => {
   return profCloud(false);
 };
 const uiSync = () => {
+  if (window._accountDeletionInProgress) return;
   if (typeof window.refreshDataModalTimestamps === 'function') { try { window.refreshDataModalTimestamps(); } catch (e) {} }
   if (user && !user.isLocal) {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}

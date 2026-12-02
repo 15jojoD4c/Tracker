@@ -281,10 +281,12 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
             await track(b.commit());
             if (typeof removePendingDeletes === 'function') removePendingDeletes(chunk, user.uid);
           }
+          if (typeof scheduleColRevBump === 'function') {
+            scheduleColRevBump({ isExplicitEmptyClear: isNowEmpty });
+          }
           if (isNowEmpty && typeof setExplicitEmptyDeletePending === 'function') {
             setExplicitEmptyDeletePending(user.uid, false);
           }
-          if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
           setSync();
         } catch (e) {
           if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
@@ -519,6 +521,11 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   });
 
   // Готовим итоговый список коллекции заранее, чтобы при активном чанковом хранилище записать его через saveCollectionChunksToCloud
+  if (!replaceAll) {
+    const impSyncTs = Date.now();
+    finalAdd.forEach(it => { it.dirty = true; it.updatedAt = Math.max(Number(it.updatedAt || 0), impSyncTs); });
+    enrichedExisting.forEach(it => { it.dirty = true; it.updatedAt = Math.max(Number(it.updatedAt || 0), impSyncTs); });
+  }
   const enrichedById = new Map(enrichedExisting.map(c => [String(c.id), c]));
   const nextCollectionPreview = deduplicateListByIdAndCleanupCloud(
     replaceAll
@@ -548,6 +555,11 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       return;
     }
 
+    const isExplicitEmptyReplace = Boolean(replaceAll && nextCollectionPreview.length === 0);
+    if (isExplicitEmptyReplace) {
+      window._explicitEmptyAllowed = true;
+      if (typeof setExplicitEmptyDeletePending === 'function') setExplicitEmptyDeletePending(user.uid, true);
+    }
     try {
       const useChunkMode = typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled();
       let chunkSaved = false;
@@ -745,9 +757,21 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
             handleLegacyCleanupError(delErr);
           }
         }
-        if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
+        if (isExplicitEmptyReplace) {
+          items = [];
+        }
+        if (typeof scheduleColRevBump === 'function') {
+          scheduleColRevBump({ isExplicitEmptyClear: isExplicitEmptyReplace });
+        }
+        if (isExplicitEmptyReplace && typeof setExplicitEmptyDeletePending === 'function') {
+          setExplicitEmptyDeletePending(user.uid, false);
+        }
       }
     } catch (cloudErr) {
+      if (isExplicitEmptyReplace) {
+        window._explicitEmptyAllowed = false;
+        if (typeof setExplicitEmptyDeletePending === 'function') setExplicitEmptyDeletePending(user.uid, false);
+      }
       if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
       items = prevItemsSnapshot;
       saveLocalItems();
@@ -6688,57 +6712,115 @@ if ($('openFullPageFromRndBtn')) $('openFullPageFromRndBtn').onclick = () => { i
 
 // ---------- Управление аккаунтом и диагностика облака (режим одного пользователя) ----------
 async function wipeAllUserDataFromFirestore(targetUid) {
-  if (!targetUid || !auth.currentUser) return 0;
+  if (!targetUid || !auth.currentUser) {
+    throw new Error('Пользователь не авторизован для удаления облачных данных');
+  }
+  if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK) {
+    const offlineErr = new Error('Нет подключения к сети: невозможно гарантированно удалить все облачные данные.');
+    offlineErr.code = 'unavailable';
+    throw offlineErr;
+  }
+
+  const qOwn = query(collection(db, 'items'), where('userId', '==', targetUid));
+  const queryOwnServerDocs = async () => {
+    try {
+      const snap = (typeof getDocsFromServer === 'function')
+        ? await withCloudTimeout(getDocsFromServer(qOwn), CLOUD_OP_TIMEOUT_MS)
+        : await withCloudTimeout(getDocs(qOwn), CLOUD_OP_TIMEOUT_MS);
+      return {
+        fromCache: Boolean(snap?.metadata?.fromCache),
+        docIds: (snap?.docs || []).map(d => d.id)
+      };
+    } catch (sdkErr) {
+      if (typeof readDocsViaRestQuery === 'function' && (isColdUnavailableErr(sdkErr) || String(sdkErr?.code || '').toLowerCase().includes('deadline-exceeded'))) {
+        const restSnap = await readDocsViaRestQuery(targetUid, CLOUD_REST_TIMEOUT_MS);
+        if (restSnap && Array.isArray(restSnap.docs) && !restSnap.metadata?.fromCache) {
+          return {
+            fromCache: false,
+            docIds: restSnap.docs.map(d => d.id)
+          };
+        }
+      }
+      throw sdkErr;
+    }
+  };
+
+  const deleteDocIdsInBatches = async docIds => {
+    const list = [...new Set((docIds || []).filter(Boolean).map(String))];
+    for (let i = 0; i < list.length; i += 350) {
+      const b = writeBatch(db);
+      list.slice(i, i + 350).forEach(id => b.delete(doc(db, 'items', id)));
+      await track(b.commit());
+    }
+  };
+
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.executeStrictCloudWipe === 'function') {
+    const res = await KirokuEngine.executeStrictCloudWipe({
+      uid: targetUid,
+      chunkCount: Number(prof?.colChunkCount) || 0,
+      localItems: items,
+      queryOwnServerDocs,
+      deleteDocIdsInBatches
+    });
+    return res.deletedCount;
+  }
+
+  const initialRes = await queryOwnServerDocs();
+  if (initialRes.fromCache) {
+    const cacheErr = new Error('Не удалось получить актуальный список документов с сервера.');
+    cacheErr.code = 'unavailable';
+    throw cacheErr;
+  }
   const docIds = new Set(['prof_' + targetUid, 'prof_rucache_' + targetUid]);
   const maxChunks = Math.max(Number(prof?.colChunkCount) || 0, 6);
   for (let i = 0; i < maxChunks; i++) docIds.add(`prof_col_${targetUid}_${i}`);
-  try {
-    const s = await withCloudTimeout(getDocs(query(collection(db, 'items'), where('userId', '==', targetUid))));
-    s.docs.forEach(d => docIds.add(d.id));
-  } catch (e) {}
+  initialRes.docIds.forEach(id => docIds.add(id));
   const allIds = [...docIds];
-  for (let i = 0; i < allIds.length; i += 350) {
-    const b = writeBatch(db);
-    allIds.slice(i, i + 350).forEach(id => b.delete(doc(db, 'items', id)));
-    await track(b.commit());
+  await deleteDocIdsInBatches(allIds);
+
+  const verifyRes = await queryOwnServerDocs();
+  if (verifyRes.fromCache) {
+    const cacheErr = new Error('Не удалось перепроверить удаление документов на сервере.');
+    cacheErr.code = 'unavailable';
+    throw cacheErr;
+  }
+  if (verifyRes.docIds.length) {
+    await deleteDocIdsInBatches(verifyRes.docIds);
+    const verifyRes2 = await queryOwnServerDocs();
+    if (verifyRes2.fromCache || verifyRes2.docIds.length) {
+      const leftoverErr = new Error(`В облаке остались неудалённые документы (${verifyRes2.docIds.length} шт.). Удаление прервано.`);
+      leftoverErr.code = 'incomplete-wipe';
+      throw leftoverErr;
+    }
   }
   return allIds.length;
 }
 
 async function purgeUserLocalCaches(uid) {
-  const keys = [
-    'items_' + uid,
-    'items_' + uid + '_meta',
-    'prof_' + uid,
-    'profDirty_' + uid,
-    'colChunksDirty_' + uid,
-    'explicitEmptyDelete_' + uid,
-    'pendingCloudDeletes_' + uid,
-    'cloudSyncMeta_' + uid,
-    'cloudQuotaUntil_' + uid,
-    'safetyBackup_' + uid,
-    'lastImportMeta_' + uid,
-    'linkAttemptsMap_' + uid,
-    'uncertainMatchesCache_' + uid,
-    'catalogLinkPending_' + uid,
-    'cloudHadSynced_' + uid,
-    'localMigrateDeclined_' + uid,
-    'localMigrateDone_' + uid,
-    'schemaMigratedV3_' + uid,
-    'schemaMigratedV4_' + uid
-  ];
-  keys.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
-  await Promise.allSettled([
-    idbVault.del('items_' + uid),
-    idbVault.del('items_' + uid + '_meta'),
-    idbVault.del('prof_' + uid),
-    idbVault.del('explicitEmptyDelete_' + uid),
-    idbVault.del('pendingCloudDeletes_' + uid),
-    idbVault.del('cloudSyncMeta_' + uid),
-    idbVault.del('safetyBackup_' + uid),
-    idbVault.del('uncertainMatchesCache_' + uid)
-  ]);
+  if (!uid) return;
+  const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectUserLocalCacheKeysToPurge === 'function')
+    ? KirokuEngine.collectUserLocalCacheKeysToPurge(uid)
+    : {
+        localStorageKeys: [
+          'items_' + uid, 'items_' + uid + '_meta', 'prof_' + uid, 'profDirty_' + uid,
+          'colChunksDirty_' + uid, 'explicitEmptyDelete_' + uid, 'pendingCloudDeletes_' + uid,
+          'cloudSyncMeta_' + uid, 'cloudQuotaUntil_' + uid, 'lastCloudSync_' + uid, 'safetyBackup_' + uid,
+          'lastImportMeta_' + uid, 'linkAttemptsMap_' + uid, 'uncertainMatchesCache_' + uid,
+          'catalogLinkPending_' + uid, 'cloudHadSynced_' + uid, 'localMigrateDeclined_' + uid,
+          'localMigrateDone_' + uid, 'schemaMigratedV3_' + uid, 'schemaMigratedV4_' + uid,
+          ...(uid === 'local_user' ? ['localItems', 'localItems_meta', 'offlineItemsCache'] : [])
+        ],
+        idbKeys: [
+          'items_' + uid, 'items_' + uid + '_meta', 'prof_' + uid, 'explicitEmptyDelete_' + uid,
+          'pendingCloudDeletes_' + uid, 'cloudSyncMeta_' + uid, 'safetyBackup_' + uid,
+          'lastImportMeta_' + uid, 'uncertainMatchesCache_' + uid,
+          ...(uid === 'local_user' ? ['localItems', 'localItems_meta'] : [])
+        ]
+      };
+  plan.localStorageKeys.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+  await Promise.allSettled(plan.idbKeys.map(k => idbVault.del(k)));
 }
+window.purgeUserLocalCaches = purgeUserLocalCaches;
 
 // ---------- Единый контроллер hover-списков (.cat-dd-wrap и др.) с задержкой закрытия 400 мс и поддержкой клика на смартфонах ----------
 {
@@ -7475,6 +7557,10 @@ if ($('deleteMyAccountBtn')) {
       return toast(`Отменено: нужно точно ввести адрес своей почты (${userEmail})`, true);
     }
 
+    let explicitEmptySetForDelete = false;
+    let deletionSuspended = false;
+    let accountDeleted = false;
+    const uid = user.uid;
     try {
       let reauthenticated = googleReauthed;
       if (!reauthenticated && hasPassword) {
@@ -7490,15 +7576,34 @@ if ($('deleteMyAccountBtn')) {
       }
 
       toast('Очищаю все данные профиля и коллекции в облаке…');
-      const uid = user.uid;
+      deletionSuspended = true;
+      if (typeof suspendCloudSyncForAccountDeletion === 'function') {
+        await suspendCloudSyncForAccountDeletion();
+      } else {
+        window._accountDeletionInProgress = true;
+        if (typeof unsub === 'function') { unsub(); unsub = null; }
+      }
+      explicitEmptySetForDelete = true;
       window._explicitEmptyAllowed = true;
       await wipeAllUserDataFromFirestore(uid);
+      await deleteUser(auth.currentUser);
+      accountDeleted = true;
       await purgeUserLocalCaches(uid);
       closeAll();
-      await deleteUser(auth.currentUser);
       toast('Твой аккаунт и все данные полностью удалены.');
     } catch (e) {
       toast('Ошибка реавторизации или удаления аккаунта: ' + (e.code || e.message), true);
+    } finally {
+      if (explicitEmptySetForDelete) {
+        window._explicitEmptyAllowed = false;
+      }
+      if (deletionSuspended) {
+        if (!accountDeleted && typeof resumeCloudSyncAfterAbortedAccountDeletion === 'function') {
+          resumeCloudSyncAfterAbortedAccountDeletion(uid);
+        } else {
+          window._accountDeletionInProgress = false;
+        }
+      }
     }
   };
 }
@@ -8455,6 +8560,7 @@ function buildCurrentExitFlushPlan() {
 }
 
 function flushOnPageExit(reason = 'hidden') {
+  if (window._accountDeletionInProgress) return;
   const plan = buildCurrentExitFlushPlan();
   if (plan.markProfDirty && user && !user.isLocal) {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}

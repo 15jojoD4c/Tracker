@@ -1228,9 +1228,80 @@ async function _anilistDirectOnly(search, type, o = {}, extSignal = null) {
   return filterAndMapAniListMediaList(j.data?.Page?.media, type, yuriMode);
 }
 
-const getActiveTmdbKey = () => localStorage.getItem('tmdbKey') || DEFAULT_TMDB_KEY;
+function getPersonalTmdbKey() {
+  try {
+    const raw = String(localStorage.getItem('tmdbKey') || '').trim();
+    if (!raw || raw === DEFAULT_TMDB_KEY) return '';
+    return raw;
+  } catch (e) {
+    return '';
+  }
+}
 
-// Запрос к TMDB с автоматическим обходом блокировки в РФ без VPN через проверенные зеркала (с быстрым hedge-переключением и запоминанием рабочего маршрута)
+function getConfiguredTmdbProxyOrigin() {
+  const candidates = [];
+  try {
+    if (typeof window !== 'undefined' && window.KIROKU_TMDB_PROXY_URL) {
+      candidates.push(window.KIROKU_TMDB_PROXY_URL);
+    }
+  } catch (e) {}
+  try {
+    const lsProxy = localStorage.getItem('tmdbProxyUrl');
+    if (lsProxy) candidates.push(lsProxy);
+  } catch (e) {}
+  const normalizeProxy = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeCustomTmdbProxyOrigin === 'function')
+    ? KirokuEngine.normalizeCustomTmdbProxyOrigin
+    : (u => (/^https:\/\//i.test(String(u || '').trim()) ? String(u).trim().replace(/\/+$/, '') : ''));
+  for (const c of candidates) {
+    const norm = normalizeProxy(c);
+    if (norm) return norm;
+  }
+  return '';
+}
+
+const _rejectedPersonalTmdbKeyUntil = new Map();
+let _lastInvalidPersonalKeyWarnTs = 0;
+let _lastInvalidPersonalKeyWarnVal = '';
+let _lastDefaultKeyWarnTs = 0;
+
+function _warnInvalidPersonalTmdbKey(personalKey, usedMirrorFallback = false) {
+  const now = Date.now();
+  const keyStr = String(personalKey || '');
+  if (_lastInvalidPersonalKeyWarnVal === keyStr && (now - _lastInvalidPersonalKeyWarnTs) < 60000) {
+    return;
+  }
+  _lastInvalidPersonalKeyWarnVal = keyStr;
+  _lastInvalidPersonalKeyWarnTs = now;
+  if (typeof toast === 'function') {
+    toast(
+      usedMirrorFallback
+        ? 'Личный ключ TMDB не подошёл — он сохранён, запрос выполнен через общий ключ.'
+        : 'Личный ключ TMDB не подошёл (ключ сохранён и не удалён). Используется общий ключ.',
+      true
+    );
+  }
+}
+
+function _warnDefaultTmdbKeyUnavailable() {
+  const now = Date.now();
+  if ((now - _lastDefaultKeyWarnTs) < 60000) return;
+  _lastDefaultKeyWarnTs = now;
+  if (typeof toast === 'function') {
+    toast('Общий ключ TMDB временно отклонён или ограничен — использую резервные источники.', true);
+  }
+}
+
+const getActiveTmdbKey = () => {
+  const personal = getPersonalTmdbKey();
+  if (personal) {
+    const until = Number(_rejectedPersonalTmdbKeyUntil.get(personal)) || 0;
+    if (until > Date.now()) return DEFAULT_TMDB_KEY;
+    return personal;
+  }
+  return DEFAULT_TMDB_KEY;
+};
+
+// Запрос к TMDB с автоматическим обходом блокировки в РФ без VPN через проверенные зеркала (личный ключ уходит только на прямой api.themoviedb.org)
 const _tmdbRouteBlockedUntil = new Map();
 let _tmdbStickyRoute = (() => {
   try {
@@ -1260,18 +1331,36 @@ function _markTmdbRouteFailed(routeId) {
 }
 
 async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = false) {
+  const storedPersonalKey = getPersonalTmdbKey();
+  const proxyOrigin = getConfiguredTmdbProxyOrigin();
+  const urlApiKey = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractTmdbApiKeyFromUrl === 'function')
+    ? KirokuEngine.extractTmdbApiKeyFromUrl(targetUrl)
+    : '';
+  const hasPersonalInRequest = !_retriedDefaultKey && Boolean(
+    (storedPersonalKey && (!urlApiKey || urlApiKey === storedPersonalKey))
+    || (urlApiKey && urlApiKey !== DEFAULT_TMDB_KEY)
+  );
+  const directKeyForAttempt = _retriedDefaultKey
+    ? DEFAULT_TMDB_KEY
+    : (hasPersonalInRequest ? (urlApiKey || storedPersonalKey || DEFAULT_TMDB_KEY) : DEFAULT_TMDB_KEY);
+
+  const sanitizeMirrorFallbackUrl = u => String(u || '').replace(/([?&]api_key=)[^&#]*/i, '$1' + encodeURIComponent(DEFAULT_TMDB_KEY));
   const candidates = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildTmdbTransportCandidates === 'function')
     ? KirokuEngine.buildTmdbTransportCandidates(targetUrl, {
         preferredId: _tmdbStickyRoute,
         blockedUntil: _tmdbRouteBlockedUntil,
-        nowMs: Date.now()
+        nowMs: Date.now(),
+        mirrorApiKey: DEFAULT_TMDB_KEY,
+        directApiKey: directKeyForAttempt,
+        personalKeyUsed: hasPersonalInRequest,
+        proxyOrigin
       })
     : [
-        { id: 'direct', url: targetUrl, kind: 'direct' },
-        { id: 'cub_red', url: targetUrl.replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://apitmdb.cub.red/3'), kind: 'mirror' },
-        { id: 'cub_black', url: targetUrl.replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://apitmdb.cub.black/3'), kind: 'mirror' },
-        { id: 'cub_notrip', url: targetUrl.replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://apitmdb.cubnotrip.top/3'), kind: 'mirror' },
-        { id: 'tmdb_alt', url: targetUrl.replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://api.tmdb.org/3'), kind: 'mirror' }
+        { id: 'direct', url: sanitizeMirrorFallbackUrl(targetUrl).replace(DEFAULT_TMDB_KEY, encodeURIComponent(directKeyForAttempt)), kind: 'direct', usesPersonalKey: hasPersonalInRequest },
+        { id: 'cub_red', url: sanitizeMirrorFallbackUrl(targetUrl).replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://apitmdb.cub.red/3'), kind: 'mirror', usesPersonalKey: false },
+        { id: 'cub_black', url: sanitizeMirrorFallbackUrl(targetUrl).replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://apitmdb.cub.black/3'), kind: 'mirror', usesPersonalKey: false },
+        { id: 'cub_notrip', url: sanitizeMirrorFallbackUrl(targetUrl).replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://apitmdb.cubnotrip.top/3'), kind: 'mirror', usesPersonalKey: false },
+        { id: 'tmdb_alt', url: sanitizeMirrorFallbackUrl(targetUrl).replace(/^https?:\/\/api\.themoviedb\.org\/3/i, 'https://api.tmdb.org/3'), kind: 'mirror', usesPersonalKey: false }
       ];
 
   const validatePayload = data => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.validateTmdbApiPayload === 'function')
@@ -1299,8 +1388,37 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
       try { data = await r.json(); } catch (parseErr) {}
       const check = validatePayload(data);
       if (r.status === 401 && check.isInvalidKey) {
+        const outcome = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateTmdbInvalidKeyOutcome === 'function')
+          ? KirokuEngine.evaluateTmdbInvalidKeyOutcome({
+              isInvalidKey: true,
+              routeKind: cand.kind,
+              usesPersonalKey: Boolean(cand.usesPersonalKey),
+              hasOtherCandidates: candidates.length > 1,
+              alreadyRetriedDefaultKey: _retriedDefaultKey
+            })
+          : {
+              shouldDeleteStoredPersonalKey: false,
+              shouldWarnPersonalKey: Boolean(cand.usesPersonalKey),
+              shouldWarnDefaultKey: !cand.usesPersonalKey && candidates.length <= 1,
+              shouldAbortOtherCandidates: false,
+              shouldRetryWithDefaultKey: Boolean(cand.usesPersonalKey) && !_retriedDefaultKey,
+              markRouteFailed: !cand.usesPersonalKey
+            };
         const err = new Error('ключ TMDB не подошёл');
         err.isInvalidTmdbKey = true;
+        err.wasPersonalKey = Boolean(cand.usesPersonalKey);
+        err.routeId = cand.id;
+        err.keyOutcome = outcome;
+        if (outcome.markRouteFailed) {
+          _markTmdbRouteFailed(cand.id);
+        } else if (cand.usesPersonalKey && directKeyForAttempt) {
+          _rejectedPersonalTmdbKeyUntil.set(directKeyForAttempt, Date.now() + 60000);
+          if (_tmdbStickyRoute === cand.id) {
+            _tmdbStickyRoute = '';
+            _tmdbRouteConfirmed = false;
+            try { sessionStorage.removeItem('kiroku_tmdb_route_v1'); } catch (e) {}
+          }
+        }
         throw err;
       }
       if (!r.ok || !check.ok) {
@@ -1325,6 +1443,7 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
   const backups = candidates.slice(1);
   if (!primary) throw new Error('TMDB URL missing');
 
+  let invalidPersonalKeySeen = false;
   let result;
   try {
     if (!backups.length) {
@@ -1348,12 +1467,8 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
 
         const onOneFail = err => {
           if (settled) return;
-          if (err?.isInvalidTmdbKey) {
-            settled = true;
-            clearTimeout(hedgeTimer);
-            abortAllExcept(null);
-            reject(err);
-            return;
+          if (err?.isInvalidTmdbKey && err?.wasPersonalKey) {
+            invalidPersonalKeySeen = true;
           }
           lastErr = err;
           pending--;
@@ -1382,12 +1497,20 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
         tryCandidate(primary).then(finishOk, onOneFail);
       });
     }
+    if (invalidPersonalKeySeen) {
+      _warnInvalidPersonalTmdbKey(directKeyForAttempt, true);
+    }
     return result;
   } catch (e) {
-    if (e?.isInvalidTmdbKey && !_retriedDefaultKey && localStorage.getItem('tmdbKey')) {
-      localStorage.removeItem('tmdbKey');
-      const fallbackUrl = targetUrl.replace(/([?&]api_key=)[^&]*/i, '$1' + encodeURIComponent(DEFAULT_TMDB_KEY));
+    const personalRejected = invalidPersonalKeySeen || Boolean(e?.isInvalidTmdbKey && e?.wasPersonalKey);
+    if (personalRejected && !_retriedDefaultKey) {
+      // Личный ключ НЕ удаляем из localStorage — предупреждаем пользователя и повторяем через общий ключ
+      _warnInvalidPersonalTmdbKey(directKeyForAttempt, false);
+      const fallbackUrl = sanitizeMirrorFallbackUrl(targetUrl);
       return await fetchTmdbJson(fallbackUrl, timeoutMs, true);
+    }
+    if (e?.isInvalidTmdbKey && !e?.wasPersonalKey) {
+      _warnDefaultTmdbKeyUnavailable();
     }
     throw e;
   }

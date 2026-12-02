@@ -24,12 +24,12 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261276" as="script">
-<link rel="preload" href="./app_core.js?v=20261276" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261276" as="script">
-<link rel="preload" href="./app.js?v=20261276" as="script">
-<link rel="stylesheet" href="./style.css?v=20261276">
-<link rel="stylesheet" href="./mobile.css?v=20261276" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261284" as="script">
+<link rel="preload" href="./app_core.js?v=20261284" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261284" as="script">
+<link rel="preload" href="./app.js?v=20261284" as="script">
+<link rel="stylesheet" href="./style.css?v=20261284">
+<link rel="stylesheet" href="./mobile.css?v=20261284" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -932,18 +932,20 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261276";
+const APP_VER = "20261284";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js"
 ];
+const FIREBASE_APP_CHECK_SDK_URL = "https://www.gstatic.com/firebasejs/10.8.0/firebase-app-check.js";
 const FB_RECOVERY_RELOAD_KEY = "kiroku_fb_recovery_reloads_v1";
 const FB_RECOVERY_WINDOW_MS = 180000;
 const FB_RECOVERY_MAX_RELOADS = 2;
 const FB_RECOVERY_DELAYS_MS = [3000, 10000, 30000, 60000];
 
-window.__FIREBASE_CONFIG__ = {
+// Единая точка конфигурации Firebase (app_core.js читает её из window.__FIREBASE_CONFIG__)
+window.__FIREBASE_CONFIG__ = Object.freeze({
   apiKey: "AIzaSyCBBC6gBLvCV7Jx1C8NaMheXwqqKPvpnt8",
   authDomain: "mymediatracker-6e179.firebaseapp.com",
   projectId: "mymediatracker-6e179",
@@ -951,6 +953,46 @@ window.__FIREBASE_CONFIG__ = {
   messagingSenderId: "642718397694",
   appId: "1:642718397694:web:7a4e175ed593cc364961af",
   measurementId: "G-NKNYFSP981"
+});
+
+// Неблокирующая инициализация Firebase App Check (укажите публичный Site Key reCAPTCHA v3 из Firebase Console -> App Check)
+window.__FIREBASE_APP_CHECK__ = Object.freeze({
+  siteKey: "",
+  mode: "recaptcha-v3",
+  isTokenAutoRefreshEnabled: true
+});
+
+window.__initFirebaseAppCheck = async fbAppInstance => {
+  if (!fbAppInstance || window.__FIREBASE_OFFLINE_FALLBACK || window.__FIREBASE_APP_CHECK_INSTANCE__) {
+    return window.__FIREBASE_APP_CHECK_INSTANCE__ || null;
+  }
+  let storedKey = "";
+  try { storedKey = String(localStorage.getItem("kiroku_fb_appcheck_site_key") || "").trim(); } catch (e) {}
+  const cfg = {
+    siteKey: storedKey || (window.__FIREBASE_APP_CHECK__ && window.__FIREBASE_APP_CHECK__.siteKey) || "",
+    mode: (window.__FIREBASE_APP_CHECK__ && window.__FIREBASE_APP_CHECK__.mode) || "recaptcha-v3",
+    isTokenAutoRefreshEnabled: !window.__FIREBASE_APP_CHECK__ || window.__FIREBASE_APP_CHECK__.isTokenAutoRefreshEnabled !== false,
+    offlineFallback: Boolean(window.__FIREBASE_OFFLINE_FALLBACK)
+  };
+  const plan = (typeof window.KirokuEngine !== "undefined" && typeof window.KirokuEngine.evaluateFirebaseAppCheckBootstrap === "function")
+    ? window.KirokuEngine.evaluateFirebaseAppCheckBootstrap(cfg)
+    : { enabled: Boolean(cfg.siteKey && cfg.siteKey.length >= 20), siteKey: cfg.siteKey, providerMode: cfg.mode, isTokenAutoRefreshEnabled: cfg.isTokenAutoRefreshEnabled };
+  if (!plan.enabled) return null;
+  try {
+    const mod = await importWithTimeout(FIREBASE_APP_CHECK_SDK_URL, 5000);
+    if (!mod || typeof mod.initializeAppCheck !== "function") return null;
+    const ProviderCtor = plan.providerMode === "recaptcha-enterprise"
+      ? mod.ReCaptchaEnterpriseProvider
+      : mod.ReCaptchaV3Provider;
+    if (typeof ProviderCtor !== "function") return null;
+    window.__FIREBASE_APP_CHECK_INSTANCE__ = mod.initializeAppCheck(fbAppInstance, {
+      provider: new ProviderCtor(plan.siteKey),
+      isTokenAutoRefreshEnabled: plan.isTokenAutoRefreshEnabled
+    });
+    return window.__FIREBASE_APP_CHECK_INSTANCE__;
+  } catch (err) {
+    return null;
+  }
 };
 
 const readFbRecoveryReloadTimestamps = () => {

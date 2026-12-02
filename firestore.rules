@@ -1,0 +1,160 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Базовый запрет на любые коллекции и документы, не описанные явно ниже
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid is string && request.auth.uid.size() > 0;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDocId(docId) {
+      return docId is string
+        && docId.size() >= 1
+        && docId.size() <= 200
+        && docId.matches('^[a-zA-Z0-9_.:\\-]+$');
+    }
+
+    function isProfileDocId(docId) {
+      return docId == ('prof_' + request.auth.uid);
+    }
+
+    function isChunkDocId(docId) {
+      return docId.startsWith('prof_col_' + request.auth.uid + '_')
+        && docId.matches('^prof_col_[a-zA-Z0-9_.:\\-]+_[0-9]+$');
+    }
+
+    function isRuCacheDocId(docId) {
+      return docId == ('prof_rucache_' + request.auth.uid);
+    }
+
+    function isOwnedReservedDocId(docId) {
+      return isProfileDocId(docId) || isChunkDocId(docId) || isRuCacheDocId(docId);
+    }
+
+    function isReservedGlobalPrefix(docId) {
+      return docId.matches('^(prof_|wall_|rec_|rep_|ban_|bans_|fr_|dm_).*');
+    }
+
+    function isUserPrefixedTitleId(docId) {
+      return docId.startsWith(request.auth.uid + '_') && !isReservedGlobalPrefix(docId);
+    }
+
+    function hasNoPrivilegeFields(data) {
+      return !('role' in data) && !('isAdmin' in data) && !('admin' in data);
+    }
+
+    function isValidProfilePayload(data) {
+      return hasNoPrivilegeFields(data)
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.kind == 'profile'
+        && (!('isProfile' in data) || data.isProfile is bool)
+        && (!('isColChunk' in data) || data.isColChunk == false)
+        && (!('name' in data) || (data.name is string && data.name.size() <= 200))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 200))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 5000))
+        && (!('colChunkCount' in data) || (data.colChunkCount is int && data.colChunkCount >= 0 && data.colChunkCount <= 500));
+    }
+
+    function isValidChunkPayload(data) {
+      return hasNoPrivilegeFields(data)
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.kind == 'profile'
+        && data.isProfile == true
+        && data.isColChunk == true
+        && data.chunkIdx is int && data.chunkIdx >= 0 && data.chunkIdx < 500
+        && data.chunkTotal is int && data.chunkTotal >= 1 && data.chunkTotal <= 500
+        && data.payloadJson is string && data.payloadJson.size() <= 950000;
+    }
+
+    function isValidTitlePayload(data) {
+      return hasNoPrivilegeFields(data)
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.kind == 'title'
+        && (!('title' in data) || (data.title is string && data.title.size() <= 1000))
+        && (!('myNote' in data) || (data.myNote is string && data.myNote.size() <= 20000));
+    }
+
+    match /items/{docId} {
+      // Одиночное чтение:
+      // - если документа ещё нет (resource == null, например проверка нового аккаунта prof_{uid}/prof_col_{uid}_0),
+      //   разрешаем только собственные зарезервированные ID или ID с префиксом {uid}_
+      // - если документ существует, строго проверяем владельца (и для prof_* также префикс docId)
+      allow get: if isSignedIn() && isValidDocId(docId) && (
+        resource == null
+          ? (isOwnedReservedDocId(docId) || isUserPrefixedTitleId(docId))
+          : (
+              docId.startsWith('prof_')
+                ? (isOwnedReservedDocId(docId) && (!('userId' in existing()) || existing().userId == request.auth.uid))
+                : (
+                    (existing().userId is string && existing().userId == request.auth.uid)
+                    || (isUserPrefixedTitleId(docId) && !('userId' in existing()))
+                  )
+            )
+      );
+
+      // Запросы коллекции (where('userId', '==', uid)):
+      // правило само ограничивает выборку документами текущего пользователя
+      allow list: if isSignedIn()
+        && existing().userId is string
+        && existing().userId == request.auth.uid;
+
+      // Создание новых документов:
+      // социальные документы (wall, rec, friendReq, dm и т.п.) запрещены к созданию полностью
+      allow create: if isSignedIn() && isValidDocId(docId) && (
+        (isProfileDocId(docId) && isValidProfilePayload(incoming()))
+        || (isChunkDocId(docId) && isValidChunkPayload(incoming()))
+        || (!isReservedGlobalPrefix(docId) && isValidTitlePayload(incoming()))
+      );
+
+      // Обновление:
+      // строго только владелец (userId неизменяем), без смены типа/префикса и без создания/правки соц. документов
+      allow update: if isSignedIn() && isValidDocId(docId) && existing() != null && (
+        (
+          isProfileDocId(docId)
+          && (!('userId' in existing()) || existing().userId == request.auth.uid)
+          && isValidProfilePayload(incoming())
+        )
+        || (
+          isChunkDocId(docId)
+          && (!('userId' in existing()) || existing().userId == request.auth.uid)
+          && isValidChunkPayload(incoming())
+        )
+        || (
+          !isReservedGlobalPrefix(docId)
+          && (
+            (existing().userId is string && existing().userId == request.auth.uid)
+            || (isUserPrefixedTitleId(docId) && !('userId' in existing()))
+          )
+          && isValidTitlePayload(incoming())
+        )
+      );
+
+      // Удаление:
+      // разрешено только владельцу (включая очистку всех своих документов при удалении аккаунта);
+      // чужие документы (включая чужие prof_*, prof_col_*, тайтлы и старые соц. документы) удалить нельзя
+      allow delete: if isSignedIn() && isValidDocId(docId) && existing() != null && (
+        docId.startsWith('prof_')
+          ? (isOwnedReservedDocId(docId) && (!('userId' in existing()) || existing().userId == request.auth.uid))
+          : (
+              (existing().userId is string && existing().userId == request.auth.uid)
+              || (isUserPrefixedTitleId(docId) && !('userId' in existing()))
+            )
+      );
+    }
+  }
+}

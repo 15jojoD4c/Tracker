@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -1230,6 +1233,515 @@ test('executeReplaceAllWriteBeforeDelete runs cleanup strictly after successful 
   assert.equal(reportedErr && (reportedErr as Error).message, 'cleanup_timeout');
 });
 
+test('collectWipeTargetDocIds gathers profile, rucache, chunks beyond 6, queried docs, and local item docIds', () => {
+  const ids = KirokuEngine.collectWipeTargetDocIds({
+    uid: 'u42',
+    chunkCount: 9,
+    queriedDocIds: ['u42_100', 'prof_col_u42_11', 'prof_u42'],
+    localItems: [{ id: 200, _docId: 'legacy_200' }]
+  });
+  assert.equal(ids.includes('prof_u42'), true);
+  assert.equal(ids.includes('prof_rucache_u42'), true);
+  assert.equal(ids.includes('prof_col_u42_8'), true);
+  assert.equal(ids.includes('prof_col_u42_11'), true);
+  assert.equal(ids.includes('u42_100'), true);
+  assert.equal(ids.includes('legacy_200'), true);
+  assert.equal(ids.includes('u42_200'), true);
+});
 
+test('executeStrictCloudWipe aborts on server query failure or cached snapshot without deleting', async () => {
+  let deleteCalled = false;
+  await assert.rejects(
+    () => KirokuEngine.executeStrictCloudWipe({
+      uid: 'u42',
+      queryOwnServerDocs: async () => { throw new Error('network_down'); },
+      deleteDocIdsInBatches: async () => { deleteCalled = true; }
+    }),
+    /network_down/
+  );
+  assert.equal(deleteCalled, false);
+
+  await assert.rejects(
+    () => KirokuEngine.executeStrictCloudWipe({
+      uid: 'u42',
+      queryOwnServerDocs: async () => ({ fromCache: true, docIds: [] }),
+      deleteDocIdsInBatches: async () => { deleteCalled = true; }
+    }),
+    (err: { code?: string }) => err.code === 'unavailable'
+  );
+  assert.equal(deleteCalled, false);
+});
+
+test('executeStrictCloudWipe re-verifies server state, cleans stragglers, and rejects incomplete wipes', async () => {
+  const deletedBatches: string[][] = [];
+  let pass = 0;
+  const res = await KirokuEngine.executeStrictCloudWipe({
+    uid: 'u42',
+    chunkCount: 2,
+    localItems: [],
+    queryOwnServerDocs: async () => {
+      pass++;
+      if (pass === 1) return { fromCache: false, docIds: ['u42_1', 'prof_col_u42_7'] };
+      if (pass === 2) return { fromCache: false, docIds: ['u42_straggler'] };
+      return { fromCache: false, docIds: [] };
+    },
+    deleteDocIdsInBatches: async (ids: string[]) => {
+      deletedBatches.push(ids);
+    }
+  });
+  assert.equal(res.verifiedEmpty, true);
+  assert.equal(deletedBatches.length, 2);
+  assert.deepEqual(deletedBatches[1], ['u42_straggler']);
+
+  await assert.rejects(
+    () => KirokuEngine.executeStrictCloudWipe({
+      uid: 'u42',
+      queryOwnServerDocs: async () => ({ fromCache: false, docIds: ['u42_stuck'] }),
+      deleteDocIdsInBatches: async () => {}
+    }),
+    (err: { code?: string }) => err.code === 'incomplete-wipe'
+  );
+});
+
+test('evaluateServerRevBeforeChunkWrite triggers sync_before_write when server colRev is newer from another writer', () => {
+  const conflict = KirokuEngine.evaluateServerRevBeforeChunkWrite({
+    serverExists: true,
+    serverFromCache: false,
+    remoteColRev: 2000,
+    remoteWriter: 'other_tab',
+    localKnownRev: 1000,
+    sessionWriter: 'this_tab'
+  });
+  assert.equal(conflict.action, 'sync_before_write');
+
+  const noWriterConflict = KirokuEngine.evaluateServerRevBeforeChunkWrite({
+    serverExists: true,
+    serverFromCache: false,
+    remoteColRev: 2000,
+    remoteWriter: '',
+    localKnownRev: 1000,
+    sessionWriter: 'this_tab'
+  });
+  assert.equal(noWriterConflict.action, 'sync_before_write');
+});
+
+test('evaluateServerRevBeforeChunkWrite proceeds on same writer, equal rev, new profile, or skip and aborts on cached snapshot', () => {
+  assert.equal(
+    KirokuEngine.evaluateServerRevBeforeChunkWrite({
+      serverExists: true,
+      serverFromCache: false,
+      remoteColRev: 2000,
+      remoteWriter: 'this_tab',
+      localKnownRev: 1000,
+      sessionWriter: 'this_tab'
+    }).action,
+    'proceed'
+  );
+  assert.equal(
+    KirokuEngine.evaluateServerRevBeforeChunkWrite({
+      serverExists: true,
+      serverFromCache: false,
+      remoteColRev: 1000,
+      remoteWriter: 'other_tab',
+      localKnownRev: 1000,
+      sessionWriter: 'this_tab'
+    }).action,
+    'proceed'
+  );
+  assert.equal(
+    KirokuEngine.evaluateServerRevBeforeChunkWrite({
+      serverExists: false,
+      serverFromCache: false
+    }).action,
+    'proceed'
+  );
+  assert.equal(
+    KirokuEngine.evaluateServerRevBeforeChunkWrite({
+      serverExists: true,
+      serverFromCache: true,
+      remoteColRev: 5000,
+      remoteWriter: 'other_tab',
+      localKnownRev: 1000,
+      sessionWriter: 'this_tab'
+    }).action,
+    'abort_unverified'
+  );
+  assert.equal(
+    KirokuEngine.evaluateServerRevBeforeChunkWrite({
+      skipServerRevCheck: true,
+      serverExists: true,
+      serverFromCache: true
+    }).action,
+    'proceed'
+  );
+});
+
+test('buildTmdbTransportCandidates sends personal api_key only to direct TMDB and never to third-party mirrors', () => {
+  const candidates = KirokuEngine.buildTmdbTransportCandidates(
+    'https://api.themoviedb.org/3/trending/movie/week?api_key=MY_SECRET_KEY&language=ru-RU',
+    {
+      preferredId: 'cub_red',
+      mirrorApiKey: 'PUBLIC_MIRROR_KEY',
+      directApiKey: 'MY_SECRET_KEY',
+      personalKeyUsed: true
+    }
+  );
+  assert.ok(candidates.length >= 5);
+  const direct = candidates.find((c: { id: string }) => c.id === 'direct');
+  assert.ok(direct);
+  assert.equal(direct.usesPersonalKey, true);
+  assert.ok(direct.url.includes('https://api.themoviedb.org/3/trending/movie/week'));
+  assert.ok(direct.url.includes('api_key=MY_SECRET_KEY'));
+
+  const mirrors = candidates.filter((c: { kind: string }) => c.kind === 'mirror');
+  assert.ok(mirrors.length >= 4);
+  for (const m of mirrors) {
+    assert.equal(m.usesPersonalKey, false);
+    assert.equal(m.url.includes('MY_SECRET_KEY'), false);
+    assert.ok(m.url.includes('api_key=PUBLIC_MIRROR_KEY'));
+  }
+
+  // Fail-closed: if personalKeyUsed is true without mirrorApiKey, omit all mirrors
+  const failClosed = KirokuEngine.buildTmdbTransportCandidates(
+    'https://api.themoviedb.org/3/movie/550?api_key=MY_SECRET_KEY&language=ru-RU',
+    { personalKeyUsed: true }
+  );
+  assert.equal(failClosed.length, 1);
+  assert.equal(failClosed[0].id, 'direct');
+});
+
+test('buildTmdbTransportCandidates strips api_key on optional custom server proxy origin and rejects insecure http proxy', () => {
+  assert.equal(KirokuEngine.normalizeCustomTmdbProxyOrigin('http://evil.example.com/3'), '');
+  assert.equal(
+    KirokuEngine.normalizeCustomTmdbProxyOrigin('https://tmdb-proxy.example.workers.dev/3/'),
+    'https://tmdb-proxy.example.workers.dev/3'
+  );
+  const candidates = KirokuEngine.buildTmdbTransportCandidates(
+    'https://api.themoviedb.org/3/movie/550?api_key=MY_SECRET_KEY&language=ru-RU',
+    {
+      mirrorApiKey: 'PUBLIC_MIRROR_KEY',
+      directApiKey: 'MY_SECRET_KEY',
+      personalKeyUsed: true,
+      proxyOrigin: 'https://tmdb-proxy.example.workers.dev/3/'
+    }
+  );
+  const proxy = candidates.find((c: { id: string }) => c.id === 'proxy');
+  assert.ok(proxy);
+  assert.equal(proxy.kind, 'proxy');
+  assert.equal(proxy.usesPersonalKey, false);
+  assert.equal(proxy.url, 'https://tmdb-proxy.example.workers.dev/3/movie/550?language=ru-RU');
+});
+
+test('evaluateTmdbInvalidKeyOutcome never deletes stored personal key and isolates mirror 401 failures', () => {
+  const personalErr = KirokuEngine.evaluateTmdbInvalidKeyOutcome({
+    isInvalidKey: true,
+    routeKind: 'direct',
+    usesPersonalKey: true,
+    hasOtherCandidates: true,
+    alreadyRetriedDefaultKey: false
+  });
+  assert.equal(personalErr.shouldDeleteStoredPersonalKey, false);
+  assert.equal(personalErr.shouldWarnPersonalKey, true);
+  assert.equal(personalErr.shouldAbortOtherCandidates, false);
+  assert.equal(personalErr.shouldRetryWithDefaultKey, true);
+
+  const mirrorErr = KirokuEngine.evaluateTmdbInvalidKeyOutcome({
+    isInvalidKey: true,
+    routeKind: 'mirror',
+    usesPersonalKey: false,
+    hasOtherCandidates: true,
+    alreadyRetriedDefaultKey: false
+  });
+  assert.equal(mirrorErr.shouldDeleteStoredPersonalKey, false);
+  assert.equal(mirrorErr.shouldWarnPersonalKey, false);
+  assert.equal(mirrorErr.shouldAbortOtherCandidates, false);
+  assert.equal(mirrorErr.markRouteFailed, true);
+});
+
+test('evaluateFirebaseAppCheckBootstrap enables only valid configured siteKeys and skips offline/placeholders', () => {
+  assert.equal(KirokuEngine.evaluateFirebaseAppCheckBootstrap({ siteKey: '' }).enabled, false);
+  assert.equal(KirokuEngine.evaluateFirebaseAppCheckBootstrap({ siteKey: 'YOUR_RECAPTCHA_SITE_KEY' }).enabled, false);
+  assert.equal(
+    KirokuEngine.evaluateFirebaseAppCheckBootstrap({ siteKey: '6LcXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX', offlineFallback: true }).enabled,
+    false
+  );
+  const v3 = KirokuEngine.evaluateFirebaseAppCheckBootstrap({
+    siteKey: '6Lc1234567890abcdefghijklmnopqr',
+    mode: 'recaptcha-v3'
+  });
+  assert.equal(v3.enabled, true);
+  assert.equal(v3.providerMode, 'recaptcha-v3');
+  assert.equal(v3.isTokenAutoRefreshEnabled, true);
+
+  const ent = KirokuEngine.evaluateFirebaseAppCheckBootstrap({
+    siteKey: '6Lc1234567890abcdefghijklmnopqr',
+    mode: 'recaptcha-enterprise',
+    isTokenAutoRefreshEnabled: false
+  });
+  assert.equal(ent.enabled, true);
+  assert.equal(ent.providerMode, 'recaptcha-enterprise');
+  assert.equal(ent.isTokenAutoRefreshEnabled, false);
+});
+
+test('firestore.rules enforces strict owner isolation for prof_*, prof_col_*, titles, lists, deletes and blocks social writes', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const rulesText = fs.readFileSync(path.join(repoRoot, 'firestore.rules'), 'utf8');
+  assert.ok(rulesText.includes("rules_version = '2';"));
+  assert.ok(/match \/\{document=\*\*\}[\s\S]*allow read, write: if false;/.test(rulesText));
+  assert.ok(rulesText.includes("match /items/{docId}"));
+  assert.ok(rulesText.includes("isProfileDocId(docId)"));
+  assert.ok(rulesText.includes("isChunkDocId(docId)"));
+  assert.ok(/allow list:[\s\S]*existing\(\)\.userId == request\.auth\.uid/.test(rulesText));
+  assert.ok(/isReservedGlobalPrefix\(docId\)[\s\S]*wall_\|rec_\|rep_\|ban_\|bans_\|fr_\|dm_/.test(rulesText));
+  assert.ok(rulesText.includes("data.kind == 'title'"));
+  assert.ok(rulesText.includes("data.kind == 'profile'"));
+  assert.ok(/allow delete:[\s\S]*request\.auth\.uid/.test(rulesText));
+});
+
+test('firebaseConfig is defined once in index.html and referenced without duplication in app_core.js', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8');
+  const appCore = fs.readFileSync(path.join(repoRoot, 'app_core.js'), 'utf8');
+  assert.ok(indexHtml.includes('window.__FIREBASE_CONFIG__'));
+  assert.ok(appCore.includes('window.__FIREBASE_CONFIG__'));
+  assert.equal(/apiKey\s*:\s*["']AIza/.test(appCore), false);
+});
+
+test('evaluateChunkPermissionDeniedAction refreshes token first and never disables V2 chunk storage or clears colChunksDirty_ when colStorageV2 is active', () => {
+  const firstHit = KirokuEngine.evaluateChunkPermissionDeniedAction({
+    errorCode: 'permission-denied',
+    colStorageV2Active: true,
+    alreadyRetriedWithFreshToken: false
+  });
+  assert.equal(firstHit.isPermissionDenied, true);
+  assert.equal(firstHit.shouldRefreshTokenRetry, true);
+  assert.equal(firstHit.shouldDisableChunkStorage, false);
+  assert.equal(firstHit.shouldClearChunksDirtyFlag, false);
+
+  const afterRetryV2 = KirokuEngine.evaluateChunkPermissionDeniedAction({
+    errorCode: 'firestore/permission-denied',
+    colStorageV2Active: true,
+    alreadyRetriedWithFreshToken: true
+  });
+  assert.equal(afterRetryV2.shouldRefreshTokenRetry, false);
+  assert.equal(afterRetryV2.shouldDisableChunkStorage, false);
+  assert.equal(afterRetryV2.shouldClearChunksDirtyFlag, false);
+  assert.equal(afterRetryV2.shouldFallbackToLegacy, false);
+});
+
+test('evaluateChunkPermissionDeniedAction falls back to legacy only after token refresh fails and colStorageV2 was not active', () => {
+  const afterRetryLegacy = KirokuEngine.evaluateChunkPermissionDeniedAction({
+    errorCode: 'permission-denied',
+    colStorageV2Active: false,
+    alreadyRetriedWithFreshToken: true
+  });
+  assert.equal(afterRetryLegacy.shouldDisableChunkStorage, true);
+  assert.equal(afterRetryLegacy.shouldClearChunksDirtyFlag, true);
+  assert.equal(afterRetryLegacy.shouldFallbackToLegacy, true);
+
+  const nonPerm = KirokuEngine.evaluateChunkPermissionDeniedAction({
+    errorCode: 'unavailable',
+    colStorageV2Active: false,
+    alreadyRetriedWithFreshToken: false
+  });
+  assert.equal(nonPerm.isPermissionDenied, false);
+  assert.equal(nonPerm.shouldRefreshTokenRetry, false);
+  assert.equal(nonPerm.shouldDisableChunkStorage, false);
+});
+
+test('computeCollectionWriteRevState sets colClearedRev on explicit empty clear and keeps it below colRev for non-empty writes', () => {
+  const cleared = KirokuEngine.computeCollectionWriteRevState({
+    nowMs: 5000,
+    currentColRev: 4000,
+    currentClearedRev: 0,
+    itemCount: 0,
+    explicitEmptyAllowed: true
+  });
+  assert.equal(cleared.colRev, 5000);
+  assert.equal(cleared.colClearedRev, 5000);
+  assert.equal(cleared.isAuthoritativeClear, true);
+
+  const nonEmptyAfterClear = KirokuEngine.computeCollectionWriteRevState({
+    nowMs: 5000,
+    currentColRev: 5000,
+    currentClearedRev: 5000,
+    itemCount: 2,
+    explicitEmptyAllowed: false
+  });
+  assert.equal(nonEmptyAfterClear.colRev, 5001);
+  assert.equal(nonEmptyAfterClear.colClearedRev, 5000);
+  assert.equal(nonEmptyAfterClear.isAuthoritativeClear, false);
+});
+
+test('evaluateEmptyCloudReconciliation clears local items on confirmed colClearedRev and protects local list when clear marker is missing or cached', () => {
+  const remoteCleared = KirokuEngine.evaluateEmptyCloudReconciliation({
+    prevCount: 12,
+    ownListCount: 0,
+    explicitEmptyLocal: false,
+    profFromServer: true,
+    snapFromCache: false,
+    remoteColCount: 0,
+    remoteColRev: 9000,
+    remoteClearedRev: 9000,
+    localAckClearedRev: 0
+  });
+  assert.equal(remoteCleared.action, 'apply_remote_clear');
+  assert.equal(remoteCleared.forceResetLocal, true);
+  assert.equal(remoteCleared.shouldClearDirtyChunksFlag, true);
+  assert.equal(remoteCleared.ackClearedRev, 9000);
+  assert.equal(remoteCleared.updateSyncMetaColRev, true);
+
+  const cachedOnly = KirokuEngine.evaluateEmptyCloudReconciliation({
+    prevCount: 12,
+    ownListCount: 0,
+    explicitEmptyLocal: false,
+    profFromServer: false,
+    snapFromCache: true,
+    remoteColCount: 0,
+    remoteColRev: 9000,
+    remoteClearedRev: 9000,
+    localAckClearedRev: 0
+  });
+  assert.equal(cachedOnly.action, 'keep_local_protect');
+  assert.equal(cachedOnly.forceResetLocal, false);
+  assert.equal(cachedOnly.updateSyncMetaColRev, false);
+
+  const missingMarker = KirokuEngine.evaluateEmptyCloudReconciliation({
+    prevCount: 5,
+    ownListCount: 0,
+    explicitEmptyLocal: false,
+    profFromServer: true,
+    snapFromCache: false,
+    remoteColCount: 0,
+    remoteColRev: 9000,
+    remoteClearedRev: 0,
+    localAckClearedRev: 0
+  });
+  assert.equal(missingMarker.action, 'keep_local_protect');
+  assert.equal(missingMarker.updateSyncMetaColRev, false);
+
+  const freshDeviceAfterClear = KirokuEngine.evaluateEmptyCloudReconciliation({
+    prevCount: 0,
+    ownListCount: 0,
+    explicitEmptyLocal: false,
+    profFromServer: true,
+    snapFromCache: false,
+    remoteColCount: 0,
+    remoteColRev: 9000,
+    remoteClearedRev: 9000,
+    localAckClearedRev: 9000
+  });
+  assert.equal(freshDeviceAfterClear.action, 'apply_remote_clear');
+  assert.equal(freshDeviceAfterClear.forceResetLocal, true);
+});
+
+test('shouldPullCollectionFromCloud and evaluateServerRevBeforeChunkWrite detect unacknowledged colClearedRev from another device', () => {
+  const shouldPull = KirokuEngine.shouldPullCollectionFromCloud({
+    hasPendingWrites: false,
+    remoteWriter: 'device_a',
+    sessionWriter: 'device_b',
+    remoteColRev: 1000,
+    localRev: 1000,
+    itemsCount: 8,
+    remoteColCount: 0,
+    remoteClearedRev: 1000,
+    localAckClearedRev: 0,
+    lastFullSyncAt: Date.now(),
+    initialProfileHandled: true
+  });
+  assert.equal(shouldPull, true);
+
+  const writeDecision = KirokuEngine.evaluateServerRevBeforeChunkWrite({
+    serverExists: true,
+    serverFromCache: false,
+    remoteColRev: 1000,
+    remoteClearedRev: 1000,
+    remoteColCount: 0,
+    remoteWriter: 'device_a',
+    localKnownRev: 1000,
+    localAckClearedRev: 0,
+    sessionWriter: 'device_b'
+  });
+  assert.equal(writeDecision.action, 'sync_before_write');
+  assert.equal(writeDecision.reason, 'remote_cleared_unacked');
+});
+
+test('mergeProfileDocsForSync preserves remote colClearedRev even when local profile has dirty styling edits', () => {
+  const res = KirokuEngine.mergeProfileDocsForSync(
+    { name: 'Edited Local', colRev: 500, colClearedRev: 0, colCount: 4 },
+    { name: 'Server Name', colRev: 1000, colClearedRev: 1000, colCount: 0, colChunkCount: 0, colStorageV2: true },
+    { hasLocalDirtyProf: true }
+  );
+  assert.equal(res.profile.name, 'Edited Local');
+  assert.equal(res.profile.colRev, 1000);
+  assert.equal(res.profile.colClearedRev, 1000);
+  assert.equal(res.profile.colCount, 0);
+});
+
+test('evaluateLogoutPreFlightPlan classifies cloud pending, cloud clean, local mode, and missing user accurately', () => {
+  const pendingOnline = KirokuEngine.evaluateLogoutPreFlightPlan({
+    hasUser: true,
+    isLocalUser: false,
+    pendingTotal: 3,
+    dirtyItems: 2,
+    pendingDeletes: 1,
+    isOnline: true,
+    isCloudBlocked: false,
+    itemCount: 15
+  });
+  assert.equal(pendingOnline.mode, 'cloud_pending');
+  assert.equal(pendingOnline.hasPendingQueue, true);
+  assert.equal(pendingOnline.canAttemptFlush, true);
+  assert.equal(pendingOnline.canDownloadBackup, true);
+  assert.equal(pendingOnline.warnBeforeWipeUnsynced, true);
+
+  const pendingOffline = KirokuEngine.evaluateLogoutPreFlightPlan({
+    hasUser: true,
+    isLocalUser: false,
+    pendingTotal: 2,
+    isOnline: false,
+    itemCount: 0
+  });
+  assert.equal(pendingOffline.mode, 'cloud_pending');
+  assert.equal(pendingOffline.canAttemptFlush, false);
+  assert.equal(pendingOffline.canDownloadBackup, false);
+
+  const cleanCloud = KirokuEngine.evaluateLogoutPreFlightPlan({
+    hasUser: true,
+    isLocalUser: false,
+    pendingTotal: 0,
+    itemCount: 10
+  });
+  assert.equal(cleanCloud.mode, 'cloud_clean');
+  assert.equal(cleanCloud.hasPendingQueue, false);
+  assert.equal(cleanCloud.warnBeforeWipeUnsynced, false);
+
+  const localUser = KirokuEngine.evaluateLogoutPreFlightPlan({
+    hasUser: true,
+    isLocalUser: true,
+    pendingTotal: 4,
+    itemCount: 4
+  });
+  assert.equal(localUser.mode, 'local_confirm');
+  assert.equal(localUser.canAttemptFlush, false);
+  assert.equal(localUser.canDownloadBackup, true);
+
+  assert.equal(KirokuEngine.evaluateLogoutPreFlightPlan({ hasUser: false }).mode, 'none');
+});
+
+test('collectUserLocalCacheKeysToPurge includes uid-scoped keys, lastCloudSync, and legacy local keys for local_user', () => {
+  const cloudKeys = KirokuEngine.collectUserLocalCacheKeysToPurge('u_123');
+  assert.equal(cloudKeys.localStorageKeys.includes('items_u_123'), true);
+  assert.equal(cloudKeys.localStorageKeys.includes('prof_u_123'), true);
+  assert.equal(cloudKeys.localStorageKeys.includes('lastCloudSync_u_123'), true);
+  assert.equal(cloudKeys.localStorageKeys.includes('cloudSyncMeta_u_123'), true);
+  assert.equal(cloudKeys.localStorageKeys.includes('localItems'), false);
+  assert.equal(cloudKeys.idbKeys.includes('lastImportMeta_u_123'), true);
+
+  const localKeys = KirokuEngine.collectUserLocalCacheKeysToPurge('local_user');
+  assert.equal(localKeys.localStorageKeys.includes('items_local_user'), true);
+  assert.equal(localKeys.localStorageKeys.includes('localItems'), true);
+  assert.equal(localKeys.idbKeys.includes('localItems'), true);
+});
 
 

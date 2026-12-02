@@ -7522,6 +7522,77 @@
     return [...delIds];
   }
 
+  function planPostWriteDeleteDocIds(opts) {
+    const {
+      candidateDocIds = [],
+      writtenDocIds = [],
+      excludePrefixes = []
+    } = opts || {};
+    const writtenSet = new Set(Array.isArray(writtenDocIds) ? writtenDocIds.map(String) : [...(writtenDocIds || [])].map(String));
+    const prefixes = Array.isArray(excludePrefixes) ? excludePrefixes.filter(Boolean).map(String) : [];
+    const seen = new Set();
+    const out = [];
+    for (const rawId of (Array.isArray(candidateDocIds) ? candidateDocIds : [])) {
+      const id = rawId != null ? String(rawId) : '';
+      if (!id || seen.has(id)) continue;
+      if (writtenSet.has(id)) continue;
+      if (prefixes.some(p => id.startsWith(p))) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+
+  function filterPendingDeletesAgainstActiveItems(deleteDocIds, activeItems, uid) {
+    const itemsList = Array.isArray(activeItems) ? activeItems.filter(Boolean) : [];
+    const uidPrefix = uid ? (String(uid) + '_') : '';
+    const activeTokens = new Set();
+    for (const it of itemsList) {
+      if (it.id != null) {
+        const idStr = String(it.id);
+        activeTokens.add(idStr);
+        if (uidPrefix) activeTokens.add(uidPrefix + idStr);
+      }
+      if (it._docId) activeTokens.add(String(it._docId));
+    }
+    const seen = new Set();
+    const out = [];
+    for (const rawId of (Array.isArray(deleteDocIds) ? deleteDocIds : [])) {
+      const id = rawId != null ? String(rawId) : '';
+      if (!id || seen.has(id) || activeTokens.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+
+  async function executeReplaceAllWriteBeforeDelete(opts) {
+    const {
+      writePhase,
+      cleanupPhase,
+      onCleanupError
+    } = opts || {};
+    if (typeof writePhase !== 'function') {
+      throw new Error('executeReplaceAllWriteBeforeDelete requires writePhase');
+    }
+    const writeResult = await writePhase();
+    if (writeResult === false) {
+      return { written: false, cleaned: false, writeResult };
+    }
+    if (typeof cleanupPhase !== 'function') {
+      return { written: true, cleaned: true, writeResult };
+    }
+    try {
+      await cleanupPhase(writeResult);
+      return { written: true, cleaned: true, writeResult };
+    } catch (cleanupErr) {
+      if (typeof onCleanupError === 'function') {
+        await onCleanupError(cleanupErr, writeResult);
+      }
+      return { written: true, cleaned: false, cleanupError: cleanupErr, writeResult };
+    }
+  }
+
 
   function pickHigherPriorityMergedStatus(statusA, statusB) {
     const rank = st => {
@@ -7929,6 +8000,9 @@
     evaluateBackupReminderState,
     matchesCollectionProgressFilter,
     collectReplacedItemDeleteIds,
+    planPostWriteDeleteDocIds,
+    filterPendingDeletesAgainstActiveItems,
+    executeReplaceAllWriteBeforeDelete,
     pickHigherPriorityMergedStatus,
     stripEditionSuffixesForSearch,
     extractNumberedMovieQueryInfo,

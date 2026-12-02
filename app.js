@@ -554,6 +554,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
 
       if (useChunkMode) {
         let extraOldChunkDocIds = [];
+        let legacyToDelete = [];
         if (replaceAll) {
           const oldLegacyDocIdsSet = new Set();
           const discoveredChunkDocs = [];
@@ -583,22 +584,63 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
           const keepChunkIds = new Set(Array.from({ length: plannedChunksCount }, (_, idx) => `prof_col_${user.uid}_${idx}`));
           extraOldChunkDocIds = discoveredChunkDocs.filter(dId => !keepChunkIds.has(dId));
 
-          const legacyToDelete = [...oldLegacyDocIdsSet].filter(dId => dId && !dId.startsWith('prof_'));
-          for (let i = 0; i < legacyToDelete.length; i += 350) {
-            const bDel = writeBatch(db);
-            legacyToDelete.slice(i, i + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
-            await track(bDel.commit());
-          }
+          legacyToDelete = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planPostWriteDeleteDocIds === 'function')
+            ? KirokuEngine.planPostWriteDeleteDocIds({
+                candidateDocIds: [...oldLegacyDocIdsSet],
+                excludePrefixes: ['prof_']
+              })
+            : [...oldLegacyDocIdsSet].filter(dId => dId && !dId.startsWith('prof_'));
         }
 
         const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-        const ok = await chunkWriter(user.uid, nextCollectionPreview, {
+        const runChunkWrite = () => chunkWriter(user.uid, nextCollectionPreview, {
           throwOnError: replaceAll,
           forceAllowOverwrite: replaceAll,
           explicitEmptyAllowed: replaceAll && nextCollectionPreview.length === 0,
           extraOldChunkDocIds
         });
-        if (ok) {
+        const cleanupLegacyAfterChunkWrite = async () => {
+          if (!replaceAll || !legacyToDelete.length) return;
+          let delIdx = 0;
+          try {
+            for (; delIdx < legacyToDelete.length; delIdx += 350) {
+              const bDel = writeBatch(db);
+              legacyToDelete.slice(delIdx, delIdx + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
+              await track(bDel.commit());
+            }
+          } catch (delErr) {
+            delErr._remainingLegacyToDelete = legacyToDelete.slice(delIdx);
+            throw delErr;
+          }
+        };
+        const handleChunkCleanupError = delErr => {
+          const remainingRaw = Array.isArray(delErr?._remainingLegacyToDelete) ? delErr._remainingLegacyToDelete : legacyToDelete;
+          const remainingSafe = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterPendingDeletesAgainstActiveItems === 'function')
+            ? KirokuEngine.filterPendingDeletesAgainstActiveItems(remainingRaw, nextCollectionPreview, user.uid)
+            : remainingRaw;
+          if (remainingSafe.length && typeof addPendingDeletes === 'function') addPendingDeletes(remainingSafe, user.uid);
+          if (typeof handleCloudError === 'function') handleCloudError(delErr, true);
+        };
+
+        const execRes = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.executeReplaceAllWriteBeforeDelete === 'function')
+          ? await KirokuEngine.executeReplaceAllWriteBeforeDelete({
+              writePhase: runChunkWrite,
+              cleanupPhase: cleanupLegacyAfterChunkWrite,
+              onCleanupError: handleChunkCleanupError
+            })
+          : await (async () => {
+              const okFallback = await runChunkWrite();
+              if (!okFallback) return { written: false, cleaned: false };
+              try {
+                await cleanupLegacyAfterChunkWrite();
+                return { written: true, cleaned: true };
+              } catch (delErr) {
+                handleChunkCleanupError(delErr);
+                return { written: true, cleaned: false };
+              }
+            })();
+
+        if (execRes.written) {
           chunkSaved = true;
         } else if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
           // Первичная синхронизация ещё не завершена или облако временно заблокировано: сохраняем локально с dirty: true и colChunksDirty
@@ -608,7 +650,11 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
             const replacedIds = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectReplacedItemDeleteIds === 'function')
               ? KirokuEngine.collectReplacedItemDeleteIds(prevItemsSnapshot, finalAdd, user.uid)
               : [];
-            if (replacedIds.length) addPendingDeletes(replacedIds, user.uid);
+            const extraSafeLegacyIds = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterPendingDeletesAgainstActiveItems === 'function')
+              ? KirokuEngine.filterPendingDeletesAgainstActiveItems(legacyToDelete, nextCollectionPreview, user.uid)
+              : [];
+            const allDeferredDeletes = [...new Set([...replacedIds, ...extraSafeLegacyIds])];
+            if (allDeferredDeletes.length) addPendingDeletes(allDeferredDeletes, user.uid);
           }
           try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
           chunkSaved = true;
@@ -616,6 +662,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       }
 
       if (!chunkSaved) {
+        let allOldDocIds = [];
         if (replaceAll) {
           const oldDocIdsSet = new Set();
           prevItemsSnapshot.forEach(old => {
@@ -637,22 +684,66 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
               }
             });
           } catch (e) {}
-          const allOldDocIds = [...oldDocIdsSet];
-          for (let i = 0; i < allOldDocIds.length; i += 350) {
-            const bDel = writeBatch(db);
-            allOldDocIds.slice(i, i + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
-            await track(bDel.commit());
-          }
+          allOldDocIds = [...oldDocIdsSet];
         }
 
         const allCloudWrites = [...finalAdd, ...enrichedExisting];
-        for (let i = 0; i < allCloudWrites.length; i += 350) {
-          const bSet = writeBatch(db);
-          allCloudWrites.slice(i, i + 350).forEach(it => {
-            const { docId, payload } = prepareTitleForCloud(it, user.uid);
-            bSet.set(doc(db, 'items', docId), payload);
+        const writtenDocIds = new Set();
+        const runLegacyWrites = async () => {
+          for (let i = 0; i < allCloudWrites.length; i += 350) {
+            const bSet = writeBatch(db);
+            allCloudWrites.slice(i, i + 350).forEach(it => {
+              const { docId, payload } = prepareTitleForCloud(it, user.uid);
+              writtenDocIds.add(docId);
+              bSet.set(doc(db, 'items', docId), payload);
+            });
+            await track(bSet.commit());
+          }
+          return true;
+        };
+        const cleanupOldAfterLegacyWrites = async () => {
+          if (!replaceAll || !allOldDocIds.length) return;
+          const postDeleteIds = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planPostWriteDeleteDocIds === 'function')
+            ? KirokuEngine.planPostWriteDeleteDocIds({
+                candidateDocIds: allOldDocIds,
+                writtenDocIds
+              })
+            : allOldDocIds.filter(dId => dId && !writtenDocIds.has(dId));
+          if (!postDeleteIds.length) return;
+          let delIdx = 0;
+          try {
+            for (; delIdx < postDeleteIds.length; delIdx += 350) {
+              const bDel = writeBatch(db);
+              postDeleteIds.slice(delIdx, delIdx + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
+              await track(bDel.commit());
+            }
+          } catch (delErr) {
+            delErr._remainingPostDeleteIds = postDeleteIds.slice(delIdx);
+            throw delErr;
+          }
+        };
+        const handleLegacyCleanupError = delErr => {
+          const remainingRaw = Array.isArray(delErr?._remainingPostDeleteIds) ? delErr._remainingPostDeleteIds : allOldDocIds;
+          const remainingSafe = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterPendingDeletesAgainstActiveItems === 'function')
+            ? KirokuEngine.filterPendingDeletesAgainstActiveItems(remainingRaw, nextCollectionPreview, user.uid)
+            : remainingRaw;
+          if (remainingSafe.length && typeof addPendingDeletes === 'function') addPendingDeletes(remainingSafe, user.uid);
+          if (typeof handleCloudError === 'function') handleCloudError(delErr, true);
+        };
+
+        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.executeReplaceAllWriteBeforeDelete === 'function') {
+          await KirokuEngine.executeReplaceAllWriteBeforeDelete({
+            writePhase: runLegacyWrites,
+            cleanupPhase: cleanupOldAfterLegacyWrites,
+            onCleanupError: handleLegacyCleanupError
           });
-          await track(bSet.commit());
+        } else {
+          await runLegacyWrites();
+          try {
+            await cleanupOldAfterLegacyWrites();
+          } catch (delErr) {
+            handleLegacyCleanupError(delErr);
+          }
         }
         if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
       }

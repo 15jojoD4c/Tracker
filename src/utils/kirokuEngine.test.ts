@@ -1166,5 +1166,70 @@ test('matchesCollectionProgressFilter separates in_progress and unfinished items
   assert.equal(KirokuEngine.matchesCollectionProgressFilter(completed, 'unfinished'), false);
 });
 
+test('planPostWriteDeleteDocIds excludes written docs and protected prof_ prefixes while deduplicating old IDs', () => {
+  const outChunk = KirokuEngine.planPostWriteDeleteDocIds({
+    candidateDocIds: ['u1_10', '10', 'prof_u1', 'prof_col_u1_0', 'u1_10', 'u1_20', ''],
+    excludePrefixes: ['prof_']
+  });
+  assert.deepEqual(outChunk, ['u1_10', '10', 'u1_20']);
+
+  const outLegacy = KirokuEngine.planPostWriteDeleteDocIds({
+    candidateDocIds: ['u1_10', '10', 'u1_20', 'prof_col_u1_0'],
+    writtenDocIds: new Set(['u1_10'])
+  });
+  assert.deepEqual(outLegacy, ['10', 'u1_20', 'prof_col_u1_0']);
+});
+
+test('filterPendingDeletesAgainstActiveItems prevents active re-imported IDs from being suppressed on sync', () => {
+  const active = [{ id: 10, _docId: 'u1_10' }, { id: 'custom_1' }];
+  const filtered = KirokuEngine.filterPendingDeletesAgainstActiveItems(
+    ['10', 'u1_10', 'u1_99', '99', 'custom_1', 'u1_custom_1', 'legacy_doc'],
+    active,
+    'u1'
+  );
+  assert.deepEqual(filtered, ['u1_99', '99', 'legacy_doc']);
+});
+
+test('executeReplaceAllWriteBeforeDelete runs cleanup strictly after successful write and never deletes on write failure or defer', async () => {
+  const events: string[] = [];
+  const resOk = await KirokuEngine.executeReplaceAllWriteBeforeDelete({
+    writePhase: async () => { events.push('write'); return true; },
+    cleanupPhase: async () => { events.push('cleanup'); }
+  });
+  assert.deepEqual(events, ['write', 'cleanup']);
+  assert.equal(resOk.written, true);
+  assert.equal(resOk.cleaned, true);
+
+  let cleanupCalledOnFail = false;
+  await assert.rejects(
+    () => KirokuEngine.executeReplaceAllWriteBeforeDelete({
+      writePhase: async () => { throw new Error('quota'); },
+      cleanupPhase: async () => { cleanupCalledOnFail = true; }
+    }),
+    /quota/
+  );
+  assert.equal(cleanupCalledOnFail, false);
+
+  let cleanupCalledOnDefer = false;
+  const resDeferred = await KirokuEngine.executeReplaceAllWriteBeforeDelete({
+    writePhase: async () => false,
+    cleanupPhase: async () => { cleanupCalledOnDefer = true; }
+  });
+  assert.equal(cleanupCalledOnDefer, false);
+  assert.equal(resDeferred.written, false);
+  assert.equal(resDeferred.cleaned, false);
+
+  let reportedErr: Error | null = null;
+  const resPartialClean = await KirokuEngine.executeReplaceAllWriteBeforeDelete({
+    writePhase: async () => true,
+    cleanupPhase: async () => { throw new Error('cleanup_timeout'); },
+    onCleanupError: (err: Error) => { reportedErr = err; }
+  });
+  assert.equal(resPartialClean.written, true);
+  assert.equal(resPartialClean.cleaned, false);
+  assert.equal(reportedErr && (reportedErr as Error).message, 'cleanup_timeout');
+});
+
+
 
 

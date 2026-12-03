@@ -1,14 +1,16 @@
-import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+import {
+  UNBUNDLED_COPY_ASSETS,
+  createAutoAppVersionPlugin,
+} from './src/utils/appVersionPlugin.ts';
+
 export default defineConfig(() => {
   return {
     plugins: [
-      react(),
-      tailwindcss(),
+      createAutoAppVersionPlugin(__dirname),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -33,7 +35,7 @@ export default defineConfig(() => {
           if (fs.existsSync(rootAssets)) {
             fs.cpSync(rootAssets, distRootAssets, {recursive: true, force: true});
           }
-          for (const file of ['favicon.ico', 'style.css', 'mobile.css', 'kiroku_engine.js', 'app_core.js', 'app_catalog.js', 'app.js']) {
+          for (const file of UNBUNDLED_COPY_ASSETS) {
             const srcFile = path.resolve(__dirname, file);
             if (fs.existsSync(srcFile)) {
               fs.copyFileSync(srcFile, path.resolve(distDir, file));

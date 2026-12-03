@@ -24,12 +24,15 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261284" as="script">
-<link rel="preload" href="./app_core.js?v=20261284" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261284" as="script">
-<link rel="preload" href="./app.js?v=20261284" as="script">
-<link rel="stylesheet" href="./style.css?v=20261284">
-<link rel="stylesheet" href="./mobile.css?v=20261284" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261291" as="script">
+<link rel="preload" href="./app_core.js?v=20261291" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261291" as="script">
+<link rel="preload" href="./app_collection.js?v=20261291" as="script">
+<link rel="preload" href="./app_modals.js?v=20261291" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261291" as="script">
+<link rel="preload" href="./app.js?v=20261291" as="script">
+<link rel="stylesheet" href="./style.css?v=20261291">
+<link rel="stylesheet" href="./mobile.css?v=20261291" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -645,7 +648,10 @@
   </div>
   <div id="sequelsList" class="seq-list"></div>
   <div class="mb" style="justify-content:space-between">
-    <button class="btn btn-s" id="sequelsRescanBtn" type="button">↻ Проверить снова</button>
+    <div class="row" style="gap:8px;flex-wrap:wrap">
+      <button class="btn" id="sequelsLoadMoreBtn" type="button" style="display:none">Проверить ещё</button>
+      <button class="btn btn-s" id="sequelsRescanBtn" type="button">↻ Проверить снова</button>
+    </div>
     <button class="btn btn-s" id="closeSequelsBtn" type="button">Закрыть</button>
   </div>
 </div></div>
@@ -932,7 +938,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261284";
+const APP_VER = "20261291";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1284,6 +1290,9 @@ try {
   await engineLoadPromise;
   await Promise.all([
     loadScriptOrdered("./app_core.js?v=" + APP_VER),
+    loadScriptOrdered("./app_cloud.js?v=" + APP_VER),
+    loadScriptOrdered("./app_collection.js?v=" + APP_VER),
+    loadScriptOrdered("./app_modals.js?v=" + APP_VER),
     loadScriptOrdered("./app_catalog.js?v=" + APP_VER),
     loadScriptOrdered("./app.js?v=" + APP_VER)
   ]);

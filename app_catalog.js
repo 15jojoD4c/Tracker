@@ -1653,7 +1653,7 @@ function tmdbExtra(r) {
 
 function fillForm(r) {
   exTok++;
-  window._afPickedMeta = r;
+  if (typeof setAddModalPickedMeta === 'function') setAddModalPickedMeta(r);
   // После выбора результата автозаполнения открываем поля названий (Этап 3 п.5)
   setAddFormManualMode(true, true);
   if (!$('inputTitle').value.trim()) $('inputTitle').value = r.title;
@@ -6083,6 +6083,13 @@ $('rndAdd').onclick = e => {
 let _sequelsScanAbort = null;
 let _sequelsLastResults = [];
 let _sequelsFilterMode = 'all';
+let _sequelsScanState = {
+  relationRecords: [],
+  checkedColIds: new Set(),
+  checkedKeys: new Set(),
+  movieOffset: 0,
+  aniGroupsScanned: false
+};
 
 function renderSequelsListUI() {
   const listEl = $('sequelsList');
@@ -6184,7 +6191,8 @@ function renderSequelsListUI() {
   });
 }
 
-async function runSequelsCheckScan() {
+async function runSequelsCheckScan(opts = {}) {
+  const loadMore = Boolean(opts && opts.loadMore);
   if (_sequelsScanAbort) {
     try { _sequelsScanAbort.abort(); } catch (e) {}
   }
@@ -6198,6 +6206,7 @@ async function runSequelsCheckScan() {
   const listEl = $('sequelsList');
   const tabsEl = $('sequelsTabs');
   const rescanBtn = $('sequelsRescanBtn');
+  const loadMoreBtn = $('sequelsLoadMoreBtn');
 
   const setProg = (pct, txt) => {
     if (progWrap) progWrap.style.display = 'flex';
@@ -6205,11 +6214,22 @@ async function runSequelsCheckScan() {
     if (progTxt) progTxt.textContent = txt;
   };
 
-  _sequelsLastResults = [];
-  _sequelsFilterMode = 'all';
-  if (tabsEl) tabsEl.style.display = 'none';
-  if (listEl) listEl.replaceChildren();
+  if (!loadMore) {
+    _sequelsLastResults = [];
+    _sequelsFilterMode = 'all';
+    _sequelsScanState = {
+      relationRecords: [],
+      checkedColIds: new Set(),
+      checkedKeys: new Set(),
+      movieOffset: 0,
+      aniGroupsScanned: false
+    };
+    if (tabsEl) tabsEl.style.display = 'none';
+    if (listEl) listEl.replaceChildren();
+    if (loadMoreBtn) loadMoreBtn.style.display = 'none';
+  }
   if (rescanBtn) rescanBtn.disabled = true;
+  if (loadMoreBtn) loadMoreBtn.disabled = true;
 
   const targetParents = (items || []).filter(i =>
     i && (i.status === 'Просмотрено/Прочитано' || i.status === 'Пересматриваю' || i.fav)
@@ -6218,36 +6238,76 @@ async function runSequelsCheckScan() {
   if (!targetParents.length) {
     if (progWrap) progWrap.style.display = 'none';
     if (summaryEl) summaryEl.textContent = 'В коллекции пока нет просмотренных, прочитанных или любимых тайтлов для проверки.';
-    if (listEl) listEl.append(el('div', 'seq-empty', 'Отметь хотя бы один тайтл как «Просмотрено/Прочитано» или «Любимое», и здесь появятся все его пропущенные продолжения.'));
+    if (listEl) listEl.replaceChildren(el('div', 'seq-empty', 'Отметь хотя бы один тайтл как «Просмотрено/Прочитано» или «Любимое», и здесь появятся все его пропущенные продолжения.'));
     if (rescanBtn) rescanBtn.disabled = false;
+    if (loadMoreBtn) loadMoreBtn.style.display = 'none';
     return;
   }
 
-  const aniAnimeParents = targetParents.filter(i => i.category === 'Аниме' && (Number(i.aniId) > 0 || Number(i.mal) > 0 || Number(i.shikiId) > 0));
-  const aniMangaParents = targetParents.filter(i => (i.category === 'Манга' || i.category === 'Ранобэ') && (Number(i.aniId) > 0 || Number(i.mal) > 0 || Number(i.shikiId) > 0));
-  const movieParents = targetParents.filter(i => i.category === 'Фильм' && i.tmdb).slice(0, 18);
+  const batchPlan = (typeof KirokuEngine !== 'undefined' && KirokuEngine.planSequelsCheckBatch)
+    ? KirokuEngine.planSequelsCheckBatch({
+        targetParents,
+        movieOffset: loadMore ? _sequelsScanState.movieOffset : 0,
+        includeAniGroups: !loadMore || !_sequelsScanState.aniGroupsScanned
+      })
+    : (() => {
+        const aniAnime = targetParents.filter(i => i.category === 'Аниме' && (Number(i.aniId) > 0 || Number(i.mal) > 0 || Number(i.shikiId) > 0));
+        const aniManga = targetParents.filter(i => (i.category === 'Манга' || i.category === 'Ранобэ') && (Number(i.aniId) > 0 || Number(i.mal) > 0 || Number(i.shikiId) > 0));
+        const allMovies = targetParents.filter(i => i.category === 'Фильм' && i.tmdb);
+        const offset = loadMore ? _sequelsScanState.movieOffset : 0;
+        const mBatch = allMovies.slice(offset, offset + 18);
+        const nextOff = offset + mBatch.length;
+        return {
+          aniAnimeParents: (!loadMore || !_sequelsScanState.aniGroupsScanned) ? aniAnime : [],
+          aniMangaParents: (!loadMore || !_sequelsScanState.aniGroupsScanned) ? aniManga : [],
+          aniAnimeTotalCount: aniAnime.length,
+          aniMangaTotalCount: aniManga.length,
+          allMovieParentsCount: allMovies.length,
+          movieBatch: mBatch,
+          movieOffset: offset,
+          nextMovieOffset: nextOff,
+          remainingMovies: Math.max(0, allMovies.length - nextOff),
+          totalCheckable: aniAnime.length + aniManga.length + allMovies.length
+        };
+      })();
 
-  const totalCheckable = aniAnimeParents.length + aniMangaParents.length + movieParents.length;
+  const totalCheckable = batchPlan.totalCheckable;
   if (!totalCheckable) {
     if (progWrap) progWrap.style.display = 'none';
     if (summaryEl) summaryEl.textContent = `Найдено ${targetParents.length} просмотренных/любимых тайтлов, но они пока не привязаны к каталогу (AniList / Shikimori / TMDB).`;
-    if (listEl) listEl.append(el('div', 'seq-empty', 'Запусти «Данные → Навести порядок» для привязки коллекции к каталогу, после чего проверка сиквелов сможет найти все продолжения.'));
+    if (listEl) listEl.replaceChildren(el('div', 'seq-empty', 'Запусти «Данные → Навести порядок» для привязки коллекции к каталогу, после чего проверка сиквелов сможет найти все продолжения.'));
     if (rescanBtn) rescanBtn.disabled = false;
+    if (loadMoreBtn) loadMoreBtn.style.display = 'none';
     return;
   }
 
-  if (summaryEl) {
-    summaryEl.textContent = `Проверяем связи франшиз для ${totalCheckable} просмотренных и любимых тайтлов…`;
-  }
-  setProg(8, 'Загружаем деревья франшиз…');
+  const getParentKey = p => (p && p.id != null)
+    ? `id:${String(p.id)}`
+    : `${p?.category || ''}:${p?.tmdb || p?.aniId || p?.mal || p?.shikiId || p?.title || ''}`;
 
-  const relationRecords = [];
-  let checkedCount = 0;
-  const bumpProg = (inc, label) => {
-    checkedCount = Math.min(totalCheckable, checkedCount + inc);
-    const pct = 10 + Math.round((checkedCount / Math.max(1, totalCheckable)) * 80);
-    setProg(pct, label || `Проверено ${checkedCount} из ${totalCheckable}…`);
+  const checkedKeys = _sequelsScanState.checkedKeys;
+  const relationRecords = _sequelsScanState.relationRecords;
+  const checkedColIds = _sequelsScanState.checkedColIds;
+
+  const markParentsChecked = parents => {
+    (parents || []).forEach(p => {
+      if (p) checkedKeys.add(getParentKey(p));
+    });
   };
+  const getCheckedCount = () => Math.min(totalCheckable, checkedKeys.size);
+  const bumpProg = label => {
+    const cnt = getCheckedCount();
+    const pct = 10 + Math.round((cnt / Math.max(1, totalCheckable)) * 80);
+    setProg(pct, label || `Проверено ${cnt} из ${totalCheckable}…`);
+  };
+
+  if (summaryEl) {
+    summaryEl.textContent = loadMore
+      ? `Проверяем следующие фильмы (${getCheckedCount()} из ${totalCheckable})…`
+      : `Проверяем связи франшиз для ${totalCheckable} просмотренных и любимых тайтлов…`;
+  }
+  setProg(loadMore ? Math.max(10, Math.round((getCheckedCount() / Math.max(1, totalCheckable)) * 85)) : 8,
+    loadMore ? `Загружаем следующую порцию фильмов…` : 'Загружаем деревья франшиз…');
 
   const mapAniRelNodeToCard = node => {
     const isAni = node.type === 'ANIME';
@@ -6320,13 +6380,13 @@ async function runSequelsCheckScan() {
           const j = await fetchAniListGraphQL(gqlById, { ids: slice, t: mediaType }, 4500, ctrl.signal);
           ingestAniMedia(j?.data?.Page?.media);
         } catch (e) {}
-        bumpProg(slice.length, `Проверяем ${mediaType === 'ANIME' ? 'аниме' : 'мангу и ранобэ'} (${checkedCount}/${totalCheckable})…`);
+        markParentsChecked(slice.map(id => byAniId.get(id)));
+        bumpProg(`Проверяем ${mediaType === 'ANIME' ? 'аниме' : 'мангу и ранобэ'} (${getCheckedCount()} из ${totalCheckable})…`);
       }
 
-      const remainingMalIds = groupParents
-        .filter(p => !aniCoveredParentIds.has(String(p.id)) && (Number(p.mal || p.shikiId) > 0))
-        .map(p => Number(p.mal || p.shikiId));
-      const uniqMal = [...new Set(remainingMalIds)];
+      const remainingMalParents = groupParents
+        .filter(p => !aniCoveredParentIds.has(String(p.id)) && (Number(p.mal || p.shikiId) > 0));
+      const uniqMal = [...new Set(remainingMalParents.map(p => Number(p.mal || p.shikiId)))];
       for (let i = 0; i < uniqMal.length; i += 40) {
         if (ctrl.signal.aborted) return;
         const slice = uniqMal.slice(i, i + 40);
@@ -6334,7 +6394,8 @@ async function runSequelsCheckScan() {
           const j = await fetchAniListGraphQL(gqlByMal, { ids: slice, t: mediaType }, 4500, ctrl.signal);
           ingestAniMedia(j?.data?.Page?.media);
         } catch (e) {}
-        bumpProg(slice.length, `Проверяем ${mediaType === 'ANIME' ? 'аниме' : 'мангу и ранобэ'} (${checkedCount}/${totalCheckable})…`);
+        markParentsChecked(slice.map(id => byMalId.get(id)));
+        bumpProg(`Проверяем ${mediaType === 'ANIME' ? 'аниме' : 'мангу и ранобэ'} (${getCheckedCount()} из ${totalCheckable})…`);
       }
     }
 
@@ -6391,98 +6452,135 @@ async function runSequelsCheckScan() {
             });
           });
         } catch (e) {}
-        bumpProg(slice.length, `Проверяем через Shikimori (${checkedCount}/${totalCheckable})…`);
+        markParentsChecked(slice.map(id => byMalId.get(id)));
+        bumpProg(`Проверяем через Shikimori (${getCheckedCount()} из ${totalCheckable})…`);
       }
+    }
+    if (!ctrl.signal.aborted) {
+      markParentsChecked(groupParents);
     }
   };
 
-  await scanAniBatchGroup(aniAnimeParents, 'ANIME');
-  await scanAniBatchGroup(aniMangaParents, 'MANGA');
-
-  // Проверка кинофраншиз (TMDB collections) для завершённых/любимых фильмов
-  if (movieParents.length && !ctrl.signal.aborted) {
-    const key = getActiveTmdbKey();
-    const checkedColIds = new Set();
-    for (let i = 0; i < movieParents.length; i += 3) {
-      if (ctrl.signal.aborted) break;
-      const chunk = movieParents.slice(i, i + 3);
-      await Promise.all(chunk.map(async mv => {
-        try {
-          const d = await fetchTmdbJson(`https://api.themoviedb.org/3/movie/${mv.tmdb}?api_key=${key}&language=ru-RU`, 4000);
-          const colId = d?.belongs_to_collection?.id;
-          if (!colId || checkedColIds.has(colId)) return;
-          checkedColIds.add(colId);
-          const colData = await fetchTmdbJson(`https://api.themoviedb.org/3/collection/${colId}?api_key=${key}&language=ru-RU`, 4000);
-          const baseDate = String(d.release_date || `${mv.year || '0000'}-01-01`);
-          (colData?.parts || []).forEach(part => {
-            if (!part || String(part.id) === String(mv.tmdb)) return;
-            const pDate = String(part.release_date || '');
-            const isLater = pDate ? (pDate > baseDate) : true;
-            if (!isLater) return;
-            const yr = pDate ? Number(pDate.slice(0, 4)) : 0;
-            const isFuture = !pDate || pDate > new Date().toISOString().slice(0, 10);
-            relationRecords.push({
-              parentItem: mv,
-              relationType: 'tmdb_collection_sequel',
-              node: {
-                tmdb: String(part.id),
-                category: 'Фильм',
-                format: 'MOVIE',
-                status: isFuture ? 'NOT_YET_RELEASED' : 'FINISHED',
-                releaseStatus: isFuture ? 'NOT_YET_RELEASED' : 'FINISHED',
-                upcoming: isFuture,
-                title: part.title || part.original_title || '',
-                titleOrig: part.original_title || '',
-                orig: part.original_title || '',
-                year: yr ? String(yr) : '',
-                dur: 110,
-                extRating: part.vote_average > 0 ? Number(part.vote_average).toFixed(1) : '',
-                ext: part.vote_average > 0 ? Number(part.vote_average).toFixed(1) : '',
-                poster: part.poster_path ? 'https://image.tmdb.org/t/p/w500' + part.poster_path : '',
-                url: 'https://www.themoviedb.org/movie/' + part.id,
-                src: 'TMDB'
-              }
-            });
-          });
-        } catch (e) {}
-      }));
-      bumpProg(chunk.length, `Проверяем сиквелы фильмов (${checkedCount}/${totalCheckable})…`);
+  try {
+    if (batchPlan.aniAnimeParents.length || batchPlan.aniMangaParents.length) {
+      await scanAniBatchGroup(batchPlan.aniAnimeParents, 'ANIME');
+      await scanAniBatchGroup(batchPlan.aniMangaParents, 'MANGA');
+      if (!ctrl.signal.aborted) {
+        _sequelsScanState.aniGroupsScanned = true;
+      }
     }
+
+    // Проверка кинофраншиз (TMDB collections) для завершённых/любимых фильмов порциями
+    let moviesScannedInBatch = 0;
+    if (batchPlan.movieBatch.length && !ctrl.signal.aborted) {
+      const key = getActiveTmdbKey();
+      for (let i = 0; i < batchPlan.movieBatch.length; i += 3) {
+        if (ctrl.signal.aborted) break;
+        const chunk = batchPlan.movieBatch.slice(i, i + 3);
+        await Promise.all(chunk.map(async mv => {
+          try {
+            const d = await fetchTmdbJson(`https://api.themoviedb.org/3/movie/${mv.tmdb}?api_key=${key}&language=ru-RU`, 4000);
+            const colId = d?.belongs_to_collection?.id;
+            if (!colId || checkedColIds.has(colId)) return;
+            checkedColIds.add(colId);
+            const colData = await fetchTmdbJson(`https://api.themoviedb.org/3/collection/${colId}?api_key=${key}&language=ru-RU`, 4000);
+            const baseDate = String(d.release_date || `${mv.year || '0000'}-01-01`);
+            (colData?.parts || []).forEach(part => {
+              if (!part || String(part.id) === String(mv.tmdb)) return;
+              const pDate = String(part.release_date || '');
+              const isLater = pDate ? (pDate > baseDate) : true;
+              if (!isLater) return;
+              const yr = pDate ? Number(pDate.slice(0, 4)) : 0;
+              const isFuture = !pDate || pDate > new Date().toISOString().slice(0, 10);
+              relationRecords.push({
+                parentItem: mv,
+                relationType: 'tmdb_collection_sequel',
+                node: {
+                  tmdb: String(part.id),
+                  category: 'Фильм',
+                  format: 'MOVIE',
+                  status: isFuture ? 'NOT_YET_RELEASED' : 'FINISHED',
+                  releaseStatus: isFuture ? 'NOT_YET_RELEASED' : 'FINISHED',
+                  upcoming: isFuture,
+                  title: part.title || part.original_title || '',
+                  titleOrig: part.original_title || '',
+                  orig: part.original_title || '',
+                  year: yr ? String(yr) : '',
+                  dur: 110,
+                  extRating: part.vote_average > 0 ? Number(part.vote_average).toFixed(1) : '',
+                  ext: part.vote_average > 0 ? Number(part.vote_average).toFixed(1) : '',
+                  poster: part.poster_path ? 'https://image.tmdb.org/t/p/w500' + part.poster_path : '',
+                  url: 'https://www.themoviedb.org/movie/' + part.id,
+                  src: 'TMDB'
+                }
+              });
+            });
+          } catch (e) {}
+        }));
+        moviesScannedInBatch += chunk.length;
+        markParentsChecked(chunk);
+        bumpProg(`Проверяем сиквелы фильмов (${getCheckedCount()} из ${totalCheckable})…`);
+      }
+    }
+    _sequelsScanState.movieOffset = batchPlan.movieOffset + moviesScannedInBatch;
+
+    let missing = (typeof KirokuEngine !== 'undefined' && KirokuEngine.extractMissingSequels)
+      ? KirokuEngine.extractMissingSequels(targetParents, relationRecords, node => !!has(node))
+      : [];
+
+    // Подтягиваем русские названия для найденных сиквелов с AniList
+    if (missing.length && !ctrl.signal.aborted && typeof ruTitles === 'function') {
+      setProg(94, 'Подбираем русские названия для найденных сиквелов…');
+      try {
+        const animeMals = missing.filter(x => x.category === 'Аниме' && x.mal > 0 && !hasRu(x.title)).map(x => x.mal);
+        const mangaMals = missing.filter(x => (x.category === 'Манга' || x.category === 'Ранобэ') && x.mal > 0 && !hasRu(x.title)).map(x => x.mal);
+        const [ruAni, ruMan] = await Promise.all([
+          animeMals.length ? ruTitles('animes', animeMals).catch(() => ({})) : Promise.resolve({}),
+          mangaMals.length ? ruTitles('mangas', mangaMals).catch(() => ({})) : Promise.resolve({})
+        ]);
+        missing.forEach(x => {
+          const ruName = x.category === 'Аниме' ? ruAni[x.mal] : ruMan[x.mal];
+          if (ruName) x.title = ruName;
+        });
+      } catch (e) {}
+    }
+
+    _sequelsLastResults = missing;
+
+    const checkedTotal = getCheckedCount();
+    const remainingMovies = Math.max(0, batchPlan.allMovieParentsCount - _sequelsScanState.movieOffset);
+    const summaryInfo = (typeof KirokuEngine !== 'undefined' && KirokuEngine.formatSequelsScanSummary)
+      ? KirokuEngine.formatSequelsScanSummary({
+          checkedCount: checkedTotal,
+          totalCheckable,
+          foundCount: missing.length,
+          remainingCount: remainingMovies,
+          aborted: ctrl.signal.aborted
+        })
+      : {
+          hasMore: remainingMovies > 0,
+          summaryText: `Проверено ${checkedTotal} из ${totalCheckable}. Найдено пропущенных продолжений: ${missing.length}.`,
+          loadMoreLabel: remainingMovies > 0 ? `Проверить ещё (${Math.min(18, remainingMovies)} из ${remainingMovies})` : ''
+        };
+
+    if (summaryEl) {
+      summaryEl.textContent = summaryInfo.summaryText;
+    }
+    if (loadMoreBtn) {
+      if (summaryInfo.hasMore) {
+        loadMoreBtn.style.display = '';
+        loadMoreBtn.textContent = summaryInfo.loadMoreLabel || 'Проверить ещё';
+      } else {
+        loadMoreBtn.style.display = 'none';
+      }
+    }
+    renderSequelsListUI();
+  } finally {
+    if (_sequelsScanAbort === ctrl) _sequelsScanAbort = null;
+    if (progWrap) progWrap.style.display = 'none';
+    if (rescanBtn) rescanBtn.disabled = false;
+    if (loadMoreBtn) loadMoreBtn.disabled = false;
   }
-
-  let missing = (typeof KirokuEngine !== 'undefined' && KirokuEngine.extractMissingSequels)
-    ? KirokuEngine.extractMissingSequels(targetParents, relationRecords, node => !!has(node))
-    : [];
-
-  // Подтягиваем русские названия для найденных сиквелов с AniList
-  if (missing.length && !ctrl.signal.aborted && typeof ruTitles === 'function') {
-    setProg(94, 'Подбираем русские названия для найденных сиквелов…');
-    try {
-      const animeMals = missing.filter(x => x.category === 'Аниме' && x.mal > 0 && !hasRu(x.title)).map(x => x.mal);
-      const mangaMals = missing.filter(x => (x.category === 'Манга' || x.category === 'Ранобэ') && x.mal > 0 && !hasRu(x.title)).map(x => x.mal);
-      const [ruAni, ruMan] = await Promise.all([
-        animeMals.length ? ruTitles('animes', animeMals).catch(() => ({})) : Promise.resolve({}),
-        mangaMals.length ? ruTitles('mangas', mangaMals).catch(() => ({})) : Promise.resolve({})
-      ]);
-      missing.forEach(x => {
-        const ruName = x.category === 'Аниме' ? ruAni[x.mal] : ruMan[x.mal];
-        if (ruName) x.title = ruName;
-      });
-    } catch (e) {}
-  }
-
-  _sequelsLastResults = missing;
-  if (progWrap) progWrap.style.display = 'none';
-  if (rescanBtn) rescanBtn.disabled = false;
-
-  const abortedNote = ctrl.signal.aborted ? ' (проверка остановлена досрочно)' : '';
-  const checkedWord = typeof pluralRu === 'function' ? pluralRu(totalCheckable, 'тайтл', 'тайтла', 'тайтлов') : 'тайтлов';
-  if (summaryEl) {
-    summaryEl.textContent = missing.length
-      ? `Проверено ${totalCheckable} ${checkedWord}${abortedNote}. Найдено пропущенных продолжений: ${missing.length}.`
-      : `Проверено ${totalCheckable} ${checkedWord}${abortedNote}. Пропущенных продолжений не обнаружено.`;
-  }
-  renderSequelsListUI();
 }
 
 function openSequelsCheckModal() {
@@ -6492,13 +6590,15 @@ function openSequelsCheckModal() {
   if (!m) return;
   m.style.display = 'flex';
   if (typeof pushModalHistory === 'function') pushModalHistory();
-  runSequelsCheckScan();
+  runSequelsCheckScan({ loadMore: false });
 }
 window.openSequelsCheckModal = openSequelsCheckModal;
+window.runSequelsCheckScan = runSequelsCheckScan;
 
 if ($('checkSequelsBtn')) $('checkSequelsBtn').onclick = openSequelsCheckModal;
 if ($('profCheckSequelsBtn')) $('profCheckSequelsBtn').onclick = openSequelsCheckModal;
-if ($('sequelsRescanBtn')) $('sequelsRescanBtn').onclick = () => runSequelsCheckScan();
+if ($('sequelsRescanBtn')) $('sequelsRescanBtn').onclick = () => runSequelsCheckScan({ loadMore: false });
+if ($('sequelsLoadMoreBtn')) $('sequelsLoadMoreBtn').onclick = () => runSequelsCheckScan({ loadMore: true });
 if ($('sequelsStopBtn')) $('sequelsStopBtn').onclick = () => {
   if (_sequelsScanAbort) {
     try { _sequelsScanAbort.abort(); } catch (e) {}

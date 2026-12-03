@@ -2,8 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import {
+  UNBUNDLED_VERSIONED_ASSETS,
+  computeAutoAppVersion,
+  computeUnbundledAssetsHash,
+  extractBaseAppVersion,
+  rewriteIndexHtmlAppVersion,
+} from './appVersionPlugin.ts';
 
 const require = createRequire(import.meta.url);
 const _loadedEngine = require('../../kiroku_engine.js');
@@ -1498,13 +1506,16 @@ test('firestore.rules enforces strict owner isolation for prof_*, prof_col_*, ti
   assert.ok(/allow delete:[\s\S]*request\.auth\.uid/.test(rulesText));
 });
 
-test('firebaseConfig is defined once in index.html and referenced without duplication in app_core.js', () => {
+test('firebaseConfig is defined once in index.html and referenced without duplication across core modules', () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8');
   const appCore = fs.readFileSync(path.join(repoRoot, 'app_core.js'), 'utf8');
   assert.ok(indexHtml.includes('window.__FIREBASE_CONFIG__'));
   assert.ok(appCore.includes('window.__FIREBASE_CONFIG__'));
-  assert.equal(/apiKey\s*:\s*["']AIza/.test(appCore), false);
+  for (const file of ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js']) {
+    const content = fs.readFileSync(path.join(repoRoot, file), 'utf8');
+    assert.equal(/apiKey\s*:\s*["']AIza/.test(content), false, `${file} must not duplicate apiKey`);
+  }
 });
 
 test('evaluateChunkPermissionDeniedAction refreshes token first and never disables V2 chunk storage or clears colChunksDirty_ when colStorageV2 is active', () => {
@@ -1742,6 +1753,294 @@ test('collectUserLocalCacheKeysToPurge includes uid-scoped keys, lastCloudSync, 
   assert.equal(localKeys.localStorageKeys.includes('items_local_user'), true);
   assert.equal(localKeys.localStorageKeys.includes('localItems'), true);
   assert.equal(localKeys.idbKeys.includes('localItems'), true);
+});
+
+test('prepareEmailPasswordCredentials trims email while preserving exact leading and trailing spaces in password', () => {
+  const withEdgeSpaces = KirokuEngine.prepareEmailPasswordCredentials({
+    email: '  user@example.com  ',
+    password: '  pass word  ',
+    minLength: 6
+  });
+  assert.equal(withEdgeSpaces.email, 'user@example.com');
+  assert.equal(withEdgeSpaces.password, '  pass word  ');
+  assert.equal(withEdgeSpaces.emailOk, true);
+  assert.equal(withEdgeSpaces.passwordNonEmpty, true);
+  assert.equal(withEdgeSpaces.passwordMeetsMinLength, true);
+  assert.equal(withEdgeSpaces.valid, true);
+
+  const sixSpaces = KirokuEngine.prepareEmailPasswordCredentials({
+    email: 'user@example.com',
+    password: '      ',
+    minLength: 6
+  });
+  assert.equal(sixSpaces.password, '      ');
+  assert.equal(sixSpaces.valid, true);
+
+  const tooShort = KirokuEngine.prepareEmailPasswordCredentials({
+    email: 'user@example.com',
+    password: ' a b ',
+    minLength: 6
+  });
+  assert.equal(tooShort.password, ' a b ');
+  assert.equal(tooShort.passwordMeetsMinLength, false);
+  assert.equal(tooShort.valid, false);
+});
+
+test('password inputs across all client scripts never strip whitespace with .trim()', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  for (const file of ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app.js']) {
+    const source = fs.readFileSync(path.join(repoRoot, file), 'utf8');
+    assert.equal(/\$\(['"]passAuthInput['"]\)\s*\??\.value[^;\n]*\.trim\s*\(/.test(source), false, `${file} trimmed passAuthInput`);
+    assert.equal(/passInp\s*\??\.value[^;\n]*\.trim\s*\(/.test(source), false, `${file} trimmed passInp`);
+    assert.equal(/passInputEl\s*\??\.value[^;\n]*\.trim\s*\(/.test(source), false, `${file} trimmed passInputEl`);
+  }
+});
+
+test('planSequelsCheckBatch paginates large movie collections across batches without silent truncation', () => {
+  const targetParents = [
+    { id: 1, category: 'Аниме', aniId: 101 },
+    { id: 2, category: 'Манга', mal: 202 },
+    ...Array.from({ length: 40 }, (_, idx) => ({
+      id: 100 + idx,
+      category: 'Фильм',
+      tmdb: String(5000 + idx)
+    }))
+  ];
+
+  const batch1 = KirokuEngine.planSequelsCheckBatch({ targetParents, movieOffset: 0, includeAniGroups: true });
+  assert.equal(batch1.totalCheckable, 42);
+  assert.equal(batch1.aniAnimeParents.length, 1);
+  assert.equal(batch1.aniMangaParents.length, 1);
+  assert.equal(batch1.movieBatch.length, 18);
+  assert.equal(batch1.nextMovieOffset, 18);
+  assert.equal(batch1.remainingMovies, 22);
+  assert.equal(batch1.nextLoadMoreCount, 18);
+  assert.equal(batch1.hasMore, true);
+
+  const batch2 = KirokuEngine.planSequelsCheckBatch({ targetParents, movieOffset: batch1.nextMovieOffset, includeAniGroups: false });
+  assert.equal(batch2.aniAnimeParents.length, 0);
+  assert.equal(batch2.aniMangaParents.length, 0);
+  assert.equal(batch2.movieBatch.length, 18);
+  assert.equal(batch2.movieBatch[0].tmdb, '5018');
+  assert.equal(batch2.nextMovieOffset, 36);
+  assert.equal(batch2.remainingMovies, 4);
+  assert.equal(batch2.nextLoadMoreCount, 4);
+  assert.equal(batch2.hasMore, true);
+
+  const batch3 = KirokuEngine.planSequelsCheckBatch({ targetParents, movieOffset: batch2.nextMovieOffset, includeAniGroups: false });
+  assert.equal(batch3.movieBatch.length, 4);
+  assert.equal(batch3.movieBatch[3].tmdb, '5039');
+  assert.equal(batch3.nextMovieOffset, 40);
+  assert.equal(batch3.remainingMovies, 0);
+  assert.equal(batch3.hasMore, false);
+});
+
+test('formatSequelsScanSummary formats exact X of N summary and Load More button label', () => {
+  const partial = KirokuEngine.formatSequelsScanSummary({
+    checkedCount: 20,
+    totalCheckable: 42,
+    foundCount: 3,
+    remainingCount: 22
+  });
+  assert.equal(partial.hasMore, true);
+  assert.ok(partial.summaryText.includes('Проверено 20 из 42 тайтлов'));
+  assert.ok(partial.summaryText.includes('осталось проверить ещё 22 фильма'));
+  assert.ok(partial.summaryText.includes('Найдено пропущенных продолжений: 3'));
+  assert.equal(partial.loadMoreLabel, 'Проверить ещё (18 из 22)');
+
+  const done = KirokuEngine.formatSequelsScanSummary({
+    checkedCount: 42,
+    totalCheckable: 42,
+    foundCount: 0,
+    remainingCount: 0
+  });
+  assert.equal(done.hasMore, false);
+  assert.equal(done.loadMoreLabel, '');
+  assert.ok(done.summaryText.includes('Проверено 42 из 42 тайтлов'));
+  assert.ok(done.summaryText.includes('Пропущенных продолжений не обнаружено'));
+});
+
+test('auto-app-ver plugin computes deterministic content hashes and rewrites ?v= and APP_VER cleanly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiroku-ver-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'style.css'), 'body{color:#fff}');
+    fs.writeFileSync(path.join(tmpDir, 'mobile.css'), '@media{}');
+    fs.writeFileSync(path.join(tmpDir, 'kiroku_engine.js'), 'window.KirokuEngine={};');
+    fs.writeFileSync(path.join(tmpDir, 'app_core.js'), 'console.log(1);');
+    fs.writeFileSync(path.join(tmpDir, 'app_cloud.js'), 'console.log(2);');
+    fs.writeFileSync(path.join(tmpDir, 'app_collection.js'), 'console.log(3);');
+    fs.writeFileSync(path.join(tmpDir, 'app_modals.js'), 'console.log(4);');
+    fs.writeFileSync(path.join(tmpDir, 'app_catalog.js'), 'console.log(5);');
+    fs.writeFileSync(path.join(tmpDir, 'app.js'), 'console.log(6);');
+
+    const sampleHtml = [
+      '<link rel="icon" href="./favicon.ico">',
+      '<link rel="preload" href="./kiroku_engine.js?v=20261287" as="script">',
+      '<link rel="stylesheet" href="./style.css">',
+      '<link rel="stylesheet" href="./mobile.css?v=old">',
+      '<script>const APP_VER = "20261287-deadbeef";</script>',
+    ].join('\n');
+
+    assert.equal(extractBaseAppVersion(sampleHtml), '20261287');
+    const ver1 = computeAutoAppVersion(tmpDir, sampleHtml);
+    const hash1 = computeUnbundledAssetsHash(tmpDir);
+    assert.equal(ver1, `20261287-${hash1}`);
+
+    // Changing any unbundled JS/CSS file must produce a different hash automatically
+    fs.writeFileSync(path.join(tmpDir, 'app.js'), 'console.log(99);');
+    const ver2 = computeAutoAppVersion(tmpDir, sampleHtml);
+    assert.notEqual(ver2, ver1);
+
+    const rewritten = rewriteIndexHtmlAppVersion(sampleHtml, ver2);
+    assert.ok(rewritten.includes(`<link rel="icon" href="./favicon.ico">`));
+    assert.ok(rewritten.includes(`href="./kiroku_engine.js?v=${ver2}"`));
+    assert.ok(rewritten.includes(`href="./style.css?v=${ver2}"`));
+    assert.ok(rewritten.includes(`href="./mobile.css?v=${ver2}"`));
+    assert.ok(rewritten.includes(`const APP_VER = "${ver2}"`));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('split core modules stay modular, syntactically valid, registered in asset list, and loaded in strict order', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8');
+
+  const expectedCoreSplits: Array<[string, RegExp]> = [
+    ['app_core.js', /const\s+saveLocalItems\s*=/],
+    ['app_cloud.js', /window\.startApp\s*=\s*function\s+startApp\s*\(/],
+    ['app_collection.js', /function\s+createCollectionCardNode\s*\(/],
+    ['app_modals.js', /function\s+openDetail\s*\(/],
+  ];
+
+  for (const [file, requiredSymbolRe] of expectedCoreSplits) {
+    const src = fs.readFileSync(path.join(repoRoot, file), 'utf8');
+    const lineCount = src.split(/\r?\n/).length;
+    assert.ok(lineCount > 500 && lineCount < 4000, `${file} should be cleanly modular (${lineCount} lines)`);
+    assert.doesNotThrow(() => new Function(src), `${file} must parse as valid JS`);
+    assert.ok(requiredSymbolRe.test(src), `${file} must contain its cohesive module boundary symbols`);
+    assert.ok((UNBUNDLED_VERSIONED_ASSETS as readonly string[]).includes(file), `${file} missing from UNBUNDLED_VERSIONED_ASSETS`);
+    assert.ok(indexHtml.includes(`href="./${file}?v=`), `${file} missing preload link in index.html`);
+  }
+
+  const orderedScripts = ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app_catalog.js', 'app.js'];
+  let prevIdx = -1;
+  for (const script of orderedScripts) {
+    const marker = `loadScriptOrdered("./${script}?v=" + APP_VER)`;
+    const idx = indexHtml.indexOf(marker);
+    assert.ok(idx > prevIdx, `${script} must be loaded strictly in dependency order after previous module`);
+    prevIdx = idx;
+  }
+});
+
+test('normalizeLocalSaveOptions and resolveAddModalReturnTarget resolve explicit options cleanly without globals', () => {
+  assert.deepEqual(KirokuEngine.normalizeLocalSaveOptions(false), { forceEmpty: false, allowSafetyShrink: false });
+  assert.deepEqual(KirokuEngine.normalizeLocalSaveOptions(true), { forceEmpty: true, allowSafetyShrink: true });
+  assert.deepEqual(
+    KirokuEngine.normalizeLocalSaveOptions({ forceEmpty: false, allowSafetyShrink: true }),
+    { forceEmpty: false, allowSafetyShrink: true }
+  );
+  assert.deepEqual(
+    KirokuEngine.normalizeLocalSaveOptions({ forceEmpty: true, allowSafetyShrink: false }),
+    { forceEmpty: true, allowSafetyShrink: true }
+  );
+
+  assert.equal(KirokuEngine.resolveAddModalReturnTarget({ returnTarget: 'fullPage' }, true), 'fullPage');
+  assert.equal(KirokuEngine.resolveAddModalReturnTarget({ returnTarget: 'detail' }, true), 'detail');
+  assert.equal(KirokuEngine.resolveAddModalReturnTarget({}, true), 'detail');
+  assert.equal(KirokuEngine.resolveAddModalReturnTarget({}, false), '');
+  assert.equal(KirokuEngine.resolveAddModalReturnTarget({ returnTarget: '' }, true), '');
+});
+
+test('client modules contain zero legacy window-global mutable sync/delete/modal flags (B3)', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const forbiddenGlobals = [
+    'window._explicitEmptyAllowed',
+    'window._userInitiatedDelete',
+    'window._accountDeletionInProgress',
+    'window._editReturnTarget',
+    'window._openTitlePageReturnTarget',
+    'window._editingRecBy',
+    'window._afPickedMeta',
+    'window._migrationRetriedOnEmpty',
+  ];
+  for (const file of ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app_catalog.js', 'app.js']) {
+    const src = fs.readFileSync(path.join(repoRoot, file), 'utf8');
+    for (const flag of forbiddenGlobals) {
+      assert.equal(src.includes(flag), false, `${file} must not reference legacy global flag ${flag}`);
+    }
+  }
+});
+
+test('package.json, vite/ts configs, README.md, and .env.example stay clean of unused template dependencies and stale setup instructions (B4)', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+
+  assert.equal(pkg.name, 'kirokucho');
+  for (const scriptName of ['dev', 'build', 'preview', 'clean', 'lint', 'test']) {
+    assert.ok(typeof pkg.scripts?.[scriptName] === 'string' && pkg.scripts[scriptName].length > 0, `Missing script: ${scriptName}`);
+  }
+  assert.equal(String(pkg.scripts.clean).includes('server.js'), false);
+
+  const allDeps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+  for (const requiredPkg of ['vite', 'typescript', 'tsx', '@types/node']) {
+    assert.ok(allDeps[requiredPkg], `Required build/test tool missing: ${requiredPkg}`);
+  }
+  const unusedTemplatePkgs = [
+    'react',
+    'react-dom',
+    'express',
+    'dotenv',
+    '@google/genai',
+    'motion',
+    'lucide-react',
+    '@vitejs/plugin-react',
+    '@tailwindcss/vite',
+    'tailwindcss',
+    'autoprefixer',
+    'esbuild',
+    '@types/react',
+    '@types/react-dom',
+    '@types/express',
+  ];
+  for (const unused of unusedTemplatePkgs) {
+    assert.equal(Object.prototype.hasOwnProperty.call(allDeps, unused), false, `Unused package must not remain in package.json: ${unused}`);
+  }
+
+  const viteCfg = fs.readFileSync(path.join(repoRoot, 'vite.config.ts'), 'utf8');
+  assert.equal(viteCfg.includes('@vitejs/plugin-react'), false);
+  assert.equal(viteCfg.includes('@tailwindcss/vite'), false);
+  assert.ok(viteCfg.includes('createAutoAppVersionPlugin'));
+  assert.ok(viteCfg.includes('copy-unbundled-src-assets'));
+
+  const tsCfg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tsconfig.json'), 'utf8'));
+  assert.equal(tsCfg.compilerOptions?.jsx, undefined);
+
+  const envExample = fs.readFileSync(path.join(repoRoot, '.env.example'), 'utf8');
+  assert.equal(/^FIREBASE_API_KEY=/m.test(envExample), false);
+  assert.ok(envExample.includes('DISABLE_HMR'));
+
+  const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  assert.equal(readme.includes('GHBanner'), false);
+  assert.equal(readme.includes('ai.studio/apps'), false);
+  assert.equal(/Set the `GEMINI_API_KEY`/i.test(readme), false);
+  assert.ok(readme.includes('docs/project_spec.md'));
+});
+
+test('kiroku_engine.js and app_core.js enable @ts-check cleanly with tsconfig allowJs and ambient globals (B5)', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const tsCfg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tsconfig.json'), 'utf8'));
+  assert.equal(tsCfg.compilerOptions?.allowJs, true);
+  assert.ok(Array.isArray(tsCfg.compilerOptions?.types) && tsCfg.compilerOptions.types.includes('node'));
+
+  for (const file of ['kiroku_engine.js', 'app_core.js']) {
+    const src = fs.readFileSync(path.join(repoRoot, file), 'utf8');
+    assert.ok(/^\/\/\s*@ts-check\b/m.test(src.slice(0, 200)), `${file} must keep // @ts-check enabled`);
+  }
+
+  const globalsDts = fs.readFileSync(path.join(repoRoot, 'src', 'types', 'kiroku-globals.d.ts'), 'utf8');
+  assert.ok(globalsDts.includes('declare const KirokuEngine'));
+  assert.ok(globalsDts.includes('interface Window'));
 });
 
 

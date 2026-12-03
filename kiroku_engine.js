@@ -1,3 +1,4 @@
+// @ts-check
 // === Kiroku Pure Logic Engine (chunked cloud packing, primary-first catalog waterfall, cache, grid sizes) ===
 (function initKirokuEngine(root) {
   'use strict';
@@ -92,7 +93,7 @@
       .sort((a, b) => (Number(a.chunkIdx) || 0) - (Number(b.chunkIdx) || 0));
 
     for (const ch of sorted) {
-      let arr = null;
+      let arr = /** @type {any[] | null} */ (null);
       if (typeof ch.payloadJson === 'string') {
         try {
           arr = JSON.parse(ch.payloadJson);
@@ -220,11 +221,11 @@
       const pairResult = await new Promise(resolve => {
         let settled = false;
         let secondStarted = false;
-        let hedgeTimer = 0;
+        let hedgeTimer = /** @type {ReturnType<typeof setTimeout> | number} */ (0);
         let p0Done = false;
         let p1Done = false;
-        let r0 = null;
-        let r1 = null;
+        let r0 = /** @type {{ name: string; items: any[] } | null} */ (null);
+        let r1 = /** @type {{ name: string; items: any[] } | null} */ (null);
 
         const finish = (parts, consumedCount) => {
           if (settled) return;
@@ -1119,8 +1120,8 @@
     const isSeriesFmt = f => f === 'TV' || f === 'TV_SHORT' || f === 'ONA';
     if (isSeriesFmt(a) && isSeriesFmt(b)) return true;
     if (!isReading) {
-      const eA = parseInt(epsA, 10) || 0;
-      const eB = parseInt(epsB, 10) || 0;
+      const eA = parseInt(String(epsA ?? ''), 10) || 0;
+      const eB = parseInt(String(epsB ?? ''), 10) || 0;
       const ovaVsSeries = (a === 'OVA' && isSeriesFmt(b)) || (b === 'OVA' && isSeriesFmt(a));
       if (ovaVsSeries && eA >= 6 && eB >= 6 && Math.abs(eA - eB) <= 2) return true;
     }
@@ -1959,7 +1960,7 @@
 
   function formatOngoingDurationSummary(item, mediaMeta = null) {
     const it = item || {};
-    const meta = mediaMeta || {};
+    const meta = /** @type {any} */ (mediaMeta || {});
     const cat = String(it.category || '');
     const fmt = String(it.format || meta.format || '').toUpperCase();
     const isRead = cat === 'Манга' || cat === 'Ранобэ' || fmt === 'MANGA' || fmt === 'NOVEL' || fmt === 'ONE_SHOT';
@@ -2131,6 +2132,7 @@
   function extractMissingSequels(parentItems, relationRecords, isInCollectionFn = null, currentYear = new Date().getFullYear()) {
     const parents = Array.isArray(parentItems) ? parentItems : [];
     const records = Array.isArray(relationRecords) ? relationRecords : [];
+    /** @type {(item: any) => boolean} */
     const checkOwned = typeof isInCollectionFn === 'function' ? isInCollectionFn : (() => false);
 
     const normSimple = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-z0-9а-я]+/g, '');
@@ -2227,6 +2229,90 @@
       if (yrDiff !== 0) return yrDiff;
       return (Number(b.extRating || b.ext) || 0) - (Number(a.extRating || a.ext) || 0);
     });
+  }
+
+  const SEQUELS_MOVIE_BATCH_SIZE = 18;
+
+  function _pluralRuWord(n, one, two, many) {
+    const abs = Math.abs(Math.floor(Number(n) || 0)) % 100;
+    const mod10 = abs % 10;
+    if (abs > 10 && abs < 20) return many;
+    if (mod10 === 1) return one;
+    if (mod10 >= 2 && mod10 <= 4) return two;
+    return many;
+  }
+
+  // Постраничное планирование проверки сиквелов/продолжений: фильмы TMDB проверяются батчами без тихого отсечения
+  function planSequelsCheckBatch(opts) {
+    const {
+      targetParents = [],
+      movieOffset = 0,
+      movieBatchSize = SEQUELS_MOVIE_BATCH_SIZE,
+      includeAniGroups = true
+    } = opts || {};
+    const list = Array.isArray(targetParents) ? targetParents.filter(Boolean) : [];
+    const aniAnimeParents = list.filter(i => i.category === 'Аниме' && (Number(i.aniId) > 0 || Number(i.mal) > 0 || Number(i.shikiId) > 0));
+    const aniMangaParents = list.filter(i => (i.category === 'Манга' || i.category === 'Ранобэ') && (Number(i.aniId) > 0 || Number(i.mal) > 0 || Number(i.shikiId) > 0));
+    const allMovieParents = list.filter(i => i.category === 'Фильм' && Boolean(i.tmdb));
+
+    const batchSize = Math.max(1, Math.floor(Number(movieBatchSize) || SEQUELS_MOVIE_BATCH_SIZE));
+    const safeOffset = Math.max(0, Math.min(allMovieParents.length, Math.floor(Number(movieOffset) || 0)));
+    const movieBatch = allMovieParents.slice(safeOffset, safeOffset + batchSize);
+    const nextMovieOffset = safeOffset + movieBatch.length;
+    const remainingMovies = Math.max(0, allMovieParents.length - nextMovieOffset);
+    const totalCheckable = aniAnimeParents.length + aniMangaParents.length + allMovieParents.length;
+
+    return {
+      aniAnimeParents: includeAniGroups ? aniAnimeParents : [],
+      aniMangaParents: includeAniGroups ? aniMangaParents : [],
+      aniAnimeTotalCount: aniAnimeParents.length,
+      aniMangaTotalCount: aniMangaParents.length,
+      allMovieParentsCount: allMovieParents.length,
+      movieBatch,
+      movieOffset: safeOffset,
+      nextMovieOffset,
+      remainingMovies,
+      nextLoadMoreCount: Math.min(batchSize, remainingMovies),
+      totalCheckable,
+      hasMore: remainingMovies > 0
+    };
+  }
+
+  // Формирование прозрачной сводки «Проверено X из N» и подписи кнопки «Проверить ещё»
+  function formatSequelsScanSummary(opts) {
+    const {
+      checkedCount = 0,
+      totalCheckable = 0,
+      foundCount = 0,
+      remainingCount = 0,
+      batchSize = SEQUELS_MOVIE_BATCH_SIZE,
+      aborted = false
+    } = opts || {};
+    const total = Math.max(0, Math.floor(Number(totalCheckable) || 0));
+    const checked = Math.max(0, Math.min(total, Math.floor(Number(checkedCount) || 0)));
+    const found = Math.max(0, Math.floor(Number(foundCount) || 0));
+    const remaining = Math.max(0, Math.floor(Number(remainingCount) || 0));
+    const step = Math.max(1, Math.floor(Number(batchSize) || SEQUELS_MOVIE_BATCH_SIZE));
+    const nextCount = Math.min(step, remaining);
+
+    const totalWord = _pluralRuWord(total, 'тайтла', 'тайтлов', 'тайтлов');
+    const remFilmWord = _pluralRuWord(remaining, 'фильм', 'фильма', 'фильмов');
+    const abortedNote = aborted ? ' (проверка остановлена досрочно)' : '';
+    const progressPart = `Проверено ${checked} из ${total} ${totalWord}`;
+    const remainingPart = remaining > 0 ? ` — осталось проверить ещё ${remaining} ${remFilmWord}` : '';
+    const resultPart = found > 0
+      ? `Найдено пропущенных продолжений: ${found}.`
+      : (remaining > 0 ? 'Пропущенных продолжений пока не обнаружено.' : 'Пропущенных продолжений не обнаружено.');
+
+    return {
+      checkedCount: checked,
+      totalCheckable: total,
+      remainingCount: remaining,
+      hasMore: remaining > 0,
+      nextBatchCount: nextCount,
+      summaryText: `${progressPart}${remainingPart}${abortedNote}. ${resultPart}`,
+      loadMoreLabel: remaining > 0 ? `Проверить ещё (${nextCount} из ${remaining})` : ''
+    };
   }
 
   // Компактная сериализация открытой полной страницы тайтла для восстановления после обновления страницы (F5) через sessionStorage
@@ -2977,7 +3063,7 @@
         isStrongMatch,
         idx
       };
-    }).filter(Boolean);
+    }).filter(row => row !== null);
 
     scored.sort((a, b) => b.totalScore - a.totalScore || b.numScore - a.numScore || a.idx - b.idx);
 
@@ -3870,7 +3956,7 @@
     return new Promise((resolve, reject) => {
       let settled = false;
       let restStarted = false;
-      let hedgeTimer = 0;
+      let hedgeTimer = /** @type {ReturnType<typeof setTimeout> | number} */ (0);
       let pending = 1;
       let lastErr = null;
 
@@ -6273,7 +6359,7 @@
   }
 
   // Транзитивное объединение дубликатов в связные группы (BFS) с защитой от склейки разных сезонов/ID
-  function clusterDuplicateItemGroups(itemsList, areSameFn, getPeerIndicesFn = null) {
+  function clusterDuplicateItemGroups(itemsList, areSameFn, /** @type {((idx: number, item: any) => number[] | null) | null} */ getPeerIndicesFn = null) {
     const list = Array.isArray(itemsList) ? itemsList : [];
     const n = list.length;
     if (n < 2 || typeof areSameFn !== 'function') return [];
@@ -6289,6 +6375,7 @@
 
       while (queue.length) {
         const curIdx = queue.shift();
+        if (curIdx === undefined) continue;
         const curItem = list[curIdx];
         const peerIndices = typeof getPeerIndicesFn === 'function'
           ? getPeerIndicesFn(curIdx, curItem)
@@ -6368,6 +6455,7 @@
       let reached = 1;
       while (q.length) {
         const u = q.shift();
+        if (u === undefined) continue;
         for (let v = 0; v < grp.length; v++) {
           if (seen[v]) continue;
           if (isExactCrossSourceDuplicate(grp[u], grp[v]).isDuplicate) {
@@ -6768,7 +6856,7 @@
 
   function extractCleanAlternativeTitles(item, mediaMeta = null) {
     const it = item && typeof item === 'object' ? item : {};
-    const meta = mediaMeta && typeof mediaMeta === 'object' ? mediaMeta : null;
+    const meta = /** @type {any} */ (mediaMeta && typeof mediaMeta === 'object' ? mediaMeta : null);
     const metaTitle = meta && meta.title && typeof meta.title === 'object' ? meta.title : null;
 
     const mainTitle = _pickFirstNonEmptyTitleStr(it.title);
@@ -7443,7 +7531,7 @@
         else cur.count++;
       });
       // Если хотя бы у одной части базовое название совпадает с этим префиксом, или >= 2 частей имеют этот префикс
-      let best = null;
+      let best = /** @type {{ label: string; count: number } | null} */ (null);
       prefCounts.forEach((v, k) => {
         const exactBaseHit = primaryCleanTitles.some(t => _normFranchiseKey(t) === k);
         if (exactBaseHit || v.count >= 2) {
@@ -7459,7 +7547,7 @@
     return sortedCandidates[0] || String(parts[0].title || '').trim();
   }
 
-  function groupItemsByFranchise(itemsList, opts = null) {
+  function groupItemsByFranchise(itemsList, /** @type {any} */ opts = null) {
     const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
     const n = list.length;
     if (!n) {
@@ -8055,6 +8143,25 @@
     return out;
   }
 
+  function normalizeLocalSaveOptions(/** @type {any} */ optsOrForceEmpty = false) {
+    if (optsOrForceEmpty && typeof optsOrForceEmpty === 'object') {
+      const forceEmpty = Boolean(optsOrForceEmpty.forceEmpty);
+      const allowSafetyShrink = Boolean(optsOrForceEmpty.allowSafetyShrink || forceEmpty);
+      return { forceEmpty, allowSafetyShrink };
+    }
+    const forceEmpty = Boolean(optsOrForceEmpty);
+    return { forceEmpty, allowSafetyShrink: forceEmpty };
+  }
+
+  function resolveAddModalReturnTarget(/** @type {any} */ opts = null, isEdit = false) {
+    const raw = opts && typeof opts === 'object' && opts.returnTarget !== undefined
+      ? String(opts.returnTarget || '').trim()
+      : '';
+    if (raw === 'fullPage' || raw === 'detail') return raw;
+    if (opts && typeof opts === 'object' && opts.returnTarget === '') return '';
+    return isEdit ? 'detail' : '';
+  }
+
   async function executeReplaceAllWriteBeforeDelete(opts) {
     const {
       writePhase,
@@ -8123,7 +8230,7 @@
     const readVerified = async () => {
       const res = await queryOwnServerDocs();
       if (!res || res.fromCache) {
-        const cacheErr = new Error('Не удалось получить актуальный ответ сервера Firestore для проверки документов.');
+        const cacheErr = /** @type {Error & { code?: string }} */ (new Error('Не удалось получить актуальный ответ сервера Firestore для проверки документов.'));
         cacheErr.code = 'unavailable';
         throw cacheErr;
       }
@@ -8146,7 +8253,7 @@
       await deleteDocIdsInBatches(remainingIds);
       remainingIds = await readVerified();
       if (remainingIds.length) {
-        const leftoverErr = new Error(`В облаке остались неудалённые документы (${remainingIds.length} шт.). Удаление аккаунта прервано.`);
+        const leftoverErr = /** @type {Error & { code?: string }} */ (new Error(`В облаке остались неудалённые документы (${remainingIds.length} шт.). Удаление аккаунта прервано.`));
         leftoverErr.code = 'incomplete-wipe';
         throw leftoverErr;
       }
@@ -8213,8 +8320,8 @@
 
   function areCatalogHistorySnapshotsEquivalent(snapA, snapB) {
     if (!snapA || !snapB || typeof snapA !== 'object' || typeof snapB !== 'object') return false;
-    const a = buildCatalogHistorySnapshot(snapA);
-    const b = buildCatalogHistorySnapshot(snapB);
+    const a = /** @type {Record<string, any>} */ (buildCatalogHistorySnapshot(snapA));
+    const b = /** @type {Record<string, any>} */ (buildCatalogHistorySnapshot(snapB));
     const scalarKeys = ['g', 'q', 'mode', 'kind', 'animeKind', 'videoKind', 'year', 'year2', 'len', 'country', 'age', 'min', 'ongOnly', 'finOnly', 'hide'];
     for (const k of scalarKeys) {
       if (a[k] !== b[k]) return false;
@@ -8306,7 +8413,7 @@
   }
 
   function parseCharacterExtendedInfo(raw = {}) {
-    const r = raw && typeof raw === 'object' ? raw : {};
+    const r = /** @type {any} */ (raw && typeof raw === 'object' ? raw : {});
     let desc = String(r.description || r.bio || r.about || '').trim();
 
     // Преобразуем BBCode/HTML-ссылки [character=123]Имя[/character] -> Имя и <br> -> \n
@@ -8390,6 +8497,30 @@
     };
   }
 
+  // Подготовка учётных данных email/пароль: очищаем пробелы только у email, пароль передаём без .trim()
+  function prepareEmailPasswordCredentials(opts) {
+    const {
+      email = '',
+      password = '',
+      minLength = 6,
+      requireEmail = true
+    } = opts || {};
+    const cleanEmail = String(email ?? '').trim();
+    const rawPassword = typeof password === 'string' ? password : String(password ?? '');
+    const minLen = Math.max(0, Math.floor(Number(minLength) || 0));
+    const emailOk = !requireEmail || (Boolean(cleanEmail) && cleanEmail.includes('@'));
+    const passwordNonEmpty = rawPassword.length > 0;
+    const passwordMeetsMinLength = rawPassword.length >= minLen;
+    return {
+      email: cleanEmail,
+      password: rawPassword,
+      emailOk,
+      passwordNonEmpty,
+      passwordMeetsMinLength,
+      valid: emailOk && passwordNonEmpty && passwordMeetsMinLength
+    };
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -8463,6 +8594,9 @@
     formatDurationMinsRu,
     formatOngoingDurationSummary,
     extractMissingSequels,
+    SEQUELS_MOVIE_BATCH_SIZE,
+    planSequelsCheckBatch,
+    formatSequelsScanSummary,
     serializeTitlePageSnapshot,
     parseTitlePageSnapshot,
     parseCatalogYearInput,
@@ -8540,6 +8674,7 @@
     computePageExitFlushPlan,
     evaluateLogoutPreFlightPlan,
     collectUserLocalCacheKeysToPurge,
+    prepareEmailPasswordCredentials,
     extractNormalizedProfileSettings,
     orderCustomListsForDisplay,
     renameCustomListInOrder,
@@ -8611,14 +8746,16 @@
     splitCharacterSpoilerSegments,
     formatCharacterBirthdayRu,
     normTitleStr,
-    extractSeasonPartMarker
+    extractSeasonPartMarker,
+    normalizeLocalSaveOptions,
+    resolveAddModalReturnTarget
   };
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   }
   if (root) {
-    root.KirokuEngine = api;
+    /** @type {any} */ (root).KirokuEngine = api;
   }
 
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this));

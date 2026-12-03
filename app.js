@@ -229,10 +229,12 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
 
   // 2. Сразу обновляем локальный список, кэш и DOM ДО сетевого ожидания; разрешаем обновление safetyBackup при штатном удалении!
   const remainingAfterDelete = items.filter(i => !delIdStrs.has(String(i.id)));
-  window._explicitEmptyAllowed = (remainingAfterDelete.length === 0);
-  window._userInitiatedDelete = true;
+  const isNowEmpty = remainingAfterDelete.length === 0;
   items = remainingAfterDelete;
-  flushLocalItemsNow(items.length === 0);
+  if (isNowEmpty && user && !user.isLocal && typeof setExplicitEmptyDeletePending === 'function') {
+    setExplicitEmptyDeletePending(user.uid, true);
+  }
+  flushLocalItemsNow({ forceEmpty: isNowEmpty, allowSafetyShrink: true });
   profCloud(true);
   if (delIdStrs.size <= 15 && items.length > 0) {
     refresh({ removedIds: [...delIdStrs] });
@@ -241,18 +243,16 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
   }
 
   // 3. Обновляем чанки коллекции в Firestore (1 запись вместо сотни удалений) или удаляем legacy-документы
-  try {
-    if (user && !user.isLocal) {
-      const allDelIds = [...docIdsToRemove].filter(Boolean);
-      const isNowEmpty = items.length === 0;
-      if (isNowEmpty && typeof setExplicitEmptyDeletePending === 'function') {
-        setExplicitEmptyDeletePending(user.uid, true);
-      }
-      // Write-ahead: записываем pendingDeletes и colChunksDirty ДО сетевого запроса, чтобы при мгновенном закрытии вкладки удалённый тайтл не воскрес!
-      if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
-      if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-        try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-      }
+  if (user && !user.isLocal) {
+    const allDelIds = [...docIdsToRemove].filter(Boolean);
+    if (isNowEmpty && typeof setExplicitEmptyDeletePending === 'function') {
+      setExplicitEmptyDeletePending(user.uid, true);
+    }
+    // Write-ahead: записываем pendingDeletes и colChunksDirty ДО сетевого запроса, чтобы при мгновенном закрытии вкладки удалённый тайтл не воскрес!
+    if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
+    if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
+      try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+    }
 
       if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
         setSync();
@@ -288,14 +288,11 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
             setExplicitEmptyDeletePending(user.uid, false);
           }
           setSync();
-        } catch (e) {
-          if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
-          if (typeof handleCloudError === 'function') handleCloudError(e, true);
-        }
+      } catch (e) {
+        if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
+        if (typeof handleCloudError === 'function') handleCloudError(e, true);
       }
     }
-  } finally {
-    setTimeout(() => { window._explicitEmptyAllowed = false; window._userInitiatedDelete = false; }, 1500);
   }
 
   toast(toastMsg, false, {
@@ -556,9 +553,8 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     }
 
     const isExplicitEmptyReplace = Boolean(replaceAll && nextCollectionPreview.length === 0);
-    if (isExplicitEmptyReplace) {
-      window._explicitEmptyAllowed = true;
-      if (typeof setExplicitEmptyDeletePending === 'function') setExplicitEmptyDeletePending(user.uid, true);
+    if (isExplicitEmptyReplace && typeof setExplicitEmptyDeletePending === 'function') {
+      setExplicitEmptyDeletePending(user.uid, true);
     }
     try {
       const useChunkMode = typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled();
@@ -768,9 +764,8 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
         }
       }
     } catch (cloudErr) {
-      if (isExplicitEmptyReplace) {
-        window._explicitEmptyAllowed = false;
-        if (typeof setExplicitEmptyDeletePending === 'function') setExplicitEmptyDeletePending(user.uid, false);
+      if (isExplicitEmptyReplace && typeof setExplicitEmptyDeletePending === 'function') {
+        setExplicitEmptyDeletePending(user.uid, false);
       }
       if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
       items = prevItemsSnapshot;
@@ -815,9 +810,8 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   if (!replaceAll && enrichedExisting.length) {
     applyEnrichedCopiesToMainCollection();
   }
-  if (replaceAll && !finalAdd.length) { window._explicitEmptyAllowed = true; setTimeout(() => { window._explicitEmptyAllowed = false; }, 1500); }
   items = deduplicateListByIdAndCleanupCloud(replaceAll ? finalAdd : [...items, ...finalAdd], !deferredChunkImport);
-  saveLocalItems(replaceAll && !items.length);
+  saveLocalItems({ forceEmpty: Boolean(replaceAll && !items.length), allowSafetyShrink: Boolean(replaceAll) });
   setSavedImportMeta({ batchId, source: sourceName, count: finalAdd.length, fingerprint: fileFingerprint, ts: Date.now() });
   refresh();
   hideModalElement('dataModal');
@@ -1855,16 +1849,15 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
     if (qChanged) saveUncertainMatchesCache();
   }
 
-  window._userInitiatedDelete = true;
   items = nextMergedItems;
-  flushLocalItemsNow(false);
+  flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
 
   // Единое сохранение объединённой коллекции через чанки (или legacy-батчи, если чанки отключены)
   if (user && !user.isLocal && auth.currentUser) {
     if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
       toUpdate.forEach(w => { w.dirty = true; });
       try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-      flushLocalItemsNow(false);
+      flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
       setSync();
     } else {
       try {
@@ -1880,7 +1873,7 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
           } else if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
             toUpdate.forEach(w => { w.dirty = true; });
             try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-            flushLocalItemsNow(false);
+            flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
             setSync();
             savedViaChunks = true;
           }
@@ -1916,7 +1909,6 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
         }
         items = snapshotBeforeMerge;
         flushLocalItemsNow(false);
-        window._userInitiatedDelete = false;
         refresh();
         toast('Объединение повторов отменено — ошибка облака: ' + (cloudErr.code || cloudErr.message), true);
         return { mergedGroups: 0, deletedCount: 0, ok: false };
@@ -1924,7 +1916,6 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
     }
   }
 
-  setTimeout(() => { window._userInitiatedDelete = false; }, 1500);
   refresh();
 
   if (!opts.suppressToast) {
@@ -2809,62 +2800,57 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
     }
     saveUncertainMatchesCache();
 
-    window._userInitiatedDelete = true;
     let liveTarget = plan.targetItem;
-    try {
-      items = deduplicateListByIdAndCleanupCloud(plan.nextItems, false);
-      liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
-      if (liveTarget) {
-        liveTarget.dirty = true;
-        if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
-          await enrichItemsByMalIdsBatch([liveTarget]);
-        }
+    items = deduplicateListByIdAndCleanupCloud(plan.nextItems, false);
+    liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
+    if (liveTarget) {
+      liveTarget.dirty = true;
+      if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
+        await enrichItemsByMalIdsBatch([liveTarget]);
       }
-      flushLocalItemsNow(false);
+    }
+    flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
 
-      if (!opts.skipCloudNow && user && !user.isLocal && auth.currentUser) {
-        if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-          try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-          setSync();
-        } else {
-          try {
-            let savedViaChunks = false;
-            if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-              const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-              const ok = await chunkWriter(user.uid, items, { throwOnError: false });
-              if (ok) {
-                savedViaChunks = true;
-                if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-                  removePendingDeletes(removedDocIds, user.uid);
-                }
-              } else {
-                try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-                setSync();
-                savedViaChunks = true;
-              }
-            }
-            if (!savedViaChunks) {
-              const b = writeBatch(db);
-              if (liveTarget) {
-                const { docId, payload } = prepareTitleForCloud(liveTarget, user.uid);
-                b.set(doc(db, 'items', docId), payload);
-              }
-              removedDocIds.forEach(dId => b.delete(doc(db, 'items', dId)));
-              await track(b.commit());
+    if (!opts.skipCloudNow && user && !user.isLocal && auth.currentUser) {
+      if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
+        try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+        setSync();
+      } else {
+        try {
+          let savedViaChunks = false;
+          if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
+            const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
+            const ok = await chunkWriter(user.uid, items, { throwOnError: false });
+            if (ok) {
+              savedViaChunks = true;
               if (removedDocIds.length && typeof removePendingDeletes === 'function') {
                 removePendingDeletes(removedDocIds, user.uid);
               }
-              if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
+            } else {
+              try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+              setSync();
+              savedViaChunks = true;
             }
-          } catch (cloudErr) {
-            if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
           }
+          if (!savedViaChunks) {
+            const b = writeBatch(db);
+            if (liveTarget) {
+              const { docId, payload } = prepareTitleForCloud(liveTarget, user.uid);
+              b.set(doc(db, 'items', docId), payload);
+            }
+            removedDocIds.forEach(dId => b.delete(doc(db, 'items', dId)));
+            await track(b.commit());
+            if (removedDocIds.length && typeof removePendingDeletes === 'function') {
+              removePendingDeletes(removedDocIds, user.uid);
+            }
+            if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
+          }
+        } catch (cloudErr) {
+          if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
         }
       }
-      return { ...plan, targetItem: liveTarget };
-    } finally {
-      setTimeout(() => { window._userInitiatedDelete = false; }, 1500);
     }
+    return { ...plan, targetItem: liveTarget };
   }
 
   if (plan.action === 'upgrade') {
@@ -5652,8 +5638,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       const edB = el('button', 'btn btn-s', '✏ Редактировать');
       edB.type = 'button';
       edB.onclick = () => {
-        window._editReturnTarget = 'fullPage';
-        openAdd(curMatch);
+        openAdd(curMatch, { returnTarget: 'fullPage' });
       };
       actRow.append(edB);
     }
@@ -7549,7 +7534,7 @@ if ($('deleteMyAccountBtn')) {
       }
     }, 'Удалить профиль навсегда', true, () => ({
       typedEmail: (emailInputEl?.value || '').trim(),
-      typedPass: (passInputEl?.value || '').trim()
+      typedPass: String(passInputEl?.value ?? '')
     }));
 
     if (!confirmed) return;
@@ -7557,7 +7542,6 @@ if ($('deleteMyAccountBtn')) {
       return toast(`Отменено: нужно точно ввести адрес своей почты (${userEmail})`, true);
     }
 
-    let explicitEmptySetForDelete = false;
     let deletionSuspended = false;
     let accountDeleted = false;
     const uid = user.uid;
@@ -7579,12 +7563,10 @@ if ($('deleteMyAccountBtn')) {
       deletionSuspended = true;
       if (typeof suspendCloudSyncForAccountDeletion === 'function') {
         await suspendCloudSyncForAccountDeletion();
-      } else {
-        window._accountDeletionInProgress = true;
-        if (typeof unsub === 'function') { unsub(); unsub = null; }
       }
-      explicitEmptySetForDelete = true;
-      window._explicitEmptyAllowed = true;
+      if (typeof setExplicitEmptyDeletePending === 'function') {
+        setExplicitEmptyDeletePending(uid, true);
+      }
       await wipeAllUserDataFromFirestore(uid);
       await deleteUser(auth.currentUser);
       accountDeleted = true;
@@ -7594,14 +7576,14 @@ if ($('deleteMyAccountBtn')) {
     } catch (e) {
       toast('Ошибка реавторизации или удаления аккаунта: ' + (e.code || e.message), true);
     } finally {
-      if (explicitEmptySetForDelete) {
-        window._explicitEmptyAllowed = false;
+      if (!accountDeleted && typeof setExplicitEmptyDeletePending === 'function') {
+        setExplicitEmptyDeletePending(uid, false);
       }
       if (deletionSuspended) {
         if (!accountDeleted && typeof resumeCloudSyncAfterAbortedAccountDeletion === 'function') {
           resumeCloudSyncAfterAbortedAccountDeletion(uid);
-        } else {
-          window._accountDeletionInProgress = false;
+        } else if (typeof endAccountDeletionSuspension === 'function') {
+          endAccountDeletionSuspension();
         }
       }
     }
@@ -8560,7 +8542,7 @@ function buildCurrentExitFlushPlan() {
 }
 
 function flushOnPageExit(reason = 'hidden') {
-  if (window._accountDeletionInProgress) return;
+  if (typeof isAccountDeletionInProgress === 'function' && isAccountDeletionInProgress()) return;
   const plan = buildCurrentExitFlushPlan();
   if (plan.markProfDirty && user && !user.isLocal) {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}

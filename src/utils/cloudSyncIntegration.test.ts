@@ -970,28 +970,28 @@ test('Integration (B6): multi-device colRev conflict triggers server sync-before
       getIdToken: async () => 'tok',
     });
 
-    // Meanwhile Device B writes newer colRev=2500 with updated watchedEps AND a new item #202
+    // Meanwhile Device B writes newer colRev=2500 with updated watchedEps (updatedAt=4000) AND a new item #202
     const deviceBDocs = packServerChunksForMock(uid, [
-      { id: 201, title: 'Стальной алхимик', category: 'Аниме', status: 'Смотрю/Читаю', watchedEps: 32, eps: 64, updatedAt: 2000 },
-      { id: 202, title: 'С телефона', category: 'Фильм', status: 'В планах', updatedAt: 2000 },
+      { id: 201, title: 'Стальной алхимик', category: 'Аниме', status: 'Смотрю/Читаю', watchedEps: 32, eps: 64, updatedAt: 4000 },
+      { id: 202, title: 'С телефона', category: 'Фильм', status: 'В планах', updatedAt: 4000 },
     ], {}, 2500, 'device_B_mobile');
     for (const [docId, docData] of Object.entries(deviceBDocs)) {
       h.setServerDoc(docId, docData, false);
     }
 
-    // Device A makes offline/local edits before seeing rev 2500 (sets personal rating/note on #201 + adds #203)
+    // Device A makes offline edits at earlier updatedAt=2000 before seeing rev 2500 (sets personal rating/myNote on #201 + adds #203)
     const item201 = h.sandbox.items[0];
     item201.rating = '10';
     item201.myNote = 'Заметка с ПК';
-    item201.updatedAt = 3000;
+    item201.updatedAt = 2000;
     item201.dirty = true;
-    const item203 = h.sandbox.fix({ id: 203, title: 'С ПК в офлайне', category: 'Манга', status: 'Читаю', updatedAt: 3000, dirty: true });
+    const item203 = h.sandbox.fix({ id: 203, title: 'С ПК в офлайне', category: 'Манга', status: 'Читаю', updatedAt: 2000, dirty: true });
     h.sandbox.items.push(item203);
 
     const ok = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: false });
     assert.equal(ok, true);
 
-    // Merged state on both local & server must keep all 3 items and preserve both Device A & B changes
+    // Merged state on both local & server must keep all 3 items and preserve both Device A's myNote/rating & Device B's watchedEps
     const mergedItems = h.api.getState().items;
     assert.equal(mergedItems.length, 3);
     const final201 = mergedItems.find((x: any) => x.id === 201);
@@ -1198,22 +1198,47 @@ test('Integration (B6): deletion prevents resurrection during pull, supports exp
     await h.api.cloudSave({ id: 777, title: 'ShouldNotWrite', category: 'Аниме' });
     assert.equal(h.getServerDoc(`${uid}_777`), undefined);
 
+    // Strict wipe must refuse cached (unverified) server responses
+    h.faults.forceFromCacheReads = true;
+    await assert.rejects(
+      () => h.sandbox.KirokuEngine.executeStrictCloudWipe({
+        uid,
+        chunkCount: 0,
+        localItems: [],
+        queryOwnServerDocs: async () => {
+          const snap = await h.sandbox.getDocsFromServer(
+            h.sandbox.query(h.sandbox.collection(h.sandbox.db, 'items'), h.sandbox.where('userId', '==', uid))
+          );
+          return { docIds: snap.docs.map((d: any) => d.id), fromCache: Boolean(snap.metadata?.fromCache) };
+        },
+        deleteDocIdsInBatches: async (ids: string[]) => {
+          const b = h.sandbox.writeBatch(h.sandbox.db);
+          ids.forEach((id: string) => b.delete(h.sandbox.doc(h.sandbox.db, 'items', id)));
+          await b.commit();
+        },
+      }),
+      (err: any) => err?.code === 'unavailable'
+    );
+    h.faults.forceFromCacheReads = false;
+
     const wipeRes = await h.sandbox.KirokuEngine.executeStrictCloudWipe({
       uid,
-      docIds: [`${uid}_999`, `prof_${uid}`],
-      collectRemainingDocIds: async () => {
+      chunkCount: 0,
+      localItems: [],
+      queryOwnServerDocs: async () => {
         const snap = await h.sandbox.getDocsFromServer(
           h.sandbox.query(h.sandbox.collection(h.sandbox.db, 'items'), h.sandbox.where('userId', '==', uid))
         );
-        return snap.docs.map((d: any) => d.id);
+        return { docIds: snap.docs.map((d: any) => d.id), fromCache: Boolean(snap.metadata?.fromCache) };
       },
-      deleteChunk: async (chunk: string[]) => {
+      deleteDocIdsInBatches: async (ids: string[]) => {
         const b = h.sandbox.writeBatch(h.sandbox.db);
-        chunk.forEach((id: string) => b.delete(h.sandbox.doc(h.sandbox.db, 'items', id)));
+        ids.forEach((id: string) => b.delete(h.sandbox.doc(h.sandbox.db, 'items', id)));
         await b.commit();
       },
     });
-    assert.equal(wipeRes.serverVerified, true);
+    assert.equal(wipeRes.verifiedEmpty, true);
+    assert.ok(wipeRes.deletedCount >= 2);
     assert.equal(server.serverDocs.size, 0);
 
     await h.api.performAccountLogoutCleanup({ wipeLocal: true, targetUid: uid });
@@ -1272,5 +1297,82 @@ test('Integration (B6): legacy collection migrates automatically to V2 chunks on
     assert.ok(hAllowed.getServerDoc(`prof_col_${uid}_0`)?.payloadJson);
   } finally {
     hAllowed.dispose();
+  }
+});
+
+test('Integration (B6): local-newer conflict keeps local progress/rating while backfilling remote meta, and remote clear wipes clean clients safely', async () => {
+  const uid = 'uid_conflict_clear_1';
+  const server = createSharedServer(
+    packServerChunksForMock(uid, [
+      { id: 801, title: 'Кланнад', category: 'Аниме', status: 'Смотрю/Читаю', watchedEps: 5, updatedAt: 1000 },
+    ], {}, 1000, 'device_seed')
+  );
+
+  const h = createCloudTestHarness({ server, uid, online: true });
+  try {
+    await h.api.activateCloudUserSession({
+      uid,
+      email: 'c@test.dev',
+      displayName: 'C',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+
+    // Remote device enriches metadata at updatedAt=2000 (colRev=1500)
+    const remoteDocs = packServerChunksForMock(uid, [
+      {
+        id: 801,
+        title: 'Кланнад',
+        category: 'Аниме',
+        status: 'Смотрю/Читаю',
+        watchedEps: 8,
+        poster: 'https://img.example/clannad.jpg',
+        aniId: 2167,
+        updatedAt: 2000,
+      },
+    ], {}, 1500, 'device_other');
+    for (const [docId, docData] of Object.entries(remoteDocs)) {
+      h.setServerDoc(docId, docData, false);
+    }
+
+    // Local device has EVEN NEWER updatedAt=5000 status completion (missing poster/aniId locally)
+    const loc = h.sandbox.items[0];
+    loc.status = 'Просмотрено/Прочитано';
+    loc.watchedEps = 23;
+    loc.rating = '10';
+    loc.myNote = 'Шедевр';
+    loc.updatedAt = 5000;
+    loc.dirty = true;
+
+    const ok = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: false });
+    assert.equal(ok, true);
+
+    const saved = h.api.getState().items[0];
+    assert.equal(saved.status, 'Просмотрено/Прочитано');
+    assert.equal(saved.watchedEps, 23);
+    assert.equal(saved.myNote, 'Шедевр');
+    assert.equal(saved.poster, 'https://img.example/clannad.jpg');
+    assert.equal(saved.aniId, 2167);
+
+    // Simulate another device explicitly clearing the entire collection with a newer monotonic rev
+    const curProf = h.getServerDoc(`prof_${uid}`) || {};
+    const nextClearRev = Math.max(Date.now(), Number(curProf.colRev || 0)) + 1000;
+    const clearedProf = {
+      ...curProf,
+      colChunkCount: 0,
+      colChunkRev: nextClearRev,
+      colRev: nextClearRev,
+      colClearedRev: nextClearRev,
+      colCount: 0,
+      colChunkWriter: 'device_other',
+    };
+    h.setServerDoc(`prof_col_${uid}_0`, null, false);
+    h.setServerDoc(`prof_${uid}`, clearedProf, false);
+
+    const pullClearedOk = await h.api.forceCloudSyncNow(false);
+    assert.equal(pullClearedOk, true);
+    assert.equal(h.api.getState().items.length, 0);
+  } finally {
+    h.dispose();
   }
 });

@@ -1056,6 +1056,7 @@ const SESSION_WRITER_ID = 's_' + Date.now().toString(36) + '_' + Math.random().t
 let _chunkStorageDenied = false;
 let _chunkSyncTimer = 0;
 let _chunkSyncInFlight = null;
+let _chunkCommitInFlight = null;
 
 // Флаги первичной облачной синхронизации и токен сессии (защита от перезаписи облака и утечки слушателей)
 let _initialCloudSyncDoneUid = '';
@@ -1103,6 +1104,9 @@ function markInitialCloudSyncDone(uid) {
   recordLastCloudSyncTimestamp(uid);
   if (_activeCloudSessionUid === uid) {
     stopInitialCloudSyncRetries();
+    if (typeof window.scheduleWeeklyBackupCheck === 'function') {
+      window.scheduleWeeklyBackupCheck(900);
+    }
   }
 }
 function markInitialCloudSyncBlocked(uid) {
@@ -1173,6 +1177,20 @@ function buildCleanProfPayloadForCloud(uid, allowCoverToast = true) {
 }
 
 async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
+  if (opts._isInternalCommitPass) {
+    return await _saveCollectionChunksToCloudImpl(uid, listToPack, opts);
+  }
+  const prevCommit = _chunkCommitInFlight || Promise.resolve();
+  const curCommit = prevCommit.catch(() => {}).then(() => _saveCollectionChunksToCloudImpl(uid, listToPack, opts));
+  _chunkCommitInFlight = curCommit;
+  try {
+    return await curCommit;
+  } finally {
+    if (_chunkCommitInFlight === curCommit) _chunkCommitInFlight = null;
+  }
+}
+
+async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
   if (isAccountDeletionInProgress()) return false;
   if (!uid || !user || user.isLocal || !isChunkStorageEnabled()) return false;
   const itemsArr = Array.isArray(listToPack) ? listToPack : [];
@@ -1299,7 +1317,7 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
         try {
           await withCloudTimeout(auth.currentUser.getIdToken(true), 6000);
           if (user && !user.isLocal && user.uid === uid && !isAccountDeletionInProgress()) {
-            return await saveCollectionChunksToCloud(uid, listToPack, { ...opts, _tokenRefreshedRetry: true });
+            return await _saveCollectionChunksToCloudImpl(uid, listToPack, { ...opts, _tokenRefreshedRetry: true, _isInternalCommitPass: true });
           }
         } catch (refreshErr) {}
       }
@@ -1539,7 +1557,7 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
       try {
         await withCloudTimeout(auth.currentUser.getIdToken(true), 6000);
         if (user && !user.isLocal && user.uid === uid && !isAccountDeletionInProgress()) {
-          return await saveCollectionChunksToCloud(uid, listToPack, { ...opts, _tokenRefreshedRetry: true });
+          return await _saveCollectionChunksToCloudImpl(uid, listToPack, { ...opts, _tokenRefreshedRetry: true, _isInternalCommitPass: true });
         }
       } catch (refreshErr) {}
     }
@@ -1921,6 +1939,9 @@ async function startLocalMode(msg) {
   $('hdrAvatar').src = user.photoURL || FALL; $('profName').textContent = user.displayName; $('avatar').src = user.photoURL || FALL;
   items = await loadLocalItemsAsync('local_user'); loaded = true; setSync(); refresh(); profPaint();
   if (!cgGrid.children.length) cgLoad(true); homeTab();
+  if (typeof window.scheduleWeeklyBackupCheck === 'function') {
+    window.scheduleWeeklyBackupCheck(600);
+  }
   if (msg) toast(msg);
 }
 
@@ -2045,6 +2066,13 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
   if (isAccountDeletionInProgress()) return false;
   if (!user || user.isLocal || isCloudWriteBlocked()) return false;
   const uid = user.uid;
+  if (!isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return false;
+
+  while (_chunkSyncInFlight || _chunkCommitInFlight) {
+    await Promise.allSettled([_chunkSyncInFlight, _chunkCommitInFlight].filter(Boolean));
+  }
+  if (isAccountDeletionInProgress()) return false;
+  if (!user || user.isLocal || user.uid !== uid || isCloudWriteBlocked()) return false;
   if (!isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return false;
 
   const pendingDeletes = getPendingDeletes(uid);
@@ -3353,6 +3381,7 @@ function resetSessionMemoryState() {
   _cloudSyncInFlight = null;
   _initialCloudAttemptInFlight = null;
   _chunkSyncInFlight = null;
+  _chunkCommitInFlight = null;
   clearTimeout(_chunkSyncTimer);
   _chunkSyncTimer = 0;
   _lastSavedProfJson = '';
@@ -3368,6 +3397,7 @@ function resetSessionMemoryState() {
   if ($('reviewItemsBox')) { $('reviewItemsBox').replaceChildren(); $('reviewItemsBox').style.display = 'none'; }
   if ($('favCharsViewBox')) { $('favCharsViewBox').replaceChildren(); $('favCharsViewBox').style.display = 'none'; }
   if ($('favSectionTabs')) $('favSectionTabs').style.display = 'none';
+  if ($('backupReminderBanner')) { $('backupReminderBanner').style.display = 'none'; $('backupReminderBanner').replaceChildren(); }
 }
 
 async function suspendCloudSyncForAccountDeletion() {
@@ -3405,7 +3435,7 @@ async function suspendCloudSyncForAccountDeletion() {
     });
     _cloudSaveTimers.clear();
   }
-  await Promise.allSettled([_chunkSyncInFlight, _cloudSyncInFlight, _initialCloudAttemptInFlight].filter(Boolean));
+  await Promise.allSettled([_chunkSyncInFlight, _chunkCommitInFlight, _cloudSyncInFlight, _initialCloudAttemptInFlight].filter(Boolean));
 }
 
 function resumeCloudSyncAfterAbortedAccountDeletion(uid) {

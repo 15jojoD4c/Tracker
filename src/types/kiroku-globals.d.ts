@@ -57,6 +57,8 @@ interface Window {
   _hostCircuitBreaker?: any;
   KirokuEngine?: typeof KirokuEngine;
   startApp?: () => void;
+  refreshDataModalTimestamps?: () => void;
+  scheduleWeeklyBackupCheck?: (delayMs?: number) => void;
 }
 
 // Firebase SDK globals assigned dynamically onto window by index.html bootstrap

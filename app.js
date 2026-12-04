@@ -33,30 +33,208 @@ function setDataSyncStatusBox(kind, text, spinning = false) {
   }
 }
 
+const AUTO_BACKUP_DEFAULT_SNOOZE_DAYS = 7;
+let _weeklyBackupTimer = 0;
+let _weeklyBackupInFlight = null;
+
+function getBackupScopeUid() {
+  return (typeof user !== 'undefined' && user && user.uid) ? String(user.uid) : 'local_user';
+}
+
+function getManualBackupMeta(forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  let ts = 0;
+  let countRaw = null;
+  try {
+    const uidTs = Number(localStorage.getItem('lastBackup_' + uid) || 0) || 0;
+    const uidCount = localStorage.getItem('lastBackupCount_' + uid);
+    if (uidTs > 0) {
+      ts = uidTs;
+      countRaw = uidCount;
+    } else {
+      ts = Number(localStorage.getItem('lastBackup') || 0) || 0;
+      countRaw = localStorage.getItem('lastBackupCount');
+    }
+  } catch (e) {}
+  return { ts, countRaw };
+}
+
+function setManualBackupMeta(ts, count, forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    localStorage.setItem('lastBackup_' + uid, String(ts));
+    localStorage.setItem('lastBackupCount_' + uid, String(count));
+    localStorage.setItem('lastBackup', String(ts));
+    localStorage.setItem('lastBackupCount', String(count));
+    localStorage.removeItem('backupReminderSnooze_' + uid);
+  } catch (e) {}
+}
+
+function getWeeklyAutoBackupMeta(forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    const raw = JSON.parse(localStorage.getItem('weeklyAutoBackupMeta_' + uid) || 'null');
+    return (raw && typeof raw === 'object') ? raw : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function setWeeklyAutoBackupMeta(meta, forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    localStorage.setItem('weeklyAutoBackupMeta_' + uid, JSON.stringify(meta || {}));
+  } catch (e) {}
+}
+
+function isWeeklyAutoDownloadEnabled(forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    return localStorage.getItem('weeklyAutoDownloadOpt_' + uid) === '1';
+  } catch (e) {
+    return false;
+  }
+}
+
+function setWeeklyAutoDownloadEnabled(enabled, forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    if (enabled) localStorage.setItem('weeklyAutoDownloadOpt_' + uid, '1');
+    else localStorage.removeItem('weeklyAutoDownloadOpt_' + uid);
+  } catch (e) {}
+}
+
+function getBackupReminderSnoozeMeta(forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    const raw = JSON.parse(localStorage.getItem('backupReminderSnooze_' + uid) || 'null');
+    return (raw && typeof raw === 'object') ? raw : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function setBackupReminderSnoozeMeta(meta, forUid = '') {
+  const uid = forUid || getBackupScopeUid();
+  try {
+    if (!meta) localStorage.removeItem('backupReminderSnooze_' + uid);
+    else localStorage.setItem('backupReminderSnooze_' + uid, JSON.stringify(meta));
+  } catch (e) {}
+}
+
+function triggerJsonDownload(jsonStr, fileName) {
+  const blob = new Blob([jsonStr], { type: 'application/json' });
+  const a = document.createElement('a');
+  const u = URL.createObjectURL(blob);
+  a.href = u;
+  a.download = fileName;
+  a.click();
+  setTimeout(() => { try { URL.revokeObjectURL(u); } catch (e) {} }, 1500);
+}
+
+function renderInlineBackupReminderBanner(remState, uid, activeItemsCount) {
+  const banner = $('backupReminderBanner');
+  if (!banner) return;
+  if (!loaded || activeItemsCount <= 0 || !remState || !remState.due || !remState.message) {
+    banner.style.display = 'none';
+    banner.replaceChildren();
+    return;
+  }
+  const snooze = getBackupReminderSnoozeMeta(uid);
+  const dismissed = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isBackupReminderBannerDismissed === 'function')
+    ? KirokuEngine.isBackupReminderBannerDismissed({
+        snoozedUntil: snooze.until,
+        snoozedReason: snooze.reason,
+        snoozedAtItemCount: snooze.itemCount,
+        currentReason: remState.reason,
+        currentItemCount: activeItemsCount,
+        nowMs: Date.now()
+      })
+    : Boolean(snooze.until && Date.now() < Number(snooze.until));
+  if (dismissed) {
+    banner.style.display = 'none';
+    banner.replaceChildren();
+    return;
+  }
+
+  banner.className = 'backup-reminder-banner' + (remState.level === 'info' ? ' is-info' : '');
+  banner.style.display = 'flex';
+
+  const body = el('div', 'backup-reminder-body');
+  const titleText = remState.reason === 'stale_time'
+    ? `💾 Напоминание о бэкапе: ${remState.daysSinceBackup} дн. без файла`
+    : (remState.reason === 'no_backup_yet'
+        ? '💾 Сохрани первый .json-бэкап коллекции'
+        : `💾 Коллекция выросла (+${remState.addedSinceBackup}) с прошлого бэкапа`);
+  const descText = remState.message
+    + (remState.hasFreshAutoSnapshot ? ' Еженедельный авто-снимок в браузере актуален, но файл .json надёжнее сохранить на устройство.' : '');
+  body.append(el('div', 'backup-reminder-title', titleText), el('div', 'backup-reminder-desc', descText));
+
+  const actions = el('div', 'backup-reminder-actions');
+  const dlBtn = el('button', 'btn', '⬇ Скачать .json');
+  dlBtn.type = 'button';
+  dlBtn.onclick = () => {
+    if (typeof window.exportData === 'function') window.exportData();
+  };
+  const laterBtn = el('button', 'btn btn-s', 'Напомнить позже');
+  laterBtn.type = 'button';
+  laterBtn.onclick = () => {
+    const until = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeBackupReminderSnoozeUntil === 'function')
+      ? KirokuEngine.computeBackupReminderSnoozeUntil(Date.now(), AUTO_BACKUP_DEFAULT_SNOOZE_DAYS)
+      : Date.now() + AUTO_BACKUP_DEFAULT_SNOOZE_DAYS * 86400000;
+    setBackupReminderSnoozeMeta({
+      until,
+      reason: remState.reason,
+      itemCount: activeItemsCount
+    }, uid);
+    banner.style.display = 'none';
+    banner.replaceChildren();
+  };
+  actions.append(dlBtn, laterBtn);
+  banner.replaceChildren(body, actions);
+}
+
 function refreshDataModalTimestamps() {
+  const uid = getBackupScopeUid();
   const fmt = (ts, fallback) => {
     if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatLastActivityTimestampRu === 'function') {
       return KirokuEngine.formatLastActivityTimestampRu(ts, Date.now(), fallback);
     }
     return ts ? new Date(ts).toLocaleString('ru-RU') : fallback;
   };
-  let backupTs = 0;
-  let backupCountRaw = null;
-  try {
-    backupTs = Number(localStorage.getItem('lastBackup') || 0) || 0;
-    backupCountRaw = localStorage.getItem('lastBackupCount');
-  } catch (e) {}
+  const manualMeta = getManualBackupMeta(uid);
+  const autoMeta = getWeeklyAutoBackupMeta(uid);
+  const lastAutoTs = Number(autoMeta.lastAutoBackupTs || 0) || 0;
+  const lastAutoCount = Number(autoMeta.lastAutoBackupCount || 0) || 0;
+  const activeCount = Array.isArray(items) ? items.filter(x => x && !x.deleted).length : 0;
+
   const backupEl = $('dataLastBackupMeta');
   if (backupEl) {
-    backupEl.textContent = 'Последний бэкап: ' + fmt(backupTs, 'ещё не скачивался');
+    backupEl.textContent = 'Последний файл бэкапа (.json): ' + fmt(manualMeta.ts, 'ещё не скачивался');
   }
+  const autoBackupEl = $('dataLastAutoBackupMeta');
+  if (autoBackupEl) {
+    autoBackupEl.textContent = lastAutoTs > 0
+      ? `Еженедельный авто-снимок (браузер): ${fmt(lastAutoTs, '')}${lastAutoCount > 0 ? ` (${lastAutoCount} шт.)` : ''}`
+      : 'Еженедельный авто-снимок (браузер): создастся автоматически при активной коллекции';
+  }
+  const dlAutoBtn = $('downloadWeeklyAutoBackupBtn');
+  if (dlAutoBtn) {
+    dlAutoBtn.style.display = lastAutoTs > 0 ? 'inline-flex' : 'none';
+  }
+  const autoDlChk = $('autoWeeklyDownloadChk');
+  if (autoDlChk) {
+    autoDlChk.checked = isWeeklyAutoDownloadEnabled(uid);
+  }
+
   const remState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateBackupReminderState === 'function')
     ? KirokuEngine.evaluateBackupReminderState({
-        itemCount: Array.isArray(items) ? items.filter(x => x && !x.deleted).length : 0,
-        lastBackupTs: backupTs,
-        lastBackupCount: backupCountRaw
+        itemCount: activeCount,
+        lastBackupTs: manualMeta.ts,
+        lastBackupCount: manualMeta.countRaw,
+        lastAutoSnapshotTs: lastAutoTs
       })
-    : { due: false, level: 'none', message: '' };
+    : { due: false, level: 'none', reason: 'fresh', addedSinceBackup: 0, daysSinceBackup: 0, hasFreshAutoSnapshot: false, message: '' };
   const remBox = $('dataBackupReminderBanner');
   if (remBox) {
     remBox.style.display = remState.due && remState.message ? 'block' : 'none';
@@ -66,6 +244,8 @@ function refreshDataModalTimestamps() {
   [$('accDataBtn'), $('profDataModalBtn')].forEach(btn => {
     if (btn) btn.classList.toggle('has-backup-dot', Boolean(remState.due));
   });
+  renderInlineBackupReminderBanner(remState, uid, activeCount);
+
   const syncEl = $('dataLastCloudSyncMeta');
   if (syncEl) {
     if (!user || user.isLocal) {
@@ -77,6 +257,250 @@ function refreshDataModalTimestamps() {
   }
 }
 window.refreshDataModalTimestamps = refreshDataModalTimestamps;
+
+async function downloadLatestWeeklyAutoBackup() {
+  const uid = getBackupScopeUid();
+  try {
+    const list = await idbVault.get('weeklyAutoBackups_' + uid);
+    const arr = Array.isArray(list) ? list : [];
+    const latest = arr[0];
+    if (!latest || typeof latest.json !== 'string' || !latest.json.length) {
+      if (items.length && typeof window.exportData === 'function') {
+        window.exportData();
+        return;
+      }
+      return toast('Еженедельный авто-снимок ещё не создан.', true);
+    }
+    const dt = new Date(Number(latest.ts) || Date.now()).toISOString().slice(0, 10);
+    triggerJsonDownload(latest.json, `Kirokucho_AutoBackup_${dt}.json`);
+    const cnt = Number(latest.count) || items.length;
+    setManualBackupMeta(Date.now(), cnt, uid);
+    refreshDataModalTimestamps();
+    toast(`Скачан авто-снимок от ${dt} (.json) ✓`);
+  } catch (e) {
+    toast('Не удалось прочитать авто-снимок из хранилища браузера.', true);
+  }
+}
+
+function preparePreOperationJsonSnapshot(operationKey = 'generic') {
+  const nowMs = Date.now();
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildPreOpSnapshotDescriptor === 'function') {
+    const desc = KirokuEngine.buildPreOpSnapshotDescriptor({
+      operationKey,
+      items,
+      profile: prof,
+      view: typeof view !== 'undefined' ? view : 'grid',
+      acc: typeof accIdx === 'function' ? accIdx() : 0,
+      cw: Number(localStorage.getItem('cw') || 190),
+      theme: document.documentElement.dataset.theme || '',
+      nowMs
+    });
+    return { ...desc, downloaded: false, downloadedAt: 0 };
+  }
+  const iso = new Date(nowMs).toISOString();
+  const cleanItems = Array.isArray(items)
+    ? items.filter(x => x && !x.deleted).map(({ userId, _docId, _knownStatusFromImport, lastLinkAttempt, badgeCharImg, badgeCharName, dirty, ...r }) => r)
+    : [];
+  const json = JSON.stringify({ version: 4, exportedAt: iso, profile: prof || {}, items: cleanItems }, null, 2);
+  return {
+    operationKey,
+    available: cleanItems.length > 0,
+    fileName: `Kirokucho_PreOpSnapshot_${iso.slice(0, 10)}.json`,
+    json,
+    byteLength: json.length,
+    sizeLabel: `${Math.max(1, Math.round(json.length / 1024))} КБ`,
+    itemCount: cleanItems.length,
+    createdAt: nowMs,
+    title: 'Страховочный JSON-снимок перед операцией',
+    reason: 'Сохрани полную копию текущей коллекции на устройство перед продолжением.',
+    keepBrowserCopyHint: '',
+    downloaded: false,
+    downloadedAt: 0
+  };
+}
+
+function downloadPreOpJsonSnapshot(snapshotState) {
+  if (!snapshotState || !snapshotState.json) return false;
+  triggerJsonDownload(snapshotState.json, snapshotState.fileName || `Kirokucho_Snapshot_${new Date().toISOString().slice(0, 10)}.json`);
+  snapshotState.downloaded = true;
+  snapshotState.downloadedAt = Date.now();
+  setManualBackupMeta(snapshotState.downloadedAt, Number(snapshotState.itemCount) || 0, getBackupScopeUid());
+  refreshDataModalTimestamps();
+  toast(`JSON-снимок «${snapshotState.fileName}» скачан ✓`);
+  return true;
+}
+
+async function persistPreOpSnapshotToSafetyCache(snapshotState) {
+  if (!snapshotState || !snapshotState.itemCount || !Array.isArray(items) || !items.length) return;
+  try {
+    const safetyKey = getUidStorageKey('safetyBackup');
+    const cleanArr = items
+      .filter(x => x && !x.deleted)
+      .map(({ dirty, ...r }) => r);
+    await idbVault.set(safetyKey, cleanArr);
+  } catch (e) {}
+  try {
+    const uid = getBackupScopeUid();
+    const list = await idbVault.get('weeklyAutoBackups_' + uid);
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.appendWeeklyAutoBackupSnapshot === 'function') {
+      const nextList = KirokuEngine.appendWeeklyAutoBackupSnapshot(list, {
+        id: 'preop_' + snapshotState.createdAt,
+        ts: snapshotState.createdAt,
+        count: snapshotState.itemCount,
+        sizeBytes: snapshotState.byteLength,
+        json: snapshotState.json
+      }, 3);
+      await idbVault.set('weeklyAutoBackups_' + uid, nextList);
+      setWeeklyAutoBackupMeta({
+        ...getWeeklyAutoBackupMeta(uid),
+        lastAutoBackupTs: snapshotState.createdAt,
+        lastAutoBackupCount: snapshotState.itemCount
+      }, uid);
+      refreshDataModalTimestamps();
+    }
+  } catch (e) {}
+}
+
+function createPreOpSnapshotOfferElement(snapshotState) {
+  if (!snapshotState || !snapshotState.available) return null;
+  const isDangerOp = snapshotState.operationKey === 'account_delete' || snapshotState.operationKey === 'import_replace';
+  const box = el('div', 'preop-snapshot-box' + (isDangerOp ? ' is-danger' : '') + (snapshotState.downloaded ? ' is-downloaded' : ''));
+  const head = el('div', 'preop-snapshot-head');
+  const titleEl = el('div', 'preop-snapshot-title', `💾 ${snapshotState.title}`);
+  const statusEl = el('span', 'preop-snapshot-status', snapshotState.downloaded ? '✓ Скачан' : 'Готов к скачиванию');
+  head.append(titleEl, statusEl);
+
+  const metaLine = el(
+    'div',
+    'preop-snapshot-meta',
+    `${snapshotState.fileName} · ${snapshotState.itemCount} шт. · ${snapshotState.sizeLabel}`
+  );
+  const descLine = el(
+    'div',
+    'preop-snapshot-desc',
+    [snapshotState.reason, snapshotState.keepBrowserCopyHint].filter(Boolean).join(' ')
+  );
+
+  const dlBtn = el(
+    'button',
+    'btn btn-s preop-snapshot-dl-btn',
+    snapshotState.downloaded ? '✓ Снимок скачан (скачать ещё раз)' : '⬇ Скачать JSON-снимок (.json)'
+  );
+  dlBtn.type = 'button';
+  dlBtn.onclick = () => {
+    if (downloadPreOpJsonSnapshot(snapshotState)) {
+      box.classList.add('is-downloaded');
+      statusEl.textContent = '✓ Скачан';
+      dlBtn.textContent = '✓ Снимок скачан (скачать ещё раз)';
+    }
+  };
+
+  box.append(head, metaLine, descLine, dlBtn);
+  return box;
+}
+
+async function maybeRunWeeklyAutoBackup() {
+  if (_weeklyBackupInFlight) return _weeklyBackupInFlight;
+  const runPromise = (async () => {
+    const uid = getBackupScopeUid();
+    const isCloud = Boolean(user && !user.isLocal);
+    const activeItems = Array.isArray(items) ? items.filter(x => x && !x.deleted) : [];
+    const manualMeta = getManualBackupMeta(uid);
+    const autoMeta = getWeeklyAutoBackupMeta(uid);
+    const initialDone = !isCloud || (typeof isInitialCloudSyncDone === 'function' ? isInitialCloudSyncDone(uid) : true);
+    const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateWeeklyAutoBackupPlan === 'function')
+      ? KirokuEngine.evaluateWeeklyAutoBackupPlan({
+          isLoaded: Boolean(loaded),
+          itemCount: activeItems.length,
+          isCloudSession: isCloud,
+          initialSyncDone: initialDone,
+          lastAutoSnapshotTs: Number(autoMeta.lastAutoBackupTs || 0),
+          lastManualBackupTs: manualMeta.ts,
+          autoDownloadEnabled: isWeeklyAutoDownloadEnabled(uid),
+          lastAutoDownloadTs: Number(autoMeta.lastAutoDownloadTs || 0),
+          nowMs: Date.now()
+        })
+      : { shouldSaveAutoSnapshot: false, shouldAutoDownloadFile: false };
+
+    if (!plan.shouldSaveAutoSnapshot && !plan.shouldAutoDownloadFile) {
+      refreshDataModalTimestamps();
+      return false;
+    }
+
+    const nowMs = Date.now();
+    const payload = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildFullBackupPayload === 'function')
+      ? KirokuEngine.buildFullBackupPayload({
+          items: activeItems,
+          profile: prof,
+          view: typeof view !== 'undefined' ? view : 'grid',
+          acc: typeof accIdx === 'function' ? accIdx() : 0,
+          cw: Number(localStorage.getItem('cw') || 190),
+          theme: document.documentElement.dataset.theme || '',
+          nowIso: new Date(nowMs).toISOString()
+        })
+      : null;
+    if (!payload || !payload.items.length) return false;
+    const jsonStr = JSON.stringify(payload);
+    const nextMeta = { ...autoMeta };
+
+    if (plan.shouldSaveAutoSnapshot) {
+      const idbKey = 'weeklyAutoBackups_' + uid;
+      let existing = [];
+      try { existing = await idbVault.get(idbKey); } catch (e) {}
+      const entryId = 'wb_' + nowMs;
+      const updatedSnapshots = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.appendWeeklyAutoBackupSnapshot === 'function')
+        ? KirokuEngine.appendWeeklyAutoBackupSnapshot(existing, {
+            id: entryId,
+            ts: nowMs,
+            count: payload.items.length,
+            sizeBytes: jsonStr.length,
+            json: jsonStr
+          })
+        : [{ id: entryId, ts: nowMs, count: payload.items.length, sizeBytes: jsonStr.length, json: jsonStr }];
+      try {
+        await idbVault.set(idbKey, updatedSnapshots);
+        nextMeta.lastAutoBackupTs = nowMs;
+        nextMeta.lastAutoBackupCount = payload.items.length;
+        nextMeta.latestSnapshotId = entryId;
+        nextMeta.latestSizeBytes = jsonStr.length;
+        nextMeta.history = updatedSnapshots.map(s => ({ id: s.id, ts: s.ts, count: s.count, sizeBytes: s.sizeBytes }));
+      } catch (e) {}
+    }
+
+    if (plan.shouldAutoDownloadFile) {
+      nextMeta.lastAutoDownloadTs = nowMs;
+      setWeeklyAutoBackupMeta(nextMeta, uid);
+      try {
+        const prettyJson = JSON.stringify(payload, null, 2);
+        triggerJsonDownload(prettyJson, `Kirokucho_FullBackup_${new Date(nowMs).toISOString().slice(0, 10)}.json`);
+        setManualBackupMeta(nowMs, payload.items.length, uid);
+        toast('Еженедельный авто-бэкап (.json) скачан ✓');
+      } catch (e) {}
+    } else {
+      setWeeklyAutoBackupMeta(nextMeta, uid);
+    }
+
+    refreshDataModalTimestamps();
+    return true;
+  })();
+  _weeklyBackupInFlight = runPromise;
+  try {
+    return await runPromise;
+  } finally {
+    if (_weeklyBackupInFlight === runPromise) _weeklyBackupInFlight = null;
+  }
+}
+window.maybeRunWeeklyAutoBackup = maybeRunWeeklyAutoBackup;
+
+function scheduleWeeklyBackupCheck(delayMs = 900) {
+  clearTimeout(_weeklyBackupTimer);
+  _weeklyBackupTimer = setTimeout(() => {
+    _weeklyBackupTimer = 0;
+    refreshDataModalTimestamps();
+    maybeRunWeeklyAutoBackup().catch(() => {});
+  }, Math.max(0, Number(delayMs) || 0));
+}
+window.scheduleWeeklyBackupCheck = scheduleWeeklyBackupCheck;
 
 function openDataManagementModal() {
   $('accMenu')?.classList.remove('open');
@@ -98,6 +522,21 @@ if ($('exportDataBtn')) {
 if ($('quickSnapshotBtn')) {
   $('quickSnapshotBtn').onclick = () => {
     if (typeof window.exportData === 'function') window.exportData();
+  };
+}
+if ($('downloadWeeklyAutoBackupBtn')) {
+  $('downloadWeeklyAutoBackupBtn').onclick = () => downloadLatestWeeklyAutoBackup();
+}
+if ($('autoWeeklyDownloadChk')) {
+  $('autoWeeklyDownloadChk').onchange = ev => {
+    const enabled = Boolean(ev?.target?.checked);
+    setWeeklyAutoDownloadEnabled(enabled);
+    if (enabled) {
+      toast('Авто-скачивание .json бэкапа раз в 7 дней включено ✓');
+      maybeRunWeeklyAutoBackup().catch(() => {});
+    } else {
+      toast('Авто-скачивание отключено; еженедельный авто-снимок в браузере продолжит работать.');
+    }
   };
 }
 
@@ -325,36 +764,43 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
   });
 }
 
-// Экспорт полного бэкапа (.json) + напоминание раз в 2 недели
+// Экспорт полного бэкапа (.json) + обновление счётчиков напоминания 30+ дней и недельного цикла
 window.exportData = () => {
   const myOwnItems = items;
   if (!myOwnItems.length) return toast('Твоя коллекция пуста, нечего скачивать.');
-  const payload = {
-    version: 4,
-    exportedAt: new Date().toISOString(),
-    profile: {
-      name: prof.name, bio: prof.bio, mood: prof.mood, realName: prof.realName, bday: prof.bday,
-      theme: prof.theme != null ? prof.theme : (document.documentElement.dataset.theme || ''),
-      acc: prof.acc != null ? Number(prof.acc) : accIdx(),
-      cardStyle: prof.cardStyle || '', customColor: prof.customColor || '',
-      cardView: prof.cardView || view,
-      cardSize: prof.cardSize != null ? Number(prof.cardSize) : Number(localStorage.getItem('cw') || 190),
-      coverColor: Number(prof.coverColor) || 0,
-      bgAll: !!prof.bgAll,
-      showMyNotes: !!prof.showMyNotes,
-      customLists: prof.customLists || [], listMeta: prof.listMeta || {},
-      manualFolderName: prof.manualFolderName || '',
-      manualFolderMeta: prof.manualFolderMeta || null,
-      favChars: prof.favChars || []
-    },
-    items: myOwnItems.map(({userId, _docId, _knownStatusFromImport, lastLinkAttempt, badgeCharImg, badgeCharName, ...r}) => r)
-  };
-  const a = document.createElement('a'), u = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], {type: 'application/json'}));
-  a.href = u; a.download = `Kirokucho_FullBackup_${new Date().toISOString().slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(u);
-  try {
-    localStorage.setItem('lastBackup', String(Date.now()));
-    localStorage.setItem('lastBackupCount', String(myOwnItems.length));
-  } catch (e) {}
+  const nowMs = Date.now();
+  const payload = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildFullBackupPayload === 'function')
+    ? KirokuEngine.buildFullBackupPayload({
+        items: myOwnItems,
+        profile: prof,
+        view: typeof view !== 'undefined' ? view : 'grid',
+        acc: typeof accIdx === 'function' ? accIdx() : 0,
+        cw: Number(localStorage.getItem('cw') || 190),
+        theme: document.documentElement.dataset.theme || '',
+        nowIso: new Date(nowMs).toISOString()
+      })
+    : {
+        version: 4,
+        exportedAt: new Date(nowMs).toISOString(),
+        profile: {
+          name: prof.name, bio: prof.bio, mood: prof.mood, realName: prof.realName, bday: prof.bday,
+          theme: prof.theme != null ? prof.theme : (document.documentElement.dataset.theme || ''),
+          acc: prof.acc != null ? Number(prof.acc) : accIdx(),
+          cardStyle: prof.cardStyle || '', customColor: prof.customColor || '',
+          cardView: prof.cardView || view,
+          cardSize: prof.cardSize != null ? Number(prof.cardSize) : Number(localStorage.getItem('cw') || 190),
+          coverColor: Number(prof.coverColor) || 0,
+          bgAll: !!prof.bgAll,
+          showMyNotes: !!prof.showMyNotes,
+          customLists: prof.customLists || [], listMeta: prof.listMeta || {},
+          manualFolderName: prof.manualFolderName || '',
+          manualFolderMeta: prof.manualFolderMeta || null,
+          favChars: prof.favChars || []
+        },
+        items: myOwnItems.map(({ userId, _docId, _knownStatusFromImport, lastLinkAttempt, badgeCharImg, badgeCharName, dirty, ...r }) => r)
+      };
+  triggerJsonDownload(JSON.stringify(payload, null, 2), `Kirokucho_FullBackup_${new Date(nowMs).toISOString().slice(0, 10)}.json`);
+  setManualBackupMeta(nowMs, myOwnItems.length);
   refreshDataModalTimestamps();
   toast('Резервная копия (.json) скачана ✓');
 };
@@ -378,56 +824,65 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     sameFileWarn = '⚠ ВНИМАНИЕ: этот же файл уже загружался ранее! Все совпадения автоматически отфильтрованы.\n\n';
   }
 
-  const basePool = replaceAll ? [] : items.map(x => ({ ...x, tags: [...(x.tags || [])], lists: [...(x.lists || [])] }));
-  const colDupIndex = createFastDuplicateIndex(basePool);
-  const batchDupIndex = createFastDuplicateIndex([]);
-  const toAdd = [];
-  const duplicates = [];
-  const enrichedExisting = [];
-
-  rawCandidates.forEach(cand => {
-    if (!cand || !String(cand.title || '').trim()) return;
-    const dupInCol = findDuplicateMatch(cand, basePool, colDupIndex);
-    const dupInBatch = findDuplicateMatch(cand, toAdd, batchDupIndex);
-    if (dupInCol) {
-      // Слияние выполняется строго на копии (dupInCol из basePool) и применяется к основной коллекции только после подтверждения импорта
-      const beforeJson = JSON.stringify(dupInCol);
-      const merged = mergeTwoDuplicateItems(dupInCol, cand);
-      Object.assign(dupInCol, merged);
-      colDupIndex.add(dupInCol);
-      if (JSON.stringify(dupInCol) !== beforeJson && !enrichedExisting.includes(dupInCol)) {
-        enrichedExisting.push(dupInCol);
+  const runDiffForMode = isReplace => {
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeImportDiffSummary === 'function') {
+      return KirokuEngine.computeImportDiffSummary({
+        rawCandidates,
+        currentItems: items,
+        replaceAll: isReplace,
+        createFastDuplicateIndexFn: createFastDuplicateIndex,
+        findDuplicateMatchFn: findDuplicateMatch,
+        mergeTwoDuplicateItemsFn: mergeTwoDuplicateItems
+      });
+    }
+    const basePool = isReplace ? [] : items.map(x => ({ ...x, tags: [...(x.tags || [])], lists: [...(x.lists || [])] }));
+    const colDupIndex = createFastDuplicateIndex(basePool);
+    const batchDupIndex = createFastDuplicateIndex([]);
+    const toAdd = [];
+    const duplicates = [];
+    const enrichedExisting = [];
+    rawCandidates.forEach(cand => {
+      if (!cand || !String(cand.title || '').trim()) return;
+      const dupInCol = findDuplicateMatch(cand, basePool, colDupIndex);
+      const dupInBatch = findDuplicateMatch(cand, toAdd, batchDupIndex);
+      if (dupInCol) {
+        const beforeJson = JSON.stringify(dupInCol);
+        Object.assign(dupInCol, mergeTwoDuplicateItems(dupInCol, cand));
+        colDupIndex.add(dupInCol);
+        if (JSON.stringify(dupInCol) !== beforeJson && !enrichedExisting.includes(dupInCol)) enrichedExisting.push(dupInCol);
+        duplicates.push({ cand, existing: dupInCol });
+        return;
       }
-      duplicates.push({ cand, existing: dupInCol });
-      return;
-    }
-    if (dupInBatch) {
-      const mergedBatch = mergeTwoDuplicateItems(dupInBatch, cand);
-      Object.assign(dupInBatch, mergedBatch);
-      batchDupIndex.add(dupInBatch);
-      duplicates.push({ cand, existing: dupInBatch });
-      return;
-    }
-    toAdd.push(cand);
-    batchDupIndex.add(cand);
-  });
+      if (dupInBatch) {
+        Object.assign(dupInBatch, mergeTwoDuplicateItems(dupInBatch, cand));
+        batchDupIndex.add(dupInBatch);
+        duplicates.push({ cand, existing: dupInBatch });
+        return;
+      }
+      toAdd.push(cand);
+      batchDupIndex.add(cand);
+    });
+    return { replaceAll: isReplace, toAdd, duplicates, enrichedExisting, reviewList: toAdd.filter(x => x.needsReview) };
+  };
 
-  const reviewList = toAdd.filter(x => x.needsReview);
-  const summaryText = `${sameFileWarn}Источник: ${sourceName}\nВсего записей в источнике: ${rawCandidates.length}\n• Будет добавлено новых: ${toAdd.length} шт.\n• Пропущено повторов: ${duplicates.length} шт.\n• Отправлено во вкладку «📥 Разобрать» (неизвестен статус или не связан ID): ${reviewList.length} шт.`;
+  let effectiveReplaceAll = Boolean(replaceAll);
+  let diff = runDiffForMode(effectiveReplaceAll);
+  const canToggleReplaceMode = Boolean(items.length && rawCandidates.length && (replaceAll || profBackup || /json-?бэкап/i.test(String(sourceName || ''))));
+  const preReplaceSnapshot = items.length ? preparePreOperationJsonSnapshot('import_replace') : null;
 
   let overrideCategory = '';
   const confirmed = await dlgOpen(() => {
-    $('dlgTitle').textContent = replaceAll ? `⚠ Импорт с ЗАМЕНОЙ коллекции (${sourceName})` : `📥 Предпросмотр импорта (${sourceName})`;
-    $('dlgText').textContent = summaryText;
     const body = $('dlgBody');
     body.replaceChildren();
 
+    const modeWrap = el('div');
+    const snapshotSlot = el('div');
     const catRow = el('div', 'row');
     catRow.style.cssText = 'justify-content:space-between;background:var(--inp);padding:8px 10px;border-radius:10px;border:1px solid var(--bd);font-size:13px';
     const catLbl = el('span', null, 'Категория записей:');
     const catSel = el('select');
     catSel.style.cssText = 'padding:5px 10px;font-size:13px';
-    const autoCatSample = toAdd[0]?.category || rawCandidates[0]?.category || 'Аниме';
+    const autoCatSample = diff.toAdd[0]?.category || rawCandidates[0]?.category || 'Аниме';
     [
       ['', `Автоопределение (сейчас: ${autoCatSample})`],
       ['Аниме', 'Все записи → Аниме'],
@@ -437,45 +892,110 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       ['Ранобэ', 'Все записи → Ранобэ']
     ].forEach(([val, txt]) => catSel.add(new Option(txt, val)));
     catSel.value = overrideCategory;
-    catRow.append(catLbl, catSel);
-    body.append(catRow);
-
-    const listWrap = el('div');
     catSel.onchange = () => {
       overrideCategory = catSel.value;
       if (overrideCategory) {
-        toAdd.forEach(x => {
+        diff.toAdd.forEach(x => {
           x.category = overrideCategory;
           if (overrideCategory === 'Манга' && !x.subKind) x.subKind = 'Манга';
         });
       }
     };
+    catRow.append(catLbl, catSel);
+
+    const listWrap = el('div');
     listWrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
-    if (!toAdd.length && !duplicates.length) {
-      listWrap.append(el('div', 'meta', 'В файле не найдено подходящих записей.'));
-    } else {
-      toAdd.slice(0, 60).forEach(x => {
-        const r = el('div', 'row'); r.style.justifyContent = 'space-between';
-        r.append(
-          el('b', null, `＋ ${x.title} (${x.year || '—'}, ${catLabel(x)})`),
-          el('span', x.needsReview ? 'review-badge' : 'chip', x.needsReview ? `📥 На разбор (${x.status})` : x.status)
-        );
-        listWrap.append(r);
-      });
-      if (toAdd.length > 60) listWrap.append(el('div', 'meta', `…и ещё ${toAdd.length - 60} новых записей`));
-      duplicates.slice(0, 25).forEach(({ cand, existing }) => {
-        const r = el('div', 'row'); r.style.justifyContent = 'space-between'; r.style.opacity = '0.65';
-        r.append(
-          el('span', null, `⏭ Повтор: ${cand.title} (${cand.year || '—'})`),
-          el('span', 'meta', `уже есть как «${existing.title}»`)
-        );
-        listWrap.append(r);
-      });
+
+    const paintImportPreviewState = () => {
+      diff = runDiffForMode(effectiveReplaceAll);
+      if (overrideCategory) {
+        diff.toAdd.forEach(x => {
+          x.category = overrideCategory;
+          if (overrideCategory === 'Манга' && !x.subKind) x.subKind = 'Манга';
+        });
+      }
+      const warnPrefix = (!effectiveReplaceAll && sameFileWarn) ? sameFileWarn : '';
+      const modeIntro = effectiveReplaceAll
+        ? `⚠ Режим ЗАМЕНЫ: все текущие тайтлы (${items.length} шт.) будут заменены содержимым импорта.\n`
+        : '';
+      const summaryText = `${warnPrefix}${modeIntro}Источник: ${sourceName}\nВсего записей в источнике: ${rawCandidates.length}\n• Будет добавлено новых: ${diff.toAdd.length} шт.\n• Пропущено повторов: ${diff.duplicates.length} шт.\n• Отправлено во вкладку «📥 Разобрать» (неизвестен статус или не связан ID): ${diff.reviewList.length} шт.`;
+
+      $('dlgTitle').textContent = effectiveReplaceAll
+        ? `⚠ Импорт с ЗАМЕНОЙ коллекции (${sourceName})`
+        : `📥 Предпросмотр импорта (${sourceName})`;
+      $('dlgText').textContent = summaryText;
+
+      const okBtn = $('dlgOk');
+      if (okBtn) {
+        okBtn.textContent = effectiveReplaceAll ? 'Заменить коллекцию' : `Импортировать (${diff.toAdd.length})`;
+        okBtn.className = 'btn' + (effectiveReplaceAll ? ' btn-d' : '');
+      }
+
+      snapshotSlot.replaceChildren();
+      if (effectiveReplaceAll && preReplaceSnapshot && preReplaceSnapshot.available) {
+        const offerEl = createPreOpSnapshotOfferElement(preReplaceSnapshot);
+        if (offerEl) snapshotSlot.append(offerEl);
+      }
+
+      listWrap.replaceChildren();
+      if (!diff.toAdd.length && !diff.duplicates.length) {
+        listWrap.append(el('div', 'meta', 'В файле не найдено подходящих записей.'));
+      } else {
+        diff.toAdd.slice(0, 60).forEach(x => {
+          const r = el('div', 'row'); r.style.justifyContent = 'space-between';
+          r.append(
+            el('b', null, `＋ ${x.title} (${x.year || '—'}, ${catLabel(x)})`),
+            el('span', x.needsReview ? 'review-badge' : 'chip', x.needsReview ? `📥 На разбор (${x.status})` : x.status)
+          );
+          listWrap.append(r);
+        });
+        if (diff.toAdd.length > 60) listWrap.append(el('div', 'meta', `…и ещё ${diff.toAdd.length - 60} новых записей`));
+        diff.duplicates.slice(0, 25).forEach(({ cand, existing }) => {
+          const r = el('div', 'row'); r.style.justifyContent = 'space-between'; r.style.opacity = '0.65';
+          r.append(
+            el('span', null, `⏭ Повтор: ${cand.title} (${cand.year || '—'})`),
+            el('span', 'meta', `уже есть как «${existing.title}»`)
+          );
+          listWrap.append(r);
+        });
+      }
+    };
+
+    if (canToggleReplaceMode) {
+      modeWrap.className = 'import-mode-switch';
+      const optAdd = el('button', 'btn btn-s', '➕ Добавить недостающие');
+      const optReplace = el('button', 'btn btn-s', '⚠ Заменить всю коллекцию');
+      optAdd.type = 'button';
+      optReplace.type = 'button';
+      const syncModeBtns = () => {
+        optAdd.classList.toggle('on', !effectiveReplaceAll);
+        optReplace.classList.toggle('on', effectiveReplaceAll);
+      };
+      optAdd.onclick = () => {
+        if (!effectiveReplaceAll) return;
+        effectiveReplaceAll = false;
+        syncModeBtns();
+        paintImportPreviewState();
+      };
+      optReplace.onclick = () => {
+        if (effectiveReplaceAll) return;
+        effectiveReplaceAll = true;
+        syncModeBtns();
+        paintImportPreviewState();
+      };
+      syncModeBtns();
+      modeWrap.append(optAdd, optReplace);
+      body.append(modeWrap);
     }
-    body.append(listWrap);
-  }, replaceAll ? 'Заменить коллекцию' : `Импортировать (${toAdd.length})`, replaceAll, () => true);
+
+    body.append(snapshotSlot, catRow, listWrap);
+    paintImportPreviewState();
+  }, effectiveReplaceAll ? 'Заменить коллекцию' : `Импортировать (${diff.toAdd.length})`, effectiveReplaceAll, () => true);
 
   if (!confirmed) return;
+  replaceAll = effectiveReplaceAll;
+  const { toAdd, duplicates, enrichedExisting, reviewList } = diff;
+
   const applyEnrichedCopiesToMainCollection = () => {
     enrichedExisting.forEach(copyItem => {
       const target = items.find(x => String(x.id) === String(copyItem.id));
@@ -496,7 +1016,14 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     return;
   }
 
-  if (replaceAll && items.length) window.exportData();
+  if (replaceAll && items.length) {
+    if (preReplaceSnapshot) {
+      await persistPreOpSnapshotToSafetyCache(preReplaceSnapshot);
+      if (!preReplaceSnapshot.downloaded) downloadPreOpJsonSnapshot(preReplaceSnapshot);
+    } else {
+      window.exportData();
+    }
+  }
 
   const prevItemsSnapshot = items.map(x => ({ ...x }));
   const batchId = 'imp_' + Date.now();
@@ -1971,62 +2498,47 @@ async function findAndMergeDuplicatesModal() {
   const split = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.splitDuplicateGroupsByAutoEligibility === 'function')
     ? KirokuEngine.splitDuplicateGroupsByAutoEligibility(groups)
     : { autoGroups: [], manualGroups: groups };
+  const autoRefSet = new Set(split.autoGroups || []);
+  const preDedupSnapshot = preparePreOperationJsonSnapshot('dedup');
 
-  let autoMergedCount = 0;
-  if (split.autoGroups.length) {
-    const autoRes = await commitDuplicateGroupsMerge(split.autoGroups, {
-      exportBackup: false,
-      autoMode: true,
-      suppressToast: split.manualGroups.length > 0
-    });
-    autoMergedCount = autoRes.deletedCount || 0;
-    if (!autoRes.ok) return;
-  }
+  const totalExtra = groups.reduce((s, g) => s + g.length - 1, 0);
+  const autoCnt = (split.autoGroups || []).length;
+  const manualCnt = (split.manualGroups || []).length;
+  const splitNote = autoCnt && manualCnt
+    ? `Найдено точных совпадений по ID: ${autoCnt} и спорных групп: ${manualCnt}. `
+    : (autoCnt ? `Найдены точные дубликаты по внешним ID (${autoCnt} групп). ` : '');
 
-  // Если остались только нечёткие / спорные группы — просим подтвердить их вручную
-  const remainingGroups = split.manualGroups.length ? detectCollectionDuplicateGroups().filter(grp => {
-    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.splitDuplicateGroupsByAutoEligibility === 'function') {
-      return KirokuEngine.splitDuplicateGroupsByAutoEligibility([grp]).manualGroups.length > 0;
-    }
-    return true;
-  }) : [];
-
-  if (!remainingGroups.length) {
-    if (!autoMergedCount) {
-      toast('Повторов не найдено — все записи в твоей коллекции уникальны! ✨');
-    }
-    return;
-  }
-
-  const totalExtra = remainingGroups.reduce((s, g) => s + g.length - 1, 0);
-  const autoNote = autoMergedCount > 0 ? `Точные дубли из разных баз (${autoMergedCount} шт.) уже склеены автоматически. ` : '';
   const confirmed = await dlgOpen(() => {
-    $('dlgTitle').textContent = `🧹 Найдено спорных повторов: ${remainingGroups.length} (лишних записей: ${totalExtra})`;
-    $('dlgText').textContent = `${autoNote}Для каждой оставшейся группы автоматически выбрана самая полная запись, в которую объединятся оценки, заметки, избранное, подборки и пересмотры. Перед запуском скачается резервная копия.`;
+    $('dlgTitle').textContent = `🧹 Найдено групп дублей: ${groups.length} (лишних записей: ${totalExtra})`;
+    $('dlgText').textContent = `${splitNote}Для каждой группы выбрана самая полная запись, в которую объединятся оценки, заметки, избранное, подборки и пересмотры.`;
     const body = $('dlgBody'); body.replaceChildren();
+    const offerEl = createPreOpSnapshotOfferElement(preDedupSnapshot);
+    if (offerEl) body.append(offerEl);
+
     const wrap = el('div');
-    wrap.style.cssText = 'max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
-    remainingGroups.forEach(grp => {
+    wrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
+    groups.forEach(grp => {
       const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
       const best = sorted[0];
+      const isAutoExact = autoRefSet.has(grp);
       const r = el('div', 'row'); r.style.justifyContent = 'space-between';
       r.append(
         el('b', null, `${best.title} (${best.year || '—'}, ${catLabel(best)})`),
-        el('span', 'chip', `×${grp.length} → 1 (${best.status}${best.rating ? ', ★' + best.rating : ''})`)
+        el('span', 'chip', `${isAutoExact ? 'Точный ID · ' : ''}×${grp.length} → 1 (${best.status}${best.rating ? ', ★' + best.rating : ''})`)
       );
       wrap.append(r);
     });
     body.append(wrap);
   }, `Объединить и удалить ${totalExtra} дублей`, false, () => true);
 
-  if (!confirmed) {
-    if (autoMergedCount > 0) {
-      toast(`Автоматически склеено точных дублей: ${autoMergedCount} ✓`);
-    }
-    return;
+  if (!confirmed) return;
+
+  await persistPreOpSnapshotToSafetyCache(preDedupSnapshot);
+  if (preDedupSnapshot && !preDedupSnapshot.downloaded) {
+    downloadPreOpJsonSnapshot(preDedupSnapshot);
   }
 
-  await commitDuplicateGroupsMerge(remainingGroups, { exportBackup: true, autoMode: false });
+  await commitDuplicateGroupsMerge(groups, { exportBackup: false, autoMode: false });
 }
 window.findAndMergeDuplicatesModal = findAndMergeDuplicatesModal;
 
@@ -7471,11 +7983,23 @@ document.addEventListener('click', e => {
 });
 
 
-// ---------- Удаление профиля строго по реальной реавторизации (Google / пароль) ----------
+// ---------- Удаление профиля строго по реальной реавторизации (Google / пароль) + снимок JSON ----------
 if ($('deleteMyAccountBtn')) {
   $('deleteMyAccountBtn').onclick = async () => {
     if (!user) return;
-    if (!(await uiConfirm('Удалить профиль и коллекцию?\n\nЧто делает эта кнопка: безвозвратно удаляет все твои тайтлы и настройки профиля из облака и этого браузера (для облачного профиля потребуется подтверждение личности).', 'Подтвердить', true))) return;
+    const preDeleteSnapshot = preparePreOperationJsonSnapshot('account_delete');
+    const step1Confirmed = await dlgOpen(() => {
+      $('dlgTitle').textContent = user.isLocal ? '⚠ Удалить локальные данные и профиль?' : '⚠ Удалить профиль и коллекцию?';
+      $('dlgText').textContent = user.isLocal
+        ? `Безвозвратно удалятся все твои локальные тайтлы (${items.length} шт.) и настройки профиля из памяти этого браузера.`
+        : `Безвозвратно удалятся все твои тайтлы (${items.length} шт.) и настройки профиля из облака и этого браузера (на следующем шаге потребуется подтверждение личности).`;
+      const body = $('dlgBody');
+      body.replaceChildren();
+      const offerEl = createPreOpSnapshotOfferElement(preDeleteSnapshot);
+      if (offerEl) body.append(offerEl);
+    }, user.isLocal ? 'Удалить всё навсегда' : 'Продолжить удаление', true, () => true);
+    if (!step1Confirmed) return;
+
     if (user.isLocal) {
       await purgeUserLocalCaches('local_user');
       try { localStorage.removeItem('localItems'); localStorage.removeItem('prof'); } catch (e) {}
@@ -7500,6 +8024,9 @@ if ($('deleteMyAccountBtn')) {
       $('dlgText').textContent = `Для защиты твоей коллекции (${items.length} тайтлов) подтверди личность через Google или текущий пароль от аккаунта ${userEmail}:`;
       const body = $('dlgBody');
       body.replaceChildren();
+
+      const offerEl = createPreOpSnapshotOfferElement(preDeleteSnapshot);
+      if (offerEl) body.append(offerEl);
 
       if (hasGoogle) {
         const googleReauthBtn = el('button', 'btn btn-s', '🔐 Подтвердить вход через Google');

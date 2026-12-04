@@ -964,13 +964,14 @@ test('mergeDirtyItemWithRemote and mergeCloudListWithDirtyLocal preserve newer e
   assert.equal(r1.item.poster, 'https://img.example/berserk.jpg');
   assert.equal(r1.item.mal, 33);
 
-  const localOfflineNote = { id: 2, title: 'Наруто', status: 'В планах', note: 'Смотреть в оригинале', rating: 9, lists: ['Любимые сёнэны'], updatedAt: 1000, dirty: true };
+  const localOfflineNote = { id: 2, title: 'Наруто', status: 'В планах', note: 'Смотреть в оригинале', myNote: 'Личная заметка', rating: 9, lists: ['Любимые сёнэны'], updatedAt: 1000, dirty: true };
   const remoteNewer = { id: 2, title: 'Наруто', status: 'Смотрю/Читаю', updatedAt: 4000 };
   const r2 = KirokuEngine.mergeDirtyItemWithRemote(localOfflineNote, remoteNewer);
   assert.equal(r2.winner, 'merged');
   assert.equal(r2.needsPush, true);
   assert.equal(r2.item.status, 'Смотрю/Читаю');
   assert.equal(r2.item.note, 'Смотреть в оригинале');
+  assert.equal(r2.item.myNote, 'Личная заметка');
   assert.equal(r2.item.rating, 9);
   assert.deepEqual(r2.item.lists, ['Любимые сёнэны']);
 
@@ -2042,5 +2043,244 @@ test('kiroku_engine.js and app_core.js enable @ts-check cleanly with tsconfig al
   assert.ok(globalsDts.includes('declare const KirokuEngine'));
   assert.ok(globalsDts.includes('interface Window'));
 });
+
+test('buildFullBackupPayload builds clean version-4 JSON backup without mutating source items (B7)', () => {
+  const srcItem = {
+    id: 501,
+    title: 'Ковбой Бибоп',
+    category: 'Аниме',
+    status: 'Просмотрено/Прочитано',
+    watchedEps: 26,
+    userId: 'uid_secret',
+    _docId: 'uid_secret_501',
+    dirty: true,
+    badgeCharImg: 'https://img/spike.jpg',
+    badgeCharName: 'Spike',
+  };
+  const payload = KirokuEngine.buildFullBackupPayload({
+    items: [srcItem, { id: 502, title: 'Deleted', deleted: true }],
+    profile: { name: 'Tester', acc: 3, theme: 'mocha', customLists: ['Избранное'] },
+    view: 'list',
+    cw: 240,
+    nowIso: '2026-12-04T12:00:00.000Z',
+  });
+
+  assert.equal(payload.version, 4);
+  assert.equal(payload.exportedAt, '2026-12-04T12:00:00.000Z');
+  assert.equal(payload.profile.name, 'Tester');
+  assert.equal(payload.profile.theme, 'mocha');
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.items[0].title, 'Ковбой Бибоп');
+  assert.equal('userId' in payload.items[0], false);
+  assert.equal('_docId' in payload.items[0], false);
+  assert.equal('dirty' in payload.items[0], false);
+  assert.equal('badgeCharImg' in payload.items[0], false);
+  assert.equal(srcItem.dirty, true);
+});
+
+test('evaluateWeeklyAutoBackupPlan enforces cloud-sync readiness, 7-day cadence, and opt-in auto-download (B7)', () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const now = 200 * dayMs;
+
+  // Never snapshot before collection is loaded or cloud initial sync completes
+  assert.equal(
+    KirokuEngine.evaluateWeeklyAutoBackupPlan({ isLoaded: false, itemCount: 20, nowMs: now }).shouldSaveAutoSnapshot,
+    false
+  );
+  assert.equal(
+    KirokuEngine.evaluateWeeklyAutoBackupPlan({
+      isLoaded: true,
+      itemCount: 20,
+      isCloudSession: true,
+      initialSyncDone: false,
+      nowMs: now,
+    }).reason,
+    'cloud_sync_pending'
+  );
+
+  // Ready and never backed up -> triggers snapshot immediately; auto-download only if enabled
+  const firstPlan = KirokuEngine.evaluateWeeklyAutoBackupPlan({
+    isLoaded: true,
+    itemCount: 20,
+    isCloudSession: true,
+    initialSyncDone: true,
+    lastAutoSnapshotTs: 0,
+    lastManualBackupTs: 0,
+    autoDownloadEnabled: false,
+    nowMs: now,
+  });
+  assert.equal(firstPlan.shouldSaveAutoSnapshot, true);
+  assert.equal(firstPlan.shouldAutoDownloadFile, false);
+
+  // Manual backup 2 days ago keeps weekly auto-snapshot fresh
+  const afterManual = KirokuEngine.evaluateWeeklyAutoBackupPlan({
+    isLoaded: true,
+    itemCount: 20,
+    lastAutoSnapshotTs: 0,
+    lastManualBackupTs: now - 2 * dayMs,
+    autoDownloadEnabled: true,
+    nowMs: now,
+  });
+  assert.equal(afterManual.shouldSaveAutoSnapshot, false);
+  assert.equal(afterManual.shouldAutoDownloadFile, false);
+
+  // 8 days elapsed -> triggers both weekly snapshot and opt-in auto-download
+  const weeklyDue = KirokuEngine.evaluateWeeklyAutoBackupPlan({
+    isLoaded: true,
+    itemCount: 20,
+    lastAutoSnapshotTs: now - 8 * dayMs,
+    lastManualBackupTs: now - 10 * dayMs,
+    autoDownloadEnabled: true,
+    lastAutoDownloadTs: now - 8 * dayMs,
+    nowMs: now,
+  });
+  assert.equal(weeklyDue.shouldSaveAutoSnapshot, true);
+  assert.equal(weeklyDue.shouldAutoDownloadFile, true);
+});
+
+test('appendWeeklyAutoBackupSnapshot keeps max 3 newest snapshots and deduplicates rapid repeats, and snooze escalates at 30 days (B7)', () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const now = 500 * dayMs;
+
+  let ring: any[] = [];
+  ring = KirokuEngine.appendWeeklyAutoBackupSnapshot(ring, { id: 'w1', ts: now - 21 * dayMs, count: 10, json: '{"a":1}' }, 3);
+  ring = KirokuEngine.appendWeeklyAutoBackupSnapshot(ring, { id: 'w2', ts: now - 14 * dayMs, count: 15, json: '{"a":2}' }, 3);
+  ring = KirokuEngine.appendWeeklyAutoBackupSnapshot(ring, { id: 'w3', ts: now - 7 * dayMs, count: 20, json: '{"a":3}' }, 3);
+  ring = KirokuEngine.appendWeeklyAutoBackupSnapshot(ring, { id: 'w4', ts: now, count: 25, json: '{"a":4}' }, 3);
+  assert.deepEqual(ring.map(s => s.id), ['w4', 'w3', 'w2']);
+
+  // Duplicate within 60s replaces instead of bloating
+  ring = KirokuEngine.appendWeeklyAutoBackupSnapshot(ring, { id: 'w4_dup', ts: now + 10000, count: 26, json: '{"a":5}' }, 3);
+  assert.deepEqual(ring.map(s => s.id), ['w4_dup', 'w3', 'w2']);
+
+  // Snooze hides for 7 days, wakes up early if +25 items added or if 30-day stale threshold is reached
+  const until = KirokuEngine.computeBackupReminderSnoozeUntil(now, 7);
+  assert.equal(
+    KirokuEngine.isBackupReminderBannerDismissed({
+      snoozedUntil: until,
+      snoozedReason: 'many_new_items',
+      snoozedAtItemCount: 50,
+      currentReason: 'many_new_items',
+      currentItemCount: 55,
+      nowMs: now + 2 * dayMs,
+    }),
+    true
+  );
+  assert.equal(
+    KirokuEngine.isBackupReminderBannerDismissed({
+      snoozedUntil: until,
+      snoozedReason: 'many_new_items',
+      snoozedAtItemCount: 50,
+      currentReason: 'stale_time',
+      currentItemCount: 55,
+      nowMs: now + 2 * dayMs,
+    }),
+    false
+  );
+  assert.equal(
+    KirokuEngine.isBackupReminderBannerDismissed({
+      snoozedUntil: until,
+      snoozedReason: 'no_backup_yet',
+      snoozedAtItemCount: 15,
+      currentReason: 'no_backup_yet',
+      currentItemCount: 40,
+      nowMs: now + 2 * dayMs,
+    }),
+    false
+  );
+
+  // Purge plan cleans weekly auto-backup keys on wipe
+  const purge = KirokuEngine.collectUserLocalCacheKeysToPurge('u_b7');
+  assert.ok(purge.localStorageKeys.includes('weeklyAutoBackupMeta_u_b7'));
+  assert.ok(purge.localStorageKeys.includes('lastBackup_u_b7'));
+  assert.ok(purge.idbKeys.includes('weeklyAutoBackups_u_b7'));
+});
+
+test('buildPreOpSnapshotDescriptor prepares downloadable JSON snapshots for import_replace, dedup, and account_delete (B8)', () => {
+  const fixedNow = Date.UTC(2026, 11, 4, 14, 0, 0);
+  const sampleItems = [
+    {
+      id: 11,
+      title: 'Стальной алхимик',
+      category: 'Аниме',
+      status: 'Просмотрено/Прочитано',
+      userId: 'uid_abc',
+      _docId: 'uid_abc_11',
+      dirty: true,
+    },
+    { id: 12, title: 'Deleted entry', deleted: true },
+  ];
+  const sampleProfile = { name: 'Ed', customLists: ['Шедевры'] };
+
+  const replaceSnap = KirokuEngine.buildPreOpSnapshotDescriptor({
+    operationKey: 'import_replace',
+    items: sampleItems,
+    profile: sampleProfile,
+    nowMs: fixedNow,
+  });
+  assert.equal(replaceSnap.available, true);
+  assert.equal(replaceSnap.fileName, 'Kirokucho_PreImportReplace_2026-12-04.json');
+  assert.equal(replaceSnap.itemCount, 1);
+  assert.ok(replaceSnap.byteLength > 100);
+  assert.ok(replaceSnap.sizeLabel.includes('Б') || replaceSnap.sizeLabel.includes('КБ'));
+  const parsed = JSON.parse(replaceSnap.json);
+  assert.equal(parsed.version, 4);
+  assert.equal(parsed.items.length, 1);
+  assert.equal('dirty' in parsed.items[0], false);
+  assert.equal('_docId' in parsed.items[0], false);
+
+  const dedupSnap = KirokuEngine.buildPreOpSnapshotDescriptor({
+    operationKey: 'dedup',
+    items: sampleItems,
+    profile: sampleProfile,
+    nowMs: fixedNow,
+  });
+  assert.equal(dedupSnap.fileName, 'Kirokucho_PreDedup_2026-12-04.json');
+
+  const deleteSnapEmptyItemsWithProfile = KirokuEngine.buildPreOpSnapshotDescriptor({
+    operationKey: 'account_delete',
+    items: [],
+    profile: { name: 'Ed', customLists: ['Избранное'] },
+    nowMs: fixedNow,
+  });
+  assert.equal(deleteSnapEmptyItemsWithProfile.available, true);
+  assert.equal(deleteSnapEmptyItemsWithProfile.fileName, 'Kirokucho_PreAccountDelete_2026-12-04.json');
+});
+
+test('computeImportDiffSummary isolates merge duplicates cleanly and supports replaceAll without mutating live items (B8)', () => {
+  const liveItem: Record<string, any> = { id: 1, title: 'Евангелион', aniId: 30, tags: ['Меха'], lists: [] };
+  const rawCandidates = [
+    { title: 'Евангелион', aniId: 30, myNote: 'Классика' },
+    { title: 'Триган', aniId: 6, status: 'В планах', needsReview: false },
+  ];
+
+  const findDup = (cand: any, pool: any[]) => pool.find(p => p.aniId === cand.aniId) || null;
+  const mergeTwo = (base: any, inc: any) => ({ ...base, myNote: inc.myNote || base.myNote });
+
+  const mergeDiff = KirokuEngine.computeImportDiffSummary({
+    rawCandidates,
+    currentItems: [liveItem],
+    replaceAll: false,
+    findDuplicateMatchFn: findDup,
+    mergeTwoDuplicateItemsFn: mergeTwo,
+  });
+  assert.equal(mergeDiff.toAdd.length, 1);
+  assert.equal(mergeDiff.toAdd[0].title, 'Триган');
+  assert.equal(mergeDiff.duplicates.length, 1);
+  assert.equal(mergeDiff.enrichedExisting.length, 1);
+  assert.equal(liveItem.myNote, undefined);
+
+  const replaceDiff = KirokuEngine.computeImportDiffSummary({
+    rawCandidates,
+    currentItems: [liveItem],
+    replaceAll: true,
+    findDuplicateMatchFn: findDup,
+    mergeTwoDuplicateItemsFn: mergeTwo,
+  });
+  assert.equal(replaceDiff.toAdd.length, 2);
+  assert.equal(replaceDiff.duplicates.length, 0);
+});
+
+
 
 

@@ -1185,6 +1185,9 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
     idbVault.set(safetyKey, []);
     try { localStorage.removeItem(safetyKey); } catch (e) {}
   }
+  if (typeof window.scheduleWeeklyBackupCheck === 'function') {
+    window.scheduleWeeklyBackupCheck(1400);
+  }
 };
 
 /** @param {boolean | { forceEmpty?: boolean, allowSafetyShrink?: boolean }=} optsOrForceEmpty */

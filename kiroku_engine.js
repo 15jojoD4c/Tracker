@@ -4296,6 +4296,10 @@
       merged.note = localItem.note;
       contributed = true;
     }
+    if (!String(merged.myNote || '').trim() && String(localItem.myNote || '').trim()) {
+      merged.myNote = localItem.myNote;
+      contributed = true;
+    }
     if (!(Number(merged.rating) > 0) && Number(localItem.rating) > 0) {
       merged.rating = localItem.rating;
       contributed = true;
@@ -4549,7 +4553,12 @@
       'localMigrateDeclined_' + effUid,
       'localMigrateDone_' + effUid,
       'schemaMigratedV3_' + effUid,
-      'schemaMigratedV4_' + effUid
+      'schemaMigratedV4_' + effUid,
+      'lastBackup_' + effUid,
+      'lastBackupCount_' + effUid,
+      'weeklyAutoBackupMeta_' + effUid,
+      'weeklyAutoDownloadOpt_' + effUid,
+      'backupReminderSnooze_' + effUid
     ];
     const idbKeys = [
       'items_' + effUid,
@@ -4560,7 +4569,8 @@
       'cloudSyncMeta_' + effUid,
       'safetyBackup_' + effUid,
       'lastImportMeta_' + effUid,
-      'uncertainMatchesCache_' + effUid
+      'uncertainMatchesCache_' + effUid,
+      'weeklyAutoBackups_' + effUid
     ];
     if (effUid === 'local_user') {
       localStorageKeys.push('localItems', 'localItems_meta', 'offlineItemsCache');
@@ -7985,21 +7995,39 @@
   }
 
 
-  // --- D1: Напоминание о резервной копии и быстрый «снимок» коллекции ---
+  // --- D1 + B7: Еженедельный авто-бэкап (.json) и напоминание старше 30 дней ---
+  const WEEKLY_AUTO_BACKUP_DAYS = 7;
+  const BACKUP_REMINDER_STALE_DAYS = 30;
+  const WEEKLY_AUTO_BACKUP_MAX_SNAPSHOTS = 3;
+
   function evaluateBackupReminderState(params = {}) {
     const itemCount = Math.max(0, Number(params.itemCount) || 0);
     const lastBackupTs = Number(params.lastBackupTs) || 0;
+    const lastAutoSnapshotTs = Number(params.lastAutoSnapshotTs) || 0;
     const rawLastCount = params.lastBackupCount;
     const lastBackupCount = (rawLastCount !== null && rawLastCount !== undefined && rawLastCount !== '' && Number.isFinite(Number(rawLastCount)))
       ? Math.max(0, Number(rawLastCount))
       : -1;
     const nowMs = Number(params.nowMs) || Date.now();
     const minItemsForFirstReminder = Math.max(1, Number(params.minItemsForFirstReminder) || 10);
-    const staleDaysThreshold = Math.max(1, Number(params.staleDaysThreshold) || 30);
+    const staleDaysThreshold = Math.max(1, Number(params.staleDaysThreshold) || BACKUP_REMINDER_STALE_DAYS);
     const newItemsThreshold = Math.max(1, Number(params.newItemsThreshold) || 25);
+    const daysSinceAutoSnapshot = lastAutoSnapshotTs > 0
+      ? Math.max(0, Math.floor((nowMs - lastAutoSnapshotTs) / (24 * 60 * 60 * 1000)))
+      : -1;
+    const hasFreshAutoSnapshot = lastAutoSnapshotTs > 0 && daysSinceAutoSnapshot <= WEEKLY_AUTO_BACKUP_DAYS;
 
     if (itemCount < 5) {
-      return { due: false, level: 'none', reason: 'too_few_items', addedSinceBackup: 0, daysSinceBackup: 0, message: '' };
+      return {
+        due: false,
+        level: 'none',
+        reason: 'too_few_items',
+        addedSinceBackup: 0,
+        daysSinceBackup: 0,
+        hasFreshAutoSnapshot,
+        daysSinceAutoSnapshot,
+        message: ''
+      };
     }
 
     if (lastBackupTs <= 0) {
@@ -8010,10 +8038,21 @@
           reason: 'no_backup_yet',
           addedSinceBackup: itemCount,
           daysSinceBackup: 0,
-          message: `Резервная копия ещё ни разу не скачивалась (в коллекции ${itemCount} записей). Рекомендуем сохранить снимок.`
+          hasFreshAutoSnapshot,
+          daysSinceAutoSnapshot,
+          message: `Файл резервной копии (.json) ещё ни разу не скачивался (в коллекции ${itemCount} записей). Рекомендуем скачать снимок на устройство.`
         };
       }
-      return { due: false, level: 'none', reason: 'below_first_threshold', addedSinceBackup: itemCount, daysSinceBackup: 0, message: '' };
+      return {
+        due: false,
+        level: 'none',
+        reason: 'below_first_threshold',
+        addedSinceBackup: itemCount,
+        daysSinceBackup: 0,
+        hasFreshAutoSnapshot,
+        daysSinceAutoSnapshot,
+        message: ''
+      };
     }
 
     const daysSinceBackup = Math.max(0, Math.floor((nowMs - lastBackupTs) / (24 * 60 * 60 * 1000)));
@@ -8022,11 +8061,13 @@
     if (daysSinceBackup >= staleDaysThreshold) {
       return {
         due: true,
-        level: 'info',
+        level: 'warn',
         reason: 'stale_time',
         addedSinceBackup,
         daysSinceBackup,
-        message: `С последнего бэкапа прошло ${daysSinceBackup} дн.${addedSinceBackup > 0 ? ` (+${addedSinceBackup} новых записей)` : ''}. Можно скачать свежий снимок.`
+        hasFreshAutoSnapshot,
+        daysSinceAutoSnapshot,
+        message: `Последний файл бэкапа (.json) скачивался ${daysSinceBackup} дн. назад${addedSinceBackup > 0 ? ` (+${addedSinceBackup} новых записей)` : ''}. Рекомендуем сохранить свежую копию.`
       };
     }
 
@@ -8037,7 +8078,9 @@
         reason: 'many_new_items',
         addedSinceBackup,
         daysSinceBackup,
-        message: `После последнего бэкапа добавлено +${addedSinceBackup} записей — стоит обновить резервную копию.`
+        hasFreshAutoSnapshot,
+        daysSinceAutoSnapshot,
+        message: `После последнего скачанного бэкапа добавлено +${addedSinceBackup} записей — стоит обновить .json копию.`
       };
     }
 
@@ -8047,7 +8090,360 @@
       reason: 'fresh',
       addedSinceBackup,
       daysSinceBackup,
+      hasFreshAutoSnapshot,
+      daysSinceAutoSnapshot,
       message: ''
+    };
+  }
+
+  /**
+   * @param {{
+   *   items?: any[];
+   *   profile?: Record<string, any>;
+   *   view?: string;
+   *   acc?: number;
+   *   cw?: number;
+   *   theme?: string;
+   *   nowIso?: string;
+   * }} [params]
+   */
+  function buildFullBackupPayload(params = {}) {
+    const srcItems = Array.isArray(params.items) ? params.items : [];
+    const p = (params.profile && typeof params.profile === 'object') ? params.profile : {};
+    const exportedAt = typeof params.nowIso === 'string' && params.nowIso ? params.nowIso : new Date().toISOString();
+    const cleanedItems = srcItems
+      .filter(it => it && typeof it === 'object' && !it.deleted)
+      .map(it => {
+        const {
+          userId: _uid,
+          _docId: _did,
+          _knownStatusFromImport: _ksi,
+          lastLinkAttempt: _lla,
+          badgeCharImg: _bci,
+          badgeCharName: _bcn,
+          dirty: _dirty,
+          ...rest
+        } = it;
+        return rest;
+      });
+    return {
+      version: 4,
+      exportedAt,
+      profile: {
+        name: p.name || '',
+        bio: p.bio || '',
+        mood: p.mood || '',
+        realName: p.realName || '',
+        bday: p.bday || '',
+        theme: p.theme != null ? p.theme : (params.theme || ''),
+        acc: p.acc != null ? Number(p.acc) : Number(params.acc || 0),
+        cardStyle: p.cardStyle || '',
+        customColor: p.customColor || '',
+        cardView: p.cardView || params.view || 'grid',
+        cardSize: p.cardSize != null ? Number(p.cardSize) : Number(params.cw || 190),
+        coverColor: Number(p.coverColor) || 0,
+        bgAll: Boolean(p.bgAll),
+        showMyNotes: Boolean(p.showMyNotes),
+        customLists: Array.isArray(p.customLists) ? [...p.customLists] : [],
+        listMeta: (p.listMeta && typeof p.listMeta === 'object') ? { ...p.listMeta } : {},
+        manualFolderName: p.manualFolderName || '',
+        manualFolderMeta: (p.manualFolderMeta && typeof p.manualFolderMeta === 'object') ? { ...p.manualFolderMeta } : null,
+        favChars: Array.isArray(p.favChars) ? p.favChars.map(c => (c && typeof c === 'object' ? { ...c } : c)) : []
+      },
+      items: cleanedItems
+    };
+  }
+
+  /**
+   * @param {{
+   *   isLoaded?: boolean;
+   *   itemCount?: number;
+   *   isCloudSession?: boolean;
+   *   initialSyncDone?: boolean;
+   *   lastAutoSnapshotTs?: number;
+   *   lastManualBackupTs?: number;
+   *   autoDownloadEnabled?: boolean;
+   *   lastAutoDownloadTs?: number;
+   *   intervalDays?: number;
+   *   nowMs?: number;
+   * }} [params]
+   */
+  function evaluateWeeklyAutoBackupPlan(params = {}) {
+    const isLoaded = Boolean(params.isLoaded);
+    const itemCount = Math.max(0, Number(params.itemCount) || 0);
+    const isCloudSession = Boolean(params.isCloudSession);
+    const initialSyncDone = Boolean(params.initialSyncDone);
+    const lastAutoSnapshotTs = Math.max(0, Number(params.lastAutoSnapshotTs) || 0);
+    const lastManualBackupTs = Math.max(0, Number(params.lastManualBackupTs) || 0);
+    const autoDownloadEnabled = Boolean(params.autoDownloadEnabled);
+    const lastAutoDownloadTs = Math.max(0, Number(params.lastAutoDownloadTs) || 0);
+    const intervalDays = Math.max(1, Number(params.intervalDays) || WEEKLY_AUTO_BACKUP_DAYS);
+    const nowMs = Number(params.nowMs) || Date.now();
+    const intervalMs = intervalDays * 24 * 60 * 60 * 1000;
+
+    if (!isLoaded || itemCount <= 0) {
+      return {
+        shouldSaveAutoSnapshot: false,
+        shouldAutoDownloadFile: false,
+        reason: 'not_ready_or_empty',
+        nextAutoBackupAt: 0
+      };
+    }
+    if (isCloudSession && !initialSyncDone) {
+      return {
+        shouldSaveAutoSnapshot: false,
+        shouldAutoDownloadFile: false,
+        reason: 'cloud_sync_pending',
+        nextAutoBackupAt: 0
+      };
+    }
+
+    const latestSnapshotCycleTs = Math.max(lastAutoSnapshotTs, lastManualBackupTs);
+    const shouldSaveAutoSnapshot = latestSnapshotCycleTs <= 0 || (nowMs - latestSnapshotCycleTs) >= intervalMs;
+
+    const latestDownloadCycleTs = Math.max(lastManualBackupTs, lastAutoDownloadTs);
+    const shouldAutoDownloadFile = Boolean(
+      autoDownloadEnabled && (latestDownloadCycleTs <= 0 || (nowMs - latestDownloadCycleTs) >= intervalMs)
+    );
+
+    const nextAutoBackupAt = latestSnapshotCycleTs > 0 ? latestSnapshotCycleTs + intervalMs : nowMs;
+    return {
+      shouldSaveAutoSnapshot,
+      shouldAutoDownloadFile,
+      reason: shouldSaveAutoSnapshot ? 'interval_due' : (shouldAutoDownloadFile ? 'download_interval_due' : 'fresh'),
+      nextAutoBackupAt
+    };
+  }
+
+  /**
+   * @param {any[]} existingList
+   * @param {{ id?: string; ts?: number; count?: number; sizeBytes?: number; json?: string }} newEntry
+   * @param {number} [maxCount]
+   */
+  function appendWeeklyAutoBackupSnapshot(existingList, newEntry, maxCount = WEEKLY_AUTO_BACKUP_MAX_SNAPSHOTS) {
+    const cap = Math.max(1, Math.min(10, Number(maxCount) || WEEKLY_AUTO_BACKUP_MAX_SNAPSHOTS));
+    const list = Array.isArray(existingList)
+      ? existingList.filter(e => e && typeof e === 'object' && Number(e.ts || 0) > 0 && typeof e.json === 'string' && e.json.length > 0)
+      : [];
+    if (!newEntry || typeof newEntry !== 'object' || typeof newEntry.json !== 'string' || !newEntry.json.length) {
+      return list.sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0)).slice(0, cap);
+    }
+    const entryTs = Number(newEntry.ts) || Date.now();
+    const entryId = String(newEntry.id || ('wb_' + entryTs));
+    const entryCount = Math.max(0, Number(newEntry.count) || 0);
+    const entryBytes = Math.max(0, Number(newEntry.sizeBytes) || newEntry.json.length);
+    const normalizedNew = {
+      id: entryId,
+      ts: entryTs,
+      count: entryCount,
+      sizeBytes: entryBytes,
+      json: newEntry.json
+    };
+    const filtered = list.filter(e => {
+      if (String(e.id || '') === entryId) return false;
+      // Склеиваем дубликаты, снятые в пределах 60 секунд
+      if (Math.abs(Number(e.ts || 0) - entryTs) < 60 * 1000) return false;
+      return true;
+    });
+    filtered.push(normalizedNew);
+    filtered.sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0));
+    return filtered.slice(0, cap);
+  }
+
+  /**
+   * @param {number} [nowMs]
+   * @param {number} [snoozeDays]
+   */
+  function computeBackupReminderSnoozeUntil(nowMs = Date.now(), snoozeDays = 7) {
+    const days = Math.max(1, Number(snoozeDays) || 7);
+    const base = Number(nowMs) || Date.now();
+    return base + days * 24 * 60 * 60 * 1000;
+  }
+
+  /**
+   * @param {{
+   *   snoozedUntil?: number;
+   *   snoozedReason?: string;
+   *   snoozedAtItemCount?: number;
+   *   currentReason?: string;
+   *   currentItemCount?: number;
+   *   nowMs?: number;
+   * }} [params]
+   */
+  function isBackupReminderBannerDismissed(params = {}) {
+    const snoozedUntil = Number(params.snoozedUntil) || 0;
+    const nowMs = Number(params.nowMs) || Date.now();
+    if (!snoozedUntil || nowMs >= snoozedUntil) return false;
+    const snoozedReason = String(params.snoozedReason || '');
+    const currentReason = String(params.currentReason || '');
+    // Если ситуация обострилась до 30+ дней без бэкапа, показываем напоминание снова
+    if (currentReason === 'stale_time' && snoozedReason && snoozedReason !== 'stale_time') return false;
+    const snoozedAtCount = Math.max(0, Number(params.snoozedAtItemCount) || 0);
+    const curCount = Math.max(0, Number(params.currentItemCount) || 0);
+    if (snoozedAtCount > 0 && curCount - snoozedAtCount >= 25) return false;
+    return true;
+  }
+
+  /**
+   * B8: Читаемый размер JSON-снимка в байтах/КБ/МБ
+   * @param {number} bytes
+   */
+  function formatSnapshotByteSizeRu(bytes) {
+    const n = Math.max(0, Math.round(Number(bytes) || 0));
+    if (n < 1024) return `${n} Б`;
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} КБ`;
+    return `${(n / (1024 * 1024)).toFixed(1)} МБ`;
+  }
+
+  /**
+   * B8: Сборка скачиваемого JSON-снимка перед массовыми операциями
+   * (замена импортом, удаление дублей, удаление аккаунта)
+   * @param {{
+   *   operationKey?: string;
+   *   items?: any[];
+   *   profile?: Record<string, any>;
+   *   view?: string;
+   *   acc?: number;
+   *   cw?: number;
+   *   theme?: string;
+   *   nowMs?: number;
+   * }} [params]
+   */
+  function buildPreOpSnapshotDescriptor(params = {}) {
+    const opKey = String(params.operationKey || 'generic').trim() || 'generic';
+    const ts = Number(params.nowMs) > 0 ? Number(params.nowMs) : Date.now();
+    const iso = new Date(ts).toISOString();
+    const dateStr = iso.slice(0, 10);
+    const payload = buildFullBackupPayload({
+      items: params.items,
+      profile: params.profile,
+      view: params.view,
+      acc: params.acc,
+      cw: params.cw,
+      theme: params.theme,
+      nowIso: iso
+    });
+    const json = JSON.stringify(payload, null, 2);
+    const byteLength = utf8ByteLength(json);
+    const itemCount = payload.items.length;
+    const hasProfileExtras = Boolean(
+      (Array.isArray(payload.profile.customLists) && payload.profile.customLists.length > 0) ||
+      (Array.isArray(payload.profile.favChars) && payload.profile.favChars.length > 0) ||
+      String(payload.profile.name || '').trim()
+    );
+
+    let filePrefix = 'Kirokucho_PreOpSnapshot';
+    let title = 'Страховочный снимок перед операцией (.json)';
+    let reason = 'Перед изменением данных можно сохранить полную копию текущей коллекции.';
+    let keepBrowserCopyHint = 'Копия также сохранится в страховочный кэш браузера.';
+
+    if (opKey === 'import_replace') {
+      filePrefix = 'Kirokucho_PreImportReplace';
+      title = 'Страховочный снимок перед заменой коллекции (.json)';
+      reason = 'При замене текущие тайтлы и подборки сотрутся и уступят место данным из импорта.';
+      keepBrowserCopyHint = 'Перед заменой снимок также сохранится в страховочный кэш браузера.';
+    } else if (opKey === 'dedup') {
+      filePrefix = 'Kirokucho_PreDedup';
+      title = 'Страховочный снимок перед удалением дублей (.json)';
+      reason = 'Объединение групп удалит лишние карточки — снимок поможет легко вернуть исходное состояние.';
+      keepBrowserCopyHint = 'Перед объединением снимок также сохранится в страховочный кэш браузера.';
+    } else if (opKey === 'account_delete') {
+      filePrefix = 'Kirokucho_PreAccountDelete';
+      title = 'Страховочный снимок перед удалением аккаунта (.json)';
+      reason = 'После удаления профиля данные в облаке и браузере сотрутся навсегда.';
+      keepBrowserCopyHint = 'После удаления локальный кэш тоже очистится — скачай файл сейчас, если коллекция нужна.';
+    }
+
+    const available = opKey === 'account_delete'
+      ? (itemCount > 0 || hasProfileExtras)
+      : itemCount > 0;
+
+    return {
+      operationKey: opKey,
+      available,
+      fileName: `${filePrefix}_${dateStr}.json`,
+      json,
+      byteLength,
+      sizeLabel: formatSnapshotByteSizeRu(byteLength),
+      itemCount,
+      createdAt: ts,
+      title,
+      reason,
+      keepBrowserCopyHint
+    };
+  }
+
+  /**
+   * B8: Чистый расчёт разницы импорта (добавление vs полная замена)
+   * @param {{
+   *   rawCandidates?: any[];
+   *   currentItems?: any[];
+   *   replaceAll?: boolean;
+   *   createFastDuplicateIndexFn?: (pool: any[]) => any;
+   *   findDuplicateMatchFn?: (cand: any, pool: any[], index: any) => any;
+   *   mergeTwoDuplicateItemsFn?: (base: any, incoming: any) => any;
+   * }} [params]
+   */
+  function computeImportDiffSummary(params = {}) {
+    const rawCandidates = Array.isArray(params.rawCandidates) ? params.rawCandidates : [];
+    const currentItems = Array.isArray(params.currentItems) ? params.currentItems : [];
+    const replaceAll = Boolean(params.replaceAll);
+    const createIdx = typeof params.createFastDuplicateIndexFn === 'function'
+      ? params.createFastDuplicateIndexFn
+      : (() => ({ add() {} }));
+    const findMatch = typeof params.findDuplicateMatchFn === 'function'
+      ? params.findDuplicateMatchFn
+      : (() => null);
+    const mergeTwo = typeof params.mergeTwoDuplicateItemsFn === 'function'
+      ? params.mergeTwoDuplicateItemsFn
+      : ((base, inc) => ({ ...base, ...inc }));
+
+    const basePool = replaceAll
+      ? []
+      : currentItems.map(x => ({
+          ...x,
+          tags: [...(Array.isArray(x.tags) ? x.tags : [])],
+          lists: [...(Array.isArray(x.lists) ? x.lists : [])]
+        }));
+    const colDupIndex = createIdx(basePool);
+    const batchDupIndex = createIdx([]);
+    const toAdd = [];
+    const duplicates = [];
+    const enrichedExisting = [];
+
+    for (const cand of rawCandidates) {
+      if (!cand || !String(cand.title || '').trim()) continue;
+      const dupInCol = findMatch(cand, basePool, colDupIndex);
+      const dupInBatch = findMatch(cand, toAdd, batchDupIndex);
+      if (dupInCol) {
+        const beforeJson = JSON.stringify(dupInCol);
+        const merged = mergeTwo(dupInCol, cand);
+        Object.assign(dupInCol, merged);
+        colDupIndex.add(dupInCol);
+        if (JSON.stringify(dupInCol) !== beforeJson && !enrichedExisting.includes(dupInCol)) {
+          enrichedExisting.push(dupInCol);
+        }
+        duplicates.push({ cand, existing: dupInCol });
+        continue;
+      }
+      if (dupInBatch) {
+        const mergedBatch = mergeTwo(dupInBatch, cand);
+        Object.assign(dupInBatch, mergedBatch);
+        batchDupIndex.add(dupInBatch);
+        duplicates.push({ cand, existing: dupInBatch });
+        continue;
+      }
+      toAdd.push(cand);
+      batchDupIndex.add(cand);
+    }
+
+    const reviewList = toAdd.filter(x => Boolean(x.needsReview));
+    return {
+      replaceAll,
+      toAdd,
+      duplicates,
+      enrichedExisting,
+      reviewList
     };
   }
 
@@ -8709,6 +9105,14 @@
     pruneRuCacheEntries,
     compactLocalStorageQuotaGuard,
     evaluateBackupReminderState,
+    buildFullBackupPayload,
+    evaluateWeeklyAutoBackupPlan,
+    appendWeeklyAutoBackupSnapshot,
+    computeBackupReminderSnoozeUntil,
+    isBackupReminderBannerDismissed,
+    formatSnapshotByteSizeRu,
+    buildPreOpSnapshotDescriptor,
+    computeImportDiffSummary,
     matchesCollectionProgressFilter,
     collectReplacedItemDeleteIds,
     planPostWriteDeleteDocIds,

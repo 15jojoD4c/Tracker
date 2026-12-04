@@ -2596,3 +2596,32 @@ html[data-grid-size="sm"] .fr-count-badge {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+
+/* B7: Компактный баннер напоминания о бэкапе на телефоне */
+.backup-reminder-banner {
+  padding: 10px 12px !important;
+  gap: 8px !important;
+  margin-bottom: 10px !important;
+}
+.backup-reminder-actions {
+  width: 100%;
+  gap: 6px !important;
+}
+.backup-reminder-actions .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  min-height: 34px;
+}
+
+/* B8: Адаптация переключателя режима импорта и карточки снимка на узких экранах */
+.import-mode-switch {
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+.preop-snapshot-box {
+  padding: 9px 10px;
+}
+.preop-snapshot-dl-btn {
+  min-height: 36px;
+}
+

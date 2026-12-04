@@ -24,15 +24,15 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261291" as="script">
-<link rel="preload" href="./app_core.js?v=20261291" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261291" as="script">
-<link rel="preload" href="./app_collection.js?v=20261291" as="script">
-<link rel="preload" href="./app_modals.js?v=20261291" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261291" as="script">
-<link rel="preload" href="./app.js?v=20261291" as="script">
-<link rel="stylesheet" href="./style.css?v=20261291">
-<link rel="stylesheet" href="./mobile.css?v=20261291" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261294" as="script">
+<link rel="preload" href="./app_core.js?v=20261294" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261294" as="script">
+<link rel="preload" href="./app_collection.js?v=20261294" as="script">
+<link rel="preload" href="./app_modals.js?v=20261294" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261294" as="script">
+<link rel="preload" href="./app.js?v=20261294" as="script">
+<link rel="stylesheet" href="./style.css?v=20261294">
+<link rel="stylesheet" href="./mobile.css?v=20261294" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -96,6 +96,7 @@
 
   <div class="app-container">
     <div id="cloudStatusBanner" class="cloud-status-banner" style="display:none" role="status" aria-live="polite"></div>
+    <div id="backupReminderBanner" class="backup-reminder-banner" style="display:none" role="status" aria-live="polite"></div>
     <div class="nav-bar-wrap">
       <div class="tabs" id="mainTabs">
         <button class="tab on" data-v="catalog" type="button">Каталог</button>
@@ -753,6 +754,12 @@
     <button class="btn" id="quickSnapshotBtn" type="button" title="Мгновенно скачать свежий .json снимок коллекции без лишних подтверждений">📸 Быстрый снимок</button>
   </div>
   <div id="dataLastBackupMeta" class="data-btn-meta">Последний бэкап: ещё не скачивался</div>
+  <div id="dataLastAutoBackupMeta" class="data-btn-meta">Еженедельный авто-снимок (.json в браузере): ещё не создавался</div>
+  <button class="btn btn-s" id="downloadWeeklyAutoBackupBtn" type="button" style="display:none;width:100%">⬇ Скачать последний авто-бэкап (.json)</button>
+  <label class="data-auto-backup-opt" for="autoWeeklyDownloadChk">
+    <input type="checkbox" id="autoWeeklyDownloadChk">
+    <span>Автоматически скачивать файл .json раз в 7 дней</span>
+  </label>
   <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">🛟 Восстановить из локального кэша / страховочной копии</button>
   <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">🧹 Навести порядок (дубликаты и обложки)</button>
   <button class="btn btn-s" id="autoBindManualItemsBtn" type="button" style="width:100%">🔎 Найти и привязать автоматически («Добавлено вручную»)</button>
@@ -938,7 +945,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261291";
+const APP_VER = "20261294";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

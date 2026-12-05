@@ -1295,6 +1295,422 @@
     };
   }
 
+  function buildChunkPrefixForRev(uid, rev) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return '';
+    const revNum = Math.floor(Number(rev) || 0);
+    if (!Number.isFinite(revNum) || revNum <= 0) {
+      return `prof_col_${cleanUid}_`;
+    }
+    return `prof_col_${cleanUid}_r${revNum}_`;
+  }
+
+  function normalizeChunkPrefixForUid(uid, rawPrefix = '') {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return '';
+    const defPrefix = `prof_col_${cleanUid}_`;
+    const pref = String(rawPrefix || '').trim();
+    if (!pref) return defPrefix;
+    if (pref === defPrefix) return defPrefix;
+    if (pref.startsWith(defPrefix) && /^prof_col_[a-zA-Z0-9_.:\-]+_$/.test(pref) && pref.length <= 185) {
+      return pref;
+    }
+    return defPrefix;
+  }
+
+  function buildChunkDocId(uid, chunkIdx, chunkPrefix = '') {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return '';
+    const idx = Math.max(0, Math.floor(Number(chunkIdx) || 0));
+    const prefix = normalizeChunkPrefixForUid(cleanUid, chunkPrefix);
+    return `${prefix}${idx}`;
+  }
+
+  function resolveActiveChunkDocIds(opts) {
+    const {
+      uid = '',
+      chunkCount = 0,
+      colChunkPrefix = ''
+    } = opts || {};
+    const cleanUid = String(uid || '').trim();
+    const cnt = Math.max(0, Math.floor(Number(chunkCount) || 0));
+    if (!cleanUid || cnt === 0) return [];
+    const prefix = normalizeChunkPrefixForUid(cleanUid, colChunkPrefix);
+    const out = [];
+    for (let i = 0; i < cnt; i++) {
+      out.push(`${prefix}${i}`);
+    }
+    return out;
+  }
+
+  function parseChunkDocIdMeta(docId, uid) {
+    const cleanUid = String(uid || '').trim();
+    const id = String(docId || '').trim();
+    const defPrefix = cleanUid ? `prof_col_${cleanUid}_` : '';
+    if (!cleanUid || !id || !id.startsWith(defPrefix)) {
+      return { isChunkDoc: false, isVersioned: false, prefix: '', rev: 0, chunkIdx: -1 };
+    }
+    const suffix = id.slice(defPrefix.length);
+    const verMatch = /^r(\d+)_(\d+)$/.exec(suffix);
+    if (verMatch) {
+      return {
+        isChunkDoc: true,
+        isVersioned: true,
+        prefix: `${defPrefix}r${verMatch[1]}_`,
+        rev: Number(verMatch[1]) || 0,
+        chunkIdx: Number(verMatch[2])
+      };
+    }
+    const legMatch = /^(\d+)$/.exec(suffix);
+    if (legMatch) {
+      return {
+        isChunkDoc: true,
+        isVersioned: false,
+        prefix: defPrefix,
+        rev: 0,
+        chunkIdx: Number(legMatch[1])
+      };
+    }
+    return { isChunkDoc: false, isVersioned: false, prefix: '', rev: 0, chunkIdx: -1 };
+  }
+
+  function selectActiveDiscoveredChunks(chunkEntries, profData, uid) {
+    const cleanUid = String(uid || '').trim();
+    /** @type {Array<{ id: string, raw: Record<string, any>, meta: ReturnType<typeof parseChunkDocIdMeta> }>} */
+    const entries = [];
+    for (const entry of (Array.isArray(chunkEntries) ? chunkEntries : [])) {
+      if (!entry) continue;
+      const id = String(entry.id || '');
+      const raw = typeof entry.data === 'function' ? entry.data() : (entry.data || entry);
+      if (!raw || typeof raw !== 'object') continue;
+      entries.push({ id, raw, meta: parseChunkDocIdMeta(id, cleanUid) });
+    }
+    if (!entries.length) return [];
+
+    const hasExplicitPrefix = Boolean(profData && String(profData.colChunkPrefix || '').trim());
+    const expectedPrefix = hasExplicitPrefix
+      ? normalizeChunkPrefixForUid(cleanUid, profData.colChunkPrefix)
+      : '';
+    const defPrefix = cleanUid ? `prof_col_${cleanUid}_` : '';
+
+    if (expectedPrefix && expectedPrefix !== defPrefix) {
+      const byPrefix = entries.filter(e => e.id.startsWith(expectedPrefix));
+      if (byPrefix.length) return byPrefix.map(e => e.raw);
+      const targetRev = Number(profData?.colChunkRev || 0);
+      if (targetRev > 0) {
+        const byRev = entries.filter(e => Number(e.raw.chunkRev || 0) === targetRev);
+        if (byRev.length) return byRev.map(e => e.raw);
+      }
+      return [];
+    }
+
+    // Если профиль не указывает версионный префикс, отсекаем недозаписанные или чужие _r<rev>_* чанки,
+    // если присутствуют неверсионные чанки под ожидаемую ревизию, либо выбираем самую свежую ПОЛНУЮ группу.
+    if (profData && profData.colStorageV2 && !hasExplicitPrefix && entries.some(e => e.meta.prefix === defPrefix)) {
+      const legacyGroup = entries.filter(e => e.meta.prefix === defPrefix || (!e.meta.isChunkDoc && !e.meta.isVersioned));
+      const legacyDocs = legacyGroup.map(e => e.raw);
+      const expectedCnt = Math.max(Number(profData.colChunkCount || 0), ...legacyDocs.map(c => Number(c?.chunkTotal || 0)), 1);
+      if (validateLoadedChunks(legacyDocs, expectedCnt).valid) {
+        return legacyDocs;
+      }
+    }
+
+    const groups = new Map();
+    for (const e of entries) {
+      const groupKey = e.meta.prefix || `rev_${Number(e.raw.chunkRev || 0)}`;
+      if (!groups.has(groupKey)) groups.set(groupKey, []);
+      groups.get(groupKey).push(e);
+    }
+    if (groups.size === 1) {
+      return entries.map(e => e.raw);
+    }
+
+    const targetRev = Number(profData?.colChunkRev || 0);
+    const rankedGroups = [...groups.values()].map(list => {
+      const docs = list.map(e => e.raw);
+      const maxDocRev = Math.max(0, ...list.map(e => Math.max(Number(e.raw.chunkRev || 0), e.meta.rev || 0)));
+      const exp = Math.max(...docs.map(c => Number(c?.chunkTotal || 0)), docs.length, 1);
+      const check = validateLoadedChunks(docs, exp);
+      const matchesTargetRev = targetRev > 0 && docs.some(c => Number(c?.chunkRev || 0) === targetRev);
+      return { docs, maxDocRev, valid: check.valid, matchesTargetRev };
+    });
+
+    rankedGroups.sort((a, b) => {
+      if (a.matchesTargetRev !== b.matchesTargetRev) return a.matchesTargetRev ? -1 : 1;
+      if (a.valid !== b.valid) return a.valid ? -1 : 1;
+      return b.maxDocRev - a.maxDocRev;
+    });
+    return rankedGroups[0] ? rankedGroups[0].docs : [];
+  }
+
+  function collectSupersededChunkDocIds(opts) {
+    const {
+      uid = '',
+      activePrefix = '',
+      newChunkCount = 0,
+      prevPrefix = '',
+      prevChunkCount = 0,
+      discoveredChunkDocIds = []
+    } = opts || {};
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return [];
+
+    const activeIds = new Set(resolveActiveChunkDocIds({
+      uid: cleanUid,
+      chunkCount: newChunkCount,
+      colChunkPrefix: activePrefix
+    }));
+    const protectedDocIds = new Set([`prof_${cleanUid}`, `prof_rucache_${cleanUid}`]);
+    const candidates = new Set();
+
+    const prevNorm = normalizeChunkPrefixForUid(cleanUid, prevPrefix);
+    const defPrefix = `prof_col_${cleanUid}_`;
+    const activeNorm = Number(newChunkCount || 0) > 0
+      ? normalizeChunkPrefixForUid(cleanUid, activePrefix)
+      : '';
+    const prevCnt = Math.max(0, Math.floor(Number(prevChunkCount) || 0));
+
+    for (let i = 0; i < prevCnt; i++) {
+      candidates.add(`${prevNorm}${i}`);
+      if (activeNorm && activeNorm !== defPrefix) {
+        candidates.add(`${defPrefix}${i}`);
+      }
+    }
+    if (!newChunkCount && prevNorm !== defPrefix) {
+      for (let i = 0; i < Math.max(prevCnt, 1); i++) {
+        candidates.add(`${defPrefix}${i}`);
+      }
+    }
+    for (const rawId of (Array.isArray(discoveredChunkDocIds) ? discoveredChunkDocIds : [])) {
+      const id = rawId != null ? String(rawId).trim() : '';
+      if (!id || !id.startsWith(defPrefix)) continue;
+      candidates.add(id);
+    }
+
+    const out = [];
+    for (const id of candidates) {
+      if (!id || activeIds.has(id) || protectedDocIds.has(id)) continue;
+      out.push(id);
+    }
+    return out;
+  }
+
+  // --- B10: Хранение пользовательских base64-обложек, аватаров и постеров в Firebase Storage ---
+  const STORAGE_RASTER_DATA_URL_RE = /^data:image\/(jpeg|jpg|png|webp|gif|avif|bmp);base64,([A-Za-z0-9+/=\s]+)$/i;
+
+  function isRasterBase64DataUrl(val, minLength = 256) {
+    if (typeof val !== 'string') return false;
+    const trimmed = val.trim();
+    if (trimmed.length < Math.max(0, Number(minLength) || 0)) return false;
+    if (/^data:image\/svg\+xml/i.test(trimmed)) return false;
+    return STORAGE_RASTER_DATA_URL_RE.test(trimmed);
+  }
+
+  function parseBase64ImageDataUrl(dataUrl) {
+    if (typeof dataUrl !== 'string') return null;
+    const trimmed = dataUrl.trim();
+    const m = trimmed.match(STORAGE_RASTER_DATA_URL_RE);
+    if (!m) return null;
+    const rawSubType = String(m[1] || 'jpeg').toLowerCase();
+    const ext = rawSubType === 'jpeg' ? 'jpg' : rawSubType;
+    const mimeType = `image/${rawSubType === 'jpg' ? 'jpeg' : rawSubType}`;
+    const base64Body = String(m[2] || '').replace(/\s+/g, '');
+    if (!base64Body) return null;
+    const pad = base64Body.endsWith('==') ? 2 : (base64Body.endsWith('=') ? 1 : 0);
+    const estimatedBytes = Math.max(0, Math.floor((base64Body.length * 3) / 4) - pad);
+    return { mimeType, ext, base64Body, estimatedBytes };
+  }
+
+  function computeMediaFingerprintHex(rawStr) {
+    const s = String(rawStr || '');
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    const step = s.length > 65536 ? Math.max(1, Math.floor(s.length / 8192)) : 1;
+    for (let i = 0; i < s.length; i += step) {
+      const ch = s.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 16777619);
+      h2 = Math.imul(h2 ^ (ch + i), 2246822507);
+    }
+    h1 ^= s.length;
+    h2 ^= s.length;
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0') + '_' + s.length.toString(36);
+  }
+
+  function buildFirebaseStorageMediaPath(opts) {
+    const {
+      uid = '',
+      kind = 'poster',
+      itemId = '',
+      ext = 'jpg',
+      fingerprint = ''
+    } = opts || {};
+    const cleanUid = String(uid || '').replace(/[^a-zA-Z0-9_.:-]/g, '');
+    if (!cleanUid) return '';
+    const cleanExt = String(ext || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const cleanFp = String(fingerprint || '').replace(/[^a-zA-Z0-9_-]/g, '') || 'img';
+    const cleanKind = String(kind || 'poster').toLowerCase();
+    if (cleanKind === 'profile_cover') {
+      return `users/${cleanUid}/profile/cover_${cleanFp}.${cleanExt}`;
+    }
+    if (cleanKind === 'profile_avatar') {
+      return `users/${cleanUid}/profile/avatar_${cleanFp}.${cleanExt}`;
+    }
+    const folder = cleanKind === 'banner'
+      ? 'banners'
+      : (cleanKind === 'badge' ? 'badges' : 'posters');
+    const safeItemId = String(itemId || 'item').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'item';
+    return `users/${cleanUid}/${folder}/${safeItemId}_${cleanFp}.${cleanExt}`;
+  }
+
+  function buildFirebaseStorageDownloadUrl(bucket, objectPath, downloadToken = '') {
+    const cleanBucket = String(bucket || '').trim();
+    const cleanPath = String(objectPath || '').replace(/^\/+/, '');
+    if (!cleanBucket || !cleanPath) return '';
+    const base = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(cleanBucket)}/o/${encodeURIComponent(cleanPath)}?alt=media`;
+    const cleanToken = String(downloadToken || '').trim();
+    return cleanToken ? `${base}&token=${encodeURIComponent(cleanToken)}` : base;
+  }
+
+  function extractFirebaseStorageObjectPath(rawUrl, expectedBucket = '') {
+    if (typeof rawUrl !== 'string') return null;
+    const s = rawUrl.trim();
+    if (!s) return null;
+    if (s.startsWith('gs://')) {
+      const mGs = s.match(/^gs:\/\/([^/]+)\/(.+)$/i);
+      if (!mGs) return null;
+      const bucket = String(mGs[1] || '').trim();
+      const path = String(mGs[2] || '').replace(/^\/+/, '');
+      if (!bucket || !path) return null;
+      if (expectedBucket && bucket !== expectedBucket) return null;
+      return { bucket, path };
+    }
+    const mHttp = s.match(/^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/([^/]+)\/o\/([^?#]+)/i);
+    if (!mHttp) return null;
+    try {
+      const bucket = decodeURIComponent(mHttp[1] || '').trim();
+      const path = decodeURIComponent(mHttp[2] || '').replace(/^\/+/, '');
+      if (!bucket || !path) return null;
+      if (expectedBucket && bucket !== expectedBucket) return null;
+      return { bucket, path };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function collectOwnedFirebaseStoragePaths(itemsList, profObj, uid, expectedBucket = '') {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return [];
+    const ownerPrefix = `users/${cleanUid}/`;
+    const paths = new Set();
+    const addIfOwned = url => {
+      const info = extractFirebaseStorageObjectPath(url, expectedBucket);
+      if (info && info.path.startsWith(ownerPrefix)) {
+        paths.add(info.path);
+      }
+    };
+    if (profObj && typeof profObj === 'object') {
+      addIfOwned(profObj.avatar);
+      addIfOwned(profObj.cover);
+      if (profObj.nowWatching && typeof profObj.nowWatching === 'object') {
+        addIfOwned(profObj.nowWatching.poster);
+      }
+    }
+    for (const it of (Array.isArray(itemsList) ? itemsList : [])) {
+      if (!it || typeof it !== 'object') continue;
+      addIfOwned(it.poster);
+      addIfOwned(it.banner);
+      addIfOwned(it.badgeCharImg);
+      if (Array.isArray(it.posterFallbacks)) {
+        it.posterFallbacks.forEach(addIfOwned);
+      }
+    }
+    return [...paths];
+  }
+
+  function collectSupersededStorageUrls(prevUrls, activeUrls, uid, expectedBucket = '') {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return [];
+    const ownerPrefix = `users/${cleanUid}/`;
+    const activePaths = new Set();
+    for (const u of (Array.isArray(activeUrls) ? activeUrls : [])) {
+      const info = extractFirebaseStorageObjectPath(u, expectedBucket);
+      if (info && info.path.startsWith(ownerPrefix)) activePaths.add(info.path);
+    }
+    const superseded = [];
+    const seenPaths = new Set();
+    for (const u of (Array.isArray(prevUrls) ? prevUrls : [])) {
+      const info = extractFirebaseStorageObjectPath(u, expectedBucket);
+      if (!info || !info.path.startsWith(ownerPrefix)) continue;
+      if (activePaths.has(info.path) || seenPaths.has(info.path)) continue;
+      seenPaths.add(info.path);
+      superseded.push(u);
+    }
+    return superseded;
+  }
+
+  function decodeBase64BodyToUint8Array(base64Body) {
+    const clean = String(base64Body || '').replace(/\s+/g, '');
+    if (typeof atob === 'function') {
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 0xff;
+      return bytes;
+    }
+    if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(clean, 'base64'));
+    throw new Error('Base64 decoder unavailable');
+  }
+
+  function extractStorageDownloadUrlFromMeta(meta, fallbackBucket, fallbackPath) {
+    const rawTokens = String(meta?.downloadTokens || meta?.metadata?.firebaseStorageDownloadTokens || '').trim();
+    const firstToken = rawTokens ? rawTokens.split(',')[0].trim() : '';
+    return buildFirebaseStorageDownloadUrl(meta?.bucket || fallbackBucket, meta?.name || fallbackPath, firstToken);
+  }
+
+  function collectBase64MediaUploadTasks(itemsList, minLength = 256) {
+    const tasks = [];
+    for (const it of (Array.isArray(itemsList) ? itemsList : [])) {
+      if (!it || typeof it !== 'object' || it.id == null) continue;
+      if (isRasterBase64DataUrl(it.poster, minLength)) tasks.push({ item: it, field: 'poster', kind: 'poster', raw: it.poster });
+      if (isRasterBase64DataUrl(it.banner, minLength)) tasks.push({ item: it, field: 'banner', kind: 'banner', raw: it.banner });
+      if (isRasterBase64DataUrl(it.badgeCharImg, minLength)) tasks.push({ item: it, field: 'badgeCharImg', kind: 'badge', raw: it.badgeCharImg });
+    }
+    return tasks;
+  }
+
+  /**
+   * @param {any} task
+   * @param {string} uploadedUrl
+   * @param {Map<string, any> | null} [liveById]
+   * @param {number} [minLength]
+   */
+  function applyUploadedMediaUrlToItems(task, uploadedUrl, liveById = null, minLength = 256) {
+    if (!task || !task.item || !uploadedUrl) return;
+    const { item, field, raw } = task;
+    const cleanFallbacks = target => {
+      if (field === 'poster' && Array.isArray(target.posterFallbacks)) {
+        target.posterFallbacks = target.posterFallbacks.filter(u => !isRasterBase64DataUrl(u, minLength));
+      }
+    };
+    if (item[field] === raw) {
+      item[field] = uploadedUrl;
+      cleanFallbacks(item);
+    }
+    const liveIt = liveById && typeof liveById.get === 'function' ? liveById.get(String(item.id)) : null;
+    if (liveIt && liveIt !== item && liveIt[field] === raw) {
+      liveIt[field] = uploadedUrl;
+      cleanFallbacks(liveIt);
+    }
+  }
+
+  function collectItemsWithRasterBase64Media(itemsList, minLength = 256) {
+    return (Array.isArray(itemsList) ? itemsList : []).filter(it => it && (
+      isRasterBase64DataUrl(it.poster, minLength)
+      || isRasterBase64DataUrl(it.banner, minLength)
+      || isRasterBase64DataUrl(it.badgeCharImg, minLength)
+    ));
+  }
+
   function shouldRetryChunkLoadFromServer(opts) {
     const {
       valid = false,
@@ -3922,13 +4338,14 @@
     return docs;
   }
 
-  function buildSpeculativeColdStartDocIds(uid, maxSpeculativeChunks = 1) {
+  function buildSpeculativeColdStartDocIds(uid, maxSpeculativeChunks = 1, chunkPrefix = '') {
     const cleanUid = String(uid || '').trim();
     if (!cleanUid) return { profileDocId: '', chunkDocIds: [] };
     const cnt = Math.max(0, Math.min(4, Number(maxSpeculativeChunks) || 0));
+    const resolvedPrefix = normalizeChunkPrefixForUid(cleanUid, chunkPrefix);
     const chunkDocIds = [];
     for (let i = 0; i < cnt; i++) {
-      chunkDocIds.push(`prof_col_${cleanUid}_${i}`);
+      chunkDocIds.push(`${resolvedPrefix}${i}`);
     }
     return {
       profileDocId: `prof_${cleanUid}`,
@@ -4753,7 +5170,7 @@
       ...rem
     } = remRaw;
 
-    const SYNC_META_KEYS = ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'];
+    const SYNC_META_KEYS = ['colStorageV2', 'colChunkPrefix', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'];
 
     if (hasLocalDirtyProf) {
       const merged = { ...loc };
@@ -5027,6 +5444,180 @@
       delayMs: Math.max(500, Number(list[idx]) || 5000),
       nextAttempt: idx + 1,
       reason: 'retry_scheduled'
+    };
+  }
+
+  // --- B11: Оптимизация перерисовки индикатора/баннера и кэширование подсчёта dirty-элементов ---
+  function countDirtyItemsPure(list) {
+    if (!Array.isArray(list) || list.length === 0) return 0;
+    let cnt = 0;
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (it && it.dirty) cnt++;
+    }
+    return cnt;
+  }
+
+  function buildSyncIndicatorRenderSignature(uiState) {
+    const s = (uiState && typeof uiState === 'object') ? uiState : {};
+    const badge = Math.max(0, Number(s.mobileBadgeCount) || 0);
+    const badgeStr = badge > 99 ? '99+' : (badge > 0 ? String(badge) : '');
+    return [
+      String(s.cls || ''),
+      String(s.icon || ''),
+      String(s.label || ''),
+      badgeStr,
+      String(s.tooltip || ''),
+      String(s.action || '')
+    ].join('\x1f');
+  }
+
+  function resolveCloudStatusBannerState(opts) {
+    const {
+      hasUser = false,
+      isLocal = false,
+      isAuthOrInitialLoading = false,
+      cloudAccessError = '',
+      isQuotaBlocked = false,
+      cloudQuotaBlockedUntil = 0,
+      isOfflineFallback = false,
+      isOnline = true,
+      itemsCount = 0,
+      pendingTotal = 0,
+      pendingBreakdown = '',
+      dismissedKey = '',
+      canFlush = false,
+      canBackup = false
+    } = opts || {};
+
+    if (!hasUser) {
+      return {
+        visible: false,
+        mode: '',
+        dismissKey: '',
+        title: '',
+        desc: '',
+        showFlush: false,
+        showRetry: false,
+        showBackup: false,
+        showDismiss: false,
+        renderSig: 'hidden'
+      };
+    }
+
+    const totalPending = Math.max(0, Number(pendingTotal) || 0);
+    const count = Math.max(0, Number(itemsCount) || 0);
+    const pendingDetailTxt = pendingBreakdown ? ` (${pendingBreakdown})` : '';
+    let mode = '';
+    let title = '';
+    let desc = '';
+    let dismissKey = '';
+    let showRetry = false;
+    let showFlush = false;
+    let showBackup = count > 0;
+    let showDismiss = false;
+
+    if (isLocal) {
+      mode = 'is-local';
+      dismissKey = 'local';
+      title = '💻 Локальный режим (без облачной синхронизации)';
+      desc = 'Коллекция хранится только в памяти этого браузера (IndexedDB и localStorage). При очистке данных сайта без бэкапа записи пропадут.';
+      showDismiss = true;
+    } else if (isAuthOrInitialLoading) {
+      mode = 'is-local';
+      dismissKey = 'initial_loading';
+      title = '☁ Загружаем коллекцию из облака...';
+      desc = 'Подключаемся к серверу Firebase и подгружаем твои тайтлы и подборки. После очистки кэша это может занять несколько секунд.';
+      showRetry = false;
+      showFlush = false;
+      showBackup = false;
+      showDismiss = false;
+    } else if (cloudAccessError === 'resource-exhausted' || isQuotaBlocked) {
+      mode = 'is-quota';
+      dismissKey = 'quota_' + Math.floor((Number(cloudQuotaBlockedUntil) || 0) / 60000);
+      title = '⏳ Исчерпан дневной лимит облака Firebase (Spark)';
+      desc = 'Бесплатный дневной лимит Firestore (50 000 чтений / 20 000 записей) временно исчерпан до суточного сброса (обычно ~10:00–11:00 МСК).'
+        + (count
+          ? ` Показана локальная копия (${count} тайтлов). Все новые изменения сохраняются в этом браузере.`
+          : ' Твои облачные данные не удалены — они станут доступны после сброса квоты.');
+      if (totalPending > 0) desc += ` В очереди на отправку в облако: ${totalPending}${pendingDetailTxt}.`;
+      showRetry = true;
+      showDismiss = true;
+    } else if (isOfflineFallback || !isOnline || cloudAccessError === 'unavailable') {
+      mode = 'is-offline';
+      dismissKey = 'offline';
+      title = '📡 Нет связи с сервером Firebase (офлайн-режим)';
+      desc = 'Приложение работает с локальным кэшем браузера. Новые изменения записываются локально'
+        + (totalPending > 0 ? ` (ожидают синхронизации: ${totalPending}${pendingDetailTxt})` : '')
+        + ' и будут отправлены в облако автоматически при восстановлении связи.';
+      showRetry = true;
+      showDismiss = count > 0;
+    } else if (cloudAccessError === 'timeout') {
+      mode = 'is-error';
+      dismissKey = 'timeout';
+      title = '⏱ Сервер Firebase отвечает слишком долго';
+      desc = 'Запрос к облаку превысил время ожидания, но интернет активен. Локальные изменения сохранены в браузере'
+        + (totalPending > 0 ? ` (в очереди: ${totalPending}${pendingDetailTxt})` : '')
+        + ' — автоматический повтор уже запущен, либо нажми «Повторить» сейчас.';
+      showRetry = true;
+      showDismiss = true;
+    } else if (cloudAccessError) {
+      mode = 'is-error';
+      dismissKey = 'err_' + cloudAccessError;
+      title = `⚠ Облачная синхронизация ограничена (${cloudAccessError})`;
+      desc = 'Показана локальная копия коллекции из памяти браузера. Новые изменения сохраняются локально'
+        + (totalPending > 0 ? ` (в очереди: ${totalPending}${pendingDetailTxt})` : '') + '.';
+      showRetry = true;
+      showDismiss = count > 0;
+    } else if (totalPending > 0) {
+      mode = 'is-pending';
+      dismissKey = 'pending';
+      title = `⏳ Не отправлено в облако: ${totalPending}${pendingDetailTxt}`;
+      desc = 'Локальные правки сохранены в браузере и готовы к отправке в Firestore в 1 клик.';
+      showFlush = true;
+      showDismiss = true;
+    }
+
+    if (!mode || (dismissedKey && dismissedKey === dismissKey)) {
+      return {
+        visible: false,
+        mode: '',
+        dismissKey: '',
+        title: '',
+        desc: '',
+        showFlush: false,
+        showRetry: false,
+        showBackup: false,
+        showDismiss: false,
+        renderSig: 'hidden'
+      };
+    }
+
+    const effFlush = Boolean(showFlush && canFlush);
+    const effRetry = Boolean(showRetry && canFlush);
+    const effBackup = Boolean(showBackup && canBackup);
+    const renderSig = [
+      mode,
+      dismissKey,
+      title,
+      desc,
+      effFlush ? '1' : '0',
+      effRetry ? '1' : '0',
+      effBackup ? '1' : '0',
+      showDismiss ? '1' : '0'
+    ].join('\x1f');
+
+    return {
+      visible: true,
+      mode,
+      dismissKey,
+      title,
+      desc,
+      showFlush: effFlush,
+      showRetry: effRetry,
+      showBackup: effBackup,
+      showDismiss,
+      renderSig
     };
   }
 
@@ -8447,6 +9038,98 @@
     };
   }
 
+  /**
+   * B12: Оценка доступности массовой замены коллекции и формирование причины + кнопки «Скачать копию»
+   * @param {{
+   *   isCloudUser?: boolean;
+   *   hasAuthUser?: boolean;
+   *   isOnline?: boolean;
+   *   isOfflineFallback?: boolean;
+   *   isQuotaBlocked?: boolean;
+   *   quotaBlockedUntil?: number;
+   *   cloudAccessError?: string;
+   *   itemsCount?: number;
+   *   nowMs?: number;
+   * }} [params]
+   */
+  function resolveMassReplaceAvailability(params = {}) {
+    const isCloudUser = Boolean(params.isCloudUser);
+    const hasAuthUser = Boolean(params.hasAuthUser);
+    const isOnline = params.isOnline !== false;
+    const isOfflineFallback = Boolean(params.isOfflineFallback);
+    const nowMs = Number(params.nowMs) > 0 ? Number(params.nowMs) : Date.now();
+    const quotaUntil = Number(params.quotaBlockedUntil) || 0;
+    const isQuotaBlocked = Boolean(params.isQuotaBlocked || (quotaUntil > nowMs));
+    const cloudAccessError = String(params.cloudAccessError || '').trim();
+    const itemsCount = Math.max(0, Math.floor(Number(params.itemsCount) || 0));
+    const canDownloadCopy = itemsCount > 0;
+
+    if (!isCloudUser) {
+      return {
+        available: true,
+        reasonCode: 'ok',
+        shortReason: '',
+        title: '',
+        message: '',
+        toastMessage: '',
+        canDownloadCopy,
+        downloadLabel: '⬇ Скачать копию'
+      };
+    }
+
+    let reasonCode = 'ok';
+    let shortReason = '';
+    let message = '';
+    let toastMessage = '';
+
+    if (isQuotaBlocked || cloudAccessError === 'resource-exhausted') {
+      reasonCode = 'quota';
+      const remainingMin = quotaUntil > nowMs ? Math.max(1, Math.ceil((quotaUntil - nowMs) / 60000)) : 0;
+      const cooldownHint = remainingMin > 0
+        ? `пауза повтора ~${remainingMin} мин.`
+        : 'сброс квоты ожидается ~10:00–11:00 МСК';
+      shortReason = 'исчерпан лимит Firebase (квота)';
+      message =
+        `Бесплатный дневной лимит облака Firebase временно исчерпан (${cooldownHint}). ` +
+        'Чтобы не потерять данные, полная замена коллекции откроется после сброса квоты. ' +
+        'Сейчас ты можешь скачать копию текущей коллекции (.json) или переключиться на добавление недостающих тайтлов.';
+      toastMessage = `Массовая замена недоступна: исчерпан лимит Firebase (${cooldownHint}).`;
+    } else if (!isOnline) {
+      reasonCode = 'offline';
+      shortReason = 'нет подключения к интернету';
+      message =
+        'Сейчас нет подключения к интернету. Полная замена коллекции перезаписывает облачные чанки и доступна только онлайн. ' +
+        'Сейчас ты можешь скачать копию текущей коллекции на устройство или добавить недостающие тайтлы локально.';
+      toastMessage = 'Массовая замена недоступна: нет подключения к интернету.';
+    } else if (isOfflineFallback) {
+      reasonCode = 'offline_fallback';
+      shortReason = 'нет связи с сервером Firebase';
+      message =
+        'Сервер Firebase сейчас не отвечает (включён резервный офлайн-режим). ' +
+        'Полная замена временно заблокирована для защиты облачной коллекции — скачай копию на устройство или добавь недостающие записи.';
+      toastMessage = 'Массовая замена недоступна: нет связи с сервером Firebase.';
+    } else if (!hasAuthUser) {
+      reasonCode = 'no_auth';
+      shortReason = 'облачная сессия ещё не активна';
+      message =
+        'Авторизация в Firebase ещё подтверждается или требует повторного входа. ' +
+        'Подожди пару секунд и повтори попытку либо скачай копию коллекции на устройство.';
+      toastMessage = 'Массовая замена недоступна: облачная сессия ещё не подтверждена.';
+    }
+
+    const available = reasonCode === 'ok';
+    return {
+      available,
+      reasonCode,
+      shortReason,
+      title: available ? '' : `⛔ Массовая замена недоступна: ${shortReason}`,
+      message,
+      toastMessage,
+      canDownloadCopy,
+      downloadLabel: '⬇ Скачать копию'
+    };
+  }
+
 
   // --- D2: Фильтры прогресса «В процессе» / «Недосмотрено» ---
   function matchesCollectionProgressFilter(item, mode) {
@@ -8589,6 +9272,7 @@
     const {
       uid = '',
       chunkCount = 0,
+      chunkPrefix = '',
       queriedDocIds = [],
       localItems = []
     } = opts || {};
@@ -8596,8 +9280,10 @@
     if (!targetUid) return [];
     const docIds = new Set(['prof_' + targetUid, 'prof_rucache_' + targetUid]);
     const maxChunks = Math.max(Number(chunkCount) || 0, 6);
+    const activePrefix = chunkPrefix ? normalizeChunkPrefixForUid(targetUid, chunkPrefix) : '';
     for (let i = 0; i < maxChunks; i++) {
       docIds.add(`prof_col_${targetUid}_${i}`);
+      if (activePrefix) docIds.add(`${activePrefix}${i}`);
     }
     for (const qId of (Array.isArray(queriedDocIds) ? queriedDocIds : [])) {
       if (qId) docIds.add(String(qId));
@@ -8614,6 +9300,7 @@
     const {
       uid = '',
       chunkCount = 0,
+      chunkPrefix = '',
       localItems = [],
       queryOwnServerDocs,
       deleteDocIdsInBatches
@@ -8637,6 +9324,7 @@
     const allIds = collectWipeTargetDocIds({
       uid,
       chunkCount,
+      chunkPrefix,
       queriedDocIds: initialServerIds,
       localItems
     });
@@ -8959,6 +9647,13 @@
     matchesCategoryFilter,
     computeCategoryStatusCounts,
     validateLoadedChunks,
+    buildChunkPrefixForRev,
+    normalizeChunkPrefixForUid,
+    buildChunkDocId,
+    resolveActiveChunkDocIds,
+    parseChunkDocIdMeta,
+    selectActiveDiscoveredChunks,
+    collectSupersededChunkDocIds,
     isTrackableProgressItem,
     getProgressUnit,
     isProgressLocked,
@@ -9152,7 +9847,24 @@
     normTitleStr,
     extractSeasonPartMarker,
     normalizeLocalSaveOptions,
-    resolveAddModalReturnTarget
+    resolveAddModalReturnTarget,
+    isRasterBase64DataUrl,
+    parseBase64ImageDataUrl,
+    computeMediaFingerprintHex,
+    buildFirebaseStorageMediaPath,
+    buildFirebaseStorageDownloadUrl,
+    extractFirebaseStorageObjectPath,
+    collectOwnedFirebaseStoragePaths,
+    collectSupersededStorageUrls,
+    decodeBase64BodyToUint8Array,
+    extractStorageDownloadUrlFromMeta,
+    collectBase64MediaUploadTasks,
+    applyUploadedMediaUrlToItems,
+    collectItemsWithRasterBase64Media,
+    countDirtyItemsPure,
+    buildSyncIndicatorRenderSignature,
+    resolveCloudStatusBannerState,
+    resolveMassReplaceAvailability
   };
 
   if (typeof module !== 'undefined' && module.exports) {

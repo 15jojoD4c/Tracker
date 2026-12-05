@@ -2625,3 +2625,19 @@ html[data-grid-size="sm"] .fr-count-badge {
   min-height: 36px;
 }
 
+/* B12: Адаптация уведомления о недоступности массовой замены на телефоне */
+.mass-replace-blocked-box {
+  padding: 10px;
+  gap: 6px;
+}
+.mass-replace-blocked-actions {
+  flex-direction: column;
+  gap: 6px;
+}
+.mass-replace-blocked-actions .btn {
+  width: 100%;
+  min-height: 36px;
+  flex: 0 0 auto;
+}
+
+

@@ -61,6 +61,8 @@ interface MockFirestoreFaults {
   failChunkWriteCode: string;
   failQueryCode: string;
   restStatusOverride: number | null;
+  failWritePredicate: ((ops: Array<{ type: 'set' | 'delete'; id: string }>) => string) | null;
+  failStorageStatus: number | null;
 }
 
 interface SharedStorageBackend {
@@ -70,6 +72,7 @@ interface SharedStorageBackend {
 
 interface SharedServerBackend {
   serverDocs: Map<string, Record<string, any>>;
+  storageFiles: Map<string, { bucket: string; contentType: string; bytes: Uint8Array; token: string }>;
 }
 
 function createSharedServer(initialDocs: Record<string, Record<string, any>> = {}): SharedServerBackend {
@@ -77,7 +80,7 @@ function createSharedServer(initialDocs: Record<string, Record<string, any>> = {
   for (const [id, data] of Object.entries(initialDocs)) {
     serverDocs.set(id, deepClone(data));
   }
-  return { serverDocs };
+  return { serverDocs, storageFiles: new Map() };
 }
 
 function createSharedStorage(): SharedStorageBackend {
@@ -131,6 +134,8 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     failChunkWriteCode: '',
     failQueryCode: '',
     restStatusOverride: null,
+    failWritePredicate: null,
+    failStorageStatus: null,
   };
 
   const snapshotListeners = new Map<string, Set<{ onNext: (snap: any) => void; onError: (err: any) => void }>>();
@@ -200,9 +205,13 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     return next;
   };
 
-  const checkWriteFaults = (docIds: string[]) => {
+  const checkWriteFaults = (docIds: string[], ops: Array<{ type: 'set' | 'delete'; id: string }> = []) => {
     if (!state.online || !state.networkEnabled || state.offlineFallback) {
       throw makeFirestoreErr('unavailable', 'Client is offline');
+    }
+    if (typeof faults.failWritePredicate === 'function') {
+      const predCode = faults.failWritePredicate(ops.length ? ops : docIds.map(id => ({ type: 'set', id })));
+      if (predCode) throw makeFirestoreErr(predCode, `Simulated predicate write error: ${predCode}`);
     }
     const onceCode = consumeOneShotFault('failWriteOnceCode');
     if (onceCode) throw makeFirestoreErr(onceCode, `Simulated write error: ${onceCode}`);
@@ -303,7 +312,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     },
 
     setDoc: async (docRef: any, data: Record<string, any>, setOpts: { merge?: boolean } = {}) => {
-      checkWriteFaults([docRef.id]);
+      checkWriteFaults([docRef.id], [{ type: 'set', id: docRef.id }]);
       const next = mergeDocData(server.serverDocs.get(docRef.id), data, Boolean(setOpts?.merge));
       server.serverDocs.set(docRef.id, next);
       cacheDocs.set(docRef.id, deepClone(next));
@@ -312,7 +321,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     },
 
     deleteDoc: async (docRef: any) => {
-      checkWriteFaults([docRef.id]);
+      checkWriteFaults([docRef.id], [{ type: 'delete', id: docRef.id }]);
       server.serverDocs.delete(docRef.id);
       cacheDocs.delete(docRef.id);
       state.writeLog.push({ op: 'deleteDoc', id: docRef.id });
@@ -331,7 +340,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
           return this;
         },
         async commit() {
-          checkWriteFaults(ops.map(o => o.id));
+          checkWriteFaults(ops.map(o => o.id), ops.map(o => ({ type: o.type, id: o.id })));
           const touched = new Set<string>();
           for (const op of ops) {
             if (op.type === 'set') {
@@ -444,6 +453,43 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       return finish(200, encodeRestDoc(projectId, docId, data));
     }
 
+    if (url.startsWith('https://firebasestorage.googleapis.com/v0/b/')) {
+      if (faults.failStorageStatus !== null) {
+        return finish(faults.failStorageStatus, { error: { message: 'Storage fault' } });
+      }
+      const parsedUrl = new URL(url);
+      const bktMatch = parsedUrl.pathname.match(/^\/v0\/b\/([^/]+)\/o(?:\/(.+))?$/);
+      if (!bktMatch) return finish(404, {});
+      const bucket = decodeURIComponent(bktMatch[1] || '');
+      const method = String(init?.method || 'GET').toUpperCase();
+      if (method === 'POST' && parsedUrl.searchParams.get('uploadType') === 'media') {
+        const objName = String(parsedUrl.searchParams.get('name') || '');
+        if (!objName) return finish(400, {});
+        const token = 'tok_' + (server.storageFiles.size + 1) + '_' + Math.random().toString(36).slice(2, 7);
+        const bodyBytes = init?.body instanceof Uint8Array ? new Uint8Array(init.body) : new Uint8Array(0);
+        const contentType = String(init?.headers?.['Content-Type'] || 'image/jpeg');
+        server.storageFiles.set(objName, { bucket, contentType, bytes: bodyBytes, token });
+        return finish(200, { name: objName, bucket, downloadTokens: token });
+      }
+      if (method === 'GET' && !bktMatch[2]) {
+        const prefix = String(parsedUrl.searchParams.get('prefix') || '');
+        const items: Array<{ name: string; bucket: string }> = [];
+        for (const [name, entry] of server.storageFiles.entries()) {
+          if (entry.bucket === bucket && (!prefix || name.startsWith(prefix))) {
+            items.push({ name, bucket });
+          }
+        }
+        return finish(200, { items });
+      }
+      if (method === 'DELETE' && bktMatch[2]) {
+        const objName = decodeURIComponent(bktMatch[2]);
+        if (!server.storageFiles.has(objName)) return finish(404, {});
+        server.storageFiles.delete(objName);
+        return finish(204, {});
+      }
+      return finish(404, {});
+    }
+
     return finish(404, {});
   };
 
@@ -496,13 +542,15 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     dataset: {} as Record<string, string>,
     children: [] as any[],
     attrs: {} as Record<string, string>,
+    replaceChildrenCalls: 0,
+    get childElementCount() { return this.children.length; },
     onclick: null as any,
     onchange: null as any,
     onkeydown: null as any,
     setAttribute(k: string, v: string) { this.attrs[k] = String(v); },
     getAttribute(k: string) { return this.attrs[k] ?? null; },
     append(...nodes: any[]) { this.children.push(...nodes); },
-    replaceChildren(...nodes: any[]) { this.children = [...nodes]; },
+    replaceChildren(...nodes: any[]) { this.replaceChildrenCalls++; this.children = [...nodes]; },
     add(opt: any) { this.children.push(opt); },
     scrollIntoView() {},
   });
@@ -563,6 +611,11 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     String,
     Boolean,
     RegExp,
+    Uint8Array,
+    Buffer,
+    URL,
+    atob: globalThis.atob,
+    btoa: globalThis.btoa,
     encodeURIComponent,
     decodeURIComponent,
     setTimeout: trackedSetTimeout,
@@ -590,7 +643,8 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       if (!windowListeners.has(ev)) windowListeners.set(ev, []);
       windowListeners.get(ev)!.push(fn);
     },
-    firebaseConfig: { projectId },
+    firebaseConfig: { projectId, storageBucket: 'kiroku-test.firebasestorage.app' },
+    __FIREBASE_CONFIG__: { projectId, storageBucket: 'kiroku-test.firebasestorage.app' },
     auth: mockAuth,
     GoogleAuthProvider: function () { return { setCustomParameters() {} }; },
     signInWithPopup: async () => {},
@@ -668,6 +722,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       Object.assign(sandbox.prof, { name: '', bio: '', mood: '', realName: '', bday: '', avatar: '', cover: '', coverColor: 0, bgAll: false });
     },
     flushLocalItemsNow: (forceEmpty = false) => {
+      sandbox.invalidateDirtyItemsCache?.();
       if (!sandbox.loaded) return;
       const uid = sandbox.user?.uid || 'local_user';
       const key = `items_${uid}`;
@@ -688,6 +743,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       }
     },
     saveLocalItems: (optsOrForceEmpty: any = false) => {
+      sandbox.invalidateDirtyItemsCache?.();
       sandbox.flushLocalItemsNow(Boolean(typeof optsOrForceEmpty === 'object' ? optsOrForceEmpty?.forceEmpty : optsOrForceEmpty));
     },
     loadLocalItems: (forUid = '') => {
@@ -714,6 +770,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     mergeTwoDuplicateItems: (a: any, b: any) => ({ ...b, ...a }),
     findDuplicateMatch: () => null,
     batchSaveItems: async () => {},
+    restoreUncertainMatchesFromStorage: () => {},
   };
 
   sandbox.window = sandbox;
@@ -784,6 +841,13 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     suspendCloudSyncForAccountDeletion,
     resumeCloudSyncAfterAbortedAccountDeletion,
     performAccountLogoutCleanup,
+    deleteAllUserFirebaseStorageObjects,
+    setSync,
+    renderCloudStatusBanner,
+    getUnsyncedPendingCounts,
+    invalidateDirtyItemsCache: window.invalidateDirtyItemsCache,
+    getSyncRenderDiagnostics,
+    getEl: id => $(id),
     startApp: window.startApp,
   })`, ctx);
 
@@ -1376,3 +1440,421 @@ test('Integration (B6): local-newer conflict keeps local progress/rating while b
     h.dispose();
   }
 });
+
+test('Integration (B9): transactional chunk replace writes r{rev} chunks first, switches prof_{uid} pointer, then deletes old chunks and keeps incremental writes consistent', async () => {
+  const uid = 'uid_b9_tx_1';
+  const server = createSharedServer(
+    packServerChunksForMock(uid, [
+      { id: 1001, title: 'Старый тайтл 1', category: 'Аниме', status: 'В планах', updatedAt: 1000 },
+      { id: 1002, title: 'Старый тайтл 2', category: 'Фильм', status: 'Просмотрено/Прочитано', updatedAt: 1000 },
+    ], {}, 1000, 'device_old')
+  );
+  const h = createCloudTestHarness({ server, uid, online: true });
+  try {
+    await h.api.activateCloudUserSession({
+      uid,
+      email: 'tx@test.dev',
+      displayName: 'TxUser',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+    assert.equal(h.api.getState().items.length, 2);
+
+    const writeStartIdx = h.state.writeLog.length;
+    const replacedItems = [
+      h.sandbox.fix({ id: 2001, title: 'Новый импорт A', category: 'Аниме', status: 'Смотрю/Читаю', watchedEps: 3, updatedAt: 5000 }),
+      h.sandbox.fix({ id: 2002, title: 'Новый импорт B', category: 'Манга', status: 'В планах', updatedAt: 5000 }),
+    ];
+
+    const txOk = await h.api.saveCollectionChunksToCloud(uid, replacedItems, {
+      forceAllowOverwrite: true,
+      throwOnError: true,
+      transactionalChunkReplace: true,
+      extraOldChunkDocIds: [`prof_col_${uid}_0`],
+    });
+    assert.equal(txOk, true);
+    h.sandbox.items = replacedItems;
+
+    const profDoc = h.getServerDoc(`prof_${uid}`) || {};
+    const newPrefix = String(profDoc.colChunkPrefix || '');
+    assert.ok(newPrefix.startsWith(`prof_col_${uid}_r`) && newPrefix.endsWith('_'));
+    assert.equal(profDoc.colChunkCount, 1);
+    assert.equal(profDoc.colCount, 2);
+
+    // Verify strict 3-phase ordering: Phase 1 (r{rev} chunk set) -> Phase 2 (prof_{uid} switch) -> Phase 3 (old chunk delete) with no spurious extra writes
+    const txOps = h.state.writeLog.slice(writeStartIdx);
+    const setChunkIdx = txOps.findIndex(op => op.op === 'batch.set' && op.id === `${newPrefix}0`);
+    const switchProfIdx = txOps.findIndex(op => op.op === 'setDoc' && op.id === `prof_${uid}`);
+    const deleteOldIdx = txOps.findIndex(op => op.op === 'batch.delete' && op.id === `prof_col_${uid}_0`);
+    assert.ok(setChunkIdx >= 0);
+    assert.ok(switchProfIdx > setChunkIdx);
+    assert.ok(deleteOldIdx > switchProfIdx);
+    assert.equal(txOps.length, deleteOldIdx + 1);
+
+    // Old unversioned chunk must be deleted; new versioned chunk must exist with replaced items
+    assert.equal(h.getServerDoc(`prof_col_${uid}_0`), undefined);
+    const newChunkDoc = h.getServerDoc(`${newPrefix}0`);
+    assert.ok(newChunkDoc?.payloadJson, 'new chunk doc missing');
+    assert.ok(String(newChunkDoc?.payloadJson || '').includes('Новый импорт A'));
+
+    // Device 2 clean boot must read replaced collection seamlessly via colChunkPrefix
+    const h2 = createCloudTestHarness({ server, uid, online: true });
+    try {
+      await h2.api.activateCloudUserSession({
+        uid,
+        email: 'tx@test.dev',
+        displayName: 'TxUser',
+        metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+        getIdToken: async () => 'tok',
+      });
+      const d2Items = h2.api.getState().items;
+      assert.equal(d2Items.length, 2);
+      const item2001 = d2Items.find((x: any) => x.id === 2001);
+      assert.ok(item2001);
+      assert.equal(item2001.watchedEps, 3);
+      assert.ok(d2Items.some((x: any) => x.id === 2002));
+      assert.equal(h2.api.getState().prof.colChunkPrefix, newPrefix);
+
+      // Subsequent incremental edit on Device 2 must keep writing to the active colChunkPrefix
+      h2.sandbox.items[0].rating = '9';
+      h2.sandbox.items[0].dirty = true;
+      const incOk = await h2.api.saveCollectionChunksToCloud(uid, h2.sandbox.items, { silent: false });
+      assert.equal(incOk, true);
+      assert.equal(h2.getServerDoc(`prof_col_${uid}_0`), undefined);
+      assert.equal(h2.getServerDoc(`prof_${uid}`)?.colChunkPrefix, newPrefix);
+      const loadedAgain = await h2.api.loadCollectionChunksFromCloud(uid, 1, true);
+      assert.equal(loadedAgain[0].rating, '9');
+    } finally {
+      h2.dispose();
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test('Integration (B9): abort during pointer switch leaves old collection intact, and Phase 3 cleanup error defers old chunks safely without corrupting new collection', async () => {
+  const uid = 'uid_b9_faults_1';
+  const server = createSharedServer(
+    packServerChunksForMock(uid, [
+      { id: 3001, title: 'Базовый сохранный тайтл', category: 'Аниме', status: 'Просмотрено/Прочитано', updatedAt: 1000 },
+    ], {}, 1000, 'device_init')
+  );
+  const h = createCloudTestHarness({ server, uid, online: true });
+  try {
+    await h.api.activateCloudUserSession({
+      uid,
+      email: 'fault@test.dev',
+      displayName: 'FaultUser',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+
+    // 1. Fail Phase 2 (prof_{uid} pointer switch) AFTER Phase 1 wrote new chunk -> old pointer & old chunk MUST remain untouched!
+    h.faults.failWritePredicate = ops => (ops.some(o => o.type === 'set' && o.id === `prof_${uid}`) ? 'unavailable' : '');
+    const draftNew = [h.sandbox.fix({ id: 4001, title: 'Черновик замены', category: 'Фильм', status: 'В планах', updatedAt: 2000 })];
+    await assert.rejects(
+      () => h.api.saveCollectionChunksToCloud(uid, draftNew, {
+        forceAllowOverwrite: true,
+        throwOnError: true,
+        transactionalChunkReplace: true,
+        extraOldChunkDocIds: [`prof_col_${uid}_0`],
+      }),
+      (err: any) => err?.code === 'unavailable'
+    );
+    h.faults.failWritePredicate = null;
+
+    // prof_{uid} still points to unversioned rev 1000 and prof_col_{uid}_0 still holds #3001!
+    assert.equal(h.getServerDoc(`prof_${uid}`)?.colRev, 1000);
+    assert.equal(h.getServerDoc(`prof_${uid}`)?.colChunkPrefix || '', '');
+    assert.ok(h.getServerDoc(`prof_col_${uid}_0`)?.payloadJson.includes('Базовый сохранный тайтл'));
+
+    // 2. Now allow Phase 1 + Phase 2, but fail Phase 3 (deleting old prof_col_{uid}_0) with quota!
+    h.faults.failWritePredicate = ops => (ops.some(o => o.type === 'delete' && o.id === `prof_col_${uid}_0`) ? 'resource-exhausted' : '');
+    const finalNew = [h.sandbox.fix({ id: 5001, title: 'Новая активная коллекция', category: 'Сериал', status: 'Смотрю/Читаю', updatedAt: 6000 })];
+    const phase3DeferredOk = await h.api.saveCollectionChunksToCloud(uid, finalNew, {
+      forceAllowOverwrite: true,
+      throwOnError: true,
+      transactionalChunkReplace: true,
+      extraOldChunkDocIds: [`prof_col_${uid}_0`],
+    });
+    h.faults.failWritePredicate = null;
+
+    // New collection MUST be live on server, while old prof_col_{uid}_0 is queued for later deletion
+    assert.equal(phase3DeferredOk, true);
+    h.sandbox.items = finalNew;
+    const activePrefix = String(h.getServerDoc(`prof_${uid}`)?.colChunkPrefix || '');
+    assert.ok(activePrefix.startsWith(`prof_col_${uid}_r`));
+    assert.ok(h.api.getPendingDeletes(uid).includes(`prof_col_${uid}_0`));
+    assert.ok(h.getServerDoc(`prof_col_${uid}_0`), 'old chunk briefly still exists before deferred cleanup');
+
+    // Device 2 booting via BOTH direct chunk load AND fallback userId query (even with old chunk still present) must see ONLY #5001!
+    const h2 = createCloudTestHarness({ server, uid, online: true });
+    try {
+      await h2.api.activateCloudUserSession({
+        uid,
+        email: 'fault@test.dev',
+        displayName: 'FaultUser',
+        metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+        getIdToken: async () => 'tok',
+      });
+      assert.equal(h2.api.getState().items.length, 1);
+      assert.equal(h2.api.getState().items[0].id, 5001);
+
+      // Force fallback path by blocking direct chunk doc read once
+      h2.faults.failReadDocIds.add(`${activePrefix}0`);
+      const fallbackPullOk = await h2.api.syncItemsFromCloud(uid, true, { profFromServer: true });
+      h2.faults.failReadDocIds.delete(`${activePrefix}0`);
+      assert.equal(fallbackPullOk, true);
+      assert.equal(h2.api.getState().items.length, 1);
+      assert.equal(h2.api.getState().items[0].id, 5001);
+    } finally {
+      h2.dispose();
+    }
+
+    // After quota cooldown expires, flushPendingCloudChanges cleans up the orphaned prof_col_{uid}_0
+    h.sandbox.cloudQuotaBlockedUntil = Date.now() - 1000;
+    h.api.clearCloudErrorState(uid);
+    const cleanupFlushed = await h.api.flushPendingCloudChanges(false);
+    assert.equal(cleanupFlushed, true);
+    assert.equal(h.getServerDoc(`prof_col_${uid}_0`), undefined);
+    assert.equal(h.api.getPendingDeletes(uid).includes(`prof_col_${uid}_0`), false);
+    assert.ok(h.getServerDoc(`${activePrefix}0`)?.payloadJson.includes('Новая активная коллекция'));
+  } finally {
+    h.dispose();
+  }
+});
+
+test('Integration (B10): base64 cover, avatar, and item posters offload to Firebase Storage URLs, clean up replaced covers, sync to Device 2, and wipe on account delete', async () => {
+  const uid = 'uid_b10_storage_1';
+  const server = createSharedServer(packServerChunksForMock(uid, [], {}, 1000, 'init'));
+  const bigCoverDataUrl = 'data:image/jpeg;base64,' + Buffer.from('A'.repeat(240000)).toString('base64');
+  const avatarDataUrl = 'data:image/png;base64,' + Buffer.from('B'.repeat(2400)).toString('base64');
+  const posterDataUrl = 'data:image/jpeg;base64,' + Buffer.from('C'.repeat(48000)).toString('base64');
+  const replacedCoverDataUrl = 'data:image/webp;base64,' + Buffer.from('D'.repeat(20000)).toString('base64');
+
+  const h = createCloudTestHarness({ server, uid, online: true });
+  try {
+    await h.api.activateCloudUserSession({
+      uid,
+      email: 'storage@test.dev',
+      displayName: 'StorageUser',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+
+    // 1. Save profile with huge base64 cover (>300KB) and avatar -> uploaded to Storage, prof_{uid} keeps URLs only!
+    h.sandbox.prof.cover = bigCoverDataUrl;
+    h.sandbox.prof.avatar = avatarDataUrl;
+    const profOk = await h.api.profCloud(false);
+    assert.equal(profOk, true);
+
+    const profDoc = h.getServerDoc(`prof_${uid}`) || {};
+    assert.match(String(profDoc.cover || ''), /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/kiroku-test\.firebasestorage\.app\/o\/users%2Fuid_b10_storage_1%2Fprofile%2Fcover_/);
+    assert.match(String(profDoc.avatar || ''), /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/kiroku-test\.firebasestorage\.app\/o\/users%2Fuid_b10_storage_1%2Fprofile%2Favatar_/);
+    assert.equal(String(profDoc.cover).includes('data:image'), false);
+    const firstCoverUrl = String(profDoc.cover);
+
+    // 2. Replace profile cover -> new cover uploaded AND previous cover deleted from Storage!
+    h.sandbox.prof.cover = replacedCoverDataUrl;
+    const profOk2 = await h.api.profCloud(false);
+    assert.equal(profOk2, true);
+    await new Promise(r => setTimeout(r, 20));
+    const profDoc2 = h.getServerDoc(`prof_${uid}`) || {};
+    assert.notEqual(profDoc2.cover, firstCoverUrl);
+    const oldCoverPath = decodeURIComponent(firstCoverUrl.split('/o/')[1].split('?')[0]);
+    assert.equal(server.storageFiles.has(oldCoverPath), false);
+
+    // 3. Save collection item with base64 poster -> offloaded to Storage BEFORE packing Firestore chunk!
+    const customItem = h.sandbox.fix({
+      id: 7701,
+      title: 'Тайтл с кастомным постером',
+      category: 'Аниме',
+      status: 'Смотрю/Читаю',
+      poster: posterDataUrl,
+      posterFallbacks: [posterDataUrl, 'https://cdn.example.com/fallback.jpg'],
+      updatedAt: 5000,
+    });
+    h.sandbox.items = [customItem];
+    const saveChunksOk = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: false });
+    assert.equal(saveChunksOk, true);
+
+    const chunk0 = h.getServerDoc(`prof_col_${uid}_0`);
+    assert.ok(chunk0?.payloadJson);
+    assert.equal(String(chunk0.payloadJson).includes('data:image/'), false);
+    assert.ok(String(chunk0.payloadJson).includes('firebasestorage.googleapis.com'));
+    assert.match(String(h.sandbox.items[0].poster || ''), /^https:\/\/firebasestorage\.googleapis\.com\//);
+    assert.deepEqual(h.sandbox.items[0].posterFallbacks, ['https://cdn.example.com/fallback.jpg']);
+
+    // 4. Device 2 boots cleanly and receives Storage URLs for cover, avatar, and poster!
+    const h2 = createCloudTestHarness({ server, uid, online: true });
+    try {
+      await h2.api.activateCloudUserSession({
+        uid,
+        email: 'storage@test.dev',
+        displayName: 'StorageUser',
+        metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+        getIdToken: async () => 'tok',
+      });
+      assert.equal(h2.api.getState().prof.cover, profDoc2.cover);
+      assert.equal(h2.api.getState().prof.avatar, profDoc.avatar);
+      assert.equal(h2.api.getState().items[0].poster, h.sandbox.items[0].poster);
+    } finally {
+      h2.dispose();
+    }
+
+    // 5. Account wipe deletes all owned Storage files cleanly
+    assert.ok(server.storageFiles.size >= 3);
+    const wipedStorageCount = await h.sandbox.deleteAllUserFirebaseStorageObjects(uid, h.sandbox.items, h.sandbox.prof);
+    assert.ok(wipedStorageCount >= 3);
+    assert.equal(server.storageFiles.size, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('Integration (B10): Storage 403/quota preserves local base64 safely, and existing Firestore base64 posters auto-migrate to Storage once available', async () => {
+  const uid = 'uid_b10_fallback_1';
+  const legacyPoster = 'data:image/jpeg;base64,' + Buffer.from('E'.repeat(12000)).toString('base64');
+  const server = createSharedServer(
+    packServerChunksForMock(uid, [
+      { id: 8801, title: 'Старый тайтл с base64', category: 'Фильм', status: 'В планах', poster: legacyPoster, updatedAt: 1000 },
+    ], {}, 1000, 'device_legacy')
+  );
+
+  // Boot Device 1 -> background migration detects legacy base64 poster on synced item and migrates to Storage!
+  const h = createCloudTestHarness({ server, uid, online: true });
+  try {
+    await h.api.activateCloudUserSession({
+      uid,
+      email: 'migrate@test.dev',
+      displayName: 'MigrateUser',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+    // Wait for scheduled 1500ms background legacy media migration
+    await new Promise(r => setTimeout(r, 1750));
+    const chunkAfterMigrate = h.getServerDoc(`prof_col_${uid}_0`);
+    assert.ok(chunkAfterMigrate?.payloadJson);
+    assert.equal(String(chunkAfterMigrate.payloadJson).includes('data:image/'), false);
+    assert.match(String(h.sandbox.items[0].poster || ''), /^https:\/\/firebasestorage\.googleapis\.com\//);
+    assert.equal(server.storageFiles.size, 1);
+
+    // Now simulate Storage 403 permission-denied on a new base64 item poster -> must keep local base64 safely without crashing Firestore save!
+    const fallbackPoster = 'data:image/png;base64,' + Buffer.from('F'.repeat(8000)).toString('base64');
+    h.faults.failStorageStatus = 403;
+    h.sandbox.items.push(h.sandbox.fix({
+      id: 8802,
+      title: 'Офлайн/403 постер',
+      category: 'Аниме',
+      status: 'В планах',
+      poster: fallbackPoster,
+      updatedAt: 6000,
+    }));
+    const savedWithStorageBlocked = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: true });
+    assert.equal(savedWithStorageBlocked, true);
+    assert.equal(h.sandbox.items[1].poster, fallbackPoster);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('Integration (B11): setSync skips redundant DOM rebuilds and getUnsyncedPendingCounts caches dirty count with exact invalidation', async () => {
+  const uid = 'uid_b11_perf_1';
+  const server = createSharedServer(
+    packServerChunksForMock(uid, [
+      { id: 9101, title: 'Кэш-тайтл 1', category: 'Аниме', status: 'Смотрю/Читаю', updatedAt: 1000 },
+      { id: 9102, title: 'Кэш-тайтл 2', category: 'Фильм', status: 'Просмотрено/Прочитано', updatedAt: 2000 },
+    ], {}, 1000, 'init')
+  );
+  const h = createCloudTestHarness({ server, uid, online: true });
+  try {
+    h.sandbox.exportData = () => {};
+    h.api.startApp();
+    await h.triggerAuthSignIn({
+      uid,
+      email: 'b11@test.dev',
+      displayName: 'B11User',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+
+    const syncEl = h.api.getEl('syncState');
+    const bannerEl = h.api.getEl('cloudStatusBanner');
+    assert.ok(syncEl.children.length > 0);
+    assert.equal(bannerEl.style.display, 'none');
+
+    // Warm one setSync() call so cache is valid on current clean state, then snapshot baselines
+    h.api.setSync();
+    const baseDiag = h.api.getSyncRenderDiagnostics();
+    const baseSyncReplace = syncEl.replaceChildrenCalls;
+    const baseBannerReplace = bannerEl.replaceChildrenCalls;
+
+    // 1. Calling setSync() 15 times with unchanged state must do 0 DOM rebuilds and 15 cache hits
+    for (let i = 0; i < 15; i++) {
+      h.api.setSync();
+    }
+    const afterLoopDiag = h.api.getSyncRenderDiagnostics();
+    assert.equal(afterLoopDiag.dirtyRecomputeCalls, baseDiag.dirtyRecomputeCalls);
+    assert.equal(afterLoopDiag.dirtyCacheHits, baseDiag.dirtyCacheHits + 15);
+    assert.equal(afterLoopDiag.syncDomRenderCount, baseDiag.syncDomRenderCount);
+    assert.equal(afterLoopDiag.bannerDomRenderCount, baseDiag.bannerDomRenderCount);
+    assert.equal(syncEl.replaceChildrenCalls, baseSyncReplace);
+    assert.equal(bannerEl.replaceChildrenCalls, baseBannerReplace);
+    assert.equal(syncEl.dataset.syncBound, '1');
+
+    // 2. Direct getUnsyncedPendingCounts() reads hit cache until invalidated
+    const c1 = h.api.getUnsyncedPendingCounts();
+    const c2 = h.api.getUnsyncedPendingCounts();
+    assert.equal(c1.dirtyItems, 0);
+    assert.equal(c2.dirtyItems, 0);
+    assert.equal(h.api.getSyncRenderDiagnostics().dirtyRecomputeCalls, baseDiag.dirtyRecomputeCalls);
+    assert.equal(h.api.getSyncRenderDiagnostics().dirtyCacheHits, baseDiag.dirtyCacheHits + 17);
+
+    // 3. Mark one item dirty + saveLocalItems() (invalidates cache) -> triggers exact 1 rebuild of syncState & banner
+    h.sandbox.items[0].dirty = true;
+    h.sandbox.saveLocalItems();
+    h.api.setSync();
+    const afterDirtyDiag = h.api.getSyncRenderDiagnostics();
+    assert.equal(afterDirtyDiag.dirtyRecomputeCalls, baseDiag.dirtyRecomputeCalls + 1);
+    assert.equal(h.api.getUnsyncedPendingCounts().dirtyItems, 1);
+    assert.equal(afterDirtyDiag.syncDomRenderCount, baseDiag.syncDomRenderCount + 1);
+    assert.equal(afterDirtyDiag.bannerDomRenderCount, baseDiag.bannerDomRenderCount + 1);
+    assert.equal(syncEl.replaceChildrenCalls, baseSyncReplace + 1);
+    assert.equal(bannerEl.replaceChildrenCalls, baseBannerReplace + 1);
+    assert.equal(bannerEl.style.display, 'flex');
+
+    // Repeat setSync() 10 more times while dirty -> still 0 extra DOM rebuilds
+    const dirtySyncDom = afterDirtyDiag.syncDomRenderCount;
+    const dirtyBannerDom = afterDirtyDiag.bannerDomRenderCount;
+    for (let i = 0; i < 10; i++) h.api.setSync();
+    assert.equal(h.api.getSyncRenderDiagnostics().syncDomRenderCount, dirtySyncDom);
+    assert.equal(h.api.getSyncRenderDiagnostics().bannerDomRenderCount, dirtyBannerDom);
+
+    // 4. Dismiss banner via button onclick -> hides banner cleanly; clicking syncState restores banner on offline state
+    const actionsDiv = bannerEl.children[1];
+    const hideBtn = actionsDiv.children[actionsDiv.children.length - 1];
+    assert.ok(typeof hideBtn?.onclick === 'function');
+    hideBtn.onclick();
+    assert.equal(bannerEl.style.display, 'none');
+
+    // Switch offline so syncState click action is 'show_banner', then verify reopen works
+    h.setOnline(false);
+    h.api.setSync();
+    syncEl.onclick();
+    assert.equal(bannerEl.style.display, 'flex');
+    assert.ok(bannerEl.children.length > 0);
+
+    // 5. Come back online and flush dirty item to cloud -> cache invalidates & DOM settles back cleanly
+    h.setOnline(true);
+    const savedOk = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: false });
+    assert.equal(savedOk, true);
+    h.api.setSync();
+    const settledCounts = h.api.getUnsyncedPendingCounts();
+    assert.equal(settledCounts.dirtyItems, 0);
+    assert.equal(bannerEl.style.display, 'none');
+  } finally {
+    h.dispose();
+  }
+});
+
+

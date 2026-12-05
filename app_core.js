@@ -1103,6 +1103,9 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
   clearTimeout(_saveLocalItemsTimer);
   _saveLocalItemsTimer = 0;
   _localItemsDirty = false;
+  if (typeof window !== 'undefined' && typeof window.invalidateDirtyItemsCache === 'function') {
+    window.invalidateDirtyItemsCache();
+  }
   if (!loaded) return;
   const uidKey = getUidStorageKey('items');
   const idbItems = items.map(it => (it && typeof it === 'object') ? { ...it } : it);
@@ -1193,6 +1196,9 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
 /** @param {boolean | { forceEmpty?: boolean, allowSafetyShrink?: boolean }=} optsOrForceEmpty */
 const saveLocalItems = (optsOrForceEmpty = false) => {
   if (!loaded) return;
+  if (typeof window !== 'undefined' && typeof window.invalidateDirtyItemsCache === 'function') {
+    window.invalidateDirtyItemsCache();
+  }
   const saveOpts = resolveLocalSaveOptions(optsOrForceEmpty);
   _localItemsDirty = true;
   if (saveOpts.allowSafetyShrink) _pendingLocalSaveSafetyShrink = true;

@@ -223,17 +223,67 @@ function handleCloudError(err, silent = false) {
   }
 }
 
+const _dirtyCountCache = {
+  valid: false,
+  itemsRef: null,
+  itemsLen: -1,
+  count: 0,
+  recomputeCalls: 0,
+  cacheHits: 0
+};
+let _lastAccountBadgeEl = null;
+let _lastSyncIndicatorEl = null;
+let _lastSyncIndicatorSig = '';
+let _lastCloudBannerEl = null;
+let _lastCloudBannerSig = '';
+let _syncDomRenderCount = 0;
+let _bannerDomRenderCount = 0;
+
+function invalidateDirtyItemsCache() {
+  _dirtyCountCache.valid = false;
+}
+window.invalidateDirtyItemsCache = invalidateDirtyItemsCache;
+
+function getSyncRenderDiagnostics() {
+  return {
+    dirtyCacheValid: _dirtyCountCache.valid,
+    dirtyCacheCount: _dirtyCountCache.count,
+    dirtyRecomputeCalls: _dirtyCountCache.recomputeCalls,
+    dirtyCacheHits: _dirtyCountCache.cacheHits,
+    syncDomRenderCount: _syncDomRenderCount,
+    bannerDomRenderCount: _bannerDomRenderCount,
+    lastSyncIndicatorSig: _lastSyncIndicatorSig,
+    lastCloudBannerSig: _lastCloudBannerSig
+  };
+}
+
 const updateAccountBadge = () => {
   const b = $('accountBadge');
   if (!b) return;
   // Приватность в шапке: никогда не показываем email-адрес пользователя в верхней панели
+  if (_lastAccountBadgeEl === b && b.style.display === 'none' && b.textContent === '') return;
+  _lastAccountBadgeEl = b;
   b.textContent = '';
   b.style.display = 'none';
 };
 
-function getUnsyncedPendingCounts() {
+function getUnsyncedPendingCounts(opts = {}) {
+  const forceFresh = Boolean(opts && opts.fresh);
+  let dirtyItems;
+  if (!forceFresh && _dirtyCountCache.valid && _dirtyCountCache.itemsRef === items && _dirtyCountCache.itemsLen === items.length) {
+    dirtyItems = _dirtyCountCache.count;
+    _dirtyCountCache.cacheHits++;
+  } else {
+    dirtyItems = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.countDirtyItemsPure === 'function')
+      ? KirokuEngine.countDirtyItemsPure(items)
+      : items.reduce((acc, x) => acc + (x && x.dirty ? 1 : 0), 0);
+    _dirtyCountCache.valid = true;
+    _dirtyCountCache.itemsRef = items;
+    _dirtyCountCache.itemsLen = items.length;
+    _dirtyCountCache.count = dirtyItems;
+    _dirtyCountCache.recomputeCalls++;
+  }
   const isCloud = Boolean(user && !user.isLocal);
-  const dirtyItems = items.filter(x => x && x.dirty).length;
   const pendingDeletes = isCloud ? getPendingDeletes(user.uid).length : 0;
   let dirtyProf = false;
   let dirtyChunks = false;
@@ -273,115 +323,65 @@ async function triggerOneClickPendingFlush() {
   return false;
 }
 
-function renderCloudStatusBanner() {
+function renderCloudStatusBanner(precomputedPending = null) {
   const box = $('cloudStatusBanner');
   if (!box) return;
-  if (!user) {
-    box.style.display = 'none';
-    box.replaceChildren();
-    return;
-  }
-
-  const pending = getUnsyncedPendingCounts();
-  const pendingBreakdown = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
+  const pending = precomputedPending || (user ? getUnsyncedPendingCounts() : { dirtyItems: 0, pendingDeletes: 0, dirtyProf: false, dirtyChunks: false, total: 0 });
+  const pendingBreakdown = (user && pending.total > 0 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
     ? KirokuEngine.formatPendingQueueBreakdownRu(pending)
     : '';
-  const pendingDetailTxt = pendingBreakdown ? ` (${pendingBreakdown})` : '';
-  let mode = '';
-  let title = '';
-  let desc = '';
-  let dismissKey = '';
-  let showRetry = false;
-  let showFlush = false;
-  let showBackup = items.length > 0;
-  let showDismiss = false;
-
   const isAuthOrInitialLoading = Boolean(
-    !user.isLocal
-    && (isInitialCloudLoading || ((!_authStateResolved || _activatingCloudSessionUid === user.uid) && !window.__FIREBASE_OFFLINE_FALLBACK && navigator.onLine && !cloudAccessError && !isCloudQuotaBlocked() && !isInitialCloudSyncBlocked(user.uid)))
+    user && !user.isLocal
+    && (isInitialCloudLoading || ((!_authStateResolved || _activatingCloudSessionUid === user.uid) && !isInitialCloudSyncDone(user.uid) && !window.__FIREBASE_OFFLINE_FALLBACK && navigator.onLine && !cloudAccessError && !isCloudQuotaBlocked() && !isInitialCloudSyncBlocked(user.uid)))
   );
+  const canFlush = typeof window.forceCloudSyncNow === 'function';
+  const canBackup = typeof window.exportData === 'function';
 
-  if (user.isLocal) {
-    mode = 'is-local';
-    dismissKey = 'local';
-    title = '💻 Локальный режим (без облачной синхронизации)';
-    desc = 'Коллекция хранится только в памяти этого браузера (IndexedDB и localStorage). При очистке данных сайта без бэкапа записи пропадут.';
-    showDismiss = true;
-  } else if (isAuthOrInitialLoading) {
-    mode = 'is-local';
-    dismissKey = 'initial_loading';
-    title = '☁ Загружаем коллекцию из облака...';
-    desc = 'Подключаемся к серверу Firebase и подгружаем твои тайтлы и подборки. После очистки кэша это может занять несколько секунд.';
-    showRetry = false;
-    showFlush = false;
-    showBackup = false;
-    showDismiss = false;
-  } else if (cloudAccessError === 'resource-exhausted' || isCloudQuotaBlocked()) {
-    mode = 'is-quota';
-    dismissKey = 'quota_' + Math.floor(cloudQuotaBlockedUntil / 60000);
-    title = '⏳ Исчерпан дневной лимит облака Firebase (Spark)';
-    desc = 'Бесплатный дневной лимит Firestore (50 000 чтений / 20 000 записей) временно исчерпан до суточного сброса (обычно ~10:00–11:00 МСК).'
-      + (items.length
-        ? ` Показана локальная копия (${items.length} тайтлов). Все новые изменения сохраняются в этом браузере.`
-        : ' Твои облачные данные не удалены — они станут доступны после сброса квоты.');
-    if (pending.total > 0) desc += ` В очереди на отправку в облако: ${pending.total}${pendingDetailTxt}.`;
-    showRetry = true;
-    showDismiss = true;
-  } else if (window.__FIREBASE_OFFLINE_FALLBACK || !navigator.onLine || cloudAccessError === 'unavailable') {
-    mode = 'is-offline';
-    dismissKey = 'offline';
-    title = '📡 Нет связи с сервером Firebase (офлайн-режим)';
-    desc = 'Приложение работает с локальным кэшем браузера. Новые изменения записываются локально'
-      + (pending.total > 0 ? ` (ожидают синхронизации: ${pending.total}${pendingDetailTxt})` : '')
-      + ' и будут отправлены в облако автоматически при восстановлении связи.';
-    showRetry = true;
-    showDismiss = items.length > 0;
-  } else if (cloudAccessError === 'timeout') {
-    mode = 'is-error';
-    dismissKey = 'timeout';
-    title = '⏱ Сервер Firebase отвечает слишком долго';
-    desc = 'Запрос к облаку превысил время ожидания, но интернет активен. Локальные изменения сохранены в браузере'
-      + (pending.total > 0 ? ` (в очереди: ${pending.total}${pendingDetailTxt})` : '')
-      + ' — автоматический повтор уже запущен, либо нажми «Повторить» сейчас.';
-    showRetry = true;
-    showDismiss = true;
-  } else if (cloudAccessError) {
-    mode = 'is-error';
-    dismissKey = 'err_' + cloudAccessError;
-    title = `⚠ Облачная синхронизация ограничена (${cloudAccessError})`;
-    desc = 'Показана локальная копия коллекции из памяти браузера. Новые изменения сохраняются локально'
-      + (pending.total > 0 ? ` (в очереди: ${pending.total}${pendingDetailTxt})` : '') + '.';
-    showRetry = true;
-    showDismiss = items.length > 0;
-  } else if (pending.total > 0) {
-    mode = 'is-pending';
-    dismissKey = 'pending';
-    title = `⏳ Не отправлено в облако: ${pending.total}${pendingDetailTxt}`;
-    desc = 'Локальные правки сохранены в браузере и готовы к отправке в Firestore в 1 клик.';
-    showFlush = true;
-    showDismiss = true;
+  const bannerState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveCloudStatusBannerState === 'function')
+    ? KirokuEngine.resolveCloudStatusBannerState({
+        hasUser: Boolean(user),
+        isLocal: Boolean(user && user.isLocal),
+        isAuthOrInitialLoading,
+        cloudAccessError,
+        isQuotaBlocked: isCloudQuotaBlocked(),
+        cloudQuotaBlockedUntil,
+        isOfflineFallback: Boolean(window.__FIREBASE_OFFLINE_FALLBACK),
+        isOnline: Boolean(navigator.onLine),
+        itemsCount: items.length,
+        pendingTotal: pending.total,
+        pendingBreakdown,
+        dismissedKey: _cloudBannerDismissedKey,
+        canFlush,
+        canBackup
+      })
+    : { visible: false, mode: '', dismissKey: '', title: '', desc: '', showFlush: false, showRetry: false, showBackup: false, showDismiss: false, renderSig: 'hidden' };
+
+  if (_lastCloudBannerEl === box && _lastCloudBannerSig === bannerState.renderSig) {
+    return;
   }
+  _lastCloudBannerEl = box;
+  _lastCloudBannerSig = bannerState.renderSig;
+  _bannerDomRenderCount++;
 
-  if (!mode || (_cloudBannerDismissedKey && _cloudBannerDismissedKey === dismissKey)) {
+  if (!bannerState.visible) {
     box.style.display = 'none';
-    box.replaceChildren();
+    if (box.childElementCount > 0 || (Array.isArray(box.children) && box.children.length > 0)) box.replaceChildren();
     return;
   }
 
-  box.className = 'cloud-status-banner ' + mode;
+  box.className = 'cloud-status-banner ' + bannerState.mode;
   box.style.display = 'flex';
-
   const body = el('div', 'cloud-banner-body');
-  body.append(el('div', 'cloud-banner-title', title), el('div', 'cloud-banner-desc', desc));
+  body.append(el('div', 'cloud-banner-title', bannerState.title), el('div', 'cloud-banner-desc', bannerState.desc));
 
   const actions = el('div', 'cloud-banner-actions');
-  if (showFlush && typeof window.forceCloudSyncNow === 'function') {
+  if (bannerState.showFlush) {
     const bFlush = el('button', 'btn', '☁ Отправить сейчас');
     bFlush.type = 'button';
     bFlush.onclick = () => triggerOneClickPendingFlush();
     actions.append(bFlush);
   }
-  if (showRetry && typeof window.forceCloudSyncNow === 'function') {
+  if (bannerState.showRetry) {
     const bRetry = el('button', 'btn', '↻ Повторить');
     bRetry.type = 'button';
     bRetry.onclick = () => {
@@ -390,22 +390,21 @@ function renderCloudStatusBanner() {
     };
     actions.append(bRetry);
   }
-  if (showBackup && typeof window.exportData === 'function') {
+  if (bannerState.showBackup) {
     const bExp = el('button', 'btn btn-s', '⬇ Скачать бэкап');
     bExp.type = 'button';
     bExp.onclick = () => window.exportData();
     actions.append(bExp);
   }
-  if (showDismiss) {
+  if (bannerState.showDismiss) {
     const bHide = el('button', 'btn btn-s', '✕ Скрыть');
     bHide.type = 'button';
     bHide.onclick = () => {
-      _cloudBannerDismissedKey = dismissKey;
-      box.style.display = 'none';
+      _cloudBannerDismissedKey = bannerState.dismissKey;
+      renderCloudStatusBanner();
     };
     actions.append(bHide);
   }
-
   box.replaceChildren(body, actions);
 }
 
@@ -416,9 +415,9 @@ const setSync = () => {
   if (e) {
     const isAuthOrInitialLoading = Boolean(
       user && !user.isLocal
-      && (isInitialCloudLoading || ((!_authStateResolved || _activatingCloudSessionUid === user.uid) && !window.__FIREBASE_OFFLINE_FALLBACK && navigator.onLine && !cloudAccessError && !isCloudQuotaBlocked() && !isInitialCloudSyncBlocked(user.uid)))
+      && (isInitialCloudLoading || ((!_authStateResolved || _activatingCloudSessionUid === user.uid) && !isInitialCloudSyncDone(user.uid) && !window.__FIREBASE_OFFLINE_FALLBACK && navigator.onLine && !cloudAccessError && !isCloudQuotaBlocked() && !isInitialCloudSyncBlocked(user.uid)))
     );
-    const pendingBreakdown = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
+    const pendingBreakdown = (pending.total > 0 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
       ? KirokuEngine.formatPendingQueueBreakdownRu(pending)
       : '';
     const lastSyncTs = (user && !user.isLocal) ? getLastCloudSyncTimestamp(user.uid) : 0;
@@ -450,49 +449,62 @@ const setSync = () => {
           action: pending.total > 0 ? 'flush_pending' : 'force_sync'
         };
 
-    e.className = uiState.cls;
-    e.title = uiState.tooltip;
-    e.dataset.syncAction = uiState.action;
-    e.setAttribute('role', 'button');
-    e.setAttribute('tabindex', '0');
-    e.setAttribute('aria-label', uiState.label);
-    const children = [el('span', 'sync-ic', uiState.icon), el('span', 'sync-lbl', ' ' + uiState.label)];
-    if (uiState.mobileBadgeCount > 0) {
-      children.push(el('span', 'sync-cnt', String(uiState.mobileBadgeCount > 99 ? '99+' : uiState.mobileBadgeCount)));
+    const nextSig = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildSyncIndicatorRenderSignature === 'function')
+      ? KirokuEngine.buildSyncIndicatorRenderSignature(uiState)
+      : `${uiState.cls}|${uiState.icon}|${uiState.label}|${uiState.mobileBadgeCount}|${uiState.tooltip}|${uiState.action}`;
+    const hasDomChildren = e.childElementCount > 0 || (Array.isArray(e.children) && e.children.length > 0);
+    if (_lastSyncIndicatorEl !== e || _lastSyncIndicatorSig !== nextSig || !hasDomChildren) {
+      _lastSyncIndicatorEl = e;
+      _lastSyncIndicatorSig = nextSig;
+      _syncDomRenderCount++;
+      e.className = uiState.cls;
+      e.title = uiState.tooltip;
+      e.dataset.syncAction = uiState.action;
+      e.setAttribute('role', 'button');
+      e.setAttribute('tabindex', '0');
+      e.setAttribute('aria-label', uiState.label);
+      const children = [el('span', 'sync-ic', uiState.icon), el('span', 'sync-lbl', ' ' + uiState.label)];
+      if (uiState.mobileBadgeCount > 0) {
+        children.push(el('span', 'sync-cnt', String(uiState.mobileBadgeCount > 99 ? '99+' : uiState.mobileBadgeCount)));
+      }
+      e.replaceChildren(...children);
     }
-    e.replaceChildren(...children);
 
-    const handleSyncClick = () => {
-      if (uiState.action === 'noop') return;
-      if (uiState.action === 'flush_pending') {
-        triggerOneClickPendingFlush();
-        return;
-      }
-      if (uiState.action === 'force_sync' && user && !user.isLocal && typeof window.forceCloudSyncNow === 'function') {
-        resetPendingQueueAutoRetry();
-        window.forceCloudSyncNow(true);
-        return;
-      }
-      _cloudBannerDismissedKey = '';
-      renderCloudStatusBanner();
-      const banner = $('cloudStatusBanner');
-      if (banner && banner.style.display !== 'none') {
-        banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      } else if (user && !user.isLocal && typeof window.forceCloudSyncNow === 'function') {
-        window.forceCloudSyncNow(true);
-      } else if (user && user.isLocal) {
-        toast('Локальный режим: данные хранятся только в этом браузере.');
-      }
-    };
-    e.onclick = handleSyncClick;
-    e.onkeydown = ev => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        handleSyncClick();
-      }
-    };
+    if (e.dataset.syncBound !== '1') {
+      e.dataset.syncBound = '1';
+      const handleSyncClick = () => {
+        const curAction = String(e.dataset.syncAction || '');
+        if (curAction === 'noop') return;
+        if (curAction === 'flush_pending') {
+          triggerOneClickPendingFlush();
+          return;
+        }
+        if (curAction === 'force_sync' && user && !user.isLocal && typeof window.forceCloudSyncNow === 'function') {
+          resetPendingQueueAutoRetry();
+          window.forceCloudSyncNow(true);
+          return;
+        }
+        _cloudBannerDismissedKey = '';
+        renderCloudStatusBanner();
+        const banner = $('cloudStatusBanner');
+        if (banner && banner.style.display !== 'none') {
+          banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } else if (user && !user.isLocal && typeof window.forceCloudSyncNow === 'function') {
+          window.forceCloudSyncNow(true);
+        } else if (user && user.isLocal) {
+          toast('Локальный режим: данные хранятся только в этом браузере.');
+        }
+      };
+      e.onclick = handleSyncClick;
+      e.onkeydown = ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          handleSyncClick();
+        }
+      };
+    }
   }
-  renderCloudStatusBanner();
+  renderCloudStatusBanner(pending);
 };
 
 const CLOUD_OP_TIMEOUT_MS = 35000;
@@ -545,135 +557,327 @@ async function resetFirestoreNetworkTransport() {
 
 let _firestorePreferFastRest = false;
 
-async function readDocViaRestFallback(docId, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '', _retriedAuth = false) {
-  if (!docId || !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || !auth.currentUser || typeof fetch !== 'function') {
-    return null;
-  }
-  const projectId = (firebaseConfig && firebaseConfig.projectId) || '';
-  if (!projectId) return null;
+async function _firestoreRestFetch(url, method, body, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '', _retriedAuth = false, extraHeaders = null) {
+  if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || !auth?.currentUser || typeof fetch !== 'function') return null;
   let token = String(cachedToken || '');
   if (!token) {
-    try {
-      token = await withCloudTimeout(auth.currentUser.getIdToken(_retriedAuth), 6000);
-    } catch (e) {
-      return null;
-    }
+    try { token = await withCloudTimeout(auth.currentUser.getIdToken(_retriedAuth), 6000); } catch (e) { return null; }
   }
   if (!token) return null;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
   try {
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/items/${encodeURIComponent(String(docId))}`;
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: 'Bearer ' + token },
-      signal: ctrl ? ctrl.signal : undefined
-    });
+    const headers = Object.assign({ Authorization: 'Bearer ' + token }, extraHeaders || {});
+    const res = await fetch(url, { method, headers, body, signal: ctrl ? ctrl.signal : undefined });
     if (res.status === 401 && !_retriedAuth) {
-      return await readDocViaRestFallback(docId, timeoutMs, '', true);
+      return await _firestoreRestFetch(url, method, body, timeoutMs, '', true, extraHeaders);
     }
-    if (res.status === 404) {
-      return {
-        id: String(docId),
-        exists: () => false,
-        data: () => undefined,
-        metadata: { fromCache: false }
-      };
-    }
-    if (res.status === 429) {
-      const qErr = new Error('Firestore quota exceeded');
-      qErr.code = 'resource-exhausted';
-      throw qErr;
-    }
-    if (res.status === 403) {
-      const pErr = new Error('Firestore permission denied');
-      pErr.code = 'permission-denied';
-      throw pErr;
-    }
-    if (!res.ok) return null;
-    const raw = await res.json();
-    const decoded = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.decodeFirestoreRestDocument === 'function')
-      ? KirokuEngine.decodeFirestoreRestDocument(raw)
-      : {};
-    return {
-      id: String(docId),
-      exists: () => true,
-      data: () => decoded,
-      metadata: { fromCache: false }
-    };
-  } catch (err) {
-    if (err && (err.code === 'resource-exhausted' || err.code === 'permission-denied')) throw err;
-    return null;
+    return res;
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-async function readDocsViaRestQuery(uid, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '', _retriedAuth = false) {
-  if (!uid || !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || !auth.currentUser || typeof fetch !== 'function') {
+async function readDocViaRestFallback(docId, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '') {
+  const projectId = (firebaseConfig && firebaseConfig.projectId) || '';
+  if (!docId || !projectId) return null;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/items/${encodeURIComponent(String(docId))}`;
+  try {
+    const res = await _firestoreRestFetch(url, 'GET', undefined, timeoutMs, cachedToken);
+    if (!res) return null;
+    if (res.status === 404) return { id: String(docId), exists: () => false, data: () => undefined, metadata: { fromCache: false } };
+    if (res.status === 429) { const e = new Error('Firestore quota exceeded'); e.code = 'resource-exhausted'; throw e; }
+    if (res.status === 403) { const e = new Error('Firestore permission denied'); e.code = 'permission-denied'; throw e; }
+    if (!res.ok) return null;
+    const raw = await res.json();
+    const decoded = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.decodeFirestoreRestDocument === 'function')
+      ? KirokuEngine.decodeFirestoreRestDocument(raw) : {};
+    return { id: String(docId), exists: () => true, data: () => decoded, metadata: { fromCache: false } };
+  } catch (err) {
+    if (err && (err.code === 'resource-exhausted' || err.code === 'permission-denied')) throw err;
     return null;
   }
+}
+
+async function readDocsViaRestQuery(uid, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '') {
   const projectId = (firebaseConfig && firebaseConfig.projectId) || '';
-  if (!projectId) return null;
-  let token = String(cachedToken || '');
-  if (!token) {
-    try {
-      token = await withCloudTimeout(auth.currentUser.getIdToken(_retriedAuth), 6000);
-    } catch (e) {
-      return null;
+  if (!uid || !projectId) return null;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:runQuery`;
+  const body = JSON.stringify({
+    structuredQuery: {
+      from: [{ collectionId: 'items' }],
+      where: { fieldFilter: { field: { fieldPath: 'userId' }, op: 'EQUAL', value: { stringValue: String(uid) } } }
     }
-  }
-  if (!token) return null;
-  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
+  });
   try {
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:runQuery`;
-    const body = {
-      structuredQuery: {
-        from: [{ collectionId: 'items' }],
-        where: {
-          fieldFilter: {
-            field: { fieldPath: 'userId' },
-            op: 'EQUAL',
-            value: { stringValue: String(uid) }
-          }
-        }
-      }
-    };
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer ' + token,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body),
-      signal: ctrl ? ctrl.signal : undefined
-    });
-    if (res.status === 401 && !_retriedAuth) {
-      return await readDocsViaRestQuery(uid, timeoutMs, '', true);
-    }
-    if (res.status === 429) {
-      const qErr = new Error('Firestore quota exceeded');
-      qErr.code = 'resource-exhausted';
-      throw qErr;
-    }
-    if (res.status === 403) {
-      const pErr = new Error('Firestore permission denied');
-      pErr.code = 'permission-denied';
-      throw pErr;
-    }
+    const res = await _firestoreRestFetch(url, 'POST', body, timeoutMs, cachedToken, false, { 'Content-Type': 'application/json' });
+    if (!res) return null;
+    if (res.status === 429) { const e = new Error('Firestore quota exceeded'); e.code = 'resource-exhausted'; throw e; }
+    if (res.status === 403) { const e = new Error('Firestore permission denied'); e.code = 'permission-denied'; throw e; }
     if (!res.ok) return null;
     const rows = await res.json();
     const docs = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.decodeFirestoreRestQueryResponse === 'function')
-      ? KirokuEngine.decodeFirestoreRestQueryResponse(rows)
-      : [];
+      ? KirokuEngine.decodeFirestoreRestQueryResponse(rows) : [];
     return { docs, metadata: { fromCache: false } };
   } catch (err) {
     if (err && (err.code === 'resource-exhausted' || err.code === 'permission-denied')) throw err;
     return null;
+  }
+}
+
+// --- B10: Firebase Storage для пользовательских base64-обложек, аватаров и постеров ---
+const CLOUD_STORAGE_UPLOAD_TIMEOUT_MS = 15000;
+let _storageUploadBlockedUntil = 0;
+let _storageUploadBlockedReason = '';
+const _storageUrlCacheByUidFp = new Map();
+let _profCloudChain = Promise.resolve();
+let _lastCommittedProfStorageUrls = [];
+let _legacyMediaMigrationUid = '';
+let _legacyMediaMigrationTimer = 0;
+
+function getFirebaseStorageBucket() {
+  try {
+    const b = (typeof window !== 'undefined' && window.__FIREBASE_CONFIG__?.storageBucket)
+      || (typeof firebaseConfig !== 'undefined' && firebaseConfig?.storageBucket) || '';
+    return String(b || '').trim();
+  } catch (e) { return ''; }
+}
+
+function isStorageUploadBlocked() {
+  return Date.now() < _storageUploadBlockedUntil;
+}
+
+async function _getStorageAuthHeaders(forceRefreshToken = false) {
+  if (!auth || !auth.currentUser || typeof auth.currentUser.getIdToken !== 'function') return null;
+  let token = '';
+  try { token = await withCloudTimeout(auth.currentUser.getIdToken(Boolean(forceRefreshToken)), 6000); } catch (e) { return null; }
+  if (!token) return null;
+  const headers = { Authorization: 'Firebase ' + token };
+  try {
+    const appCheckInst = typeof window !== 'undefined' ? window.__FIREBASE_APP_CHECK_INSTANCE__ : null;
+    if (appCheckInst && typeof appCheckInst.getToken === 'function') {
+      const ac = await withCloudTimeout(appCheckInst.getToken(false), 1500);
+      if (ac && ac.token) headers['X-Firebase-AppCheck'] = ac.token;
+    }
+  } catch (e) {}
+  return headers;
+}
+
+async function _storageFetch(url, method, body, extraHeaders, timeoutMs = CLOUD_REST_TIMEOUT_MS, _retriedAuth = false) {
+  if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || typeof fetch !== 'function') return null;
+  const authHeaders = await _getStorageAuthHeaders(_retriedAuth);
+  if (!authHeaders) return { status: 0, noToken: true };
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
+  try {
+    const headers = Object.assign(authHeaders, extraHeaders || {});
+    const res = await fetch(url, { method, headers, body, signal: ctrl ? ctrl.signal : undefined });
+    if (res.status === 401 && !_retriedAuth) {
+      return await _storageFetch(url, method, body, extraHeaders, timeoutMs, true);
+    }
+    return res;
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+async function uploadDataUrlToFirebaseStorage(uid, dataUrl, opts = {}) {
+  if (isAccountDeletionInProgress()) return { ok: false, url: '', reason: 'deleting', transient: false };
+  if (!uid || !user || user.isLocal || user.uid !== uid) return { ok: false, url: '', reason: 'no-user', transient: false };
+  if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || isCloudQuotaBlocked()) return { ok: false, url: '', reason: 'offline', transient: true };
+  if (isStorageUploadBlocked()) return { ok: false, url: '', reason: _storageUploadBlockedReason || 'blocked', transient: _storageUploadBlockedReason === 'quota' };
+  const bucket = getFirebaseStorageBucket();
+  if (!bucket || typeof KirokuEngine === 'undefined' || !KirokuEngine.isRasterBase64DataUrl?.(dataUrl, opts.minLength ?? 256)) {
+    return { ok: false, url: '', reason: bucket ? 'not-raster-data-url' : 'unconfigured', transient: false };
+  }
+  const parsed = KirokuEngine.parseBase64ImageDataUrl(dataUrl);
+  if (!parsed) return { ok: false, url: '', reason: 'invalid-data-url', transient: false };
+
+  const fp = KirokuEngine.computeMediaFingerprintHex(dataUrl);
+  const cacheKey = `${uid}:${fp}`;
+  if (_storageUrlCacheByUidFp.has(cacheKey)) return { ok: true, url: _storageUrlCacheByUidFp.get(cacheKey), cached: true };
+
+  const objectPath = KirokuEngine.buildFirebaseStorageMediaPath({ uid, kind: opts.kind || 'poster', itemId: opts.itemId ?? '', ext: parsed.ext, fingerprint: fp });
+  if (!objectPath) return { ok: false, url: '', reason: 'bad-path', transient: false };
+
+  let bytes;
+  try { bytes = KirokuEngine.decodeBase64BodyToUint8Array(parsed.base64Body); } catch (e) { return { ok: false, url: '', reason: 'decode-error', transient: false }; }
+
+  try {
+    const uploadUrl = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(objectPath)}`;
+    const res = await _storageFetch(uploadUrl, 'POST', bytes, { 'Content-Type': parsed.mimeType }, Number(opts.timeoutMs) || CLOUD_STORAGE_UPLOAD_TIMEOUT_MS);
+    if (!res || res.noToken) return { ok: false, url: '', reason: res ? 'no-token' : 'offline', transient: true };
+    if (res.status === 403 || res.status === 404) {
+      _storageUploadBlockedReason = res.status === 404 ? 'bucket-not-found' : 'permission-denied';
+      _storageUploadBlockedUntil = Date.now() + 10 * 60 * 1000;
+      return { ok: false, url: '', reason: _storageUploadBlockedReason, transient: false };
+    }
+    if (res.status === 429) {
+      _storageUploadBlockedReason = 'quota';
+      _storageUploadBlockedUntil = Date.now() + 5 * 60 * 1000;
+      return { ok: false, url: '', reason: 'quota', transient: true };
+    }
+    if (!res.ok) return { ok: false, url: '', reason: 'http-' + res.status, transient: true };
+    const meta = await res.json().catch(() => ({}));
+    const finalUrl = KirokuEngine.extractStorageDownloadUrlFromMeta(meta, bucket, objectPath);
+    if (!finalUrl) return { ok: false, url: '', reason: 'empty-url', transient: true };
+    _storageUploadBlockedUntil = 0;
+    _storageUploadBlockedReason = '';
+    if (_storageUrlCacheByUidFp.size > 400) _storageUrlCacheByUidFp.clear();
+    _storageUrlCacheByUidFp.set(cacheKey, finalUrl);
+    return { ok: true, url: finalUrl, path: meta?.name || objectPath };
+  } catch (err) {
+    return { ok: false, url: '', reason: 'network', transient: true };
+  }
+}
+
+async function deleteFirebaseStorageObjectByUrlOrPath(uid, urlOrPath) {
+  const bucket = getFirebaseStorageBucket();
+  if (!uid || !urlOrPath || !bucket || typeof KirokuEngine === 'undefined') return false;
+  let objectBucket = bucket;
+  let objectPath = '';
+  if (typeof urlOrPath === 'string' && urlOrPath.startsWith(`users/${uid}/`)) {
+    objectPath = urlOrPath;
+  } else {
+    const info = KirokuEngine.extractFirebaseStorageObjectPath?.(String(urlOrPath), bucket);
+    if (!info || !info.path.startsWith(`users/${uid}/`)) return false;
+    objectBucket = info.bucket || bucket;
+    objectPath = info.path;
+  }
+  try {
+    const res = await _storageFetch(`https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(objectBucket)}/o/${encodeURIComponent(objectPath)}`, 'DELETE');
+    return Boolean(res && !res.noToken && (res.ok || res.status === 404));
+  } catch (e) { return false; }
+}
+
+async function listOwnedFirebaseStoragePathsViaRest(uid) {
+  const bucket = getFirebaseStorageBucket();
+  if (!uid || !bucket) return [];
+  const prefix = `users/${uid}/`;
+  const paths = [];
+  let pageToken = '';
+  try {
+    for (let page = 0; page < 10; page++) {
+      const url = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?prefix=${encodeURIComponent(prefix)}&maxResults=500${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`;
+      const res = await _storageFetch(url, 'GET');
+      if (!res || res.noToken || !res.ok) break;
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.items)) {
+        data.items.forEach(entry => { if (entry && typeof entry.name === 'string' && entry.name.startsWith(prefix)) paths.push(entry.name); });
+      }
+      pageToken = String(data.nextPageToken || '').trim();
+      if (!pageToken) break;
+    }
+  } catch (e) {}
+  return paths;
+}
+
+async function deleteAllUserFirebaseStorageObjects(uid, itemsList = items, profObj = prof) {
+  const bucket = getFirebaseStorageBucket();
+  if (!uid || !bucket || !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK) return 0;
+  const knownPaths = KirokuEngine?.collectOwnedFirebaseStoragePaths?.(itemsList, profObj, uid, bucket) || [];
+  const listedPaths = await listOwnedFirebaseStoragePathsViaRest(uid);
+  const allPaths = [...new Set([...knownPaths, ...listedPaths])];
+  if (!allPaths.length) return 0;
+  let deleted = 0;
+  let idx = 0;
+  await Promise.all(Array.from({ length: Math.min(6, allPaths.length) }, async () => {
+    while (idx < allPaths.length) {
+      if (await deleteFirebaseStorageObjectByUrlOrPath(uid, allPaths[idx++])) deleted++;
+    }
+  }));
+  return deleted;
+}
+window.deleteAllUserFirebaseStorageObjects = deleteAllUserFirebaseStorageObjects;
+
+async function offloadProfileMediaToStorage(uid, targetProf = prof) {
+  if (!uid || !targetProf || typeof targetProf !== 'object' || isAccountDeletionInProgress() || typeof KirokuEngine === 'undefined') {
+    return { uploadedCount: 0, failedCount: 0, changed: false };
+  }
+  let uploadedCount = 0, failedCount = 0, changed = false;
+  for (const job of [{ key: 'cover', kind: 'profile_cover' }, { key: 'avatar', kind: 'profile_avatar' }]) {
+    const rawVal = targetProf[job.key];
+    if (!KirokuEngine.isRasterBase64DataUrl?.(rawVal, 256)) continue;
+    const res = await uploadDataUrlToFirebaseStorage(uid, rawVal, { kind: job.kind });
+    if (res.ok && res.url) {
+      uploadedCount++;
+      if (targetProf[job.key] === rawVal) { targetProf[job.key] = res.url; changed = true; }
+    } else failedCount++;
+  }
+  if (changed && targetProf === prof) {
+    profSaveLocal(true);
+    try { if (typeof profPaint === 'function') profPaint(); } catch (e) {}
+  }
+  return { uploadedCount, failedCount, changed };
+}
+
+async function offloadCollectionBase64MediaToStorage(uid, itemsSnapshot, opts = {}) {
+  const list = Array.isArray(itemsSnapshot) ? itemsSnapshot : [];
+  if (!uid || !list.length || isAccountDeletionInProgress() || typeof KirokuEngine === 'undefined' || !KirokuEngine.collectBase64MediaUploadTasks) {
+    return { uploadedCount: 0, failedCount: 0, transientRemainingLargeCount: 0 };
+  }
+  const tasks = KirokuEngine.collectBase64MediaUploadTasks(list, 256);
+  if (!tasks.length) return { uploadedCount: 0, failedCount: 0, transientRemainingLargeCount: 0 };
+
+  const liveById = new Map();
+  for (const li of (Array.isArray(opts.liveItems) ? opts.liveItems : [])) {
+    if (li && li.id != null) liveById.set(String(li.id), li);
+  }
+  let uploadedCount = 0, failedCount = 0, transientRemainingLargeCount = 0, nextTaskIdx = 0;
+  await Promise.all(Array.from({ length: Math.min(3, tasks.length) }, async () => {
+    while (nextTaskIdx < tasks.length) {
+      if (isAccountDeletionInProgress() || !user || user.isLocal || user.uid !== uid) return;
+      const t = tasks[nextTaskIdx++];
+      const res = await uploadDataUrlToFirebaseStorage(uid, t.raw, { kind: t.kind, itemId: t.item.id });
+      if (res.ok && res.url) {
+        uploadedCount++;
+        KirokuEngine.applyUploadedMediaUrlToItems(t, res.url, liveById, 256);
+      } else {
+        failedCount++;
+        if (res.transient && String(t.raw || '').length > 120000) transientRemainingLargeCount++;
+      }
+    }
+  }));
+  return { uploadedCount, failedCount, transientRemainingLargeCount };
+}
+
+function scheduleLegacyBase64MediaMigrationToStorage(uid) {
+  if (!uid || _legacyMediaMigrationUid === uid || isAccountDeletionInProgress()) return;
+  if (!user || user.isLocal || user.uid !== uid || !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK) return;
+  if (isCloudWriteBlocked() || isStorageUploadBlocked() || !getFirebaseStorageBucket() || typeof KirokuEngine === 'undefined') return;
+  const hasProfMedia = KirokuEngine.isRasterBase64DataUrl?.(prof?.cover, 256) || KirokuEngine.isRasterBase64DataUrl?.(prof?.avatar, 256);
+  const mediaItems = KirokuEngine.collectItemsWithRasterBase64Media?.(items, 256) || [];
+  if (!hasProfMedia && !mediaItems.length) { _legacyMediaMigrationUid = uid; return; }
+
+  clearTimeout(_legacyMediaMigrationTimer);
+  _legacyMediaMigrationTimer = setTimeout(async () => {
+    _legacyMediaMigrationTimer = 0;
+    if (_legacyMediaMigrationUid === uid || isAccountDeletionInProgress()) return;
+    if (!user || user.isLocal || user.uid !== uid || isCloudWriteBlocked() || isStorageUploadBlocked()) return;
+    _legacyMediaMigrationUid = uid;
+    try {
+      if (hasProfMedia) await profCloud(false);
+      if (mediaItems.length && user && !user.isLocal && user.uid === uid && !isCloudWriteBlocked() && !isStorageUploadBlocked()) {
+        if (isChunkStorageEnabled()) await runSerializedChunkWrite(uid, items, { silent: true });
+        else {
+          for (const it of mediaItems.slice(0, 20)) {
+            if (!user || user.isLocal || user.uid !== uid || isCloudWriteBlocked() || isStorageUploadBlocked()) break;
+            await legacyCloudSaveSingleItemNowForMigration(uid, it);
+          }
+        }
+      }
+    } catch (e) {}
+  }, 1500);
+}
+
+async function legacyCloudSaveSingleItemNowForMigration(uid, it) {
+  if (!it || !uid || isAccountDeletionInProgress() || isCloudWriteBlocked()) return false;
+  const mediaRes = await offloadCollectionBase64MediaToStorage(uid, [it], { liveItems: items });
+  if (!mediaRes.uploadedCount) return false;
+  const { payload } = prepareTitleForCloud(it, uid);
+  await track(setDoc(doc(db, 'items', getCloudDocId(it)), payload));
+  flushLocalItemsNow(false);
+  return true;
 }
 
 function isColdUnavailableErr(err) {
@@ -825,7 +1029,7 @@ async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hidd
     return;
   }
 
-  const pendingCounts = getUnsyncedPendingCounts();
+  const pendingCounts = getUnsyncedPendingCounts({ fresh: true });
   const hasPendingChanges = pendingCounts.total > 0;
   const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReconcileBeforeCloudFlush === 'function')
     ? KirokuEngine.shouldReconcileBeforeCloudFlush({
@@ -1107,6 +1311,7 @@ function markInitialCloudSyncDone(uid) {
     if (typeof window.scheduleWeeklyBackupCheck === 'function') {
       window.scheduleWeeklyBackupCheck(900);
     }
+    scheduleLegacyBase64MediaMigrationToStorage(uid);
   }
 }
 function markInitialCloudSyncBlocked(uid) {
@@ -1191,6 +1396,7 @@ async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
 }
 
 async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
+  invalidateDirtyItemsCache();
   if (isAccountDeletionInProgress()) return false;
   if (!uid || !user || user.isLocal || !isChunkStorageEnabled()) return false;
   const itemsArr = Array.isArray(listToPack) ? listToPack : [];
@@ -1329,6 +1535,8 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
     }
   }
 
+  const mediaOffloadRes = await offloadCollectionBase64MediaToStorage(uid, packSnapshot, { liveItems: items });
+
   const committedIds = new Set();
   const committedTsMap = new Map();
   const committedPendingDeletes = getPendingDeletes(uid);
@@ -1341,6 +1549,11 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
   });
   const chunks = KirokuEngine.packCollectionChunks(packSnapshot);
   const prevCount = Math.max(0, Number(prof.colChunkCount || 0));
+  const defaultPrefix = `prof_col_${uid}_`;
+  const prevPrefix = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeChunkPrefixForUid === 'function')
+    ? KirokuEngine.normalizeChunkPrefixForUid(uid, prof?.colChunkPrefix || '')
+    : defaultPrefix;
+  const isTransactionalReplace = Boolean(opts.transactionalChunkReplace);
   const latestSyncMeta = getCloudSyncMeta(uid);
   const writeRevState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCollectionWriteRevState === 'function')
     ? KirokuEngine.computeCollectionWriteRevState({
@@ -1359,20 +1572,55 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       };
   const revVal = writeRevState.colRev;
   const nextColClearedRev = Number(writeRevState.colClearedRev || 0);
+  const activeChunkPrefix = isTransactionalReplace
+    ? (chunks.length > 0
+        ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildChunkPrefixForRev === 'function')
+            ? KirokuEngine.buildChunkPrefixForRev(uid, revVal)
+            : `prof_col_${uid}_r${revVal}_`)
+        : '')
+    : (chunks.length > 0 ? prevPrefix : '');
+  const writeChunkPrefix = activeChunkPrefix || defaultPrefix;
+  const profStoredChunkPrefix = (activeChunkPrefix && activeChunkPrefix !== defaultPrefix) ? activeChunkPrefix : '';
+  const activeChunkDocIdSet = new Set(chunks.map(ch => `${writeChunkPrefix}${ch.chunkIdx}`));
+  const stalePendingChunkDeletes = committedPendingDeletes.filter(
+    dId => dId && String(dId).startsWith(defaultPrefix) && !activeChunkDocIdSet.has(String(dId))
+  );
+
   try {
     // 1. Готовим батчи чанков, список лишних старых чанков и метаданные профиля prof_${uid}
     const chunkBatches = (typeof KirokuEngine !== 'undefined' && KirokuEngine.splitChunksIntoBatches)
       ? KirokuEngine.splitChunksIntoBatches(chunks, 8, 5500000)
       : (chunks.length ? [chunks] : []);
 
-    const excessChunkIds = new Set();
-    for (let oldIdx = chunks.length; oldIdx < prevCount; oldIdx++) {
-      excessChunkIds.add(`prof_col_${uid}_${oldIdx}`);
+    const prefixChanged = isTransactionalReplace || (prevPrefix !== writeChunkPrefix) || (chunks.length === 0 && prevPrefix !== defaultPrefix);
+    let excessList = [];
+    if (prefixChanged && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectSupersededChunkDocIds === 'function') {
+      excessList = KirokuEngine.collectSupersededChunkDocIds({
+        uid,
+        activePrefix: activeChunkPrefix,
+        newChunkCount: chunks.length,
+        prevPrefix,
+        prevChunkCount: prevCount,
+        discoveredChunkDocIds: [
+          ...(Array.isArray(opts.extraOldChunkDocIds) ? opts.extraOldChunkDocIds : []),
+          ...stalePendingChunkDeletes
+        ]
+      });
+    } else {
+      const excessChunkIds = new Set();
+      for (let oldIdx = chunks.length; oldIdx < prevCount; oldIdx++) {
+        const candidateId = `${prevPrefix}${oldIdx}`;
+        if (!activeChunkDocIdSet.has(candidateId)) excessChunkIds.add(candidateId);
+      }
+      if (Array.isArray(opts.extraOldChunkDocIds)) {
+        opts.extraOldChunkDocIds.forEach(dId => {
+          const id = dId ? String(dId) : '';
+          if (id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid) excessChunkIds.add(id);
+        });
+      }
+      stalePendingChunkDeletes.forEach(id => excessChunkIds.add(String(id)));
+      excessList = [...excessChunkIds];
     }
-    if (Array.isArray(opts.extraOldChunkDocIds)) {
-      opts.extraOldChunkDocIds.forEach(dId => { if (dId) excessChunkIds.add(String(dId)); });
-    }
-    const excessList = [...excessChunkIds];
 
     let autoDirtyProf = false;
     if (!opts.extraProfPayload) {
@@ -1388,6 +1636,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       isProfile: true,
       userId: uid,
       colStorageV2: true,
+      colChunkPrefix: profStoredChunkPrefix,
       colChunkCount: chunks.length,
       colChunkRev: revVal,
       colChunkWriter: SESSION_WRITER_ID,
@@ -1400,15 +1649,37 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       ? KirokuEngine.utf8ByteLength(JSON.stringify(profMetaUpdate))
       : JSON.stringify(profMetaUpdate).length * 2;
 
-    const combineInOneBatch = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.canCombineChunksAndProfileInSingleBatch === 'function')
+    const combineInOneBatch = !isTransactionalReplace && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.canCombineChunksAndProfileInSingleBatch === 'function')
       ? KirokuEngine.canCombineChunksAndProfileInSingleBatch(chunkBatches, excessList.length, profMetaBytes)
-      : false;
+      : false);
 
-    if (combineInOneBatch) {
+    if (isTransactionalReplace) {
+      // B9: Строго 3-фазный транзакционный импорт с заменой:
+      // Фаза 1 — пишем новые чанки под новым rev (старые чанки и prof_{uid} не трогаются)
+      for (const batchChunks of chunkBatches) {
+        const b = writeBatch(db);
+        batchChunks.forEach(ch => {
+          b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
+            kind: 'profile',
+            isProfile: true,
+            isColChunk: true,
+            userId: uid,
+            chunkIdx: ch.chunkIdx,
+            chunkTotal: ch.chunkTotal,
+            chunkRev: revVal,
+            count: ch.count,
+            payloadJson: ch.payloadJson
+          });
+        });
+        await track(b.commit());
+      }
+      // Фаза 2 — переключаем указатель в prof_{uid} на новый rev/colChunkPrefix
+      await track(setDoc(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true }));
+    } else if (combineInOneBatch) {
       // Быстрый атомарный путь: 1 writeBatch (чанки + удаление лишних + prof_${uid}) вместо 2 последовательных round-trip!
       const singleBatch = writeBatch(db);
       (chunkBatches[0] || []).forEach(ch => {
-        singleBatch.set(doc(db, 'items', `prof_col_${uid}_${ch.chunkIdx}`), {
+        singleBatch.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
           kind: 'profile',
           isProfile: true,
           isColChunk: true,
@@ -1428,7 +1699,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       for (const batchChunks of chunkBatches) {
         const b = writeBatch(db);
         batchChunks.forEach(ch => {
-          b.set(doc(db, 'items', `prof_col_${uid}_${ch.chunkIdx}`), {
+          b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
             kind: 'profile',
             isProfile: true,
             isColChunk: true,
@@ -1461,6 +1732,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
     }
 
     prof.colStorageV2 = true;
+    prof.colChunkPrefix = profStoredChunkPrefix;
     prof.colChunkCount = chunks.length;
     prof.colChunkRev = revVal;
     prof.colChunkWriter = SESSION_WRITER_ID;
@@ -1487,6 +1759,25 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
     if (committedPendingDeletes.length) {
       removePendingDeletes(committedPendingDeletes, uid);
     }
+
+    // Фаза 3 (после переключения указателя в prof_{uid}): удаляем устаревшие старые чанки.
+    // Если очистка оборвалась (квота/сеть), новая коллекция уже активна на сервере, а остаток старых чанков ставится в pendingDeletes.
+    if (isTransactionalReplace && excessList.length) {
+      let delIdx = 0;
+      try {
+        for (; delIdx < excessList.length; delIdx += 350) {
+          const bDel = writeBatch(db);
+          excessList.slice(delIdx, delIdx + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
+          await track(bDel.commit());
+        }
+      } catch (cleanupErr) {
+        const remainingOld = excessList.slice(delIdx).filter(id => id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid);
+        if (remainingOld.length) addPendingDeletes(remainingOld, uid);
+        handleCloudError(cleanupErr, true);
+      }
+    }
+
+    const preserveExternalItemsOnReplace = isTransactionalReplace || Boolean(opts.forceAllowOverwrite);
     let hasStillDirty = false;
     const clearDirtyForList = targetList => {
       targetList.forEach(it => {
@@ -1500,19 +1791,22 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       });
     };
     clearDirtyForList(packSnapshot);
-    if (items !== packSnapshot) clearDirtyForList(items);
+    if (!preserveExternalItemsOnReplace && items !== packSnapshot) clearDirtyForList(items);
+    invalidateDirtyItemsCache();
 
     const livePendingDeletesNow = getPendingDeletes(uid);
     const hasMidFlightMutations = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.hasUncommittedCollectionMutations === 'function')
       ? KirokuEngine.hasUncommittedCollectionMutations({
           committedIds,
           committedTsMap,
-          liveItems: items,
+          liveItems: preserveExternalItemsOnReplace ? packSnapshot : items,
           livePendingDeletes: livePendingDeletesNow,
           committedPendingDeletes
         })
       : (hasStillDirty || livePendingDeletesNow.length > 0);
     if (hasMidFlightMutations) hasStillDirty = true;
+    const hasDeferredLargeMedia = Number(mediaOffloadRes?.transientRemainingLargeCount || 0) > 0;
+    if (hasDeferredLargeMedia) hasStillDirty = true;
 
     if (hasStillDirty) {
       try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
@@ -1522,9 +1816,11 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       resetPendingQueueAutoRetry();
     }
     profSaveLocal(true);
-    flushLocalItemsNow(items.length === 0 && explicitEmptyAllowed);
+    if (!preserveExternalItemsOnReplace || items === packSnapshot) {
+      flushLocalItemsNow(items.length === 0 && explicitEmptyAllowed);
+    }
     setSync();
-    if (hasStillDirty && !isCloudWriteBlocked()) {
+    if (hasStillDirty && !hasDeferredLargeMedia && !isCloudWriteBlocked()) {
       setTimeout(() => {
         if (user && !user.isLocal && user.uid === uid && !isCloudWriteBlocked()) {
           scheduleChunkCloudSync(false);
@@ -1585,11 +1881,15 @@ async function loadCollectionChunksFromCloud(uid, chunkCount, forceServer = fals
   if (!uid || cnt === 0) return [];
   const prefetched = opts.prefetchedChunks instanceof Map ? opts.prefetchedChunks : null;
   const readOpts = { fastRest: Boolean(opts.fastRest), token: opts.token || '' };
+  const rawPrefix = opts.chunkPrefix !== undefined ? opts.chunkPrefix : (prof?.colChunkPrefix || '');
+  const chunkPrefix = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeChunkPrefixForUid === 'function')
+    ? KirokuEngine.normalizeChunkPrefixForUid(uid, rawPrefix)
+    : `prof_col_${uid}_`;
   const fetchAll = async (useServer, allowPrefetched) => {
     let usedPrefetched = false;
     const snaps = await Promise.all(
       Array.from({ length: cnt }, (_, idx) => {
-        const docId = `prof_col_${uid}_${idx}`;
+        const docId = `${chunkPrefix}${idx}`;
         if (allowPrefetched && prefetched && prefetched.has(docId)) {
           const cachedSnap = prefetched.get(docId);
           if (cachedSnap && cachedSnap.exists() && (!useServer || !cachedSnap.metadata?.fromCache)) {
@@ -1796,31 +2096,58 @@ const profCloud = (onlyWatchingCheck = false) => {
       setSync();
       return Promise.resolve(false);
     }
-    const cleanProfPayload = buildCleanProfPayloadForCloud(uid, true);
-    const profFingerprint = JSON.stringify({ ...cleanProfPayload, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
-    if (profFingerprint === _lastSavedProfJson) {
-      try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
-      setSync();
-      return Promise.resolve(true);
-    }
-    if (typeof uiT !== 'undefined' && uiT) {
-      clearTimeout(uiT);
-      uiT = 0;
-    }
-    _lastSavedProfJson = profFingerprint;
-    return track(setDoc(doc(db, 'items', 'prof_' + uid), cleanProfPayload, { merge: true })).then(() => {
-      try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
-      profSaveLocal(true);
-      recordLastCloudSyncTimestamp(uid);
-      if (getUnsyncedPendingCounts().total === 0) resetPendingQueueAutoRetry();
-      setSync();
-      return true;
-    }).catch(e => {
-      _lastSavedProfJson = '';
-      try { localStorage.setItem('profDirty_' + uid, '1'); } catch (e2) {}
-      handleCloudError(e, false);
-      return false;
-    });
+    const runProfSave = async () => {
+      if (isAccountDeletionInProgress() || !user || user.isLocal || user.uid !== uid || isCloudWriteBlocked()) return false;
+      const prevUrlsSnapshot = [..._lastCommittedProfStorageUrls];
+      const bucket = getFirebaseStorageBucket();
+      await offloadProfileMediaToStorage(uid, prof);
+      if (isAccountDeletionInProgress() || !user || user.isLocal || user.uid !== uid || isCloudWriteBlocked()) return false;
+
+      const curWatching = items
+        .filter(i => i.status === 'Смотрю/Читаю')
+        .sort((a, b) => (b.updatedAt || b.id) - (a.updatedAt || a.id))[0];
+      const curNwPoster = curWatching && curWatching.poster && !String(curWatching.poster).startsWith('data:') ? curWatching.poster : '';
+      prof.nowWatching = curWatching ? { id: curWatching.id, title: curWatching.title, poster: curNwPoster, category: curWatching.category } : null;
+
+      const cleanProfPayload = buildCleanProfPayloadForCloud(uid, true);
+      const profFingerprint = JSON.stringify({ ...cleanProfPayload, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
+      if (profFingerprint === _lastSavedProfJson) {
+        try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
+        setSync();
+        return true;
+      }
+      if (typeof uiT !== 'undefined' && uiT) {
+        clearTimeout(uiT);
+        uiT = 0;
+      }
+      _lastSavedProfJson = profFingerprint;
+      try {
+        await track(setDoc(doc(db, 'items', 'prof_' + uid), cleanProfPayload, { merge: true }));
+        try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
+        profSaveLocal(true);
+        recordLastCloudSyncTimestamp(uid);
+        if (getUnsyncedPendingCounts().total === 0) resetPendingQueueAutoRetry();
+        setSync();
+
+        const activeProfUrls = [cleanProfPayload.cover, cleanProfPayload.avatar].filter(u => typeof u === 'string' && u.length > 0);
+        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectSupersededStorageUrls === 'function' && prevUrlsSnapshot.length) {
+          const toDeleteUrls = KirokuEngine.collectSupersededStorageUrls(prevUrlsSnapshot, activeProfUrls, uid, bucket);
+          toDeleteUrls.forEach(oldUrl => {
+            deleteFirebaseStorageObjectByUrlOrPath(uid, oldUrl).catch(() => {});
+          });
+        }
+        _lastCommittedProfStorageUrls = activeProfUrls.filter(u => Boolean(KirokuEngine?.extractFirebaseStorageObjectPath?.(u, bucket)));
+        return true;
+      } catch (e) {
+        _lastSavedProfJson = '';
+        try { localStorage.setItem('profDirty_' + uid, '1'); } catch (e2) {}
+        handleCloudError(e, false);
+        return false;
+      }
+    };
+    const nextProfChain = _profCloudChain.catch(() => {}).then(runProfSave);
+    _profCloudChain = nextProfChain;
+    return nextProfChain;
   }
   return Promise.resolve(true);
 };
@@ -1841,6 +2168,7 @@ const cloudSave = it => {
   }
   if (isCloudWriteBlocked()) {
     it.dirty = true;
+    invalidateDirtyItemsCache();
     if (isChunkStorageEnabled()) {
       try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
     }
@@ -1849,6 +2177,7 @@ const cloudSave = it => {
     return Promise.resolve();
   }
   it.dirty = true;
+  invalidateDirtyItemsCache();
   if (isChunkStorageEnabled()) {
     try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
   }
@@ -1880,23 +2209,29 @@ function legacyCloudSaveSingleItem(it) {
       const latestItem = items.find(x => x.id === it.id) || it;
       if (isCloudWriteBlocked()) {
         latestItem.dirty = true;
+        invalidateDirtyItemsCache();
         saveLocalItems();
         setSync();
         resolve();
         return;
       }
       const committedUpdatedAt = Number(latestItem.updatedAt || 0);
-      const { payload } = prepareTitleForCloud(latestItem, user.uid);
+      const legacyUid = user.uid;
       const prevChain = _cloudSaveChains.get(docId) || Promise.resolve();
       const nextChain = prevChain
         .catch(() => {})
-        .then(() => track(setDoc(doc(db, 'items', docId), payload)))
+        .then(async () => {
+          await offloadCollectionBase64MediaToStorage(legacyUid, [latestItem], { liveItems: items });
+          const { payload } = prepareTitleForCloud(latestItem, legacyUid);
+          return await track(setDoc(doc(db, 'items', docId), payload));
+        })
         .then(() => {
           const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
             ? KirokuEngine.shouldClearDirtyAfterCommit(latestItem.updatedAt, committedUpdatedAt)
             : Number(latestItem.updatedAt || 0) === committedUpdatedAt;
           if (latestItem.dirty && canClear) {
             delete latestItem.dirty;
+            invalidateDirtyItemsCache();
             flushLocalItemsNow(false);
           }
           scheduleColRevBump();
@@ -1904,6 +2239,7 @@ function legacyCloudSaveSingleItem(it) {
         })
         .catch(e => {
           latestItem.dirty = true;
+          invalidateDirtyItemsCache();
           flushLocalItemsNow(false);
           handleCloudError(e, false);
         })
@@ -2075,6 +2411,7 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
   if (!user || user.isLocal || user.uid !== uid || isCloudWriteBlocked()) return false;
   if (!isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return false;
 
+  invalidateDirtyItemsCache();
   const pendingDeletes = getPendingDeletes(uid);
   const dirtyItems = items.filter(x => x && x.dirty);
   let dirtyProf = false;
@@ -2093,6 +2430,9 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
   try {
     if (isChunkStorageEnabled() && (dirtyItems.length || pendingDeletes.length || dirtyChunks)) {
       // Объединяем грязный профиль прямо в финальный writeBatch сохранения чанков — без дублирующей записи в prof_!
+      if (dirtyProf) {
+        await offloadProfileMediaToStorage(uid, prof);
+      }
       const extraProfPayload = dirtyProf ? buildCleanProfPayloadForCloud(uid, false) : null;
       const ok = await runSerializedChunkWrite(uid, items, {
         silent: !showToast,
@@ -2157,6 +2497,7 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
             : Number(dIt.updatedAt || 0) === Number(ts || 0);
           if (canClear) delete dIt.dirty;
         });
+        invalidateDirtyItemsCache();
       }
       flushLocalItemsNow(false);
     }
@@ -2218,6 +2559,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
             let unpacked = null;
             try {
               unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
+                chunkPrefix: prof.colChunkPrefix || '',
                 prefetchedChunks: syncOpts.prefetchedChunks,
                 token: syncOpts.token || '',
                 fastRest: Boolean(syncOpts.fastRest || items.length === 0)
@@ -2227,6 +2569,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
               if (firstCode.includes('permission-denied') && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
                 const freshTok = await withCloudTimeout(auth.currentUser.getIdToken(true), 6000).catch(() => '');
                 unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
+                  chunkPrefix: prof.colChunkPrefix || '',
                   token: freshTok || syncOpts.token || '',
                   fastRest: Boolean(syncOpts.fastRest || items.length === 0)
                 });
@@ -2289,10 +2632,13 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
           profConfirmedFromServer = true;
         }
 
-        // Если в ответе userId==effUid уже есть чанки prof_col_*, распаковываем их только если набор чанков полный!
-        const discoveredChunks = docsList
+        // Если в ответе userId==effUid уже есть чанки prof_col_*, отбираем только активную ревизию по prof.colChunkPrefix / chunkRev!
+        const rawDiscoveredChunkEntries = docsList
           .filter(d => d.id.startsWith(`prof_col_${effUid}_`) || Boolean(d.data()?.isColChunk))
-          .map(d => d.data());
+          .map(d => ({ id: d.id, data: d.data() }));
+        const discoveredChunks = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.selectActiveDiscoveredChunks === 'function')
+          ? KirokuEngine.selectActiveDiscoveredChunks(rawDiscoveredChunkEntries, prof, effUid)
+          : rawDiscoveredChunkEntries.map(e => e.data);
         const pendingDelSet = new Set(pendingDeletesArr);
         const extractedLegacyDocs = deduplicateListByIdAndCleanupCloud(
           docsList
@@ -2505,7 +2851,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       if (!profTried) {
         profTried = true;
         setTimeout(() => checkMigrateLocalItemsToCloud(false), 1200);
-        setTimeout(() => restoreUncertainMatchesFromStorage(), 800);
+        setTimeout(() => { if (typeof restoreUncertainMatchesFromStorage === 'function') restoreUncertainMatchesFromStorage(); }, 800);
       }
       profPaint();
       refresh();
@@ -2625,7 +2971,7 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
       const prefetchedChunks = new Map();
       const specPlan = (items.length === 0 && navigator.onLine && isChunkStorageEnabled())
         ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildSpeculativeColdStartDocIds === 'function')
-            ? KirokuEngine.buildSpeculativeColdStartDocIds(effUid, 1)
+            ? KirokuEngine.buildSpeculativeColdStartDocIds(effUid, 1, prof?.colChunkPrefix || '')
             : { profileDocId: 'prof_' + effUid, chunkDocIds: [`prof_col_${effUid}_0`] })
         : { profileDocId: 'prof_' + effUid, chunkDocIds: [] };
       const specChunkTasks = specPlan.chunkDocIds.map(docId =>
@@ -2793,7 +3139,7 @@ function applyServerProfileDocToLocal(effUid, pd, isFromCache = false) {
     const localCoverColBackup = prof.coverColor || 0;
     const { isProfile, kind: _k, userId: _u, _docId, statsSummary, friends: _fr, ...rest } = pd;
     if (hasLocalDirtyProf) {
-      ['colStorageV2', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'].forEach(k => {
+      ['colStorageV2', 'colChunkPrefix', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'].forEach(k => {
         if (rest[k] !== undefined) prof[k] = rest[k];
       });
       if ((!Array.isArray(prof.customLists) || !prof.customLists.length) && Array.isArray(rest.customLists) && rest.customLists.length) {
@@ -2818,6 +3164,13 @@ function applyServerProfileDocToLocal(effUid, pd, isFromCache = false) {
   }
 
   _cloudProfLoaded = true;
+  if (!isFromCache && pd) {
+    const bkt = getFirebaseStorageBucket();
+    const serverMediaUrls = [pd.cover, pd.avatar].filter(
+      u => typeof u === 'string' && Boolean(KirokuEngine?.extractFirebaseStorageObjectPath?.(u, bkt))
+    );
+    _lastCommittedProfStorageUrls = [...new Set([..._lastCommittedProfStorageUrls, ...serverMediaUrls])];
+  }
   if (!hasLocalDirtyProf) {
     const safeProfSnapshot = stripUndefinedDeep({ ...prof, kind: 'profile', isProfile: true, userId: effUid });
     delete safeProfSnapshot.email; delete safeProfSnapshot.ownerEmail; delete safeProfSnapshot.statsSummary; delete safeProfSnapshot.friends;
@@ -2848,7 +3201,7 @@ async function forcePullProfileAndCollectionFromServer(effUid, sessionToken) {
   const isColdEmpty = items.length === 0;
   const specPlan = (isColdEmpty && isChunkStorageEnabled())
     ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildSpeculativeColdStartDocIds === 'function')
-        ? KirokuEngine.buildSpeculativeColdStartDocIds(effUid, 1)
+        ? KirokuEngine.buildSpeculativeColdStartDocIds(effUid, 1, prof?.colChunkPrefix || '')
         : { profileDocId: 'prof_' + effUid, chunkDocIds: [`prof_col_${effUid}_0`] })
     : { profileDocId: 'prof_' + effUid, chunkDocIds: [] };
   const readOpts = { fastRest: isColdEmpty, token: cachedToken };
@@ -3150,7 +3503,7 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
         if (!profTried) {
           profTried = true;
           setTimeout(() => checkMigrateLocalItemsToCloud(false), 1200);
-          setTimeout(() => restoreUncertainMatchesFromStorage(), 800);
+          setTimeout(() => { if (typeof restoreUncertainMatchesFromStorage === 'function') restoreUncertainMatchesFromStorage(); }, 800);
         }
         await flushPendingCloudChanges(false);
         // Не перерисовываем всю сетку refresh() впустую, если items не менялись — обновляем только профиль и стартовую вкладку!
@@ -3291,6 +3644,7 @@ async function activateCloudUserSession(uObj) {
   } finally {
     if (myToken === _cloudSessionToken && _activatingCloudSessionUid === effUid) {
       _activatingCloudSessionUid = '';
+      if (user && user.uid === effUid) setSync();
     }
   }
 }
@@ -3376,6 +3730,13 @@ function resetSessionMemoryState() {
   _accountDeletionInProgress = false;
   _explicitEmptyDeleteUids.clear();
   _chunkStorageDenied = false;
+  _storageUploadBlockedUntil = 0;
+  _storageUploadBlockedReason = '';
+  _storageUrlCacheByUidFp.clear();
+  _lastCommittedProfStorageUrls = [];
+  _legacyMediaMigrationUid = '';
+  clearTimeout(_legacyMediaMigrationTimer);
+  _legacyMediaMigrationTimer = 0;
   _initialCloudSyncDoneUid = '';
   _initialCloudSyncBlockedUid = '';
   _cloudSyncInFlight = null;
@@ -3388,6 +3749,15 @@ function resetSessionMemoryState() {
   _quotaToastShown = false;
   _cloudBannerDismissedKey = '';
   _cloudEmptyNoticeDismissed = false;
+  _dirtyCountCache.valid = false;
+  _dirtyCountCache.itemsRef = null;
+  _dirtyCountCache.itemsLen = -1;
+  _dirtyCountCache.count = 0;
+  _lastAccountBadgeEl = null;
+  _lastSyncIndicatorEl = null;
+  _lastSyncIndicatorSig = '';
+  _lastCloudBannerEl = null;
+  _lastCloudBannerSig = '';
   isInitialCloudLoading = false;
   stopInitialCloudSyncRetries();
   clearTimeout(_colRevBumpTimer);
@@ -3502,169 +3872,6 @@ async function performAccountLogoutCleanup({ wipeLocal = false, targetUid = '' }
   if (wipeLocal) toast('Выход выполнен, локальные данные на этом устройстве очищены.');
 }
 
-function showLogoutPreFlightDialog(plan, pendingCounts) {
-  return new Promise(resolve => {
-    if (dlgDone) dlgDone(null);
-    const m = $('dlgModal');
-    const okBtn = $('dlgOk');
-    const cancelBtn = $('dlgCancel');
-    let settled = false;
-    const done = val => {
-      if (dlgDone !== done || settled) return;
-      settled = true;
-      dlgDone = null;
-      if (okBtn) okBtn.disabled = false;
-      if (cancelBtn) cancelBtn.disabled = false;
-      hideModalElement(m);
-      resolve(val);
-    };
-    dlgDone = done;
-
-    const titleEl = $('dlgTitle');
-    const textEl = $('dlgText');
-    const bodyEl = $('dlgBody');
-    bodyEl.replaceChildren();
-
-    if (okBtn) { okBtn.style.display = ''; okBtn.disabled = false; }
-    if (cancelBtn) { cancelBtn.style.display = ''; cancelBtn.disabled = false; cancelBtn.textContent = 'Отмена'; }
-
-    const wipeWrap = el('label', null);
-    wipeWrap.style.cssText = 'display:flex;flex-wrap:nowrap;gap:10px;align-items:flex-start;cursor:pointer;font-size:13px;line-height:1.4;user-select:none';
-    const wipeChk = document.createElement('input');
-    wipeChk.type = 'checkbox';
-    wipeChk.id = 'logoutWipeLocalChk';
-    wipeChk.style.cssText = 'margin:2px 0 0;flex-shrink:0;width:16px;height:16px';
-    const wipeText = el('span', null, plan.mode === 'local_confirm'
-      ? 'Стереть локальную коллекцию и настройки на этом устройстве'
-      : 'Стереть локальный кэш этого аккаунта на данном устройстве (для общего ПК/телефона)');
-    wipeText.style.cssText = 'flex:1;min-width:0';
-    wipeWrap.append(wipeChk, wipeText);
-
-    const statusBox = el('div', 'meta');
-    statusBox.id = 'logoutSyncStatus';
-    statusBox.style.cssText = 'display:none;font-size:12.5px;line-height:1.45;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
-
-    const extraRow = el('div', 'row');
-    extraRow.style.cssText = 'gap:8px;flex-wrap:wrap';
-
-    let backupBtn = null;
-    if (plan.canDownloadBackup && typeof window.exportData === 'function') {
-      backupBtn = el('button', 'btn btn-s', '💾 Скачать бэкап (JSON)');
-      backupBtn.type = 'button';
-      backupBtn.onclick = () => {
-        try {
-          window.exportData();
-          statusBox.style.display = 'block';
-          statusBox.style.color = 'var(--ok, #4ade80)';
-          statusBox.textContent = '✓ Резервная копия (.json) скачана.';
-        } catch (e) {}
-      };
-      extraRow.append(backupBtn);
-    }
-
-    let skipFlushBtn = null;
-    let confirmUnsafeWipe = false;
-
-    if (plan.mode === 'cloud_pending') {
-      const breakdown = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
-        ? KirokuEngine.formatPendingQueueBreakdownRu(pendingCounts)
-        : `несинхронизированные изменения (${pendingCounts.total})`;
-      titleEl.textContent = 'Несинхронизированные изменения';
-      textEl.textContent = `В очереди перед выходом: ${breakdown}.\nЛучше отправить их в облако до выхода, чтобы они сразу появились на других устройствах.`;
-
-      skipFlushBtn = el('button', 'btn btn-s', 'Выйти без отправки');
-      skipFlushBtn.type = 'button';
-      skipFlushBtn.onclick = () => {
-        if (wipeChk.checked && !confirmUnsafeWipe) {
-          confirmUnsafeWipe = true;
-          skipFlushBtn.className = 'btn btn-d';
-          skipFlushBtn.textContent = '⚠ Точно стереть неотправленное?';
-          statusBox.style.display = 'block';
-          statusBox.style.color = 'var(--red, #f87171)';
-          statusBox.textContent = 'Несинхронизированные правки ещё не в облаке — при очистке устройства они будут потеряны! Нажми ещё раз для подтверждения или сними галочку.';
-          return;
-        }
-        done({ wipeLocal: wipeChk.checked, skippedFlush: true });
-      };
-      extraRow.append(skipFlushBtn);
-
-      wipeChk.onchange = () => {
-        confirmUnsafeWipe = false;
-        if (skipFlushBtn) {
-          skipFlushBtn.className = 'btn btn-s';
-          skipFlushBtn.textContent = 'Выйти без отправки';
-        }
-        if (wipeChk.checked) {
-          statusBox.style.display = 'block';
-          statusBox.style.color = 'var(--sub)';
-          statusBox.textContent = 'Локальные данные будут удалены с этого устройства только после успешной отправки очереди.';
-        } else if (statusBox.textContent.includes('Локальные данные будут удалены')) {
-          statusBox.style.display = 'none';
-        }
-      };
-
-      okBtn.textContent = 'Отправить в облако и выйти';
-      okBtn.className = 'btn';
-      okBtn.onclick = async () => {
-        okBtn.disabled = true;
-        cancelBtn.disabled = true;
-        if (skipFlushBtn) skipFlushBtn.disabled = true;
-        if (backupBtn) backupBtn.disabled = true;
-        statusBox.style.display = 'block';
-        statusBox.style.color = 'var(--sub)';
-        statusBox.textContent = '⏳ Отправка изменений в облако...';
-        let flushedOk = false;
-        try {
-          flushedOk = await triggerOneClickPendingFlush();
-        } catch (e) {
-          flushedOk = false;
-        }
-        if (settled || dlgDone !== done) return;
-        const leftNow = getUnsyncedPendingCounts();
-        if (flushedOk && leftNow.total === 0) {
-          done({ wipeLocal: wipeChk.checked, flushed: true });
-          return;
-        }
-        okBtn.disabled = false;
-        cancelBtn.disabled = false;
-        if (skipFlushBtn) skipFlushBtn.disabled = false;
-        if (backupBtn) backupBtn.disabled = false;
-        okBtn.textContent = '🔄 Повторить отправку';
-        statusBox.style.color = 'var(--red, #f87171)';
-        statusBox.textContent = navigator.onLine
-          ? 'Не удалось отправить все изменения в облако. Повтори попытку, скачай бэкап (JSON) или нажми «Выйти без отправки» (кэш останется в браузере).'
-          : 'Нет подключения к сети. Подключи интернет, скачай бэкап (JSON) или нажми «Выйти без отправки» (кэш останется в браузере).';
-      };
-    } else if (plan.mode === 'local_confirm') {
-      titleEl.textContent = 'Выход из локального режима';
-      textEl.textContent = 'Коллекция хранится только в памяти этого браузера. Ты можешь выйти к экрану входа с сохранением записей или стереть локальные данные на общем устройстве.';
-      const syncBtnLook = () => {
-        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть данные' : 'Выйти к экрану входа';
-        okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
-      };
-      wipeChk.onchange = syncBtnLook;
-      syncBtnLook();
-      okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
-    } else {
-      titleEl.textContent = 'Выход из аккаунта';
-      textEl.textContent = 'Все изменения синхронизированы с облаком.\nЕсли ты на общем устройстве, отметь очистку локального кэша ниже.';
-      const syncBtnLook = () => {
-        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть кэш' : 'Выйти';
-        okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
-      };
-      wipeChk.onchange = syncBtnLook;
-      syncBtnLook();
-      okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
-    }
-
-    bodyEl.append(wipeWrap);
-    if (extraRow.children.length) bodyEl.append(extraRow);
-    bodyEl.append(statusBox);
-    cancelBtn.onclick = () => done(null);
-    m.style.display = 'flex';
-  });
-}
-
 let _logoutFlowInFlight = false;
 $('logoutBtn').onclick = async () => {
   if (_logoutFlowInFlight) return;
@@ -3673,7 +3880,7 @@ $('logoutBtn').onclick = async () => {
     const targetUid = (user && user.uid) ? String(user.uid) : '';
     const isLocalUser = Boolean(!user || user.isLocal);
     const pendingCounts = (!isLocalUser && typeof getUnsyncedPendingCounts === 'function')
-      ? getUnsyncedPendingCounts()
+      ? getUnsyncedPendingCounts({ fresh: true })
       : { dirtyItems: 0, pendingDeletes: 0, dirtyProf: false, dirtyChunks: false, total: 0 };
     const hasPendingTimers = Boolean(
       _localItemsDirty

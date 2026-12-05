@@ -1,0 +1,33 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid is string && request.auth.uid.size() > 0;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUploadedImage() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif|avif|bmp)');
+    }
+
+    // Постеры, баннеры, аватар и обложка профиля принадлежат строго владельцу uid
+    match /users/{userId}/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidUploadedImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // Запрет на любые прочие пути в бакете
+    match /{allOtherPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

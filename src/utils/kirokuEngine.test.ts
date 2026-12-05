@@ -2281,6 +2281,454 @@ test('computeImportDiffSummary isolates merge duplicates cleanly and supports re
   assert.equal(replaceDiff.duplicates.length, 0);
 });
 
+test('versioned chunk prefix and doc ID helpers preserve legacy fallback and validate UID prefixes (B9)', () => {
+  const revPrefix = KirokuEngine.buildChunkPrefixForRev('u_abc', 1733322000123);
+  assert.equal(revPrefix, 'prof_col_u_abc_r1733322000123_');
+  assert.equal(KirokuEngine.buildChunkPrefixForRev('u_abc', 0), 'prof_col_u_abc_');
 
+  // Legacy absence/blank falls back to prof_col_{uid}_
+  assert.equal(KirokuEngine.normalizeChunkPrefixForUid('u_abc', ''), 'prof_col_u_abc_');
+  // Rejects foreign UID prefix injection
+  assert.equal(KirokuEngine.normalizeChunkPrefixForUid('u_abc', 'prof_col_other_r100_'), 'prof_col_u_abc_');
+  // Accepts valid revisioned prefix for owner UID
+  assert.equal(KirokuEngine.normalizeChunkPrefixForUid('u_abc', revPrefix), revPrefix);
+
+  assert.deepEqual(
+    KirokuEngine.resolveActiveChunkDocIds({ uid: 'u_abc', chunkCount: 2, colChunkPrefix: '' }),
+    ['prof_col_u_abc_0', 'prof_col_u_abc_1']
+  );
+  assert.deepEqual(
+    KirokuEngine.resolveActiveChunkDocIds({ uid: 'u_abc', chunkCount: 2, colChunkPrefix: revPrefix }),
+    ['prof_col_u_abc_r1733322000123_0', 'prof_col_u_abc_r1733322000123_1']
+  );
+
+  // Must match firestore.rules isChunkDocId regex
+  const ruleRegex = /^prof_col_[a-zA-Z0-9_.:\-]+_[0-9]+$/;
+  assert.equal(ruleRegex.test(`${revPrefix}0`), true);
+  assert.equal(ruleRegex.test('prof_col_u_abc_0'), true);
+});
+
+test('selectActiveDiscoveredChunks isolates active pointer revision from stale or aborted orphan chunks (B9)', () => {
+  const uid = 'u9';
+  const oldRevChunks = [
+    { id: 'prof_col_u9_0', data: { chunkIdx: 0, chunkTotal: 2, chunkRev: 1000, payloadJson: JSON.stringify([{ id: 1 }]) } },
+    { id: 'prof_col_u9_1', data: { chunkIdx: 1, chunkTotal: 2, chunkRev: 1000, payloadJson: JSON.stringify([{ id: 2 }]) } },
+  ];
+  const newRevChunks = [
+    { id: 'prof_col_u9_r2000_0', data: { chunkIdx: 0, chunkTotal: 1, chunkRev: 2000, payloadJson: JSON.stringify([{ id: 99 }]) } },
+  ];
+  const mixedEntries = [...oldRevChunks, ...newRevChunks];
+
+  // When prof points to r2000, only r2000 is selected even if old unversioned chunks still exist
+  const selectedNew = KirokuEngine.selectActiveDiscoveredChunks(
+    mixedEntries,
+    { colStorageV2: true, colChunkPrefix: 'prof_col_u9_r2000_', colChunkRev: 2000, colChunkCount: 1 },
+    uid
+  );
+  assert.equal(selectedNew.length, 1);
+  assert.equal(selectedNew[0].chunkRev, 2000);
+
+  // When prof is still unversioned (e.g. Phase 1 aborted leaving orphan r2000), legacy chunks stay authoritative
+  const selectedLegacy = KirokuEngine.selectActiveDiscoveredChunks(
+    mixedEntries,
+    { colStorageV2: true, colChunkPrefix: '', colChunkRev: 1000, colChunkCount: 2 },
+    uid
+  );
+  assert.equal(selectedLegacy.length, 2);
+  assert.equal(selectedLegacy.every((d: any) => d.chunkRev === 1000), true);
+
+  // When prof metadata is missing, highest complete group wins and ignores incomplete orphan chunk
+  const incompleteOrphan = [
+    ...oldRevChunks,
+    { id: 'prof_col_u9_r3000_0', data: { chunkIdx: 0, chunkTotal: 2, chunkRev: 3000, payloadJson: JSON.stringify([{ id: 500 }]) } },
+  ];
+  const selectedBest = KirokuEngine.selectActiveDiscoveredChunks(incompleteOrphan, null, uid);
+  assert.equal(selectedBest.length, 2);
+  assert.equal(selectedBest[0].chunkRev, 1000);
+});
+
+test('collectSupersededChunkDocIds, collectWipeTargetDocIds, and mergeProfileDocsForSync handle colChunkPrefix safely (B9)', () => {
+  const superseded = KirokuEngine.collectSupersededChunkDocIds({
+    uid: 'u7',
+    activePrefix: 'prof_col_u7_r5000_',
+    newChunkCount: 2,
+    prevPrefix: 'prof_col_u7_r4000_',
+    prevChunkCount: 3,
+    discoveredChunkDocIds: ['prof_col_u7_0', 'prof_col_u7_r4000_0', 'prof_col_u7_r5000_0', 'prof_u7']
+  });
+  assert.equal(superseded.includes('prof_col_u7_r5000_0'), false);
+  assert.equal(superseded.includes('prof_col_u7_r5000_1'), false);
+  assert.equal(superseded.includes('prof_u7'), false);
+  assert.equal(superseded.includes('prof_col_u7_0'), true);
+  assert.equal(superseded.includes('prof_col_u7_r4000_0'), true);
+  assert.equal(superseded.includes('prof_col_u7_r4000_2'), true);
+
+  const wipeIds = KirokuEngine.collectWipeTargetDocIds({
+    uid: 'u7',
+    chunkCount: 2,
+    chunkPrefix: 'prof_col_u7_r5000_',
+    queriedDocIds: [],
+    localItems: []
+  });
+  assert.equal(wipeIds.includes('prof_col_u7_r5000_0'), true);
+  assert.equal(wipeIds.includes('prof_col_u7_0'), true);
+
+  const merged = KirokuEngine.mergeProfileDocsForSync(
+    { name: 'LocalDirty', colChunkPrefix: 'prof_col_u7_r4000_' },
+    { colStorageV2: true, colChunkPrefix: 'prof_col_u7_r5000_', colChunkCount: 2, colRev: 5000 },
+    { hasLocalDirtyProf: true }
+  );
+  assert.equal(merged.profile.name, 'LocalDirty');
+  assert.equal(merged.profile.colChunkPrefix, 'prof_col_u7_r5000_');
+  assert.equal(merged.profile.colRev, 5000);
+});
+
+test('isRasterBase64DataUrl, parseBase64ImageDataUrl, and computeMediaFingerprintHex validate raster images while skipping SVGs and URLs (B10)', () => {
+  const sampleJpg = 'data:image/jpeg;base64,' + Buffer.from('ABCD'.repeat(50)).toString('base64');
+  const sampleWebp = 'data:image/webp;base64,' + Buffer.from('WXYZ'.repeat(50)).toString('base64');
+  const svgFall = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"></svg>';
+
+  assert.equal(KirokuEngine.isRasterBase64DataUrl(sampleJpg), true);
+  assert.equal(KirokuEngine.isRasterBase64DataUrl(sampleWebp), true);
+  assert.equal(KirokuEngine.isRasterBase64DataUrl(svgFall, 10), false);
+  assert.equal(KirokuEngine.isRasterBase64DataUrl('https://firebasestorage.googleapis.com/v0/b/b/o/p?alt=media'), false);
+  assert.equal(KirokuEngine.isRasterBase64DataUrl('data:image/jpeg;base64,abc', 256), false);
+
+  const parsed = KirokuEngine.parseBase64ImageDataUrl(sampleJpg);
+  assert.ok(parsed);
+  assert.equal(parsed.mimeType, 'image/jpeg');
+  assert.equal(parsed.ext, 'jpg');
+  assert.equal(parsed.estimatedBytes, 200);
+
+  const parsedWebp = KirokuEngine.parseBase64ImageDataUrl(sampleWebp);
+  assert.equal(parsedWebp?.mimeType, 'image/webp');
+  assert.equal(parsedWebp?.ext, 'webp');
+
+  const fp1 = KirokuEngine.computeMediaFingerprintHex(sampleJpg);
+  const fp2 = KirokuEngine.computeMediaFingerprintHex(sampleJpg);
+  const fp3 = KirokuEngine.computeMediaFingerprintHex(sampleWebp);
+  assert.equal(fp1, fp2);
+  assert.notEqual(fp1, fp3);
+});
+
+test('buildFirebaseStorageMediaPath, buildFirebaseStorageDownloadUrl, and extractFirebaseStorageObjectPath isolate paths per uid and round-trip cleanly (B10)', () => {
+  const bucket = 'mymediatracker-6e179.firebasestorage.app';
+  const coverPath = KirokuEngine.buildFirebaseStorageMediaPath({
+    uid: 'user_123',
+    kind: 'profile_cover',
+    ext: 'jpg',
+    fingerprint: 'abcd1234',
+  });
+  const posterPath = KirokuEngine.buildFirebaseStorageMediaPath({
+    uid: 'user_123',
+    kind: 'poster',
+    itemId: '991/bad',
+    ext: 'webp',
+    fingerprint: 'ef5678',
+  });
+  assert.equal(coverPath, 'users/user_123/profile/cover_abcd1234.jpg');
+  assert.equal(posterPath, 'users/user_123/posters/991_bad_ef5678.webp');
+
+  const url = KirokuEngine.buildFirebaseStorageDownloadUrl(bucket, posterPath, 'tok-uuid-1');
+  assert.equal(
+    url,
+    'https://firebasestorage.googleapis.com/v0/b/mymediatracker-6e179.firebasestorage.app/o/users%2Fuser_123%2Fposters%2F991_bad_ef5678.webp?alt=media&token=tok-uuid-1'
+  );
+
+  const extracted = KirokuEngine.extractFirebaseStorageObjectPath(url, bucket);
+  assert.deepEqual(extracted, { bucket, path: posterPath });
+  assert.equal(KirokuEngine.extractFirebaseStorageObjectPath(url, 'other-bucket.appspot.com'), null);
+  assert.deepEqual(
+    KirokuEngine.extractFirebaseStorageObjectPath(`gs://${bucket}/${coverPath}`, bucket),
+    { bucket, path: coverPath }
+  );
+});
+
+test('collectOwnedFirebaseStoragePaths, collectSupersededStorageUrls, and storage.rules isolate ownership and block invalid uploads (B10)', () => {
+  const bucket = 'mymediatracker-6e179.firebasestorage.app';
+  const cover1 = KirokuEngine.buildFirebaseStorageDownloadUrl(bucket, 'users/u1/profile/cover_old.jpg', 't1');
+  const cover2 = KirokuEngine.buildFirebaseStorageDownloadUrl(bucket, 'users/u1/profile/cover_new.jpg', 't2');
+  const avatar1 = KirokuEngine.buildFirebaseStorageDownloadUrl(bucket, 'users/u1/profile/avatar_a1.jpg', 't3');
+  const poster1 = KirokuEngine.buildFirebaseStorageDownloadUrl(bucket, 'users/u1/posters/10_p1.jpg', 't4');
+  const foreignPoster = KirokuEngine.buildFirebaseStorageDownloadUrl(bucket, 'users/other_uid/posters/99_p9.jpg', 't5');
+
+  const owned = KirokuEngine.collectOwnedFirebaseStoragePaths(
+    [{ id: 10, poster: poster1, posterFallbacks: [foreignPoster] }],
+    { cover: cover2, avatar: avatar1 },
+    'u1',
+    bucket
+  );
+  assert.deepEqual(owned.sort(), [
+    'users/u1/posters/10_p1.jpg',
+    'users/u1/profile/avatar_a1.jpg',
+    'users/u1/profile/cover_new.jpg',
+  ]);
+
+  const superseded = KirokuEngine.collectSupersededStorageUrls(
+    [cover1, avatar1, foreignPoster],
+    [cover2, avatar1],
+    'u1',
+    bucket
+  );
+  assert.deepEqual(superseded, [cover1]);
+
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const storageRules = fs.readFileSync(path.join(rootDir, 'storage.rules'), 'utf8');
+  assert.match(storageRules, /match \/users\/\{userId\}\/\{allPaths=\*\*\}/);
+  assert.match(storageRules, /request\.auth\.uid == userId/);
+  assert.match(storageRules, /request\.resource\.size <= 2 \* 1024 \* 1024/);
+  assert.match(storageRules, /contentType\.matches\('image\/\(jpeg\|jpg\|png\|webp\|gif\|avif\|bmp\)'\)/);
+});
+
+test('countDirtyItemsPure and buildSyncIndicatorRenderSignature handle edge cases and badge clamping (B11)', () => {
+  assert.equal(KirokuEngine.countDirtyItemsPure(null as any), 0);
+  assert.equal(KirokuEngine.countDirtyItemsPure([]), 0);
+  assert.equal(
+    KirokuEngine.countDirtyItemsPure([
+      { id: 1, dirty: true },
+      { id: 2, dirty: false },
+      null,
+      { id: 3, dirty: 1 },
+      { id: 4 },
+    ]),
+    2
+  );
+
+  const s1 = KirokuEngine.buildSyncIndicatorRenderSignature({
+    cls: 'sync warn clickable has-cnt',
+    icon: '⏳',
+    label: 'Отправить (3)',
+    mobileBadgeCount: 3,
+    tooltip: 'Подсказка',
+    action: 'flush_pending',
+  });
+  const s2 = KirokuEngine.buildSyncIndicatorRenderSignature({
+    cls: 'sync warn clickable has-cnt',
+    icon: '⏳',
+    label: 'Отправить (3)',
+    mobileBadgeCount: 3,
+    tooltip: 'Подсказка',
+    action: 'flush_pending',
+  });
+  assert.equal(s1, s2);
+
+  const s120 = KirokuEngine.buildSyncIndicatorRenderSignature({
+    cls: 'sync warn clickable has-cnt',
+    icon: '⏳',
+    label: 'Отправить (120)',
+    mobileBadgeCount: 120,
+    tooltip: 'Подсказка',
+    action: 'flush_pending',
+  });
+  const s999 = KirokuEngine.buildSyncIndicatorRenderSignature({
+    cls: 'sync warn clickable has-cnt',
+    icon: '⏳',
+    label: 'Отправить (120)',
+    mobileBadgeCount: 999,
+    tooltip: 'Подсказка',
+    action: 'flush_pending',
+  });
+  assert.equal(s120, s999);
+  assert.ok(s120.includes('\x1f99+\x1f'));
+  assert.notEqual(s1, s120);
+});
+
+test('resolveCloudStatusBannerState produces deterministic render signatures across all cloud/local/dismissed states (B11)', () => {
+  const noUser = KirokuEngine.resolveCloudStatusBannerState({ hasUser: false });
+  assert.equal(noUser.visible, false);
+  assert.equal(noUser.renderSig, 'hidden');
+
+  const localState = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isLocal: true,
+    itemsCount: 12,
+    canFlush: true,
+    canBackup: true,
+  });
+  assert.equal(localState.visible, true);
+  assert.equal(localState.mode, 'is-local');
+  assert.equal(localState.dismissKey, 'local');
+  assert.equal(localState.showBackup, true);
+  assert.equal(localState.showDismiss, true);
+  assert.equal(localState.showFlush, false);
+
+  const dismissedLocal = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isLocal: true,
+    itemsCount: 12,
+    dismissedKey: 'local',
+    canFlush: true,
+    canBackup: true,
+  });
+  assert.equal(dismissedLocal.visible, false);
+  assert.equal(dismissedLocal.renderSig, 'hidden');
+
+  const loadingState = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isAuthOrInitialLoading: true,
+    itemsCount: 5,
+    canFlush: true,
+    canBackup: true,
+  });
+  assert.equal(loadingState.visible, true);
+  assert.equal(loadingState.dismissKey, 'initial_loading');
+  assert.equal(loadingState.showBackup, false);
+  assert.equal(loadingState.showDismiss, false);
+
+  const quotaState = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isQuotaBlocked: true,
+    cloudAccessError: 'resource-exhausted',
+    cloudQuotaBlockedUntil: 1200000,
+    itemsCount: 40,
+    pendingTotal: 2,
+    pendingBreakdown: '2 тайтла',
+    canFlush: true,
+    canBackup: true,
+  });
+  assert.equal(quotaState.visible, true);
+  assert.equal(quotaState.mode, 'is-quota');
+  assert.equal(quotaState.showRetry, true);
+  assert.equal(quotaState.showBackup, true);
+  assert.match(quotaState.desc, /40 тайтлов/);
+  assert.match(quotaState.desc, /2 \(2 тайтла\)/);
+
+  const offlineState = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isOnline: false,
+    itemsCount: 0,
+    pendingTotal: 1,
+    canFlush: false,
+    canBackup: true,
+  });
+  assert.equal(offlineState.visible, true);
+  assert.equal(offlineState.mode, 'is-offline');
+  assert.equal(offlineState.showRetry, false);
+  assert.equal(offlineState.showBackup, false);
+  assert.equal(offlineState.showDismiss, false);
+
+  const pendingState = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isOnline: true,
+    itemsCount: 10,
+    pendingTotal: 3,
+    pendingBreakdown: '3 тайтла',
+    canFlush: true,
+    canBackup: true,
+  });
+  assert.equal(pendingState.visible, true);
+  assert.equal(pendingState.mode, 'is-pending');
+  assert.equal(pendingState.showFlush, true);
+  assert.equal(pendingState.showDismiss, true);
+
+  const cleanOnline = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isOnline: true,
+    itemsCount: 10,
+    pendingTotal: 0,
+    canFlush: true,
+    canBackup: true,
+  });
+  assert.equal(cleanOnline.visible, false);
+  assert.equal(cleanOnline.renderSig, 'hidden');
+});
+
+test('B12: resolveMassReplaceAvailability explains offline/quota/auth blocks and gates Скачать копию availability', () => {
+  const nowMs = 1_700_000_000_000;
+
+  const localAllowed = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: false,
+    isOnline: false,
+    isQuotaBlocked: true,
+    itemsCount: 5,
+    nowMs,
+  });
+  assert.equal(localAllowed.available, true);
+  assert.equal(localAllowed.reasonCode, 'ok');
+  assert.equal(localAllowed.canDownloadCopy, true);
+  assert.equal(localAllowed.downloadLabel, '⬇ Скачать копию');
+
+  const cloudAllowed = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: true,
+    isOnline: true,
+    isOfflineFallback: false,
+    isQuotaBlocked: false,
+    itemsCount: 12,
+    nowMs,
+  });
+  assert.equal(cloudAllowed.available, true);
+  assert.equal(cloudAllowed.reasonCode, 'ok');
+  assert.equal(cloudAllowed.title, '');
+
+  const quotaBlocked = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: true,
+    isOnline: true,
+    isQuotaBlocked: true,
+    quotaBlockedUntil: nowMs + 10 * 60_000,
+    cloudAccessError: 'resource-exhausted',
+    itemsCount: 25,
+    nowMs,
+  });
+  assert.equal(quotaBlocked.available, false);
+  assert.equal(quotaBlocked.reasonCode, 'quota');
+  assert.match(quotaBlocked.title, /исчерпан лимит Firebase/i);
+  assert.match(quotaBlocked.message, /пауза повтора ~10 мин\./);
+  assert.match(quotaBlocked.toastMessage, /~10 мин\./);
+  assert.equal(quotaBlocked.canDownloadCopy, true);
+
+  const quotaFallbackHint = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: true,
+    isOnline: true,
+    cloudAccessError: 'resource-exhausted',
+    itemsCount: 3,
+    nowMs,
+  });
+  assert.equal(quotaFallbackHint.available, false);
+  assert.equal(quotaFallbackHint.reasonCode, 'quota');
+  assert.match(quotaFallbackHint.message, /10:00–11:00 МСК/);
+
+  const offlineBlocked = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: true,
+    isOnline: false,
+    isOfflineFallback: false,
+    itemsCount: 8,
+    nowMs,
+  });
+  assert.equal(offlineBlocked.available, false);
+  assert.equal(offlineBlocked.reasonCode, 'offline');
+  assert.match(offlineBlocked.title, /нет подключения к интернету/);
+  assert.match(offlineBlocked.toastMessage, /нет подключения к интернету/);
+  assert.equal(offlineBlocked.canDownloadCopy, true);
+
+  const fallbackBlocked = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: true,
+    isOnline: true,
+    isOfflineFallback: true,
+    itemsCount: 4,
+    nowMs,
+  });
+  assert.equal(fallbackBlocked.available, false);
+  assert.equal(fallbackBlocked.reasonCode, 'offline_fallback');
+  assert.match(fallbackBlocked.title, /нет связи с сервером Firebase/);
+  assert.equal(fallbackBlocked.canDownloadCopy, true);
+
+  const noAuthBlocked = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: false,
+    isOnline: true,
+    isOfflineFallback: false,
+    itemsCount: 0,
+    nowMs,
+  });
+  assert.equal(noAuthBlocked.available, false);
+  assert.equal(noAuthBlocked.reasonCode, 'no_auth');
+  assert.match(noAuthBlocked.title, /облачная сессия ещё не активна/);
+  assert.equal(noAuthBlocked.canDownloadCopy, false);
+});
 
 

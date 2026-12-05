@@ -41,6 +41,44 @@ declare const KirokuEngine: Record<string, any> & {
     allowSafetyShrink: boolean;
   };
   pickFresherLocalItems?: (opts: any) => { items: any[]; source?: string };
+  resolveAddModalReturnTarget?: (...args: any[]) => any;
+  isRasterBase64DataUrl?: (val: any, minLength?: number) => boolean;
+  parseBase64ImageDataUrl?: (dataUrl: string) => { mimeType: string; ext: string; base64Body: string; estimatedBytes: number } | null;
+  computeMediaFingerprintHex?: (rawStr: string) => string;
+  buildFirebaseStorageMediaPath?: (opts: any) => string;
+  buildFirebaseStorageDownloadUrl?: (bucket: string, objectPath: string, downloadToken?: string) => string;
+  extractFirebaseStorageObjectPath?: (rawUrl: string, expectedBucket?: string) => { bucket: string; path: string } | null;
+  collectOwnedFirebaseStoragePaths?: (itemsList: any[], profObj: any, uid: string, expectedBucket?: string) => string[];
+  collectSupersededStorageUrls?: (prevUrls: any[], activeUrls: any[], uid: string, expectedBucket?: string) => string[];
+  decodeBase64BodyToUint8Array?: (base64Body: string) => Uint8Array;
+  extractStorageDownloadUrlFromMeta?: (meta: any, fallbackBucket: string, fallbackPath: string) => string;
+  collectBase64MediaUploadTasks?: (itemsList: any[], minLength?: number) => any[];
+  applyUploadedMediaUrlToItems?: (task: any, uploadedUrl: string, liveById?: Map<string, any> | null, minLength?: number) => void;
+  collectItemsWithRasterBase64Media?: (itemsList: any[], minLength?: number) => any[];
+  countDirtyItemsPure?: (list: any[]) => number;
+  buildSyncIndicatorRenderSignature?: (uiState: any) => string;
+  resolveCloudStatusBannerState?: (opts: any) => {
+    visible: boolean;
+    mode: string;
+    dismissKey: string;
+    title: string;
+    desc: string;
+    showFlush: boolean;
+    showRetry: boolean;
+    showBackup: boolean;
+    showDismiss: boolean;
+    renderSig: string;
+  };
+  resolveMassReplaceAvailability?: (params?: any) => {
+    available: boolean;
+    reasonCode: string;
+    shortReason: string;
+    title: string;
+    message: string;
+    toastMessage: string;
+    canDownloadCopy: boolean;
+    downloadLabel: string;
+  };
 };
 
 interface Window {
@@ -59,6 +97,8 @@ interface Window {
   startApp?: () => void;
   refreshDataModalTimestamps?: () => void;
   scheduleWeeklyBackupCheck?: (delayMs?: number) => void;
+  deleteAllUserFirebaseStorageObjects?: (uid: string, itemsList?: any[], profObj?: any) => Promise<number>;
+  invalidateDirtyItemsCache?: () => void;
 }
 
 // Firebase SDK globals assigned dynamically onto window by index.html bootstrap
@@ -78,7 +118,7 @@ declare function getActiveTmdbKey(): string;
 declare function hideModalElement(el: HTMLElement | null): void;
 declare function hasExternalCatalogId(item: any): boolean;
 declare function same(a: any, b: any): boolean;
-declare function toast(msg: string, isErr?: boolean): void;
+declare function toast(msg: string, isErr?: boolean, act?: { label: string; fn: () => void } | null): void;
 declare function quickAdd(item: any, status?: string): Promise<any>;
 declare function cloudSave(item: any, opts?: any): void;
 declare function profCloud(skipCustomLists?: boolean): void;

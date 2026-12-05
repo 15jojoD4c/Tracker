@@ -399,6 +399,89 @@ function createPreOpSnapshotOfferElement(snapshotState) {
   return box;
 }
 
+function getMassReplaceAvailability() {
+  const isCloudUser = Boolean(user && !user.isLocal);
+  const hasAuthUser = Boolean(typeof auth !== 'undefined' && auth && auth.currentUser);
+  const isQuotaBlocked = Boolean(typeof isCloudQuotaBlocked === 'function' && isCloudQuotaBlocked());
+  const quotaBlockedUntilVal = typeof cloudQuotaBlockedUntil !== 'undefined' ? Number(cloudQuotaBlockedUntil || 0) : 0;
+  const errStr = typeof cloudAccessError !== 'undefined' ? String(cloudAccessError || '') : '';
+  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveMassReplaceAvailability === 'function') {
+    return KirokuEngine.resolveMassReplaceAvailability({
+      isCloudUser,
+      hasAuthUser,
+      isOnline: navigator.onLine,
+      isOfflineFallback: Boolean(window.__FIREBASE_OFFLINE_FALLBACK),
+      isQuotaBlocked,
+      quotaBlockedUntil: quotaBlockedUntilVal,
+      cloudAccessError: errStr,
+      itemsCount: Array.isArray(items) ? items.length : 0,
+      nowMs: Date.now()
+    });
+  }
+  const blocked = isCloudUser && (!hasAuthUser || (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()));
+  return {
+    available: !blocked,
+    reasonCode: blocked ? (!navigator.onLine ? 'offline' : (isQuotaBlocked ? 'quota' : 'offline_fallback')) : 'ok',
+    shortReason: blocked ? (!navigator.onLine ? 'нет подключения к интернету' : (isQuotaBlocked ? 'исчерпан лимит Firebase (квота)' : 'нет связи с сервером Firebase')) : '',
+    title: blocked ? '⛔ Массовая замена недоступна' : '',
+    message: blocked ? 'Полная замена коллекции доступна только при активном подключении к облаку. Скачай копию текущей коллекции на устройство.' : '',
+    toastMessage: blocked ? 'Массовая замена недоступна: нет сети или исчерпан лимит Firebase.' : '',
+    canDownloadCopy: Array.isArray(items) && items.length > 0,
+    downloadLabel: '⬇ Скачать копию'
+  };
+}
+window.getMassReplaceAvailability = getMassReplaceAvailability;
+
+function triggerMassReplaceCopyDownload(snapshotState = null) {
+  if (snapshotState && snapshotState.json) {
+    return downloadPreOpJsonSnapshot(snapshotState);
+  }
+  if (Array.isArray(items) && items.length && typeof window.exportData === 'function') {
+    window.exportData();
+    return true;
+  }
+  return false;
+}
+
+function createMassReplaceBlockedNoticeElement(status, snapshotState = null, onSwitchToAdd = null) {
+  if (!status || status.available) return null;
+  const isDownloaded = Boolean(snapshotState && snapshotState.downloaded);
+  const box = el('div', 'mass-replace-blocked-box' + (isDownloaded ? ' is-downloaded' : ''));
+  box.setAttribute('role', 'alert');
+
+  const head = el('div', 'mass-replace-blocked-head');
+  const titleEl = el('div', 'mass-replace-blocked-title', status.title || '⛔ Массовая замена недоступна');
+  head.append(titleEl);
+
+  const descEl = el('div', 'mass-replace-blocked-desc', status.message || '');
+  box.append(head, descEl);
+
+  const actions = el('div', 'mass-replace-blocked-actions');
+  if (status.canDownloadCopy) {
+    const dlBtn = el(
+      'button',
+      'btn mass-replace-copy-btn',
+      isDownloaded ? '✓ Копия скачана (.json)' : (status.downloadLabel || '⬇ Скачать копию')
+    );
+    dlBtn.type = 'button';
+    dlBtn.onclick = () => {
+      if (triggerMassReplaceCopyDownload(snapshotState)) {
+        box.classList.add('is-downloaded');
+        dlBtn.textContent = '✓ Копия скачана (.json)';
+      }
+    };
+    actions.append(dlBtn);
+  }
+  if (typeof onSwitchToAdd === 'function') {
+    const switchBtn = el('button', 'btn btn-s', '➕ Добавить недостающие');
+    switchBtn.type = 'button';
+    switchBtn.onclick = () => onSwitchToAdd();
+    actions.append(switchBtn);
+  }
+  if (actions.children.length) box.append(actions);
+  return box;
+}
+
 async function maybeRunWeeklyAutoBackup() {
   if (_weeklyBackupInFlight) return _weeklyBackupInFlight;
   const runPromise = (async () => {
@@ -595,6 +678,7 @@ async function batchSaveItems(listToSave, opts = {}) {
         : Number(it.updatedAt || 0) === Number(committedTs || 0);
       if (canClear) delete it.dirty;
     });
+    window.invalidateDirtyItemsCache?.();
   };
 
   try {
@@ -871,11 +955,13 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   const preReplaceSnapshot = items.length ? preparePreOperationJsonSnapshot('import_replace') : null;
 
   let overrideCategory = '';
+  let onNetChangeHandler = null;
   const confirmed = await dlgOpen(() => {
     const body = $('dlgBody');
     body.replaceChildren();
 
     const modeWrap = el('div');
+    const massReplaceBlockSlot = el('div');
     const snapshotSlot = el('div');
     const catRow = el('div', 'row');
     catRow.style.cssText = 'justify-content:space-between;background:var(--inp);padding:8px 10px;border-radius:10px;border:1px solid var(--bd);font-size:13px';
@@ -906,6 +992,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     const listWrap = el('div');
     listWrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
 
+    let syncModeBtnsFn = null;
     const paintImportPreviewState = () => {
       diff = runDiffForMode(effectiveReplaceAll);
       if (overrideCategory) {
@@ -914,6 +1001,9 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
           if (overrideCategory === 'Манга' && !x.subKind) x.subKind = 'Манга';
         });
       }
+      const massStatus = effectiveReplaceAll ? getMassReplaceAvailability() : { available: true, shortReason: '', canDownloadCopy: false };
+      const massBlocked = Boolean(effectiveReplaceAll && !massStatus.available);
+
       const warnPrefix = (!effectiveReplaceAll && sameFileWarn) ? sameFileWarn : '';
       const modeIntro = effectiveReplaceAll
         ? `⚠ Режим ЗАМЕНЫ: все текущие тайтлы (${items.length} шт.) будут заменены содержимым импорта.\n`
@@ -927,12 +1017,28 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
 
       const okBtn = $('dlgOk');
       if (okBtn) {
-        okBtn.textContent = effectiveReplaceAll ? 'Заменить коллекцию' : `Импортировать (${diff.toAdd.length})`;
+        okBtn.disabled = massBlocked;
+        okBtn.title = massBlocked ? massStatus.shortReason : '';
+        okBtn.textContent = massBlocked
+          ? 'Заменить коллекцию (недоступно)'
+          : (effectiveReplaceAll ? 'Заменить коллекцию' : `Импортировать (${diff.toAdd.length})`);
         okBtn.className = 'btn' + (effectiveReplaceAll ? ' btn-d' : '');
       }
 
+      massReplaceBlockSlot.replaceChildren();
       snapshotSlot.replaceChildren();
-      if (effectiveReplaceAll && preReplaceSnapshot && preReplaceSnapshot.available) {
+      if (massBlocked) {
+        const blockedEl = createMassReplaceBlockedNoticeElement(
+          massStatus,
+          preReplaceSnapshot,
+          canToggleReplaceMode ? () => {
+            effectiveReplaceAll = false;
+            if (syncModeBtnsFn) syncModeBtnsFn();
+            paintImportPreviewState();
+          } : null
+        );
+        if (blockedEl) massReplaceBlockSlot.append(blockedEl);
+      } else if (effectiveReplaceAll && preReplaceSnapshot && preReplaceSnapshot.available) {
         const offerEl = createPreOpSnapshotOfferElement(preReplaceSnapshot);
         if (offerEl) snapshotSlot.append(offerEl);
       }
@@ -967,30 +1073,39 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       const optReplace = el('button', 'btn btn-s', '⚠ Заменить всю коллекцию');
       optAdd.type = 'button';
       optReplace.type = 'button';
-      const syncModeBtns = () => {
+      syncModeBtnsFn = () => {
         optAdd.classList.toggle('on', !effectiveReplaceAll);
         optReplace.classList.toggle('on', effectiveReplaceAll);
       };
       optAdd.onclick = () => {
         if (!effectiveReplaceAll) return;
         effectiveReplaceAll = false;
-        syncModeBtns();
+        syncModeBtnsFn();
         paintImportPreviewState();
       };
       optReplace.onclick = () => {
         if (effectiveReplaceAll) return;
         effectiveReplaceAll = true;
-        syncModeBtns();
+        syncModeBtnsFn();
         paintImportPreviewState();
       };
-      syncModeBtns();
+      syncModeBtnsFn();
       modeWrap.append(optAdd, optReplace);
       body.append(modeWrap);
     }
 
-    body.append(snapshotSlot, catRow, listWrap);
+    body.append(massReplaceBlockSlot, snapshotSlot, catRow, listWrap);
     paintImportPreviewState();
-  }, effectiveReplaceAll ? 'Заменить коллекцию' : `Импортировать (${diff.toAdd.length})`, effectiveReplaceAll, () => true);
+    onNetChangeHandler = () => paintImportPreviewState();
+    window.addEventListener('online', onNetChangeHandler);
+    window.addEventListener('offline', onNetChangeHandler);
+  }, effectiveReplaceAll ? 'Заменить коллекцию' : `Импортировать (${diff.toAdd.length})`, effectiveReplaceAll, () => true).finally(() => {
+    if (onNetChangeHandler) {
+      window.removeEventListener('online', onNetChangeHandler);
+      window.removeEventListener('offline', onNetChangeHandler);
+      onNetChangeHandler = null;
+    }
+  });
 
   if (!confirmed) return;
   replaceAll = effectiveReplaceAll;
@@ -1014,6 +1129,21 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     }
     toast('Новых записей для добавления нет — все тайтлы уже есть в коллекции.');
     return;
+  }
+
+  if (replaceAll && user && !user.isLocal) {
+    const massCheck = getMassReplaceAvailability();
+    const blockedPreExec = Boolean(!massCheck.available || (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()));
+    if (blockedPreExec) {
+      toast(
+        massCheck.toastMessage || 'Массовая замена недоступна: нет подключения к сети или исчерпан лимит Firebase.',
+        true,
+        massCheck.canDownloadCopy
+          ? { label: massCheck.downloadLabel || '⬇ Скачать копию', fn: () => triggerMassReplaceCopyDownload(preReplaceSnapshot) }
+          : null
+      );
+      return;
+    }
   }
 
   if (replaceAll && items.length) {
@@ -1060,12 +1190,13 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
 
   // Этап 1 п.2 и п.3: Единый путь сохранения через чанки (при isChunkStorageEnabled) или legacy-документы, с откатом при ошибке
   let deferredChunkImport = false;
-  if (user && !user.isLocal && auth.currentUser) {
-    if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-      const saveAsLocalDirty = [...finalAdd, ...enrichedExisting];
-      saveAsLocalDirty.forEach(it => { it.dirty = true; });
-      try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+  if (user && !user.isLocal) {
+    const execMassStatus = replaceAll ? getMassReplaceAvailability() : null;
+    if (!auth.currentUser || (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) || (execMassStatus && !execMassStatus.available)) {
       if (!replaceAll) {
+        const saveAsLocalDirty = [...finalAdd, ...enrichedExisting];
+        saveAsLocalDirty.forEach(it => { it.dirty = true; });
+        try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
         if (enrichedExisting.length) applyEnrichedCopiesToMainCollection();
         items = deduplicateListByIdAndCleanupCloud([...items, ...finalAdd], false);
         saveLocalItems();
@@ -1075,7 +1206,14 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
         toast(`Импортировано локально (${finalAdd.length} шт.) — облако сейчас недоступно, записи отправятся при синхронизации.`);
         return;
       }
-      toast('Массовая замена коллекции недоступна, пока исчерпан лимит Firebase или нет сети.', true);
+      const blockedStatus = execMassStatus || getMassReplaceAvailability();
+      toast(
+        blockedStatus.toastMessage || 'Массовая замена недоступна: нет сети или исчерпан лимит Firebase.',
+        true,
+        blockedStatus.canDownloadCopy
+          ? { label: blockedStatus.downloadLabel || '⬇ Скачать копию', fn: () => triggerMassReplaceCopyDownload(preReplaceSnapshot) }
+          : null
+      );
       return;
     }
 
@@ -1113,11 +1251,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
             });
           } catch (e) {}
 
-          const plannedChunksCount = (typeof KirokuEngine !== 'undefined' && KirokuEngine.packCollectionChunks)
-            ? KirokuEngine.packCollectionChunks(nextCollectionPreview).length
-            : 0;
-          const keepChunkIds = new Set(Array.from({ length: plannedChunksCount }, (_, idx) => `prof_col_${user.uid}_${idx}`));
-          extraOldChunkDocIds = discoveredChunkDocs.filter(dId => !keepChunkIds.has(dId));
+          extraOldChunkDocIds = discoveredChunkDocs;
 
           legacyToDelete = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planPostWriteDeleteDocIds === 'function')
             ? KirokuEngine.planPostWriteDeleteDocIds({
@@ -1132,6 +1266,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
           throwOnError: replaceAll,
           forceAllowOverwrite: replaceAll,
           explicitEmptyAllowed: replaceAll && nextCollectionPreview.length === 0,
+          transactionalChunkReplace: replaceAll,
           extraOldChunkDocIds
         });
         const cleanupLegacyAfterChunkWrite = async () => {
@@ -1298,7 +1433,17 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       items = prevItemsSnapshot;
       saveLocalItems();
       refresh();
-      toast('Импорт отменён — ошибка записи в облако: ' + (cloudErr.code || cloudErr.message), true);
+      const failMassStatus = replaceAll ? getMassReplaceAvailability() : null;
+      const failMsg = (failMassStatus && !failMassStatus.available)
+        ? failMassStatus.toastMessage
+        : ('Импорт отменён — ошибка записи в облако: ' + (cloudErr.code || cloudErr.message));
+      toast(
+        failMsg,
+        true,
+        (replaceAll && items.length)
+          ? { label: '⬇ Скачать копию', fn: () => triggerMassReplaceCopyDownload(preReplaceSnapshot) }
+          : null
+      );
       return;
     }
   }
@@ -1350,6 +1495,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     setTimeout(() => startCatalogLinkingForList(unlinkedNew, false), 900);
   }
 }
+window.previewAndExecuteImport = previewAndExecuteImport;
 
 // Загрузка JSON-бэкапа
 window.importData = e => {
@@ -7251,10 +7397,15 @@ async function wipeAllUserDataFromFirestore(targetUid) {
     }
   };
 
+  if (typeof window.deleteAllUserFirebaseStorageObjects === 'function') {
+    try { await window.deleteAllUserFirebaseStorageObjects(targetUid, items, prof); } catch (e) {}
+  }
+
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.executeStrictCloudWipe === 'function') {
     const res = await KirokuEngine.executeStrictCloudWipe({
       uid: targetUid,
       chunkCount: Number(prof?.colChunkCount) || 0,
+      chunkPrefix: prof?.colChunkPrefix || '',
       localItems: items,
       queryOwnServerDocs,
       deleteDocIdsInBatches
@@ -7270,7 +7421,11 @@ async function wipeAllUserDataFromFirestore(targetUid) {
   }
   const docIds = new Set(['prof_' + targetUid, 'prof_rucache_' + targetUid]);
   const maxChunks = Math.max(Number(prof?.colChunkCount) || 0, 6);
-  for (let i = 0; i < maxChunks; i++) docIds.add(`prof_col_${targetUid}_${i}`);
+  const activeChunkPref = prof?.colChunkPrefix ? String(prof.colChunkPrefix) : '';
+  for (let i = 0; i < maxChunks; i++) {
+    docIds.add(`prof_col_${targetUid}_${i}`);
+    if (activeChunkPref && activeChunkPref.startsWith(`prof_col_${targetUid}_`)) docIds.add(`${activeChunkPref}${i}`);
+  }
   initialRes.docIds.forEach(id => docIds.add(id));
   const allIds = [...docIds];
   await deleteDocIdsInBatches(allIds);
@@ -9133,6 +9288,7 @@ function flushOnPageExit(reason = 'hidden') {
                   : Number(it.updatedAt || 0) === Number(ts || 0);
                 if (canClear) delete it.dirty;
               });
+              window.invalidateDirtyItemsCache?.();
             }
             if (typeof flushLocalItemsNow === 'function') flushLocalItemsNow(false);
           } catch (err) {

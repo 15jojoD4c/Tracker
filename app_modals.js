@@ -3011,3 +3011,166 @@ $('deleteItemBtn').onclick = async () => {
   if (!(await uiConfirm('Точно удалить этот тайтл из коллекции?', 'Удалить', true))) return;
   const id = curId; closeAll(); removeItem(id, true);
 };
+
+function showLogoutPreFlightDialog(plan, pendingCounts) {
+  return new Promise(resolve => {
+    if (dlgDone) dlgDone(null);
+    const m = $('dlgModal');
+    const okBtn = $('dlgOk');
+    const cancelBtn = $('dlgCancel');
+    let settled = false;
+    const done = val => {
+      if (dlgDone !== done || settled) return;
+      settled = true;
+      dlgDone = null;
+      if (okBtn) okBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      hideModalElement(m);
+      resolve(val);
+    };
+    dlgDone = done;
+
+    const titleEl = $('dlgTitle');
+    const textEl = $('dlgText');
+    const bodyEl = $('dlgBody');
+    bodyEl.replaceChildren();
+
+    if (okBtn) { okBtn.style.display = ''; okBtn.disabled = false; }
+    if (cancelBtn) { cancelBtn.style.display = ''; cancelBtn.disabled = false; cancelBtn.textContent = 'Отмена'; }
+
+    const wipeWrap = el('label', null);
+    wipeWrap.style.cssText = 'display:flex;flex-wrap:nowrap;gap:10px;align-items:flex-start;cursor:pointer;font-size:13px;line-height:1.4;user-select:none';
+    const wipeChk = document.createElement('input');
+    wipeChk.type = 'checkbox';
+    wipeChk.id = 'logoutWipeLocalChk';
+    wipeChk.style.cssText = 'margin:2px 0 0;flex-shrink:0;width:16px;height:16px';
+    const wipeText = el('span', null, plan.mode === 'local_confirm'
+      ? 'Стереть локальную коллекцию и настройки на этом устройстве'
+      : 'Стереть локальный кэш этого аккаунта на данном устройстве (для общего ПК/телефона)');
+    wipeText.style.cssText = 'flex:1;min-width:0';
+    wipeWrap.append(wipeChk, wipeText);
+
+    const statusBox = el('div', 'meta');
+    statusBox.id = 'logoutSyncStatus';
+    statusBox.style.cssText = 'display:none;font-size:12.5px;line-height:1.45;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
+
+    const extraRow = el('div', 'row');
+    extraRow.style.cssText = 'gap:8px;flex-wrap:wrap';
+
+    let backupBtn = null;
+    if (plan.canDownloadBackup && typeof window.exportData === 'function') {
+      backupBtn = el('button', 'btn btn-s', '💾 Скачать бэкап (JSON)');
+      backupBtn.type = 'button';
+      backupBtn.onclick = () => {
+        try {
+          window.exportData();
+          statusBox.style.display = 'block';
+          statusBox.style.color = 'var(--ok, #4ade80)';
+          statusBox.textContent = '✓ Резервная копия (.json) скачана.';
+        } catch (e) {}
+      };
+      extraRow.append(backupBtn);
+    }
+
+    let skipFlushBtn = null;
+    let confirmUnsafeWipe = false;
+
+    if (plan.mode === 'cloud_pending') {
+      const breakdown = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatPendingQueueBreakdownRu === 'function')
+        ? KirokuEngine.formatPendingQueueBreakdownRu(pendingCounts)
+        : `несинхронизированные изменения (${pendingCounts.total})`;
+      titleEl.textContent = 'Несинхронизированные изменения';
+      textEl.textContent = `В очереди перед выходом: ${breakdown}.\nЛучше отправить их в облако до выхода, чтобы они сразу появились на других устройствах.`;
+
+      skipFlushBtn = el('button', 'btn btn-s', 'Выйти без отправки');
+      skipFlushBtn.type = 'button';
+      skipFlushBtn.onclick = () => {
+        if (wipeChk.checked && !confirmUnsafeWipe) {
+          confirmUnsafeWipe = true;
+          skipFlushBtn.className = 'btn btn-d';
+          skipFlushBtn.textContent = '⚠ Точно стереть неотправленное?';
+          statusBox.style.display = 'block';
+          statusBox.style.color = 'var(--red, #f87171)';
+          statusBox.textContent = 'Несинхронизированные правки ещё не в облаке — при очистке устройства они будут потеряны! Нажми ещё раз для подтверждения или сними галочку.';
+          return;
+        }
+        done({ wipeLocal: wipeChk.checked, skippedFlush: true });
+      };
+      extraRow.append(skipFlushBtn);
+
+      wipeChk.onchange = () => {
+        confirmUnsafeWipe = false;
+        if (skipFlushBtn) {
+          skipFlushBtn.className = 'btn btn-s';
+          skipFlushBtn.textContent = 'Выйти без отправки';
+        }
+        if (wipeChk.checked) {
+          statusBox.style.display = 'block';
+          statusBox.style.color = 'var(--sub)';
+          statusBox.textContent = 'Локальные данные будут удалены с этого устройства только после успешной отправки очереди.';
+        } else if (statusBox.textContent.includes('Локальные данные будут удалены')) {
+          statusBox.style.display = 'none';
+        }
+      };
+
+      okBtn.textContent = 'Отправить в облако и выйти';
+      okBtn.className = 'btn';
+      okBtn.onclick = async () => {
+        okBtn.disabled = true;
+        cancelBtn.disabled = true;
+        if (skipFlushBtn) skipFlushBtn.disabled = true;
+        if (backupBtn) backupBtn.disabled = true;
+        statusBox.style.display = 'block';
+        statusBox.style.color = 'var(--sub)';
+        statusBox.textContent = '⏳ Отправка изменений в облако...';
+        let flushedOk = false;
+        try {
+          flushedOk = await triggerOneClickPendingFlush();
+        } catch (e) {
+          flushedOk = false;
+        }
+        if (settled || dlgDone !== done) return;
+        const leftNow = getUnsyncedPendingCounts();
+        if (flushedOk && leftNow.total === 0) {
+          done({ wipeLocal: wipeChk.checked, flushed: true });
+          return;
+        }
+        okBtn.disabled = false;
+        cancelBtn.disabled = false;
+        if (skipFlushBtn) skipFlushBtn.disabled = false;
+        if (backupBtn) backupBtn.disabled = false;
+        okBtn.textContent = '🔄 Повторить отправку';
+        statusBox.style.color = 'var(--red, #f87171)';
+        statusBox.textContent = navigator.onLine
+          ? 'Не удалось отправить все изменения в облако. Повтори попытку, скачай бэкап (JSON) или нажми «Выйти без отправки» (кэш останется в браузере).'
+          : 'Нет подключения к сети. Подключи интернет, скачай бэкап (JSON) или нажми «Выйти без отправки» (кэш останется в браузере).';
+      };
+    } else if (plan.mode === 'local_confirm') {
+      titleEl.textContent = 'Выход из локального режима';
+      textEl.textContent = 'Коллекция хранится только в памяти этого браузера. Ты можешь выйти к экрану входа с сохранением записей или стереть локальные данные на общем устройстве.';
+      const syncBtnLook = () => {
+        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть данные' : 'Выйти к экрану входа';
+        okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
+      };
+      wipeChk.onchange = syncBtnLook;
+      syncBtnLook();
+      okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
+    } else {
+      titleEl.textContent = 'Выход из аккаунта';
+      textEl.textContent = 'Все изменения синхронизированы с облаком.\nЕсли ты на общем устройстве, отметь очистку локального кэша ниже.';
+      const syncBtnLook = () => {
+        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть кэш' : 'Выйти';
+        okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
+      };
+      wipeChk.onchange = syncBtnLook;
+      syncBtnLook();
+      okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
+    }
+
+    bodyEl.append(wipeWrap);
+    if (extraRow.children.length) bodyEl.append(extraRow);
+    bodyEl.append(statusBox);
+    cancelBtn.onclick = () => done(null);
+    m.style.display = 'flex';
+  });
+}

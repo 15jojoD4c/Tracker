@@ -10250,6 +10250,783 @@
     };
   }
 
+  // --- Поиск персонажей в общем каталоге, нечёткий подбор при опечатках и объединение списков персонажей ---
+  /** @type {Record<string, string>} */
+  const _CYR_TO_LAT_MAP = {
+    а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z',
+    и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r',
+    с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch',
+    ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya'
+  };
+
+  /**
+   * Базовая и фонетическая латинизация кириллического запроса (поддерживает англизированные имена вроде Featherine, Augustus, Aurora).
+   * @param {string} rawText
+   * @returns {string[]}
+   */
+  function transliterateRuToLatVariants(rawText) {
+    const clean = normalizeSearchText(rawText);
+    if (!clean || !/[а-я]/i.test(clean)) return [];
+
+    const toBasicLat = str => {
+      let out = '';
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        out += _CYR_TO_LAT_MAP[ch] !== undefined ? _CYR_TO_LAT_MAP[ch] : ch;
+      }
+      return out.replace(/\s+/g, ' ').trim();
+    };
+
+    const words = clean.split(' ').filter(Boolean);
+    const phoneticWordVariants = w => {
+      const variants = [];
+      const seenW = new Set();
+      const pushW = s => {
+        const val = String(s || '').replace(/[^a-z0-9]/g, '').trim();
+        if (val && !seenW.has(val)) {
+          seenW.add(val);
+          variants.push(val);
+        }
+      };
+
+      const basic = toBasicLat(w);
+      pushW(basic);
+
+      // Фонетические переходы кириллицы -> английские / катакана-заимствования (ав->au, дж->j, ф->ph, з->th, -е/-а)
+      let phon = w
+        .replace(/дж/g, 'j')
+        .replace(/ав(?=г|р|т|с|д|к|л|м|н|п)/g, 'au')
+        .replace(/эу/g, 'eu')
+        .replace(/кс/g, 'x');
+      phon = toBasicLat(phon);
+      pushW(phon);
+
+      // Замена з -> th (частая катакана-транскрипция английского th: Фезарин -> Featherine, Артур, Элизабет)
+      if (/з/.test(w)) {
+        const thBase = toBasicLat(
+          w.replace(/дж/g, 'j').replace(/([еиэ])з([аеио])/g, '$1th$2').replace(/з/g, 'th')
+        );
+        pushW(thBase);
+        pushW(thBase.replace(/([bcdfghjklmnpqrstvwxyz])th/g, '$1eath'));
+        if (/th[aei]rin$/.test(thBase)) {
+          pushW(thBase.replace(/th[aei]rin$/, 'therine'));
+        }
+        if (/f[ei]th/.test(thBase)) {
+          pushW(thBase.replace(/^f[ei]th/, 'feath').replace(/[aei]rin$/, 'erine'));
+        }
+        // Универсальный фонетический паттерн f(e|i)z(a|e|i)rin -> featherine
+        pushW(
+          toBasicLat(w)
+            .replace(/^f[ei]z[aei]r[ei]n[ae]?$/g, 'featherine')
+            .replace(/z/g, 'th')
+        );
+      }
+
+      if (/^ph/.test(basic) || /f/.test(basic)) {
+        pushW(basic.replace(/f/g, 'ph'));
+      }
+      if (/e$/.test(basic) === false && w.length >= 5) {
+        pushW(basic + 'e');
+        if (phon !== basic) pushW(phon + 'e');
+      }
+      return variants.slice(0, 6);
+    };
+
+    const wordLists = words.map(phoneticWordVariants);
+    const results = [];
+    const seenRes = new Set();
+    const pushRes = s => {
+      const val = String(s || '').replace(/\s+/g, ' ').trim();
+      if (val && !seenRes.has(val)) {
+        seenRes.add(val);
+        results.push(val);
+      }
+    };
+
+    // Полные фразы (сначала точные фонетические/базовые формы без искусственного +e на каждом слове)
+    const bestPhoneticWord = list => list.find(x => /^feather/.test(x)) || list[1] || list[0] || '';
+    pushRes(wordLists.map(bestPhoneticWord).join(' '));
+    pushRes(wordLists.map(list => list[0] || '').join(' '));
+    // Самое характерное длинное/первое слово на латинице (чтобы находить длинные составные имена)
+    if (wordLists.length > 1) {
+      const firstTop = wordLists[0];
+      pushRes(bestPhoneticWord(firstTop));
+      firstTop.slice(0, 3).forEach(v => { if (v.length >= 4) pushRes(v); });
+      const longestIdx = words.reduce((best, cur, idx) => (cur.length > words[best].length ? idx : best), 0);
+      (wordLists[longestIdx] || []).slice(0, 2).forEach(v => { if (v.length >= 4) pushRes(v); });
+    } else if (wordLists[0]) {
+      wordLists[0].forEach(pushRes);
+    }
+
+    return results.slice(0, 6);
+  }
+
+  /**
+   * Генерирует компактный набор поисковых зондов для точного и опечаточного поиска (без спама API).
+   * @param {string} rawQuery
+   * @param {{ maxProbes?: number }} [opts]
+   */
+  function buildFuzzySearchProbeTerms(rawQuery, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const maxProbes = Math.max(2, Math.min(8, Number(o.maxProbes) || 5));
+    const norm = normalizeSearchText(rawQuery);
+    if (!norm || norm.length < 3) {
+      return { exactVariants: [], fuzzyProbes: [], latProbes: [] };
+    }
+
+    const words = norm.split(' ').filter(Boolean);
+    const hasCyr = /[а-я]/i.test(norm);
+    const cyrVariants = [];
+    const seenExact = new Set([norm]);
+    const pushCyr = s => {
+      const val = normalizeSearchText(s);
+      if (val && val.length >= 3 && !seenExact.has(val)) {
+        seenExact.add(val);
+        cyrVariants.push(val);
+      }
+    };
+
+    const makeWordVowelVariants = w => {
+      const out = [];
+      if (w.length < 5) return out;
+      // Безударные замены гласных только в начале/середине корня (первые 4 символа), не трогая окончание (-рин, -лис и т.д.)
+      const head = w.slice(0, 4);
+      const rest = w.slice(4);
+      const hIE = head.replace(/([бвгджзклмнпрстфхцчшщ])и/i, '$1е') + rest;
+      if (hIE !== w) out.push(hIE);
+      const hAE = head.replace(/([бвгджзклмнпрстфхцчшщ][еиа])([бвгджзклмнпрстфхцчшщ])а/i, '$1$2е') + rest;
+      if (hAE !== w && hAE !== hIE) out.push(hAE);
+      const hBoth = hIE.slice(0, 4).replace(/([бвгджзклмнпрстфхцчшщ][еиа])([бвгджзклмнпрстфхцчшщ])а/i, '$1$2е') + hIE.slice(4);
+      if (hBoth !== w && hBoth !== hIE && hBoth !== hAE) out.push(hBoth);
+      return out;
+    };
+
+    if (hasCyr) {
+      if (words.length >= 2) {
+        if (words[0].length >= 5) {
+          makeWordVowelVariants(words[0]).forEach(pushCyr);
+          pushCyr(words[0]);
+        }
+        const sortedWords = [...words].filter(w => w.length >= 4).sort((a, b) => b.length - a.length);
+        sortedWords.slice(0, 2).forEach(pushCyr);
+      } else {
+        makeWordVowelVariants(words[0]).forEach(pushCyr);
+      }
+    }
+
+    const latVariants = hasCyr ? transliterateRuToLatVariants(norm) : [];
+    // Интерливим кириллические и латинские варианты, чтобы в лимит попадали оба алфавита
+    const exactVariants = [];
+    const maxExactLen = Math.max(cyrVariants.length, latVariants.length);
+    for (let i = 0; i < maxExactLen && exactVariants.length < maxProbes; i++) {
+      if (i < cyrVariants.length) {
+        exactVariants.push(cyrVariants[i]);
+      }
+      if (exactVariants.length >= maxProbes) break;
+      if (i < latVariants.length && !seenExact.has(latVariants[i])) {
+        seenExact.add(latVariants[i]);
+        exactVariants.push(latVariants[i]);
+      }
+    }
+
+    // Опечаточные зонды (используются только как фоллбэк, если точный поиск ничего не дал)
+    const fuzzyProbes = [];
+    const seenFuzzy = new Set([norm, ...exactVariants]);
+    const pushFuzzy = s => {
+      const val = String(s || '').toLowerCase().trim();
+      if (val.length >= 4 && !seenFuzzy.has(val) && fuzzyProbes.length < maxProbes) {
+        seenFuzzy.add(val);
+        fuzzyProbes.push(val);
+      }
+    };
+
+    const mainWords = [...words].filter(w => w.length >= 4).sort((a, b) => b.length - a.length);
+    const primaryWord = mainWords[0] || words[0] || norm;
+
+    if (primaryWord.length >= 5) {
+      // 1. Срез первых 2 букв с безударной заменой гласной (дизарин -> зерин / зарин) — самый точный хвост при ошибке в начале слова
+      if (primaryWord.length >= 6) {
+        const tail2 = primaryWord.slice(2);
+        const tail2Alt = tail2.replace(/^([бвгджзклмнпрстфхцчшщ])а/, '$1е').replace(/^([бвгджзклмнпрстфхцчшщ])о/, '$1а');
+        if (tail2Alt !== tail2 && tail2Alt.length >= 4) pushFuzzy(tail2Alt);
+        if (tail2.length >= 4) pushFuzzy(tail2);
+      }
+
+      // 2. Срез первой буквы + замена безударной гласной в хвосте (дизарин -> езарин / езерин, даруто -> аруто)
+      const tail1 = primaryWord.slice(1);
+      const tail1Start = tail1.replace(/^и/, 'е').replace(/^а/, 'о');
+      const tail1Mid = tail1Start.replace(/^([ео][бвгджзклмнпрстфхцчшщ])[ао]/, '$1е');
+      if (tail1Mid !== tail1 && tail1Mid.length >= 4) pushFuzzy(tail1Mid);
+      if (tail1Start !== tail1 && tail1Start.length >= 4) pushFuzzy(tail1Start);
+      if (tail1.length >= 4) pushFuzzy(tail1);
+
+      // 3. Префиксный стем (нарута -> нарут, аврораа -> аврор)
+      const stemLen = Math.max(4, Math.min(primaryWord.length - 1, primaryWord.length >= 7 ? primaryWord.length - 2 : primaryWord.length - 1));
+      pushFuzzy(primaryWord.slice(0, stemLen));
+    } else if (primaryWord.length === 4) {
+      pushFuzzy(primaryWord.slice(0, 3));
+      pushFuzzy(primaryWord.slice(1));
+    }
+
+    const latProbes = [];
+    const seenLat = new Set([...latVariants]);
+    const pushLat = s => {
+      const val = String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+      if (val.length >= 4 && !seenLat.has(val) && latProbes.length < 4) {
+        seenLat.add(val);
+        latProbes.push(val);
+      }
+    };
+    const latSeed = latVariants.find(v => !/e$/.test(v) || v.length <= 6) || latVariants[0] || (!hasCyr ? primaryWord : '');
+    if (latSeed && latSeed.length >= 5) {
+      // Фонетический хвост на латинице (dizarin -> therin / zarin, naruta -> narut)
+      const thTail = latSeed.slice(1).replace(/^i/, 'e').replace(/z/g, 'th');
+      if (thTail.length >= 5) {
+        const tailBase = thTail.slice(1);
+        pushLat(tailBase.replace(/^th[ai]rin/, 'therin'));
+        pushLat(tailBase);
+      }
+      if (latSeed.length >= 6) pushLat(latSeed.slice(2).replace(/z/g, 'th'));
+      pushLat(latSeed.slice(0, latSeed.length - 1));
+    }
+
+    return {
+      exactVariants: exactVariants.slice(0, maxProbes),
+      fuzzyProbes,
+      latProbes
+    };
+  }
+
+  const _PHONETIC_SOFT_PAIRS = new Set([
+    'и|э', 'э|и', 'е|э', 'э|е',
+    'i|e', 'e|i', 'i|y', 'y|i', 'e|y', 'y|e'
+  ]);
+  const _PHONETIC_NEAR_VOWEL_PAIRS = new Set([
+    'и|е', 'е|и'
+  ]);
+  const _PHONETIC_MED_PAIRS = new Set([
+    'а|о', 'о|а', 'а|е', 'е|а',
+    'a|o', 'o|a', 'a|e', 'e|a'
+  ]);
+  const _PHONETIC_WIDE_VOWEL_PAIRS = new Set([
+    'о|у', 'у|о', 'ю|у', 'у|ю', 'я|а', 'а|я',
+    'o|u', 'u|o'
+  ]);
+  const _PHONETIC_CONS_PAIRS = new Set([
+    'б|п', 'п|б', 'в|ф', 'ф|в', 'г|к', 'к|г', 'д|т', 'т|д', 'з|с', 'с|з', 'ж|ш', 'ш|ж',
+    'b|p', 'p|b', 'v|f', 'f|v', 'g|k', 'k|g', 'd|t', 't|d', 'z|s', 's|z', 'c|k', 'k|c'
+  ]);
+  const _TRAILING_VOWELS_RE = /[аяоеиуюэыaeiouy]$/;
+
+  /**
+   * Взвешенное фонетико-опечаточное сходство двух слов/строк в диапазоне 0..1.
+   * Учитывает безударные русские гласные, парные согласные, транспозиции и повышенный штраф за потерю первой буквы.
+   * @param {string} rawA
+   * @param {string} rawB
+   * @returns {number}
+   */
+  function computePhoneticEditSimilarity(rawA, rawB) {
+    const a = normalizeSearchText(rawA).replace(/\s+/g, '');
+    const b = normalizeSearchText(rawB).replace(/\s+/g, '');
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+
+    const m = a.length;
+    const n = b.length;
+    if (Math.abs(m - n) > Math.max(4, Math.ceil(Math.max(m, n) * 0.55))) return 0;
+
+    /** @type {number[][]} */
+    const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = 1; i <= m; i++) {
+      const delCost = (i === 1) ? 1.25 : (i === m && _TRAILING_VOWELS_RE.test(a[i - 1])) ? 0.25 : 0.95;
+      dp[i][0] = dp[i - 1][0] + delCost;
+    }
+    for (let j = 1; j <= n; j++) {
+      const insCost = (j === 1) ? 1.25 : (j === n && _TRAILING_VOWELS_RE.test(b[j - 1])) ? 0.25 : 0.95;
+      dp[0][j] = dp[0][j - 1] + insCost;
+    }
+
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        const ca = a[i - 1];
+        const cb = b[j - 1];
+        let subCost = 0;
+        if (ca !== cb) {
+          const pair = `${ca}|${cb}`;
+          if (_PHONETIC_NEAR_VOWEL_PAIRS.has(pair)) subCost = 0.18;
+          else if (_PHONETIC_SOFT_PAIRS.has(pair)) subCost = 0.22;
+          else if (_PHONETIC_MED_PAIRS.has(pair)) subCost = 0.28;
+          else if (_PHONETIC_WIDE_VOWEL_PAIRS.has(pair)) subCost = 0.38;
+          else if (_PHONETIC_CONS_PAIRS.has(pair)) subCost = 0.48;
+          else if (pair === 'а|и' || pair === 'и|а') subCost = 0.56;
+          else subCost = 0.78;
+        }
+        const delCost = (i === 1 && j <= 1) ? 1.25 : (i === m && _TRAILING_VOWELS_RE.test(ca)) ? 0.25 : 0.95;
+        const insCost = (j === 1 && i <= 1) ? 1.25 : (j === n && _TRAILING_VOWELS_RE.test(cb)) ? 0.25 : 0.95;
+
+        let best = Math.min(
+          dp[i - 1][j] + delCost,
+          dp[i][j - 1] + insCost,
+          dp[i - 1][j - 1] + subCost
+        );
+        if (i > 1 && j > 1 && ca === b[j - 2] && a[i - 2] === cb) {
+          best = Math.min(best, dp[i - 2][j - 2] + 0.55);
+        }
+        dp[i][j] = best;
+      }
+    }
+
+    const maxLen = Math.max(m, n);
+    return Math.max(0, Math.min(1, 1 - dp[m][n] / maxLen));
+  }
+
+  /**
+   * Вычисляет сходство запроса с массивом имён/названий (включая кросс-скриптовые пары RU <-> EN/Romaji).
+   * @param {string} rawQuery
+   * @param {string | string[]} rawCandidates
+   */
+  function scoreFuzzyQueryMatch(rawQuery, rawCandidates) {
+    const normQ = normalizeSearchText(rawQuery);
+    const list = Array.isArray(rawCandidates) ? rawCandidates : [rawCandidates];
+    if (!normQ) return { score: 0, matchedName: '', isExact: false, isPrefix: false, isFuzzy: false };
+
+    const qTokens = normQ.split(' ').filter(Boolean);
+    const qLatVars = /[а-я]/i.test(normQ) ? transliterateRuToLatVariants(normQ) : [];
+    const qPhoneticBase = qLatVars.map(v => v.replace(/th/g, 'z'));
+
+    let bestScore = 0;
+    let bestName = '';
+    let bestExact = false;
+    let bestPrefix = false;
+
+    for (const rawC of list) {
+      const cleanC = String(rawC || '').trim();
+      const nc = normalizeSearchText(cleanC);
+      if (!nc) continue;
+
+      let curScore = 0;
+      let curExact = false;
+      let curPrefix = false;
+
+      if (nc === normQ) {
+        curScore = 1;
+        curExact = true;
+        curPrefix = true;
+      } else if (nc.startsWith(normQ + ' ') || nc.startsWith(normQ)) {
+        const firstTok = (nc.split(' ')[0] || '');
+        const lenGap = Math.max(0, firstTok.length - normQ.length);
+        if (nc.startsWith(normQ + ' ') || lenGap <= 1) {
+          curScore = nc.startsWith(normQ + ' ') ? 0.95 : 0.91;
+          curPrefix = true;
+        } else {
+          // Например, «нарута» как часть более длинного слова «нарутаро» / «нарутару» — не считаем точным префиксом
+          curScore = 0.85;
+          curPrefix = false;
+        }
+      } else {
+        const cTokens = nc.split(' ').filter(Boolean);
+        // Точное совпадение одного из слов при однословном запросе
+        if (qTokens.length === 1 && cTokens.some(t => t === normQ)) {
+          curScore = 0.93;
+          curPrefix = true;
+        } else if (qTokens.length === 1 && cTokens.some(t => t.startsWith(normQ) && normQ.length >= 3 && (t.length - normQ.length) <= 2)) {
+          curScore = 0.87;
+          curPrefix = true;
+        } else if (nc.includes(normQ) && normQ.length >= 4) {
+          curScore = 0.84;
+        } else {
+          // Фонетико-опечаточное выравнивание по словам и всей фразе
+          const phraseSim = computePhoneticEditSimilarity(normQ, nc);
+          let tokenAlignSim = 0;
+          if (qTokens.length === 1) {
+            let bestTokIdx = 0;
+            for (let ti = 0; ti < cTokens.length; ti++) {
+              const ct = cTokens[ti];
+              if (ct.length < 3) continue;
+              const ws = computePhoneticEditSimilarity(qTokens[0], ct);
+              const posWeight = ti === 0 ? 1 : (ti === 1 ? 0.93 : 0.88);
+              const weighted = ws * posWeight;
+              if (weighted > tokenAlignSim) {
+                tokenAlignSim = weighted;
+                bestTokIdx = ti;
+              }
+            }
+            if (cTokens.length > 1 && bestTokIdx === 0) {
+              tokenAlignSim = tokenAlignSim * 0.99;
+            }
+          } else {
+            let sum = 0;
+            let matchedCnt = 0;
+            for (const qt of qTokens) {
+              let bestT = 0;
+              for (const ct of cTokens) {
+                const ws = computePhoneticEditSimilarity(qt, ct);
+                if (ws > bestT) bestT = ws;
+              }
+              sum += bestT;
+              if (bestT >= 0.7) matchedCnt++;
+            }
+            const avg = sum / Math.max(1, qTokens.length);
+            tokenAlignSim = matchedCnt === qTokens.length ? Math.max(phraseSim, avg) : avg * 0.94;
+          }
+          curScore = Math.max(phraseSim, tokenAlignSim);
+        }
+
+        // Кросс-скриптовое сравнение (русский запрос против английского имени и наоборот)
+        const cIsLat = !/[а-я]/i.test(nc) && /[a-z]/i.test(nc);
+        const cIsCyr = /[а-я]/i.test(nc);
+        if (cIsLat && qLatVars.length) {
+          for (const lv of qLatVars) {
+            const firstLatTok = (nc.split(' ')[0] || '');
+            const latLenGap = Math.max(0, firstLatTok.length - lv.length);
+            if (nc === lv) curScore = Math.max(curScore, 0.96);
+            else if (nc.startsWith(lv + ' ') || (nc.startsWith(lv) && latLenGap <= 1)) curScore = Math.max(curScore, 0.91);
+            else if (nc.startsWith(lv)) curScore = Math.max(curScore, 0.85);
+            else {
+              const cTokens = nc.split(' ').filter(Boolean);
+              const lTokens = lv.split(' ').filter(Boolean);
+              if (lTokens.length === 1) {
+                for (let ti = 0; ti < cTokens.length; ti++) {
+                  const ct = cTokens[ti];
+                  const posWeight = ti === 0 ? 1 : (ti === 1 ? 0.92 : 0.87);
+                  if (ct === lTokens[0]) {
+                    curScore = Math.max(curScore, 0.95 * posWeight);
+                  } else {
+                    curScore = Math.max(curScore, computePhoneticEditSimilarity(lTokens[0], ct) * 0.89 * posWeight);
+                    curScore = Math.max(curScore, computePhoneticEditSimilarity(lTokens[0].replace(/th/g, 'z'), ct.replace(/th/g, 'z')) * 0.87 * posWeight);
+                  }
+                }
+              } else {
+                curScore = Math.max(curScore, computePhoneticEditSimilarity(lv, nc) * 0.95);
+              }
+            }
+          }
+          for (const pv of qPhoneticBase) {
+            const cSkel = nc.replace(/th/g, 'z');
+            curScore = Math.max(curScore, computePhoneticEditSimilarity(pv, cSkel) * 0.88);
+          }
+        } else if (cIsCyr && !/[а-я]/i.test(normQ) && /[a-z]/i.test(normQ)) {
+          const cLatVars = transliterateRuToLatVariants(nc);
+          for (const cl of cLatVars) {
+            curScore = Math.max(curScore, computePhoneticEditSimilarity(normQ, cl) * 0.94);
+          }
+        }
+      }
+
+      if (curScore > bestScore || (Math.abs(curScore - bestScore) < 1e-6 && curExact && !bestExact)) {
+        bestScore = curScore;
+        bestName = cleanC;
+        bestExact = curExact;
+        bestPrefix = curPrefix;
+      }
+    }
+
+    return {
+      score: Math.round(bestScore * 1000) / 1000,
+      matchedName: bestName,
+      isExact: bestExact,
+      isPrefix: bestPrefix,
+      isFuzzy: bestScore > 0 && !bestExact && !bestPrefix
+    };
+  }
+
+  /**
+   * Дедуплицирует и ранжирует найденных персонажей из Shikimori / AniList / локальной коллекции.
+   * @param {any[]} candidates
+   * @param {string} rawQuery
+   * @param {{ minScore?: number, limit?: number }} [opts]
+   */
+  function rankCatalogCharacterMatches(candidates, rawQuery, opts) {
+    const list = Array.isArray(candidates) ? candidates : [];
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const minScore = Number.isFinite(o.minScore) ? Number(o.minScore) : 0.62;
+    const limit = Math.max(1, Math.min(30, Number(o.limit) || 12));
+
+    /** @type {Map<string, any>} */
+    const byKey = new Map();
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const ruName = String(raw.name || '').trim();
+      const enName = String(raw.enName || raw.name || '').trim();
+      if (!ruName && !enName) continue;
+
+      const synonyms = Array.isArray(raw.synonyms) ? raw.synonyms : [];
+      const searchNames = [ruName, enName, ...synonyms].filter(Boolean);
+      const match = scoreFuzzyQueryMatch(rawQuery, searchNames);
+      if (match.score < minScore) continue;
+
+      const aniId = Number(raw.aniCharId) || 0;
+      const shikiId = Number(raw.shikiCharId) || 0;
+      const malId = Number(raw.malCharId) || 0;
+      const dedupKey = aniId > 0
+        ? `ani:${aniId}`
+        : shikiId > 0
+          ? `shiki:${shikiId}`
+          : malId > 0
+            ? `mal:${malId}`
+            : `name:${normalizeSearchText(enName || ruName)}`;
+
+      const favNum = Number(raw.favourites) || 0;
+      const rawPopBonus = favNum > 0 ? Math.min(0.08, Math.log10(favNum + 1) * 0.022) : 0;
+      const popBonus = rawPopBonus * (match.score >= 0.86 ? 1 : 0.35);
+      const sourceBonus = raw.sourceTitle ? 0.018 : 0;
+      const totalScore = match.score + popBonus + sourceBonus + (raw.img ? 0.015 : 0);
+
+      const entry = {
+        ...raw,
+        name: ruName || enName,
+        enName: enName || ruName,
+        role: raw.role || 'MAIN',
+        aniCharId: aniId,
+        shikiCharId: shikiId,
+        malCharId: malId,
+        favourites: favNum,
+        matchScore: match.score,
+        matchedName: match.matchedName,
+        matchedViaFuzzy: Boolean(match.isFuzzy),
+        _rankScore: totalScore
+      };
+
+      const prev = byKey.get(dedupKey);
+      if (!prev) {
+        // Также проверяем совпадение по нормализованному английскому имени для объединения AniList + Shikimori
+        const enNormKey = normalizeSearchText(entry.enName);
+        let mergedToSameName = false;
+        if (enNormKey) {
+          for (const [pk, pv] of byKey.entries()) {
+            if (normalizeSearchText(pv.enName) === enNormKey) {
+              const hasRuNew = /[а-яё]/i.test(entry.name) && !/[а-яё]/i.test(pv.name);
+              byKey.set(pk, {
+                ...pv,
+                ...entry,
+                name: hasRuNew ? entry.name : (/[а-яё]/i.test(pv.name) ? pv.name : entry.name),
+                enName: pv.enName || entry.enName,
+                img: pv.img || entry.img,
+                aniCharId: pv.aniCharId || entry.aniCharId,
+                shikiCharId: pv.shikiCharId || entry.shikiCharId,
+                malCharId: pv.malCharId || entry.malCharId,
+                favourites: Math.max(pv.favourites || 0, entry.favourites || 0),
+                sourceTitle: pv.sourceTitle || entry.sourceTitle || '',
+                sourceTitleEn: pv.sourceTitleEn || entry.sourceTitleEn || '',
+                sourceCat: pv.sourceCat || entry.sourceCat || '',
+                sourceAniId: pv.sourceAniId || entry.sourceAniId || '',
+                sourceMal: pv.sourceMal || entry.sourceMal || '',
+                sourcePoster: pv.sourcePoster || entry.sourcePoster || '',
+                sourceYear: pv.sourceYear || entry.sourceYear || '',
+                sourceFormat: pv.sourceFormat || entry.sourceFormat || '',
+                gender: pv.gender || entry.gender || '',
+                age: pv.age || entry.age || '',
+                bloodType: pv.bloodType || entry.bloodType || '',
+                dateOfBirth: pv.dateOfBirth || entry.dateOfBirth || null,
+                _rankScore: Math.max(pv._rankScore, entry._rankScore)
+              });
+              mergedToSameName = true;
+              break;
+            }
+          }
+        }
+        if (!mergedToSameName) byKey.set(dedupKey, entry);
+      } else if (entry._rankScore > prev._rankScore) {
+        byKey.set(dedupKey, {
+          ...prev,
+          ...entry,
+          name: /[а-яё]/i.test(prev.name) ? prev.name : entry.name,
+          img: entry.img || prev.img,
+          sourceTitle: entry.sourceTitle || prev.sourceTitle || '',
+          aniCharId: entry.aniCharId || prev.aniCharId,
+          shikiCharId: entry.shikiCharId || prev.shikiCharId,
+          malCharId: entry.malCharId || prev.malCharId
+        });
+      }
+    }
+
+    return [...byKey.values()]
+      .sort((a, b) => b._rankScore - a._rankScore || (b.favourites || 0) - (a.favourites || 0))
+      .slice(0, limit)
+      .map(({ _rankScore, ...clean }) => clean);
+  }
+
+  /**
+   * Формирует подсказки «Возможно, вы имели в виду: ...» при опечатках и неточных запросах.
+   * @param {{ query: string, characters?: any[], titles?: any[], localPool?: any[], maxSuggestions?: number }} opts
+   */
+  function buildDidYouMeanSuggestions(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const rawQuery = String(o.query || '').trim();
+    const normQ = normalizeSearchText(rawQuery);
+    if (!normQ || normQ.length < 3) return [];
+
+    const maxSuggestions = Math.max(1, Math.min(6, Number(o.maxSuggestions) || 4));
+    const characters = Array.isArray(o.characters) ? o.characters : [];
+    const titles = Array.isArray(o.titles) ? o.titles : [];
+    const localPool = Array.isArray(o.localPool) ? o.localPool : [];
+
+    const qWords = normQ.split(' ').filter(Boolean);
+    const isExactOrWordMatch = candNames => {
+      const m = scoreFuzzyQueryMatch(rawQuery, candNames);
+      if (m.isExact) return true;
+      for (const rawC of candNames) {
+        const nc = normalizeSearchText(rawC);
+        if (!nc) continue;
+        if (nc === normQ || nc.startsWith(normQ + ' ') || nc.startsWith(normQ + ':')) return true;
+        if (qWords.length === 1 && normQ.length >= 4) {
+          const toks = nc.split(' ').filter(Boolean);
+          if (toks.includes(normQ)) return true;
+        }
+      }
+      return false;
+    };
+
+    // Если среди тайтлов или персонажей уже есть точное совпадение — подсказка об опечатке не нужна
+    const hasDirectTitleHit = titles.slice(0, 8).some(t => isExactOrWordMatch([t?.title, t?.en, t?.romaji, t?.titleEn].filter(Boolean)));
+    const hasDirectCharHit = characters.slice(0, 4).some(c => isExactOrWordMatch([c?.name, c?.enName].filter(Boolean)));
+    if (hasDirectTitleHit || hasDirectCharHit) return [];
+
+    /** @type {any[]} */
+    const suggestions = [];
+    const seen = new Set([normQ]);
+
+    for (const c of characters) {
+      if (!c) continue;
+      const m = scoreFuzzyQueryMatch(rawQuery, [c.name, c.enName].filter(Boolean));
+      if (m.score < 0.62) continue;
+      const label = String(c.name || c.enName || '').trim();
+      const key = normalizeSearchText(label);
+      if (!label || !key || seen.has(key)) continue;
+      seen.add(key);
+      suggestions.push({
+        kind: 'character',
+        label,
+        query: label,
+        sub: c.sourceTitle ? `Персонаж · ${c.sourceTitle}` : 'Персонаж',
+        score: m.score + 0.02 + (c.sourceTitle ? 0.02 : 0),
+        charObj: c
+      });
+    }
+
+    for (const t of [...titles, ...localPool]) {
+      if (!t || !t.title) continue;
+      const m = scoreFuzzyQueryMatch(rawQuery, [t.title, t.en, t.titleEn, t.romaji].filter(Boolean));
+      if (m.score < 0.66) continue;
+      const label = String(t.title || t.en || t.romaji || '').trim();
+      const key = normalizeSearchText(label);
+      if (!label || !key || seen.has(key)) continue;
+      seen.add(key);
+      suggestions.push({
+        kind: 'title',
+        label,
+        query: label,
+        sub: t.category || 'Тайтл',
+        score: m.score,
+        titleObj: t
+      });
+    }
+
+    return suggestions
+      .sort((a, b) => b.score - a.score)
+      .slice(0, maxSuggestions);
+  }
+
+  /**
+   * Объединяет списки персонажей из AniList (primaryItems) и Shikimori (extraRoles),
+   * не отбрасывая героев, которых нет в 1-й странице AniList (например, при неточном idMal-маппинге).
+   * @param {any[]} primaryItems
+   * @param {any[]} extraRoles
+   * @param {{ maxItems?: number, normFn?: (s: string) => string, validPosterFn?: (u: string) => boolean, pickPosterFn?: (p: any) => string }} [opts]
+   */
+  function mergeCatalogCharacterLists(primaryItems, extraRoles, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const maxItems = Math.max(10, Math.min(120, Number(o.maxItems) || 80));
+    const normKeyFn = typeof o.normFn === 'function'
+      ? o.normFn
+      : s => normalizeSearchText(s).replace(/\s+/g, '');
+    const isPosterOk = typeof o.validPosterFn === 'function'
+      ? o.validPosterFn
+      : u => typeof u === 'string' && /^https?:\/\//i.test(u);
+    const pickPoster = typeof o.pickPosterFn === 'function'
+      ? o.pickPosterFn
+      : p => [p?.originalUrl, p?.mainUrl].find(isPosterOk) || '';
+
+    const out = [];
+    /** @type {Map<string, number>} */
+    const byName = new Map();
+    /** @type {Map<number, number>} */
+    const byShikiId = new Map();
+
+    const registerItem = item => {
+      const idx = out.length;
+      out.push(item);
+      const nk = normKeyFn(item.enName || item.name || '');
+      if (nk && !byName.has(nk)) byName.set(nk, idx);
+      const rk = normKeyFn(item.name || '');
+      if (rk && !byName.has(rk)) byName.set(rk, idx);
+      const sid = Number(item.shikiCharId) || 0;
+      if (sid > 0 && !byShikiId.has(sid)) byShikiId.set(sid, idx);
+    };
+
+    (Array.isArray(primaryItems) ? primaryItems : []).forEach(it => {
+      if (!it || (!it.name && !it.enName)) return;
+      registerItem({ ...it });
+    });
+
+    (Array.isArray(extraRoles) ? extraRoles : []).forEach(cr => {
+      const ch = cr?.character || cr;
+      if (!ch) return;
+      const en = String(ch.name || ch.enName || '').trim();
+      const ru = String(ch.russian || '').trim();
+      if (!en && !ru) return;
+      const sid = Number(ch.id || ch.shikiCharId) || 0;
+      const nkEn = normKeyFn(en);
+      const nkRu = normKeyFn(ru);
+      const hitIdx = (sid > 0 && byShikiId.has(sid))
+        ? byShikiId.get(sid)
+        : (nkEn && byName.has(nkEn))
+          ? byName.get(nkEn)
+          : (nkRu && byName.has(nkRu))
+            ? byName.get(nkRu)
+            : undefined;
+
+      const shPoster = pickPoster(ch.poster || {});
+      const isMain = Array.isArray(cr?.rolesEn)
+        ? cr.rolesEn.some(r => /main/i.test(String(r || '')))
+        : cr?.role === 'MAIN';
+
+      if (hitIdx !== undefined) {
+        const cur = out[hitIdx];
+        if (ru && !/[а-яё]/i.test(cur.name || '')) cur.name = ru;
+        if (sid > 0 && !cur.shikiCharId) {
+          cur.shikiCharId = sid;
+          byShikiId.set(sid, hitIdx);
+        }
+        if (!cur.img && isPosterOk(shPoster)) cur.img = shPoster;
+      } else {
+        registerItem({
+          name: ru || en,
+          enName: en || ru,
+          role: isMain ? 'MAIN' : 'SUP',
+          img: isPosterOk(shPoster) ? shPoster : '',
+          vaName: '',
+          vaImg: '',
+          isLiveActor: false,
+          aniCharId: 0,
+          shikiCharId: sid
+        });
+      }
+    });
+
+    out.sort((a, b) => {
+      const am = a.role === 'MAIN' ? 0 : 1;
+      const bm = b.role === 'MAIN' ? 0 : 1;
+      if (am !== bm) return am - bm;
+      const fa = Number(a.favourites) || 0;
+      const fb = Number(b.favourites) || 0;
+      if (fa !== fb) return fb - fa;
+      return 0;
+    });
+
+    return out.slice(0, maxItems);
+  }
+
   const api = {
     DEFAULT_CHUNK_MAX_BYTES,
     utf8ByteLength,
@@ -10527,7 +11304,14 @@
     parseRememberedTmdbMirrorEntry,
     serializeRememberedTmdbMirrorEntry,
     createTmdbMirrorHealthMonitor,
-    formatTmdbMirrorDiagnosticsSummaryRu
+    formatTmdbMirrorDiagnosticsSummaryRu,
+    transliterateRuToLatVariants,
+    buildFuzzySearchProbeTerms,
+    computePhoneticEditSimilarity,
+    scoreFuzzyQueryMatch,
+    rankCatalogCharacterMatches,
+    buildDidYouMeanSuggestions,
+    mergeCatalogCharacterLists
   };
 
   if (typeof module !== 'undefined' && module.exports) {

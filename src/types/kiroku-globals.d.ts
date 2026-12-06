@@ -153,6 +153,23 @@ declare const KirokuEngine: Record<string, any> & {
     resetHourMsk: number;
     updatedAt: number;
   };
+  transliterateRuToLatVariants?: (rawText: string) => string[];
+  buildFuzzySearchProbeTerms?: (rawQuery: string, opts?: any) => {
+    exactVariants: string[];
+    fuzzyProbes: string[];
+    latProbes: string[];
+  };
+  computePhoneticEditSimilarity?: (rawA: string, rawB: string) => number;
+  scoreFuzzyQueryMatch?: (rawQuery: string, rawCandidates: string | string[]) => {
+    score: number;
+    matchedName: string;
+    isExact: boolean;
+    isPrefix: boolean;
+    isFuzzy: boolean;
+  };
+  rankCatalogCharacterMatches?: (candidates: any[], rawQuery: string, opts?: any) => any[];
+  buildDidYouMeanSuggestions?: (opts: any) => any[];
+  mergeCatalogCharacterLists?: (primaryItems: any[], extraRoles: any[], opts?: any) => any[];
 };
 
 interface Window {

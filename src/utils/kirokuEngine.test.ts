@@ -2931,3 +2931,191 @@ test('B14: resolveQuotaBlockedUntilMs pauses until known reset hour when enabled
   });
   assert.equal(nextDelay, (resetPlan.blockedUntilMs - nowMs) + 1000);
 });
+
+test('transliterateRuToLatVariants & buildFuzzySearchProbeTerms handle Featherine phonetic spellings and Russian typos', () => {
+  const latFull = KirokuEngine.transliterateRuToLatVariants('Фезарин Августус Аврора');
+  assert.ok(latFull.some(v => v.includes('featherine') && v.includes('aurora')));
+
+  const exactFez = KirokuEngine.buildFuzzySearchProbeTerms('Фезарин Августус Аврора', { maxProbes: 5 });
+  assert.ok(exactFez.exactVariants.includes('фезерин'));
+  assert.ok(exactFez.exactVariants.some(v => v.includes('featherine')));
+
+  const fizarin = KirokuEngine.buildFuzzySearchProbeTerms('физарин', { maxProbes: 5 });
+  assert.ok(fizarin.exactVariants.includes('фезарин'));
+  assert.ok(fizarin.exactVariants.includes('featherine'));
+  assert.ok(fizarin.exactVariants.includes('фезерин'));
+
+  const dizarin = KirokuEngine.buildFuzzySearchProbeTerms('дизарин', { maxProbes: 5 });
+  assert.ok(dizarin.fuzzyProbes.includes('зерин'));
+  assert.ok(dizarin.fuzzyProbes.includes('езерин'));
+  assert.ok(dizarin.latProbes.includes('therin'));
+
+  const naruta = KirokuEngine.buildFuzzySearchProbeTerms('нарута', { maxProbes: 5 });
+  assert.ok(naruta.fuzzyProbes.includes('нарут'));
+});
+
+test('computePhoneticEditSimilarity & scoreFuzzyQueryMatch prefer Фезерина Август Аврора over Зарина for дизарин', () => {
+  const featherineScore = KirokuEngine.scoreFuzzyQueryMatch('дизарин', [
+    'Фезерина Август Аврора',
+    'Featherine Augustus Aurora'
+  ]);
+  const zarinaScore = KirokuEngine.scoreFuzzyQueryMatch('дизарин', ['Зарина', 'Zarina']);
+
+  assert.equal(featherineScore.isFuzzy, true);
+  assert.ok(featherineScore.score >= 0.72, `expected >= 0.72, got ${featherineScore.score}`);
+  assert.ok(
+    featherineScore.score > zarinaScore.score + 0.08,
+    `expected Featherine (${featherineScore.score}) to outrank Zarina (${zarinaScore.score})`
+  );
+
+  const fizarinMatch = KirokuEngine.scoreFuzzyQueryMatch('физарин', [
+    'Фезерина Август Аврора',
+    'Featherine Augustus Aurora'
+  ]);
+  assert.ok(fizarinMatch.score >= 0.85, `expected >= 0.85, got ${fizarinMatch.score}`);
+
+  const narutoMatch = KirokuEngine.scoreFuzzyQueryMatch('нарута', ['Наруто', 'Naruto']);
+  assert.ok(narutoMatch.score >= 0.85);
+});
+
+test('rankCatalogCharacterMatches deduplicates AniList + Shikimori records and preserves Russian name and source work', () => {
+  const shikiHit = {
+    name: 'Фезерина Август Аврора',
+    enName: 'Featherine Augustus Aurora',
+    role: 'MAIN',
+    img: 'https://shikimori.io/uploads/poster/characters/36061/main.webp',
+    shikiCharId: 36061,
+    malCharId: 36061,
+    aniCharId: 0,
+    favourites: 0
+  };
+  const aniHit = {
+    name: 'Featherine Augustus Aurora',
+    enName: 'Featherine Augustus Aurora',
+    role: 'MAIN',
+    img: 'https://s4.anilist.co/file/anilistcdn/character/large/n36061.png',
+    aniCharId: 36061,
+    shikiCharId: 0,
+    malCharId: 0,
+    favourites: 218,
+    sourceTitle: 'Когда плачут чайки: Крах',
+    sourceTitleEn: 'Umineko no Naku Koro ni Chiru',
+    sourceCat: 'Манга',
+    sourceMal: '79993'
+  };
+  const unrelated = {
+    name: 'Зарина',
+    enName: 'Zarina',
+    role: 'SUP',
+    aniCharId: 999999,
+    favourites: 1
+  };
+  const kazarina = {
+    name: 'Казарина',
+    enName: 'Kazarina',
+    role: 'SUP',
+    shikiCharId: 50001,
+    favourites: 0
+  };
+  const katherine = {
+    name: 'Evangeline Athanasia Katherine McDowell',
+    enName: 'Evangeline Athanasia Katherine McDowell',
+    role: 'MAIN',
+    aniCharId: 11264,
+    favourites: 1800,
+    sourceTitle: 'UQ Holder!'
+  };
+
+  const ranked = KirokuEngine.rankCatalogCharacterMatches([katherine, kazarina, aniHit, shikiHit, unrelated], 'дизарин', {
+    minScore: 0.62,
+    limit: 10
+  });
+  assert.ok(ranked.length >= 2);
+  assert.equal(ranked[0].aniCharId, 36061);
+  assert.equal(ranked[0].shikiCharId, 36061);
+  assert.equal(ranked[0].name, 'Фезерина Август Аврора');
+  assert.equal(ranked[0].sourceTitle, 'Когда плачут чайки: Крах');
+  assert.equal(ranked[0].matchedViaFuzzy, true);
+});
+
+test('buildDidYouMeanSuggestions hides when direct hit exists and returns fuzzy suggestions on typos', () => {
+  const direct = KirokuEngine.buildDidYouMeanSuggestions({
+    query: 'Наруто',
+    titles: [{ title: 'Наруто', en: 'Naruto', category: 'Аниме' }],
+    characters: []
+  });
+  assert.deepEqual(direct, []);
+
+  const charTypo = KirokuEngine.buildDidYouMeanSuggestions({
+    query: 'дизарин',
+    characters: [
+      {
+        name: 'Фезерина Август Аврора',
+        enName: 'Featherine Augustus Aurora',
+        sourceTitle: 'Когда плачут чайки: Крах'
+      }
+    ],
+    titles: []
+  });
+  assert.equal(charTypo.length, 1);
+  assert.equal(charTypo[0].kind, 'character');
+  assert.equal(charTypo[0].label, 'Фезерина Август Аврора');
+
+  const titleTypo = KirokuEngine.buildDidYouMeanSuggestions({
+    query: 'нарута',
+    characters: [],
+    titles: [
+      { title: 'Нарутару', en: 'Narutaru', category: 'Аниме' },
+      { title: 'Наруто', en: 'Naruto', category: 'Аниме' }
+    ]
+  });
+  assert.ok(titleTypo.length >= 1);
+  assert.equal(titleTypo[0].kind, 'title');
+  assert.equal(titleTypo[0].label, 'Наруто');
+});
+
+test('mergeCatalogCharacterLists rescues manga characters omitted by AniList pagination/idMal mismatch (Umineko Chiru 79993)', () => {
+  const aniItems = Array.from({ length: 25 }, (_, i) => ({
+    name: `Ani Char ${i + 1}`,
+    enName: `Ani Char ${i + 1}`,
+    role: i < 2 ? 'MAIN' : 'SUP',
+    img: `https://example.com/a${i}.jpg`,
+    vaName: '',
+    vaImg: '',
+    isLiveActor: false,
+    aniCharId: 1000 + i,
+    shikiCharId: 0
+  }));
+  const shikiRoles = [
+    {
+      rolesEn: ['Supporting'],
+      character: {
+        id: '36061',
+        name: 'Featherine Augustus Aurora',
+        russian: 'Фезерина Август Аврора',
+        poster: {
+          originalUrl: 'https://shikimori.io/uploads/poster/characters/36061/orig.jpg',
+          mainUrl: 'https://shikimori.io/uploads/poster/characters/36061/main.webp'
+        }
+      }
+    },
+    ...Array.from({ length: 12 }, (_, idx) => ({
+      rolesEn: ['Supporting'],
+      character: {
+        id: String(2000 + idx),
+        name: `Shiki Extra ${idx + 1}`,
+        russian: `Сики Персонаж ${idx + 1}`,
+        poster: { mainUrl: `https://shikimori.io/p/${idx}.webp` }
+      }
+    }))
+  ];
+
+  const merged = KirokuEngine.mergeCatalogCharacterLists(aniItems, shikiRoles, { maxItems: 80 });
+  assert.equal(merged.length, 38);
+  const featherine = merged.find(c => c.shikiCharId === 36061);
+  assert.ok(featherine, 'Featherine from Shikimori characterRoles must be included beyond AniList 25 cap');
+  assert.equal(featherine.name, 'Фезерина Август Аврора');
+  assert.equal(featherine.enName, 'Featherine Augustus Aurora');
+  assert.equal(featherine.img, 'https://shikimori.io/uploads/poster/characters/36061/orig.jpg');
+});
+

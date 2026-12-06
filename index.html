@@ -24,15 +24,15 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261300" as="script">
-<link rel="preload" href="./app_core.js?v=20261300" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261300" as="script">
-<link rel="preload" href="./app_collection.js?v=20261300" as="script">
-<link rel="preload" href="./app_modals.js?v=20261300" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261300" as="script">
-<link rel="preload" href="./app.js?v=20261300" as="script">
-<link rel="stylesheet" href="./style.css?v=20261300">
-<link rel="stylesheet" href="./mobile.css?v=20261300" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261301" as="script">
+<link rel="preload" href="./app_core.js?v=20261301" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261301" as="script">
+<link rel="preload" href="./app_collection.js?v=20261301" as="script">
+<link rel="preload" href="./app_modals.js?v=20261301" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261301" as="script">
+<link rel="preload" href="./app.js?v=20261301" as="script">
+<link rel="stylesheet" href="./style.css?v=20261301">
+<link rel="stylesheet" href="./mobile.css?v=20261301" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -123,7 +123,7 @@
       <div id="cgFilters">
         <div class="cg-top-controls">
           <div class="cg-search-row">
-            <input id="cgSearch" placeholder="Поиск по названию, автору, студии или ID...">
+            <input id="cgSearch" placeholder="Поиск по названию, персонажу, автору, студии или ID...">
             <button id="cgClear" title="Очистить поиск" type="button">✕</button>
           </div>
           <div id="cgSubKindBar" class="cg-subkind-bar" aria-label="Категория"></div>
@@ -192,6 +192,8 @@
       </div>
       <!-- Видимые чипы активных фильтров каталога (показываются даже если панель фильтров свёрнута на телефоне — Часть 1 п.5) -->
       <div id="cgActiveChipsBar" class="cg-active-chips" style="display:none"></div>
+      <div id="cgDidYouMeanBar" class="cg-did-you-mean" style="display:none" role="region" aria-label="Похожие запросы"></div>
+      <div id="cgCharacterMatchesBar" class="cg-chars-bar" style="display:none" role="region" aria-label="Найденные персонажи"></div>
       <div id="cgCreatorMatchesBar" class="cg-creators-bar" style="display:none"></div>
       <div class="grid" id="cgGrid"></div>
       <div style="text-align:center;margin:24px"><button class="btn btn-s" id="cgMore" type="button" style="display:none">Показать ещё</button></div>
@@ -982,7 +984,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261300";
+const APP_VER = "20261301";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

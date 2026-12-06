@@ -990,6 +990,67 @@ html[data-theme=white] #catFilters #chips .cg-chip-reset-all {
   grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
 }
 
+.cg-did-you-mean {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.cg-dym-lbl {
+  width: 100%;
+  font-size: 12px;
+}
+
+.cg-dym-chip {
+  max-width: 100%;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.cg-dym-main {
+  max-width: 58vw;
+}
+
+.cg-dym-sub {
+  max-width: 34vw;
+}
+
+.cg-chars-bar {
+  padding: 9px 10px;
+  gap: 7px;
+}
+
+.cg-chars-hint {
+  display: none;
+}
+
+.cg-chars-grid {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 8px;
+  scroll-snap-type: x proximity;
+}
+
+.cg-chars-grid::-webkit-scrollbar {
+  display: none;
+}
+
+.cg-char-card {
+  flex: 1 0 min(248px, 78vw);
+  max-width: 100%;
+  scroll-snap-align: start;
+  grid-template-columns: 50px minmax(0, 1fr);
+  padding: 7px;
+  gap: 8px;
+}
+
+.cg-char-art {
+  width: 50px;
+  height: 66px;
+}
+
 /* Компактная шапка фильтров и поиска в «Моей коллекции» */
 #colToolbar {
   display: grid !important;

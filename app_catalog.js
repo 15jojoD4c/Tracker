@@ -1302,33 +1302,217 @@ const getActiveTmdbKey = () => {
 };
 
 // Запрос к TMDB с автоматическим обходом блокировки в РФ без VPN через проверенные зеркала (личный ключ уходит только на прямой api.themoviedb.org)
+const TMDB_API_MIRROR_STORAGE_KEY = 'kiroku_tmdb_api_mirror_v1';
 const _tmdbRouteBlockedUntil = new Map();
+
+function _getTmdbApiRoutesForMonitor() {
+  const routes = [];
+  const proxyOrigin = getConfiguredTmdbProxyOrigin();
+  if (proxyOrigin) {
+    routes.push({ id: 'proxy', origin: proxyOrigin, kind: 'proxy', official: true });
+  }
+  const baseRoutes = (typeof KirokuEngine !== 'undefined' && Array.isArray(KirokuEngine.TMDB_API_ROUTES))
+    ? KirokuEngine.TMDB_API_ROUTES
+    : [
+        { id: 'direct', origin: 'https://api.themoviedb.org/3', kind: 'direct' },
+        { id: 'cub_red', origin: 'https://apitmdb.cub.red/3', kind: 'mirror' },
+        { id: 'cub_black', origin: 'https://apitmdb.cub.black/3', kind: 'mirror' },
+        { id: 'cub_notrip', origin: 'https://apitmdb.cubnotrip.top/3', kind: 'mirror' },
+        { id: 'tmdb_alt', origin: 'https://api.tmdb.org/3', kind: 'mirror' }
+      ];
+  baseRoutes.forEach(r => routes.push({ ...r, official: r.kind === 'direct' || r.kind === 'proxy' }));
+  return routes;
+}
+
+const _tmdbApiMirrorMonitor = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.createTmdbMirrorHealthMonitor === 'function')
+  ? KirokuEngine.createTmdbMirrorHealthMonitor({ routes: _getTmdbApiRoutesForMonitor(), preferredId: '' })
+  : {
+      setRoutes: () => {},
+      setPreferredId: () => {},
+      chooseBestWorkingId: () => '',
+      recordSuccess: () => null,
+      recordFailure: () => null,
+      getSummary: () => ({ preferredId: '', onlineCount: 0, totalCount: 0, routes: [] })
+    };
+window._tmdbApiMirrorMonitor = _tmdbApiMirrorMonitor;
+
 let _tmdbStickyRoute = (() => {
   try {
-    return String(sessionStorage.getItem('kiroku_tmdb_route_v1') || '').trim();
+    const allowedIds = _getTmdbApiRoutesForMonitor().map(r => r.id);
+    const lsRaw = localStorage.getItem(TMDB_API_MIRROR_STORAGE_KEY);
+    const ssRaw = sessionStorage.getItem('kiroku_tmdb_route_v1');
+    const raw = lsRaw || ssRaw || '';
+    if (!raw) return '';
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseRememberedTmdbMirrorEntry === 'function') {
+      const parsed = KirokuEngine.parseRememberedTmdbMirrorEntry(raw, allowedIds);
+      if (parsed && parsed.id) {
+        _tmdbApiMirrorMonitor.setPreferredId(parsed.id, parsed);
+        return parsed.id;
+      }
+      return '';
+    }
+    const clean = String(raw).trim();
+    return allowedIds.includes(clean) ? clean : '';
   } catch (e) {
     return '';
   }
 })();
 let _tmdbRouteConfirmed = Boolean(_tmdbStickyRoute);
 
-function _saveStickyTmdbRoute(routeId) {
-  if (!routeId) return;
-  _tmdbStickyRoute = routeId;
-  _tmdbRouteConfirmed = true;
-  _tmdbRouteBlockedUntil.delete(routeId);
-  try { sessionStorage.setItem('kiroku_tmdb_route_v1', routeId); } catch (e) {}
-}
-
-function _markTmdbRouteFailed(routeId) {
-  if (!routeId) return;
-  _tmdbRouteBlockedUntil.set(routeId, Date.now() + 2 * 60 * 1000);
-  if (_tmdbStickyRoute === routeId) {
+function _persistStickyTmdbRoute(routeId, latencyMs = 0) {
+  const clean = String(routeId || '').trim();
+  if (!clean) {
     _tmdbStickyRoute = '';
     _tmdbRouteConfirmed = false;
     try { sessionStorage.removeItem('kiroku_tmdb_route_v1'); } catch (e) {}
+    try { localStorage.removeItem(TMDB_API_MIRROR_STORAGE_KEY); } catch (e) {}
+    return;
+  }
+  _tmdbStickyRoute = clean;
+  _tmdbRouteConfirmed = true;
+  _tmdbRouteBlockedUntil.delete(clean);
+  try { sessionStorage.setItem('kiroku_tmdb_route_v1', clean); } catch (e) {}
+  try {
+    const routeMeta = _getTmdbApiRoutesForMonitor().find(r => r.id === clean);
+    const serialized = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.serializeRememberedTmdbMirrorEntry === 'function')
+      ? KirokuEngine.serializeRememberedTmdbMirrorEntry({
+          id: clean,
+          kind: routeMeta ? routeMeta.kind : 'mirror',
+          latencyMs,
+          updatedAt: Date.now()
+        })
+      : JSON.stringify({ id: clean, kind: routeMeta ? routeMeta.kind : 'mirror', latencyMs: Math.round(Number(latencyMs) || 0), updatedAt: Date.now() });
+    if (serialized) localStorage.setItem(TMDB_API_MIRROR_STORAGE_KEY, serialized);
+  } catch (e) {}
+}
+
+function _saveStickyTmdbRoute(routeId, latencyMs = 0) {
+  if (!routeId) return;
+  _tmdbApiMirrorMonitor.setRoutes(_getTmdbApiRoutesForMonitor());
+  if (latencyMs > 0) {
+    _tmdbApiMirrorMonitor.recordSuccess(routeId, latencyMs);
+  } else {
+    _tmdbApiMirrorMonitor.setPreferredId(routeId, { updatedAt: Date.now() });
+  }
+  _persistStickyTmdbRoute(routeId, latencyMs);
+}
+
+function _markTmdbRouteFailed(routeId, errorMsg = '') {
+  if (!routeId) return;
+  const cooldownMs = (typeof KirokuEngine !== 'undefined' && Number(KirokuEngine.TMDB_MIRROR_FAIL_COOLDOWN_MS) > 0)
+    ? Number(KirokuEngine.TMDB_MIRROR_FAIL_COOLDOWN_MS)
+    : 2 * 60 * 1000;
+  _tmdbRouteBlockedUntil.set(routeId, Date.now() + cooldownMs);
+  _tmdbApiMirrorMonitor.setRoutes(_getTmdbApiRoutesForMonitor());
+  _tmdbApiMirrorMonitor.recordFailure(routeId, errorMsg || 'не отвечает', Date.now(), cooldownMs);
+  if (_tmdbStickyRoute === routeId) {
+    const fallbackId = _tmdbApiMirrorMonitor.chooseBestWorkingId();
+    _persistStickyTmdbRoute(fallbackId || '');
   }
 }
+
+window.getTmdbMirrorsStatusSummary = () => ({
+  apiSummary: _tmdbApiMirrorMonitor.getSummary(),
+  imgSummary: typeof window._tmdbImgMirrorMonitor?.getSummary === 'function'
+    ? window._tmdbImgMirrorMonitor.getSummary()
+    : null
+});
+
+window.probeTmdbMirrorsHealth = async (opts = {}) => {
+  const timeoutMs = Math.max(1500, Number(opts.timeoutMs) || 4000);
+  const proxyOrigin = getConfiguredTmdbProxyOrigin();
+  const storedPersonalKey = getPersonalTmdbKey();
+  const routesMeta = _getTmdbApiRoutesForMonitor();
+  _tmdbApiMirrorMonitor.setRoutes(routesMeta);
+
+  const probeTarget = `https://api.themoviedb.org/3/genre/movie/list?api_key=${encodeURIComponent(DEFAULT_TMDB_KEY)}&language=ru-RU`;
+  const candidates = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildTmdbTransportCandidates === 'function')
+    ? KirokuEngine.buildTmdbTransportCandidates(probeTarget, {
+        preferredId: '',
+        blockedUntil: {},
+        nowMs: Date.now(),
+        mirrorApiKey: DEFAULT_TMDB_KEY,
+        directApiKey: storedPersonalKey || DEFAULT_TMDB_KEY,
+        personalKeyUsed: false,
+        proxyOrigin
+      })
+    : routesMeta.map(r => ({
+        id: r.id,
+        url: `${r.origin}/genre/movie/list?api_key=${encodeURIComponent(r.kind === 'direct' ? (storedPersonalKey || DEFAULT_TMDB_KEY) : DEFAULT_TMDB_KEY)}&language=ru-RU`,
+        kind: r.kind,
+        usesPersonalKey: false
+      }));
+
+  const validatePayload = data => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.validateTmdbApiPayload === 'function')
+    ? KirokuEngine.validateTmdbApiPayload(data)
+    : { ok: Boolean(data && typeof data === 'object' && Array.isArray(data.genres)), isInvalidKey: Number(data?.status_code) === 7 };
+
+  const probeOneApiRoute = async cand => {
+    const startedAt = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch(cand.url, { signal: ctrl.signal });
+      let data = null;
+      try { data = await r.json(); } catch (e) {}
+      const lat = Math.max(1, Date.now() - startedAt);
+      const check = validatePayload(data);
+      if (r.status === 401 && check.isInvalidKey && cand.kind === 'direct' && storedPersonalKey) {
+        // Повторим прямой домен с публичным ключом, если личный ключ не подошёл
+        const pubUrl = cand.url.replace(/([?&]api_key=)[^&#]*/i, '$1' + encodeURIComponent(DEFAULT_TMDB_KEY));
+        const r2 = await fetch(pubUrl, { signal: ctrl.signal });
+        let data2 = null;
+        try { data2 = await r2.json(); } catch (e) {}
+        const lat2 = Math.max(1, Date.now() - startedAt);
+        const check2 = validatePayload(data2);
+        if (r2.ok && check2.ok) {
+          _tmdbRouteBlockedUntil.delete(cand.id);
+          _tmdbApiMirrorMonitor.recordSuccess(cand.id, lat2, Date.now(), { promotePreferred: false });
+          return { id: cand.id, ok: true, latencyMs: lat2 };
+        }
+      }
+      if (!r.ok || !check.ok) {
+        const msg = r.status ? `HTTP ${r.status}` : 'некорректный ответ';
+        _tmdbRouteBlockedUntil.set(cand.id, Date.now() + 2 * 60 * 1000);
+        _tmdbApiMirrorMonitor.recordFailure(cand.id, msg);
+        return { id: cand.id, ok: false, latencyMs: lat, error: msg };
+      }
+      _tmdbRouteBlockedUntil.delete(cand.id);
+      _tmdbApiMirrorMonitor.recordSuccess(cand.id, lat, Date.now(), { promotePreferred: false });
+      return { id: cand.id, ok: true, latencyMs: lat };
+    } catch (e) {
+      const lat = Math.max(1, Date.now() - startedAt);
+      const msg = e?.name === 'AbortError' ? 'таймаут' : (e?.message || 'ошибка сети');
+      _tmdbRouteBlockedUntil.set(cand.id, Date.now() + 2 * 60 * 1000);
+      _tmdbApiMirrorMonitor.recordFailure(cand.id, msg);
+      return { id: cand.id, ok: false, latencyMs: lat, error: msg };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const apiResults = await Promise.all(candidates.map(probeOneApiRoute));
+  const bestApiId = _tmdbApiMirrorMonitor.chooseBestWorkingId();
+  if (bestApiId) {
+    const bestRes = apiResults.find(x => x.id === bestApiId && x.ok);
+    _tmdbApiMirrorMonitor.setPreferredId(bestApiId, { latencyMs: bestRes ? bestRes.latencyMs : 0, updatedAt: Date.now() });
+    _persistStickyTmdbRoute(bestApiId, bestRes ? bestRes.latencyMs : 0);
+  } else {
+    _persistStickyTmdbRoute('');
+  }
+
+  let imgSummary = typeof window._tmdbImgMirrorMonitor?.getSummary === 'function'
+    ? window._tmdbImgMirrorMonitor.getSummary()
+    : null;
+  if (opts.probeImages !== false && typeof window.probeTmdbImageMirrorsHealth === 'function') {
+    imgSummary = await window.probeTmdbImageMirrorsHealth({ timeoutMs: Math.min(timeoutMs, 3800) });
+  }
+
+  return {
+    apiSummary: _tmdbApiMirrorMonitor.getSummary(),
+    imgSummary
+  };
+};
 
 async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = false) {
   const storedPersonalKey = getPersonalTmdbKey();
@@ -1379,6 +1563,7 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
   };
 
   const tryCandidate = async cand => {
+    const reqStartedAt = Date.now();
     const ctrl = new AbortController();
     controllers.add(ctrl);
     const timer = setTimeout(() => ctrl.abort(), reqTimeout);
@@ -1410,27 +1595,25 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
         err.routeId = cand.id;
         err.keyOutcome = outcome;
         if (outcome.markRouteFailed) {
-          _markTmdbRouteFailed(cand.id);
+          _markTmdbRouteFailed(cand.id, 'ключ не подошёл (401)');
         } else if (cand.usesPersonalKey && directKeyForAttempt) {
           _rejectedPersonalTmdbKeyUntil.set(directKeyForAttempt, Date.now() + 60000);
           if (_tmdbStickyRoute === cand.id) {
-            _tmdbStickyRoute = '';
-            _tmdbRouteConfirmed = false;
-            try { sessionStorage.removeItem('kiroku_tmdb_route_v1'); } catch (e) {}
+            _persistStickyTmdbRoute('');
           }
         }
         throw err;
       }
       if (!r.ok || !check.ok) {
-        _markTmdbRouteFailed(cand.id);
+        _markTmdbRouteFailed(cand.id, 'HTTP ' + r.status);
         throw new Error('HTTP ' + r.status);
       }
-      _saveStickyTmdbRoute(cand.id);
+      _saveStickyTmdbRoute(cand.id, Math.max(1, Date.now() - reqStartedAt));
       abortAllExcept(ctrl);
       return data;
     } catch (e) {
       if (!e?.isInvalidTmdbKey && e?.name !== 'AbortError') {
-        _markTmdbRouteFailed(cand.id);
+        _markTmdbRouteFailed(cand.id, e?.message || 'ошибка сети');
       }
       throw e;
     } finally {

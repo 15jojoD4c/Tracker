@@ -2731,4 +2731,203 @@ test('B12: resolveMassReplaceAvailability explains offline/quota/auth blocks and
   assert.equal(noAuthBlocked.canDownloadCopy, false);
 });
 
+test('B13: parseRememberedTmdbMirrorEntry & serializeRememberedTmdbMirrorEntry validate TTL and allowed routes', () => {
+  const nowMs = 1_700_000_000_000;
+  const serialized = KirokuEngine.serializeRememberedTmdbMirrorEntry(
+    { id: 'cub_red', kind: 'mirror', latencyMs: 118.4, updatedAt: nowMs - 1000 },
+    nowMs
+  );
+  const parsed = KirokuEngine.parseRememberedTmdbMirrorEntry(serialized, ['direct', 'cub_red', 'cub_black'], { nowMs });
+  assert.ok(parsed);
+  assert.equal(parsed.id, 'cub_red');
+  assert.equal(parsed.latencyMs, 118);
 
+  // Expired (> 7 days) returns null
+  const expired = KirokuEngine.parseRememberedTmdbMirrorEntry(
+    serialized,
+    ['direct', 'cub_red'],
+    { nowMs: nowMs + KirokuEngine.TMDB_MIRROR_PERSIST_TTL_MS + 10_000 }
+  );
+  assert.equal(expired, null);
+
+  // Disallowed ID returns null
+  assert.equal(
+    KirokuEngine.parseRememberedTmdbMirrorEntry(serialized, ['direct', 'cub_black'], { nowMs }),
+    null
+  );
+
+  // Legacy plain string support
+  const legacyImg = KirokuEngine.parseRememberedTmdbMirrorEntry('IMAGETMDB.CUB.RED', KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS, { nowMs });
+  assert.ok(legacyImg);
+  assert.equal(legacyImg.id, 'imagetmdb.cub.red');
+});
+
+test('B13: createTmdbMirrorHealthMonitor & formatTmdbMirrorDiagnosticsSummaryRu track working mirror, failover, and unofficial status', () => {
+  const nowMs = 1_700_000_000_000;
+  const mon = KirokuEngine.createTmdbMirrorHealthMonitor({
+    routes: [
+      { id: 'direct', origin: 'https://api.themoviedb.org/3', kind: 'direct', official: true },
+      { id: 'cub_red', origin: 'https://apitmdb.cub.red/3', kind: 'mirror', official: false },
+      { id: 'cub_black', origin: 'https://apitmdb.cub.black/3', kind: 'mirror', official: false }
+    ],
+    cooldownMs: 120_000
+  });
+
+  // Direct fails, unofficial mirrors respond at different latencies
+  mon.recordFailure('direct', 'таймаут', nowMs);
+  mon.recordSuccess('cub_black', 260, nowMs + 10, { promotePreferred: false });
+  mon.recordSuccess('cub_red', 95, nowMs + 20, { promotePreferred: false });
+
+  const bestId = mon.chooseBestWorkingId(nowMs + 25);
+  assert.equal(bestId, 'cub_red');
+  mon.setPreferredId(bestId, { latencyMs: 95, updatedAt: nowMs + 25 });
+
+  const summary = mon.getSummary(nowMs + 30);
+  assert.equal(summary.preferredId, 'cub_red');
+  assert.equal(summary.hasWorkingOfficial, false);
+  assert.equal(summary.activeFallbackOnly, true);
+  assert.equal(summary.onlineCount, 2);
+  assert.equal(summary.blockedCount, 1);
+
+  const imgMon = KirokuEngine.createTmdbMirrorHealthMonitor({
+    routes: ['wsrv.nl', 'imagetmdb.com'].map(id => ({ id })),
+  });
+  imgMon.recordSuccess('imagetmdb.com', 82, nowMs + 40, { promotePreferred: true });
+  const diag = KirokuEngine.formatTmdbMirrorDiagnosticsSummaryRu(summary, imgMon.getSummary(nowMs + 40));
+  assert.equal(diag.ok, true);
+  assert.equal(diag.warnOnlyUnofficial, true);
+  assert.equal(diag.statusBadge, '⚠ Неофиц. зеркало');
+  assert.match(diag.shortDetail, /apitmdb\.cub\.red/);
+  assert.match(diag.shortDetail, /imagetmdb\.com/);
+  assert.match(diag.noteText, /неофициальное зеркало/);
+
+  // Preferred mirror fails -> automatically demotes to next working mirror
+  mon.recordFailure('cub_red', 'HTTP 502', nowMs + 100);
+  const afterFailSummary = mon.getSummary(nowMs + 105);
+  assert.equal(afterFailSummary.preferredId, 'cub_black');
+
+  // Official direct recovers -> official route wins
+  mon.recordSuccess('direct', 140, nowMs + 200);
+  assert.equal(mon.chooseBestWorkingId(nowMs + 205), 'direct');
+  mon.setPreferredId('direct');
+  const officialDiag = KirokuEngine.formatTmdbMirrorDiagnosticsSummaryRu(
+    mon.getSummary(nowMs + 210),
+    imgMon.getSummary(nowMs + 210)
+  );
+  assert.equal(officialDiag.warnOnlyUnofficial, false);
+  assert.equal(officialDiag.statusBadge, '✓ ОК');
+});
+
+test('B14: normalizeCloudRetrySettings & computeNextFirestoreQuotaResetMs parse custom delays/cooldown and compute reset hour', () => {
+  // Defaults preserve original 3, 10, 30, 60s & 15 min + waitUntilResetHour=true
+  const defaults = KirokuEngine.normalizeCloudRetrySettings();
+  assert.deepEqual(defaults.initialRetryDelaysMs, [3000, 10000, 30000, 60000]);
+  assert.equal(defaults.retryDelaysSecText, '3, 10, 30, 60');
+  assert.equal(defaults.quotaCooldownMinutes, 15);
+  assert.equal(defaults.quotaCooldownMs, 15 * 60 * 1000);
+  assert.equal(defaults.waitUntilResetHour, true);
+  assert.equal(defaults.resetHourMode, 'pacific');
+  assert.equal(defaults.resetHourMsk, 11);
+
+  // Custom text delays + clamping + custom cooldown + fixed MSK reset hour
+  const custom = KirokuEngine.normalizeCloudRetrySettings({
+    retryDelaysSecText: '5, 20; 90 99999 -4',
+    quotaCooldownMinutes: 45,
+    waitUntilResetHour: false,
+    resetHourMode: 'msk',
+    resetHourMsk: 10,
+    updatedAt: 123456
+  });
+  assert.deepEqual(custom.initialRetryDelaysMs, [5000, 20000, 90000, 3600000]);
+  assert.equal(custom.retryDelaysSecText, '5, 20, 90, 3600');
+  assert.equal(custom.quotaCooldownMinutes, 45);
+  assert.equal(custom.quotaCooldownMs, 45 * 60 * 1000);
+  assert.equal(custom.waitUntilResetHour, false);
+  assert.equal(custom.resetHourMode, 'msk');
+  assert.equal(custom.resetHourMsk, 10);
+
+  // Pacific winter PST (Dec 6 2026 12:00 UTC = 15:00 MSK = 04:00 PST) -> next reset 08:02 UTC (11:02 MSK)
+  const winterNow = Date.UTC(2026, 11, 6, 12, 0, 0);
+  const winterReset = KirokuEngine.computeNextFirestoreQuotaResetMs({
+    nowMs: winterNow,
+    resetHourMode: 'pacific'
+  });
+  assert.equal(winterReset.resetAtMs, Date.UTC(2026, 11, 7, 8, 2, 0));
+  assert.equal(winterReset.labelMsk, '11:02 МСК');
+
+  // Pacific summer PDT (Jul 10 2026 12:00 UTC = 15:00 MSK = 05:00 PDT) -> next reset 07:02 UTC (10:02 MSK)
+  const summerNow = Date.UTC(2026, 6, 10, 12, 0, 0);
+  const summerReset = KirokuEngine.computeNextFirestoreQuotaResetMs({
+    nowMs: summerNow,
+    resetHourMode: 'pacific'
+  });
+  assert.equal(summerReset.resetAtMs, Date.UTC(2026, 6, 11, 7, 2, 0));
+  assert.equal(summerReset.labelMsk, '10:02 МСК');
+
+  // Explicit MSK reset hour: 09:00 MSK (06:00 UTC) when now is 07:30 UTC (10:30 MSK) -> tomorrow 06:02 UTC (09:02 MSK)
+  const mskReset = KirokuEngine.computeNextFirestoreQuotaResetMs({
+    nowMs: Date.UTC(2026, 6, 10, 7, 30, 0),
+    resetHourMode: 'msk',
+    resetHourMsk: 9
+  });
+  assert.equal(mskReset.resetAtMs, Date.UTC(2026, 6, 11, 6, 2, 0));
+  assert.equal(mskReset.labelMsk, '09:02 МСК');
+});
+
+test('B14: resolveQuotaBlockedUntilMs pauses until known reset hour when enabled and honors custom cooldown when disabled', () => {
+  const nowMs = Date.UTC(2026, 11, 6, 12, 0, 0);
+  const resetPlan = KirokuEngine.resolveQuotaBlockedUntilMs({
+    nowMs,
+    settings: {
+      quotaCooldownMinutes: 15,
+      waitUntilResetHour: true,
+      resetHourMode: 'pacific'
+    }
+  });
+  assert.equal(resetPlan.mode, 'until_reset');
+  assert.equal(resetPlan.blockedUntilMs, Date.UTC(2026, 11, 7, 8, 2, 0));
+  assert.equal(resetPlan.labelMsk, '11:02 МСК');
+
+  const cooldownPlan = KirokuEngine.resolveQuotaBlockedUntilMs({
+    nowMs,
+    settings: {
+      quotaCooldownMinutes: 25,
+      waitUntilResetHour: false
+    }
+  });
+  assert.equal(cooldownPlan.mode, 'cooldown');
+  assert.equal(cooldownPlan.blockedUntilMs, nowMs + 25 * 60 * 1000);
+
+  // Banner & mass replace show exact wait-until-reset clock time without short retry spam
+  const banner = KirokuEngine.resolveCloudStatusBannerState({
+    hasUser: true,
+    isQuotaBlocked: true,
+    cloudAccessError: 'resource-exhausted',
+    cloudQuotaBlockedUntil: resetPlan.blockedUntilMs,
+    itemsCount: 18,
+    nowMs
+  });
+  assert.match(banner.desc, /автоповтор отключён до сброса квоты/);
+  assert.match(banner.desc, /11:02 МСК/);
+
+  const replaceState = KirokuEngine.resolveMassReplaceAvailability({
+    isCloudUser: true,
+    hasAuthUser: true,
+    isOnline: true,
+    isQuotaBlocked: true,
+    quotaBlockedUntil: resetPlan.blockedUntilMs,
+    itemsCount: 10,
+    nowMs
+  });
+  assert.equal(replaceState.available, false);
+  assert.match(replaceState.message, /11:02 МСК/);
+
+  // computeInitialCloudNextDelayMs waits cleanly past reset without overflowing 32-bit timer cap
+  const nextDelay = KirokuEngine.computeInitialCloudNextDelayMs({
+    attemptIndex: 0,
+    quotaBlockedUntil: resetPlan.blockedUntilMs,
+    nowMs,
+    delays: [5000, 15000]
+  });
+  assert.equal(nextDelay, (resetPlan.blockedUntilMs - nowMs) + 1000);
+});

@@ -79,9 +79,95 @@ declare const KirokuEngine: Record<string, any> & {
     canDownloadCopy: boolean;
     downloadLabel: string;
   };
+  TMDB_MIRROR_PERSIST_TTL_MS?: number;
+  TMDB_MIRROR_FAIL_COOLDOWN_MS?: number;
+  describeTmdbMirrorInfo?: (routeId: string, proxyOrigin?: string) => {
+    id: string;
+    kind: string;
+    official: boolean;
+    label: string;
+    host: string;
+  };
+  parseRememberedTmdbMirrorEntry?: (rawVal: any, allowedIds?: any, opts?: any) => {
+    id: string;
+    kind: string;
+    latencyMs: number;
+    updatedAt: number;
+    label: string;
+  } | null;
+  serializeRememberedTmdbMirrorEntry?: (entry: any, nowMs?: number) => string;
+  createTmdbMirrorHealthMonitor?: (opts?: any) => {
+    setRoutes: (routesList: any[]) => void;
+    setPreferredId: (id: string, meta?: any) => void;
+    chooseBestWorkingId: (nowMs?: number) => string;
+    recordSuccess: (id: string, latencyMs?: number, nowMs?: number, recOpts?: any) => any;
+    recordFailure: (id: string, errorMsg?: string, nowMs?: number, customCooldownMs?: number) => any;
+    getSummary: (nowMs?: number) => any;
+  };
+  formatTmdbMirrorDiagnosticsSummaryRu?: (apiSummary: any, imgSummary: any) => {
+    ok: boolean;
+    imgOk: boolean;
+    warnOnlyUnofficial: boolean;
+    statusBadge: string;
+    shortDetail: string;
+    noteText: string;
+  };
+  INITIAL_CLOUD_RETRY_DELAYS_MS?: readonly number[];
+  DEFAULT_CLOUD_QUOTA_COOLDOWN_MIN?: number;
+  DEFAULT_CLOUD_QUOTA_COOLDOWN_MS?: number;
+  DEFAULT_CLOUD_QUOTA_RESET_HOUR_MSK?: number;
+  CLOUD_RETRY_SETTINGS_STORAGE_KEY?: string;
+  normalizeCloudRetryDelaysMs?: (rawInput: any, fallbackDelays?: readonly number[]) => number[];
+  formatRetryDelaysSecondsText?: (delaysMs?: any) => string;
+  normalizeCloudRetrySettings?: (raw?: any) => {
+    initialRetryDelaysMs: number[];
+    retryDelaysSecText: string;
+    quotaCooldownMinutes: number;
+    quotaCooldownMs: number;
+    waitUntilResetHour: boolean;
+    resetHourMode: 'pacific' | 'msk';
+    resetHourMsk: number;
+    updatedAt: number;
+  };
+  formatUtcPlus3ClockLabel?: (tsMs: number) => string;
+  computeNextFirestoreQuotaResetMs?: (opts?: any) => {
+    resetAtMs: number;
+    resetHourMode: 'pacific' | 'msk';
+    resetHourMsk: number;
+    labelMsk: string;
+  };
+  resolveQuotaBlockedUntilMs?: (opts?: any) => {
+    blockedUntilMs: number;
+    mode: 'until_reset' | 'cooldown';
+    resetAtMs: number;
+    labelMsk: string;
+    cooldownMs: number;
+  };
+  resolveActiveCloudRetryConfig?: (readStorageFn?: any, defaults?: any) => {
+    initialRetryDelaysMs: number[];
+    retryDelaysSecText: string;
+    quotaCooldownMinutes: number;
+    quotaCooldownMs: number;
+    waitUntilResetHour: boolean;
+    resetHourMode: 'pacific' | 'msk';
+    resetHourMsk: number;
+    updatedAt: number;
+  };
 };
 
 interface Window {
+  getCloudRetrySettings?: () => {
+    initialRetryDelaysMs: number[];
+    retryDelaysSecText: string;
+    quotaCooldownMinutes: number;
+    quotaCooldownMs: number;
+    waitUntilResetHour: boolean;
+    resetHourMode: 'pacific' | 'msk';
+    resetHourMsk: number;
+    updatedAt: number;
+  };
+  setCloudRetrySettings?: (raw: any, opts?: any) => any;
+  resetCloudRetrySettings?: () => any;
   __FIREBASE_CONFIG__?: {
     apiKey: string;
     authDomain?: string;
@@ -99,6 +185,11 @@ interface Window {
   scheduleWeeklyBackupCheck?: (delayMs?: number) => void;
   deleteAllUserFirebaseStorageObjects?: (uid: string, itemsList?: any[], profObj?: any) => Promise<number>;
   invalidateDirtyItemsCache?: () => void;
+  _tmdbApiMirrorMonitor?: any;
+  _tmdbImgMirrorMonitor?: any;
+  probeTmdbMirrorsHealth?: (opts?: any) => Promise<{ apiSummary: any; imgSummary: any }>;
+  probeTmdbImageMirrorsHealth?: (opts?: any) => Promise<any>;
+  getTmdbMirrorsStatusSummary?: () => { apiSummary: any; imgSummary: any };
 }
 
 // Firebase SDK globals assigned dynamically onto window by index.html bootstrap

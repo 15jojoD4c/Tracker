@@ -24,15 +24,15 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261298" as="script">
-<link rel="preload" href="./app_core.js?v=20261298" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261298" as="script">
-<link rel="preload" href="./app_collection.js?v=20261298" as="script">
-<link rel="preload" href="./app_modals.js?v=20261298" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261298" as="script">
-<link rel="preload" href="./app.js?v=20261298" as="script">
-<link rel="stylesheet" href="./style.css?v=20261298">
-<link rel="stylesheet" href="./mobile.css?v=20261298" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261300" as="script">
+<link rel="preload" href="./app_core.js?v=20261300" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261300" as="script">
+<link rel="preload" href="./app_collection.js?v=20261300" as="script">
+<link rel="preload" href="./app_modals.js?v=20261300" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261300" as="script">
+<link rel="preload" href="./app.js?v=20261300" as="script">
+<link rel="stylesheet" href="./style.css?v=20261300">
+<link rel="stylesheet" href="./mobile.css?v=20261300" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 
@@ -703,6 +703,42 @@
     </div>
   </div>
 
+  <div class="fs">Облако: автоповторы и квота</div>
+  <div id="pfCloudRetryBox" class="pf-cloud-box">
+    <div class="row2">
+      <div class="fld">
+        <label for="pfRetryDelays">Задержки первичных повторов (сек)</label>
+        <input id="pfRetryDelays" type="text" maxlength="64" placeholder="3, 10, 30, 60" aria-describedby="pfRetryDelaysHint">
+        <div class="fld-hint" id="pfRetryDelaysHint">Интервалы между попытками загрузки при старте через запятую (до 10 шагов, по умолчанию: 3, 10, 30, 60 сек).</div>
+      </div>
+      <div class="fld">
+        <label for="pfQuotaCooldownMin">Пауза при квоте (минут)</label>
+        <input id="pfQuotaCooldownMin" type="number" min="1" max="1440" step="1" value="15" aria-describedby="pfQuotaCooldownHint">
+        <div class="fld-hint" id="pfQuotaCooldownHint">Резервная пауза повтора, если выключено ожидание часа сброса (по умолчанию: 15 мин).</div>
+      </div>
+    </div>
+    <label class="pf-toggle-box" for="pfQuotaWaitReset">
+      <input type="checkbox" id="pfQuotaWaitReset" checked aria-describedby="pfQuotaWaitResetHint">
+      <span class="pf-toggle-copy">
+        <span class="pf-toggle-title">При квоте не повторять запросы до часа сброса</span>
+        <span class="fld-hint" id="pfQuotaWaitResetHint">При ошибке дневного лимита Firebase автоповторы полностью останавливаются до суточного сброса квоты.</span>
+      </span>
+    </label>
+    <div class="fld">
+      <label for="pfQuotaResetHour">Известный час суточного сброса квоты</label>
+      <select id="pfQuotaResetHour" aria-describedby="pfQuotaResetHourHint">
+        <option value="pacific">Авто: 00:00 PT (10–11 МСК)</option>
+        <option value="msk:10">10:00 МСК (летний сброс Firebase)</option>
+        <option value="msk:11">11:00 МСК (зимний сброс Firebase)</option>
+      </select>
+      <div class="fld-hint" id="pfQuotaResetHourHint">Бесплатная квота Firestore обновляется в 00:00 по Тихоокеанскому времени (10:00–11:00 МСК).</div>
+    </div>
+    <div class="pf-cloud-footer">
+      <div id="pfCloudQuotaPreview" class="fld-hint"></div>
+      <button class="btn btn-s" id="pfCloudRetryResetBtn" type="button">↺ По умолчанию</button>
+    </div>
+  </div>
+
   <div class="fs" style="color:#fda4af">⚠ Управление аккаунтом</div>
   <div class="row" style="justify-content:space-between;background:rgba(225,29,72,.08);border:1px solid rgba(244,63,94,.28);padding:10px 12px;border-radius:12px">
     <span class="meta" style="margin:0;flex:1;color:#fecdd3">Полное удаление всех твоих тайтлов, профиля, комментариев и учётной записи</span>
@@ -768,13 +804,14 @@
   <button class="btn btn-s" id="manualCloudSyncBtn" type="button" style="width:100%">⇄ Сверить с облаком</button>
   <div id="dataLastCloudSyncMeta" class="data-btn-meta">Последняя сверка: ещё не выполнялась</div>
   <div id="cloudSyncStatusBox" class="data-sync-status" style="display:none" role="status" aria-live="polite"></div>
+  <button class="btn btn-s" id="openCloudRetrySettingsBtn" type="button" style="width:100%">⚙ Настройки повторов и квоты</button>
 
   <details id="cloudDiagSpoiler" class="data-diag-spoiler">
     <summary>Диагностика для отладки</summary>
     <div class="data-diag-spoiler-body">
       <div class="meta" style="margin:0;line-height:1.4">Нужна, только если возникли проблемы с синхронизацией или доступом к облаку.</div>
       <button class="btn btn-s" id="cloudDiagBtn" type="button" style="width:100%">🩺 Проверка облака</button>
-      <div id="cloudDiagResultBox" style="display:none;margin-top:4px;max-height:260px;overflow-y:auto;background:rgba(0,0,0,.3);border:1px solid var(--bd);border-radius:12px;padding:10px"></div>
+      <div id="cloudDiagResultBox" class="cloud-diag-result-box" style="display:none"></div>
     </div>
   </details>
 </div></div>
@@ -945,7 +982,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261298";
+const APP_VER = "20261300";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

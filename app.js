@@ -8273,65 +8273,176 @@ if ($('deleteMyAccountBtn')) {
 }
 
 // Кнопка «🩺 Проверка облака» (runCloudDiagnostics) в окне «Данные»
+function renderTmdbMirrorDiagnosticsPanel(apiSummary, imgSummary) {
+  const panel = el('div', 'tmdb-diag-panel');
+  const diagText = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatTmdbMirrorDiagnosticsSummaryRu === 'function')
+    ? KirokuEngine.formatTmdbMirrorDiagnosticsSummaryRu(apiSummary, imgSummary)
+    : {
+        ok: Number(apiSummary?.onlineCount || 0) > 0,
+        warnOnlyUnofficial: Boolean(apiSummary?.activeFallbackOnly),
+        statusBadge: Number(apiSummary?.onlineCount || 0) > 0 ? '✓ ОК' : '✕ Недоступно',
+        noteText: ''
+      };
+
+  const head = el('div', 'tmdb-diag-head');
+  const titleEl = el('div', 'tmdb-diag-title', '🎬 Зеркала TMDB (API и постеры)');
+  const badgeCls = 'tmdb-diag-badge' + (!diagText.ok ? ' is-err' : (diagText.warnOnlyUnofficial ? ' is-warn' : ''));
+  const badgeEl = el('span', badgeCls, diagText.statusBadge);
+  head.append(titleEl, badgeEl);
+  panel.append(head);
+
+  if (diagText.noteText) {
+    panel.append(el('div', 'tmdb-diag-note', diagText.noteText));
+  }
+
+  const appendRouteGroup = (groupTitle, summaryObj) => {
+    const routes = Array.isArray(summaryObj?.routes) ? summaryObj.routes : [];
+    if (!routes.length) return;
+    const grp = el('div', 'tmdb-diag-group');
+    grp.append(el('div', 'tmdb-diag-group-lbl', groupTitle));
+    routes.forEach(r => {
+      const row = el('div', 'tmdb-diag-row' + (r.isPreferred ? ' is-active' : ''));
+      const nameWrap = el('div', 'tmdb-diag-name-wrap');
+      nameWrap.append(el('span', 'tmdb-diag-name', r.label || r.id));
+      if (r.isPreferred) {
+        nameWrap.append(el('span', 'tmdb-diag-tag', '★ рабочее'));
+      }
+      if (!r.official) {
+        nameWrap.append(el('span', 'tmdb-diag-tag is-unofficial', 'неофиц.'));
+      }
+
+      let statText = '• не проверялось';
+      let statCls = 'is-idle';
+      if (r.effectiveStatus === 'ok') {
+        statText = r.latencyMs > 0 ? `✓ ${r.latencyMs} мс` : '✓ ОК';
+        statCls = 'is-ok';
+      } else if (r.effectiveStatus === 'blocked') {
+        statText = `✕ ${r.lastError || 'недоступно'}${r.cooldownRemainingSec > 0 ? ` (${r.cooldownRemainingSec}с)` : ''}`;
+        statCls = 'is-err';
+      } else if (r.effectiveStatus === 'degraded') {
+        statText = `⚠ ${r.lastError || 'сбой'}`;
+        statCls = 'is-warn';
+      }
+      row.append(nameWrap, el('span', `tmdb-diag-stat ${statCls}`, statText));
+      grp.append(row);
+    });
+    panel.append(grp);
+  };
+
+  appendRouteGroup('API-маршруты каталога и поиска', apiSummary);
+  appendRouteGroup('CDN и зеркала постеров TMDB', imgSummary);
+  return panel;
+}
+
 async function runCloudDiagnostics() {
   const box = $('cloudDiagResultBox');
   if (!box) return;
   box.style.display = 'block';
-  if (!user || user.isLocal || !auth.currentUser) {
-    box.replaceChildren(el('div', 'diag-err', '⚠ Ты сейчас в локальном режиме. Войди в облачный аккаунт (Google или Почта), чтобы проверить правила Firestore.'));
-    return;
-  }
+  const hasCloudSession = Boolean(user && !user.isLocal && typeof auth !== 'undefined' && auth && auth.currentUser);
 
-  box.replaceChildren(el('div', 'meta', '🩺 Выполняю проверку правил Firestore и парсеров импорта…'));
+  box.replaceChildren(el('div', 'meta', hasCloudSession
+    ? '🩺 Проверяю Firestore, парсеры импорта и доступность зеркал TMDB…'
+    : '🩺 Проверяю парсеры импорта и доступность зеркал TMDB (облако в локальном режиме пропущено)…'));
   const rows = [];
   const runStep = async (label, fn) => {
     try {
       const detail = await fn();
-      rows.push({ label, ok: true, detail: detail || 'ОК' });
+      if (detail && typeof detail === 'object' && detail._diagCustom) {
+        rows.push({
+          label,
+          statusCls: detail.statusCls || 'diag-ok',
+          statusText: detail.statusText || '✓ ОК',
+          detail: detail.detail || 'ОК'
+        });
+      } else {
+        rows.push({ label, statusCls: 'diag-ok', statusText: '✓ ОК', detail: String(detail || 'ОК') });
+      }
     } catch (e) {
-      rows.push({ label, ok: false, detail: (e.code ? `[${e.code}] ` : '') + (e.message || 'Отклонено') });
+      rows.push({
+        label,
+        statusCls: 'diag-err',
+        statusText: '✕ Ошибка',
+        detail: (e.code ? `[${e.code}] ` : '') + (e.message || 'Отклонено')
+      });
     }
   };
 
-  const uid = user.uid;
-  const now = Date.now();
+  if (hasCloudSession) {
+    const uid = user.uid;
+    const now = Date.now();
 
-  await runStep('1. Загрузка своих документов (userId==uid, без составного индекса)', async () => {
-    const s1 = await withCloudTimeout(getDocs(query(collection(db, 'items'), where('userId', '==', uid), limit(5))));
-    return `ОК (прочитано документов: ${s1.docs.length})`;
-  });
-
-  await runStep('2. Запись и удаление тестового тайтла', async () => {
-    const tmpId = `${uid}_diag_${now}`;
-    await setDoc(doc(db, 'items', tmpId), {
-      id: now,
-      _docId: tmpId,
-      kind: 'title',
-      userId: uid,
-      title: '__diag_test__',
-      category: 'Фильм',
-      status: 'В планах',
-      updatedAt: now
+    await runStep('1. Загрузка своих документов (userId==uid, без составного индекса)', async () => {
+      const s1 = await withCloudTimeout(getDocs(query(collection(db, 'items'), where('userId', '==', uid), limit(5))));
+      return `ОК (прочитано документов: ${s1.docs.length})`;
     });
-    await deleteDoc(doc(db, 'items', tmpId));
-    return 'ОК (создан и удалён)';
-  });
 
-  await runStep('3. Запись и чтение документа профиля (prof_' + uid.slice(0, 6) + '…)', async () => {
-    const diagProfRef = doc(db, 'items', 'prof_' + uid);
-    const probePayload = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildCloudDiagnosticsProfileProbe === 'function')
-      ? KirokuEngine.buildCloudDiagnosticsProfileProbe(uid, Date.now())
-      : { kind: 'profile', isProfile: true, userId: uid, lastVisit: Date.now() };
-    await withCloudTimeout(setDoc(diagProfRef, probePayload, { merge: true }));
-    await withCloudTimeout(getDocFromServer(diagProfRef));
-    return 'ОК (служебные поля записаны и прочитаны)';
-  });
+    await runStep('2. Запись и удаление тестового тайтла', async () => {
+      const tmpId = `${uid}_diag_${now}`;
+      await setDoc(doc(db, 'items', tmpId), {
+        id: now,
+        _docId: tmpId,
+        kind: 'title',
+        userId: uid,
+        title: '__diag_test__',
+        category: 'Фильм',
+        status: 'В планах',
+        updatedAt: now
+      });
+      await deleteDoc(doc(db, 'items', tmpId));
+      return 'ОК (создан и удалён)';
+    });
+
+    await runStep('3. Запись и чтение документа профиля (prof_' + uid.slice(0, 6) + '…)', async () => {
+      const diagProfRef = doc(db, 'items', 'prof_' + uid);
+      const probePayload = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildCloudDiagnosticsProfileProbe === 'function')
+        ? KirokuEngine.buildCloudDiagnosticsProfileProbe(uid, Date.now())
+        : { kind: 'profile', isProfile: true, userId: uid, lastVisit: Date.now() };
+      await withCloudTimeout(setDoc(diagProfRef, probePayload, { merge: true }));
+      await withCloudTimeout(getDocFromServer(diagProfRef));
+      return 'ОК (служебные поля записаны и прочитаны)';
+    });
+  } else {
+    rows.push({
+      label: '1–3. Облако Firestore (чтение, запись, профиль)',
+      statusCls: 'diag-warn',
+      statusText: '⏭ Локально',
+      detail: 'Сейчас активен локальный режим или вход не выполнен'
+    });
+  }
 
   await runStep('4. Самопроверка парсеров (CSV/TSV/HTML/JSON/TXT/IMDb)', async () => {
     const pRes = runParserSelfTests();
     const okCnt = pRes.filter(x => x.ok).length;
     if (okCnt !== pRes.length) throw new Error(`Прошло ${okCnt} из ${pRes.length}`);
     return `ОК (${okCnt}/${pRes.length} форматов пройдено)`;
+  });
+
+  let tmdbApiSummary = null;
+  let tmdbImgSummary = null;
+  await runStep('5. Зеркала TMDB (API и постеры)', async () => {
+    if (typeof window.probeTmdbMirrorsHealth === 'function') {
+      const probed = await window.probeTmdbMirrorsHealth({ timeoutMs: 3800, probeImages: true });
+      tmdbApiSummary = probed?.apiSummary || null;
+      tmdbImgSummary = probed?.imgSummary || null;
+    } else if (typeof window.getTmdbMirrorsStatusSummary === 'function') {
+      const snap = window.getTmdbMirrorsStatusSummary();
+      tmdbApiSummary = snap?.apiSummary || null;
+      tmdbImgSummary = snap?.imgSummary || null;
+    }
+    const diagSummary = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatTmdbMirrorDiagnosticsSummaryRu === 'function')
+      ? KirokuEngine.formatTmdbMirrorDiagnosticsSummaryRu(tmdbApiSummary, tmdbImgSummary)
+      : {
+          ok: Number(tmdbApiSummary?.onlineCount || 0) > 0,
+          warnOnlyUnofficial: Boolean(tmdbApiSummary?.activeFallbackOnly),
+          statusBadge: Number(tmdbApiSummary?.onlineCount || 0) > 0 ? '✓ ОК' : '✕ Ошибка',
+          shortDetail: tmdbApiSummary?.preferredId || 'не проверено'
+        };
+    return {
+      _diagCustom: true,
+      statusCls: !diagSummary.ok ? 'diag-err' : (diagSummary.warnOnlyUnofficial ? 'diag-warn' : 'diag-ok'),
+      statusText: diagSummary.statusBadge,
+      detail: diagSummary.shortDetail
+    };
   });
 
   const tbl = el('table', 'diag-table');
@@ -8343,13 +8454,18 @@ async function runCloudDiagnostics() {
     const tr = el('tr');
     tr.append(
       el('td', null, r.label),
-      el('td', r.ok ? 'diag-ok' : 'diag-err', r.ok ? '✓ ОК' : '✕ Ошибка'),
+      el('td', r.statusCls || 'diag-ok', r.statusText || '✓ ОК'),
       el('td', null, r.detail)
     );
     tbody.append(tr);
   });
   tbl.append(thead, tbody);
-  box.replaceChildren(tbl);
+
+  if (tmdbApiSummary || tmdbImgSummary) {
+    box.replaceChildren(tbl, renderTmdbMirrorDiagnosticsPanel(tmdbApiSummary, tmdbImgSummary));
+  } else {
+    box.replaceChildren(tbl);
+  }
 }
 let _manualSyncBtnResetTimer = 0;
 if ($('cloudDiagBtn')) {

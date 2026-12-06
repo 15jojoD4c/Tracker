@@ -181,19 +181,36 @@ function clearCloudErrorState(forUid) {
   setSync();
 }
 
+function getActiveCloudRetryConfig() {
+  if (typeof window.getCloudRetrySettings === 'function') return window.getCloudRetrySettings();
+  const base = { initialRetryDelaysMs: INITIAL_CLOUD_RETRY_DELAYS_MS, quotaCooldownMs: CLOUD_QUOTA_COOLDOWN_MS };
+  return (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveActiveCloudRetryConfig === 'function')
+    ? KirokuEngine.resolveActiveCloudRetryConfig(k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, base)
+    : { ...base, waitUntilResetHour: true, resetHourMode: 'pacific', resetHourMsk: 11 };
+}
+
 function handleCloudError(err, silent = false) {
   if (!err) return;
   if (isQuotaError(err)) {
+    const retryCfg = getActiveCloudRetryConfig();
+    const quotaPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveQuotaBlockedUntilMs === 'function')
+      ? KirokuEngine.resolveQuotaBlockedUntilMs({ nowMs: Date.now(), settings: retryCfg, fallbackCooldownMs: retryCfg.quotaCooldownMs })
+      : { blockedUntilMs: Date.now() + (retryCfg.quotaCooldownMs || CLOUD_QUOTA_COOLDOWN_MS), mode: 'cooldown', labelMsk: '' };
     cloudAccessError = 'resource-exhausted';
     syncBad = true;
-    cloudQuotaBlockedUntil = Date.now() + CLOUD_QUOTA_COOLDOWN_MS;
+    cloudQuotaBlockedUntil = quotaPlan.blockedUntilMs;
     try { localStorage.setItem(getQuotaStorageKey(), String(cloudQuotaBlockedUntil)); } catch (e) {}
     _cloudBannerDismissedKey = '';
     resetPendingQueueAutoRetry();
+    clearTimeout(_initialCloudRetryTimer);
+    _initialCloudRetryTimer = 0;
     setSync();
     if (!silent && !_quotaToastShown) {
       _quotaToastShown = true;
-      toast('Дневной лимит Firebase исчерпан. Все изменения сохраняются локально в браузере.', true);
+      const waitMsg = quotaPlan.mode === 'until_reset' && quotaPlan.labelMsk
+        ? `Повторы отключены до сброса квоты (~${quotaPlan.labelMsk}). `
+        : `Повтор через ~${Math.max(1, Math.round((retryCfg.quotaCooldownMs || CLOUD_QUOTA_COOLDOWN_MS) / 60000))} мин. `;
+      toast(`Дневной лимит Firebase исчерпан. ${waitMsg}Все изменения сохраняются локально в браузере.`, true);
     }
     return;
   }
@@ -352,7 +369,8 @@ function renderCloudStatusBanner(precomputedPending = null) {
         pendingBreakdown,
         dismissedKey: _cloudBannerDismissedKey,
         canFlush,
-        canBackup
+        canBackup,
+        nowMs: Date.now()
       })
     : { visible: false, mode: '', dismissKey: '', title: '', desc: '', showFlush: false, showRetry: false, showBackup: false, showDismiss: false, renderSig: 'hidden' };
 
@@ -3164,6 +3182,12 @@ function applyServerProfileDocToLocal(effUid, pd, isFromCache = false) {
   }
 
   _cloudProfLoaded = true;
+  if (!isFromCache && pd && pd.cloudRetrySettings && typeof pd.cloudRetrySettings === 'object' && typeof window.setCloudRetrySettings === 'function') {
+    const curLocalCfg = typeof window.getCloudRetrySettings === 'function' ? window.getCloudRetrySettings() : { updatedAt: 0 };
+    if (Number(pd.cloudRetrySettings.updatedAt || 0) > Number(curLocalCfg.updatedAt || 0)) {
+      window.setCloudRetrySettings(pd.cloudRetrySettings, { preserveUpdatedAt: true });
+    }
+  }
   if (!isFromCache && pd) {
     const bkt = getFirebaseStorageBucket();
     const serverMediaUrls = [pd.cover, pd.avatar].filter(
@@ -3345,19 +3369,14 @@ function scheduleInitialCloudLoadRetry(effUid, sessionToken, onDone) {
   }
   if (window.__FIREBASE_OFFLINE_FALLBACK || !navigator.onLine) return false;
 
+  const retryCfg = getActiveCloudRetryConfig();
+  const retryDelays = (Array.isArray(retryCfg.initialRetryDelaysMs) && retryCfg.initialRetryDelaysMs.length) ? retryCfg.initialRetryDelaysMs : INITIAL_CLOUD_RETRY_DELAYS_MS;
   const quotaBlockedNow = isCloudQuotaBlocked();
   const delayMs = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeInitialCloudNextDelayMs === 'function')
-    ? KirokuEngine.computeInitialCloudNextDelayMs({
-        attemptIndex: _initialCloudRetryCount,
-        quotaBlockedUntil: cloudQuotaBlockedUntil,
-        nowMs: Date.now(),
-        delays: INITIAL_CLOUD_RETRY_DELAYS_MS
-      })
-    : INITIAL_CLOUD_RETRY_DELAYS_MS[Math.min(_initialCloudRetryCount, INITIAL_CLOUD_RETRY_DELAYS_MS.length - 1)];
+    ? KirokuEngine.computeInitialCloudNextDelayMs({ attemptIndex: _initialCloudRetryCount, quotaBlockedUntil: cloudQuotaBlockedUntil, nowMs: Date.now(), delays: retryDelays })
+    : retryDelays[Math.min(_initialCloudRetryCount, retryDelays.length - 1)];
 
-  if (!quotaBlockedNow) {
-    _initialCloudRetryCount++;
-  }
+  if (!quotaBlockedNow) _initialCloudRetryCount++;
 
   _initialCloudRetryTimer = setTimeout(async () => {
     _initialCloudRetryTimer = 0;

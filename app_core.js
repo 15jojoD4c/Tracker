@@ -107,14 +107,43 @@ async function _fetchTmdbFreshPoster(tmdbId) {
   return p;
 }
 
-// Предпочитаемое зеркало картинок TMDB в текущей сессии (автоматически выбирается при недоступности wsrv.nl/image.tmdb.org)
+// Предпочитаемое зеркало картинок TMDB в текущей сессии и между перезапусками (автоматически выбирается при недоступности wsrv.nl/image.tmdb.org)
+const TMDB_IMG_MIRROR_STORAGE_KEY = 'kiroku_tmdb_img_mirror_v1';
+const _allowedTmdbImgHosts = (typeof KirokuEngine !== 'undefined' && Array.isArray(KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS))
+  ? KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS
+  : ['imagetmdb.com', 'imagetmdb.cub.red', 'nl.imagetmdb.com', 'imagetmdb.cub.black', 'imagetmdb.cubnotrip.top'];
+
+const _tmdbImgMirrorMonitor = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.createTmdbMirrorHealthMonitor === 'function')
+  ? KirokuEngine.createTmdbMirrorHealthMonitor({
+      routes: ['wsrv.nl', ..._allowedTmdbImgHosts].map(id => ({ id })),
+      preferredId: ''
+    })
+  : {
+      setRoutes: () => {},
+      setPreferredId: () => {},
+      chooseBestWorkingId: () => '',
+      recordSuccess: () => null,
+      recordFailure: () => null,
+      getSummary: () => ({ preferredId: '', onlineCount: 0, totalCount: 0, routes: [] })
+    };
+window._tmdbImgMirrorMonitor = _tmdbImgMirrorMonitor;
+
 let _preferredTmdbImgHost = (() => {
   try {
-    const saved = String(sessionStorage.getItem('kiroku_tmdb_img_host_v1') || '').trim().toLowerCase();
-    const allowed = (typeof KirokuEngine !== 'undefined' && Array.isArray(KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS))
-      ? KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS
-      : ['imagetmdb.com', 'imagetmdb.cub.red', 'nl.imagetmdb.com', 'imagetmdb.cub.black', 'imagetmdb.cubnotrip.top'];
-    return allowed.includes(saved) ? saved : '';
+    const lsRaw = localStorage.getItem(TMDB_IMG_MIRROR_STORAGE_KEY);
+    const ssRaw = sessionStorage.getItem('kiroku_tmdb_img_host_v1');
+    const raw = lsRaw || ssRaw || '';
+    if (!raw) return '';
+    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseRememberedTmdbMirrorEntry === 'function') {
+      const parsed = KirokuEngine.parseRememberedTmdbMirrorEntry(raw, _allowedTmdbImgHosts);
+      if (parsed && parsed.id) {
+        _tmdbImgMirrorMonitor.setPreferredId(parsed.id, parsed);
+        return parsed.id;
+      }
+      return '';
+    }
+    const saved = String(raw).trim().toLowerCase();
+    return _allowedTmdbImgHosts.includes(saved) ? saved : '';
   } catch (e) {
     return '';
   }
@@ -125,19 +154,106 @@ const _hostCircuitBreaker = (typeof KirokuEngine !== 'undefined' && typeof Kirok
   : { canTry: () => true, recordFailure: () => ({ blocked: false }), recordSuccess: () => {}, getState: () => ({ blocked: false }) };
 window._hostCircuitBreaker = _hostCircuitBreaker;
 
-function _rememberWorkingTmdbImgHost(loadedSrc) {
+function _persistPreferredTmdbImgHost(host, latencyMs = 0) {
+  const clean = String(host || '').trim().toLowerCase();
+  if (!clean || !_allowedTmdbImgHosts.includes(clean)) {
+    _preferredTmdbImgHost = '';
+    try { localStorage.removeItem(TMDB_IMG_MIRROR_STORAGE_KEY); } catch (e) {}
+    try { sessionStorage.removeItem('kiroku_tmdb_img_host_v1'); } catch (e) {}
+    return;
+  }
+  _preferredTmdbImgHost = clean;
+  try { sessionStorage.setItem('kiroku_tmdb_img_host_v1', clean); } catch (e) {}
+  try {
+    const serialized = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.serializeRememberedTmdbMirrorEntry === 'function')
+      ? KirokuEngine.serializeRememberedTmdbMirrorEntry({ id: clean, kind: 'mirror', latencyMs, updatedAt: Date.now() })
+      : JSON.stringify({ id: clean, kind: 'mirror', latencyMs: Math.round(Number(latencyMs) || 0), updatedAt: Date.now() });
+    if (serialized) localStorage.setItem(TMDB_IMG_MIRROR_STORAGE_KEY, serialized);
+  } catch (e) {}
+}
+
+function _rememberWorkingTmdbImgHost(loadedSrc, latencyMs = 0, forcePersist = false) {
   try {
     const u = new URL(loadedSrc);
     const host = String(u.hostname || '').toLowerCase();
-    const allowed = (typeof KirokuEngine !== 'undefined' && Array.isArray(KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS))
-      ? KirokuEngine.TMDB_IMAGE_MIRROR_HOSTS
-      : ['imagetmdb.com', 'imagetmdb.cub.red', 'nl.imagetmdb.com', 'imagetmdb.cub.black', 'imagetmdb.cubnotrip.top'];
-    if (allowed.includes(host) && (_wsrvTmdbFailCount >= 2 || _preferredTmdbImgHost)) {
-      _preferredTmdbImgHost = host;
-      try { sessionStorage.setItem('kiroku_tmdb_img_host_v1', host); } catch (e) {}
+    if (host === 'wsrv.nl') {
+      _tmdbImgMirrorMonitor.recordSuccess('wsrv.nl', latencyMs || 1, Date.now(), { promotePreferred: forcePersist });
+      return;
+    }
+    if (_allowedTmdbImgHosts.includes(host)) {
+      _tmdbImgMirrorMonitor.recordSuccess(host, latencyMs || 1, Date.now(), { promotePreferred: forcePersist || _wsrvTmdbFailCount >= 1 || !_preferredTmdbImgHost });
+      if (forcePersist || _wsrvTmdbFailCount >= 1 || !_preferredTmdbImgHost) {
+        _persistPreferredTmdbImgHost(host, latencyMs);
+      }
     }
   } catch (e) {}
 }
+
+function _recordFailedTmdbImgSrc(failedSrc) {
+  try {
+    if (!failedSrc || String(failedSrc).startsWith('data:')) return;
+    const u = new URL(failedSrc);
+    const host = String(u.hostname || '').toLowerCase();
+    if (host === 'wsrv.nl' || _allowedTmdbImgHosts.includes(host)) {
+      _tmdbImgMirrorMonitor.recordFailure(host, 'Ошибка загрузки изображения');
+      if (host === _preferredTmdbImgHost) {
+        const nextWorking = _tmdbImgMirrorMonitor.chooseBestWorkingId();
+        _persistPreferredTmdbImgHost(_allowedTmdbImgHosts.includes(nextWorking) ? nextWorking : '');
+      }
+    }
+  } catch (e) {}
+}
+
+window.probeTmdbImageMirrorsHealth = async (opts = {}) => {
+  const timeoutMs = Math.max(1500, Number(opts.timeoutMs) || 3800);
+  const testPath = String(opts.testPath || '/t/p/w92/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg');
+  const hostsToProbe = ['wsrv.nl', ..._allowedTmdbImgHosts];
+  const probeOne = host => new Promise(resolve => {
+    const startedAt = Date.now();
+    const probeUrl = host === 'wsrv.nl'
+      ? ('https://wsrv.nl/?url=' + encodeURIComponent('https://image.tmdb.org' + testPath))
+      : (`https://${host}${testPath}`);
+    if (typeof Image === 'undefined') {
+      resolve({ host, ok: false, latencyMs: 0, error: 'Image API unavailable' });
+      return;
+    }
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    let done = false;
+    const finish = (ok, errText = '') => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      const lat = Math.max(1, Date.now() - startedAt);
+      if (ok) {
+        _tmdbImgMirrorMonitor.recordSuccess(host, lat, Date.now(), { promotePreferred: false });
+      } else {
+        _tmdbImgMirrorMonitor.recordFailure(host, errText || 'не отвечает');
+      }
+      resolve({ host, ok, latencyMs: lat, error: errText });
+    };
+    const timer = setTimeout(() => finish(false, 'таймаут'), timeoutMs);
+    img.onload = () => finish(img.naturalWidth > 0, img.naturalWidth > 0 ? '' : 'пустой ответ');
+    img.onerror = () => finish(false, 'ошибка сети');
+    img.src = probeUrl;
+  });
+
+  const results = await Promise.all(hostsToProbe.map(probeOne));
+  const bestMirror = results
+    .filter(r => r.ok && _allowedTmdbImgHosts.includes(r.host))
+    .sort((a, b) => a.latencyMs - b.latencyMs)[0];
+  const wsrvRes = results.find(r => r.host === 'wsrv.nl');
+  if (bestMirror && (!wsrvRes?.ok || _preferredTmdbImgHost || _wsrvTmdbFailCount > 0)) {
+    _persistPreferredTmdbImgHost(bestMirror.host, bestMirror.latencyMs);
+  }
+  const fastestOk = results.filter(r => r.ok).sort((a, b) => a.latencyMs - b.latencyMs)[0];
+  if (fastestOk) {
+    _tmdbImgMirrorMonitor.setPreferredId(fastestOk.host, { latencyMs: fastestOk.latencyMs, updatedAt: Date.now() });
+  }
+  return _tmdbImgMirrorMonitor.getSummary();
+};
 
 function _getTmdbMirrorChain(rawUrl) {
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildTmdbPosterMirrorUrls === 'function') {
@@ -230,6 +346,7 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
     _hostCircuitBreaker.recordFailure('wsrv.nl');
     if (imgEl.src.includes('image.tmdb.org')) _wsrvTmdbFailCount++;
   }
+  if (imgEl.src) _recordFailedTmdbImgSrc(imgEl.src);
   let candidates = [];
   try {
     const parsed = JSON.parse(imgEl.dataset.fallbackPosters || '[]');
@@ -379,6 +496,7 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
     imgEl.classList.add('ld');
     if (imgEl.src && imgEl.src.includes('wsrv.nl')) {
       _hostCircuitBreaker.recordSuccess('wsrv.nl');
+      _tmdbImgMirrorMonitor.recordSuccess('wsrv.nl', 1, Date.now(), { promotePreferred: false });
     }
     if (Number(imgEl.dataset.posterStep || 0) > 0 && imgEl.src) {
       _rememberWorkingTmdbImgHost(imgEl.src);
@@ -1318,3 +1436,55 @@ let _cloudSyncInFlight = null;
 let _colRevBumpTimer = 0;
 
 const CLOUD_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+const CLOUD_RETRY_SETTINGS_KEY = (typeof KirokuEngine !== 'undefined' && KirokuEngine.CLOUD_RETRY_SETTINGS_STORAGE_KEY)
+  ? KirokuEngine.CLOUD_RETRY_SETTINGS_STORAGE_KEY
+  : 'kiroku_cloud_retry_settings_v1';
+
+let _cachedCloudRetrySettings = /** @type {any} */ (null);
+const getCloudRetryDefaultObject = () => ({
+  initialRetryDelaysMs: [...INITIAL_CLOUD_RETRY_DELAYS_MS],
+  quotaCooldownMs: CLOUD_QUOTA_COOLDOWN_MS,
+  quotaCooldownMinutes: Math.max(1, Math.round(CLOUD_QUOTA_COOLDOWN_MS / 60000)),
+  waitUntilResetHour: true,
+  resetHourMode: 'pacific',
+  resetHourMsk: 11,
+  updatedAt: 0
+});
+
+const getCloudRetrySettings = () => {
+  if (_cachedCloudRetrySettings) return { ..._cachedCloudRetrySettings, initialRetryDelaysMs: [..._cachedCloudRetrySettings.initialRetryDelaysMs] };
+  /** @type {any} */
+  let raw = null;
+  try {
+    const str = localStorage.getItem(CLOUD_RETRY_SETTINGS_KEY);
+    if (str) raw = JSON.parse(str);
+  } catch (e) {}
+  const base = getCloudRetryDefaultObject();
+  const norm = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeCloudRetrySettings === 'function')
+    ? KirokuEngine.normalizeCloudRetrySettings(raw && typeof raw === 'object' ? { ...base, ...raw } : base)
+    : base;
+  _cachedCloudRetrySettings = norm;
+  return { ...norm, initialRetryDelaysMs: [...norm.initialRetryDelaysMs] };
+};
+
+const setCloudRetrySettings = (rawInput, opts = {}) => {
+  const norm = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeCloudRetrySettings === 'function')
+    ? KirokuEngine.normalizeCloudRetrySettings({
+        ...(rawInput && typeof rawInput === 'object' ? rawInput : {}),
+        updatedAt: opts && opts.preserveUpdatedAt ? Number(rawInput?.updatedAt || 0) : Date.now()
+      })
+    : getCloudRetryDefaultObject();
+  _cachedCloudRetrySettings = norm;
+  try { localStorage.setItem(CLOUD_RETRY_SETTINGS_KEY, JSON.stringify(norm)); } catch (e) {}
+  return { ...norm, initialRetryDelaysMs: [...norm.initialRetryDelaysMs] };
+};
+
+const resetCloudRetrySettings = () => {
+  _cachedCloudRetrySettings = null;
+  try { localStorage.removeItem(CLOUD_RETRY_SETTINGS_KEY); } catch (e) {}
+  return getCloudRetrySettings();
+};
+
+window.getCloudRetrySettings = getCloudRetrySettings;
+window.setCloudRetrySettings = setCloudRetrySettings;
+window.resetCloudRetrySettings = resetCloudRetrySettings;

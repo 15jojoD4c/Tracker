@@ -1857,4 +1857,84 @@ test('Integration (B11): setSync skips redundant DOM rebuilds and getUnsyncedPen
   }
 });
 
+test('Integration (B14): quota pauses requests until known reset hour by default and honors configurable retry/cooldown settings', async () => {
+  const uid = 'uid_b14_1';
+  const server = createSharedServer(
+    packServerChunksForMock(uid, [
+      { id: 901, title: 'B14 Title', category: 'Аниме', status: 'Смотрю/Читаю', updatedAt: 1000 }
+    ], {}, 1000)
+  );
+  const storage = {
+    localStorageMap: new Map<string, string>(),
+    idbMap: new Map<string, any>()
+  };
+  storage.localStorageMap.set(
+    'kiroku_cloud_retry_settings_v1',
+    JSON.stringify({
+      initialRetryDelaysMs: [2000, 7000],
+      quotaCooldownMinutes: 30,
+      waitUntilResetHour: true,
+      resetHourMode: 'msk',
+      resetHourMsk: 11
+    })
+  );
 
+  const h = createCloudTestHarness({ server, storage, uid, online: true });
+  try {
+    await h.api.activateCloudUserSession({
+      uid,
+      email: 'b14@test.dev',
+      displayName: 'B14',
+      metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
+      getIdToken: async () => 'tok',
+    });
+
+    // Trigger resource-exhausted while waitUntilResetHour=true -> blocked until next 11:02 MSK (> 30 min)
+    h.faults.failWriteCode = 'resource-exhausted';
+    h.sandbox.items[0].rating = '10';
+    h.sandbox.items[0].dirty = true;
+    const writeOk = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: false });
+    assert.equal(writeOk, false);
+
+    const expectedReset = h.sandbox.KirokuEngine.computeNextFirestoreQuotaResetMs({
+      nowMs: Date.now() - 1000,
+      resetHourMode: 'msk',
+      resetHourMsk: 11
+    });
+    const blockedUntil = h.api.getState().cloudQuotaBlockedUntil;
+    assert.ok(blockedUntil >= expectedReset.resetAtMs - 2000 && blockedUntil <= expectedReset.resetAtMs + 5000);
+
+    const readsAtQuota = h.state.readLog.length;
+    const writesAtQuota = h.state.writeLog.length;
+
+    // Clear simulated write error and verify automatic flushes/syncs do NOT repeat requests before reset hour
+    h.faults.failWriteCode = '';
+    const flushBlocked = await h.api.flushPendingCloudChanges(false);
+    const autoSyncBlocked = await h.api.forceCloudSyncNow(false);
+    assert.equal(flushBlocked, false);
+    assert.equal(autoSyncBlocked, false);
+    assert.equal(h.state.writeLog.length, writesAtQuota);
+    assert.equal(h.state.readLog.length, readsAtQuota);
+
+    // Switch settings to fixed cooldown (waitUntilResetHour=false, quotaCooldownMinutes=25)
+    storage.localStorageMap.set(
+      'kiroku_cloud_retry_settings_v1',
+      JSON.stringify({
+        initialRetryDelaysMs: [4000, 12000],
+        quotaCooldownMinutes: 25,
+        waitUntilResetHour: false,
+        resetHourMode: 'msk',
+        resetHourMsk: 11
+      })
+    );
+    h.api.clearCloudErrorState(uid);
+    h.faults.failWriteCode = 'resource-exhausted';
+    h.sandbox.items[0].dirty = true;
+    const writeCooldownFail = await h.api.saveCollectionChunksToCloud(uid, h.sandbox.items, { silent: false });
+    assert.equal(writeCooldownFail, false);
+    const cooldownDelta = h.api.getState().cloudQuotaBlockedUntil - Date.now();
+    assert.ok(cooldownDelta > 24 * 60 * 1000 && cooldownDelta <= 25 * 60 * 1000 + 2000);
+  } finally {
+    h.dispose();
+  }
+});

@@ -3783,6 +3783,262 @@
 
   // --- Автоповтор первичной облачной синхронизации, состояния пустого экрана и безопасное восстановление Firebase SDK ---
   const INITIAL_CLOUD_RETRY_DELAYS_MS = Object.freeze([3000, 10000, 30000, 60000]);
+  const DEFAULT_CLOUD_QUOTA_COOLDOWN_MIN = 15;
+  const DEFAULT_CLOUD_QUOTA_COOLDOWN_MS = DEFAULT_CLOUD_QUOTA_COOLDOWN_MIN * 60 * 1000;
+  const DEFAULT_CLOUD_QUOTA_RESET_HOUR_MSK = 11;
+  const CLOUD_RETRY_SETTINGS_STORAGE_KEY = 'kiroku_cloud_retry_settings_v1';
+  const MAX_SAFE_SET_TIMEOUT_MS = 2147000000;
+
+  /**
+   * @param {any} rawInput
+   * @param {readonly number[]} [fallbackDelays]
+   * @returns {number[]}
+   */
+  function normalizeCloudRetryDelaysMs(rawInput, fallbackDelays = INITIAL_CLOUD_RETRY_DELAYS_MS) {
+    const fb = (Array.isArray(fallbackDelays) && fallbackDelays.length)
+      ? fallbackDelays.map(n => Math.min(3600000, Math.max(500, Math.round(Number(n) || 3000))))
+      : [...INITIAL_CLOUD_RETRY_DELAYS_MS];
+
+    if (Array.isArray(rawInput)) {
+      const cleaned = rawInput
+        .map(v => Math.round(Number(v)))
+        .filter(n => Number.isFinite(n) && n >= 500)
+        .map(n => Math.min(3600000, n))
+        .slice(0, 10);
+      return cleaned.length ? cleaned : fb;
+    }
+
+    const txt = String(rawInput == null ? '' : rawInput).trim();
+    if (!txt) return fb;
+    const tokens = txt.split(/[\s,;]+/).filter(Boolean);
+    const out = [];
+    for (let i = 0; i < tokens.length && out.length < 10; i++) {
+      if (/^-/.test(tokens[i])) continue;
+      const normalizedTok = tokens[i].replace(',', '.').replace(/[^\d.]/g, '');
+      if (!normalizedTok) continue;
+      const sec = Number(normalizedTok);
+      if (!Number.isFinite(sec) || sec <= 0) continue;
+      const clampedSec = Math.min(3600, Math.max(1, Math.round(sec * 10) / 10));
+      out.push(Math.round(clampedSec * 1000));
+    }
+    return out.length ? out : fb;
+  }
+
+  /**
+   * @param {any} delaysMs
+   * @returns {string}
+   */
+  function formatRetryDelaysSecondsText(delaysMs = INITIAL_CLOUD_RETRY_DELAYS_MS) {
+    const arr = normalizeCloudRetryDelaysMs(delaysMs, INITIAL_CLOUD_RETRY_DELAYS_MS);
+    return arr.map(ms => {
+      const sec = ms / 1000;
+      return Number.isInteger(sec) ? String(sec) : String(Math.round(sec * 10) / 10);
+    }).join(', ');
+  }
+
+  /**
+   * @param {any} raw
+   */
+  function normalizeCloudRetrySettings(raw) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const initialRetryDelaysMs = normalizeCloudRetryDelaysMs(
+      src.initialRetryDelaysMs != null ? src.initialRetryDelaysMs : src.retryDelaysSecText,
+      INITIAL_CLOUD_RETRY_DELAYS_MS
+    );
+
+    let minVal = DEFAULT_CLOUD_QUOTA_COOLDOWN_MIN;
+    if (src.quotaCooldownMinutes != null && Number.isFinite(Number(src.quotaCooldownMinutes))) {
+      minVal = Math.round(Number(src.quotaCooldownMinutes));
+    } else if (src.quotaCooldownMs != null && Number.isFinite(Number(src.quotaCooldownMs)) && Number(src.quotaCooldownMs) > 0) {
+      minVal = Math.round(Number(src.quotaCooldownMs) / 60000);
+    }
+    const quotaCooldownMinutes = Math.min(1440, Math.max(1, minVal || DEFAULT_CLOUD_QUOTA_COOLDOWN_MIN));
+    const quotaCooldownMs = quotaCooldownMinutes * 60 * 1000;
+
+    const waitUntilResetHour = src.waitUntilResetHour !== undefined
+      ? Boolean(src.waitUntilResetHour)
+      : true;
+
+    const rawMode = String(src.resetHourMode || '').trim().toLowerCase();
+    const resetHourMode = rawMode === 'msk' ? 'msk' : 'pacific';
+
+    const rawHour = Number(src.resetHourMsk);
+    const resetHourMsk = Number.isFinite(rawHour)
+      ? Math.min(23, Math.max(0, Math.floor(rawHour)))
+      : DEFAULT_CLOUD_QUOTA_RESET_HOUR_MSK;
+
+    const updatedAt = Math.max(0, Number(src.updatedAt) || 0);
+
+    return {
+      initialRetryDelaysMs,
+      retryDelaysSecText: formatRetryDelaysSecondsText(initialRetryDelaysMs),
+      quotaCooldownMinutes,
+      quotaCooldownMs,
+      waitUntilResetHour,
+      resetHourMode,
+      resetHourMsk,
+      updatedAt
+    };
+  }
+
+  /**
+   * @param {number} tsMs
+   * @returns {string}
+   */
+  function formatUtcPlus3ClockLabel(tsMs) {
+    const n = Number(tsMs);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n + 3 * 3600 * 1000);
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    return `${hh}:${mm} МСК`;
+  }
+
+  /**
+   * @param {{
+   *   nowMs?: number;
+   *   resetHourMode?: string;
+   *   resetHourMsk?: number;
+   *   safetyBufferMs?: number;
+   * }} [opts]
+   */
+  function computeNextFirestoreQuotaResetMs(opts = {}) {
+    const nowMs = (opts && Number(opts.nowMs) > 0) ? Number(opts.nowMs) : Date.now();
+    const mode = String(opts?.resetHourMode || 'pacific').toLowerCase() === 'msk' ? 'msk' : 'pacific';
+    const rawHour = Number(opts?.resetHourMsk);
+    const resetHourMsk = Number.isFinite(rawHour)
+      ? Math.min(23, Math.max(0, Math.floor(rawHour)))
+      : DEFAULT_CLOUD_QUOTA_RESET_HOUR_MSK;
+    const rawBuf = opts?.safetyBufferMs != null ? Number(opts.safetyBufferMs) : 120000;
+    const safetyBufferMs = Number.isFinite(rawBuf) ? Math.min(1800000, Math.max(0, rawBuf)) : 120000;
+
+    let resetAtMs = 0;
+    if (mode === 'pacific') {
+      try {
+        const dtf = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/Los_Angeles',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false
+        });
+        const getParts = ts => {
+          const parts = dtf.formatToParts(new Date(ts));
+          /** @type {Record<string, string>} */
+          const map = {};
+          for (let i = 0; i < parts.length; i++) {
+            map[parts[i].type] = parts[i].value;
+          }
+          return {
+            year: Number(map.year || 0),
+            month: Number(map.month || 0),
+            day: Number(map.day || 0),
+            hour: Number(map.hour === '24' ? 0 : (map.hour || 0)),
+            minute: Number(map.minute || 0)
+          };
+        };
+        const ptNow = getParts(nowMs);
+        if (ptNow.year > 0 && ptNow.month > 0 && ptNow.day > 0) {
+          for (let dayOffset = 0; dayOffset <= 2; dayOffset++) {
+            const cand07 = Date.UTC(ptNow.year, ptNow.month - 1, ptNow.day + dayOffset, 7, 0, 0);
+            const cand08 = Date.UTC(ptNow.year, ptNow.month - 1, ptNow.day + dayOffset, 8, 0, 0);
+            const p7 = getParts(cand07);
+            const p8 = getParts(cand08);
+            const midnightUtc = (p7.hour === 0 && p7.minute === 0)
+              ? cand07
+              : ((p8.hour === 0 && p8.minute === 0) ? cand08 : cand08);
+            const target = midnightUtc + safetyBufferMs;
+            if (target > nowMs) {
+              resetAtMs = target;
+              break;
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (!resetAtMs || resetAtMs <= nowMs) {
+      const targetHourMsk = mode === 'pacific' ? DEFAULT_CLOUD_QUOTA_RESET_HOUR_MSK : resetHourMsk;
+      const nowMsk = new Date(nowMs + 3 * 3600 * 1000);
+      let candMs = Date.UTC(nowMsk.getUTCFullYear(), nowMsk.getUTCMonth(), nowMsk.getUTCDate(), targetHourMsk, 0, 0)
+        - 3 * 3600 * 1000
+        + safetyBufferMs;
+      if (candMs <= nowMs) {
+        candMs += 24 * 3600 * 1000;
+      }
+      resetAtMs = candMs;
+    }
+
+    return {
+      resetAtMs,
+      resetHourMode: mode,
+      resetHourMsk,
+      labelMsk: formatUtcPlus3ClockLabel(resetAtMs)
+    };
+  }
+
+  /**
+   * @param {{
+   *   nowMs?: number;
+   *   settings?: any;
+   *   fallbackCooldownMs?: number;
+   * }} [opts]
+   */
+  function resolveQuotaBlockedUntilMs(opts = {}) {
+    const nowMs = (opts && Number(opts.nowMs) > 0) ? Number(opts.nowMs) : Date.now();
+    const fbMsRaw = Number(opts?.fallbackCooldownMs);
+    const hasFb = Number.isFinite(fbMsRaw) && fbMsRaw > 0;
+    const norm = normalizeCloudRetrySettings(
+      opts?.settings
+        ? opts.settings
+        : (hasFb ? { quotaCooldownMs: fbMsRaw } : undefined)
+    );
+    const cooldownMs = opts?.settings
+      ? norm.quotaCooldownMs
+      : (hasFb ? fbMsRaw : norm.quotaCooldownMs);
+
+    if (norm.waitUntilResetHour) {
+      const resetInfo = computeNextFirestoreQuotaResetMs({
+        nowMs,
+        resetHourMode: norm.resetHourMode,
+        resetHourMsk: norm.resetHourMsk
+      });
+      return {
+        blockedUntilMs: resetInfo.resetAtMs,
+        mode: 'until_reset',
+        resetAtMs: resetInfo.resetAtMs,
+        labelMsk: resetInfo.labelMsk,
+        cooldownMs
+      };
+    }
+
+    const blockedUntilMs = nowMs + cooldownMs;
+    return {
+      blockedUntilMs,
+      mode: 'cooldown',
+      resetAtMs: blockedUntilMs,
+      labelMsk: formatUtcPlus3ClockLabel(blockedUntilMs),
+      cooldownMs
+    };
+  }
+
+  /**
+   * @param {((key: string) => any) | null} [readStorageFn]
+   * @param {any} [defaults]
+   */
+  function resolveActiveCloudRetryConfig(readStorageFn = null, defaults = null) {
+    /** @type {any} */
+    let parsed = null;
+    try {
+      const str = typeof readStorageFn === 'function' ? readStorageFn(CLOUD_RETRY_SETTINGS_STORAGE_KEY) : null;
+      if (str && typeof str === 'string') parsed = JSON.parse(str);
+      else if (str && typeof str === 'object') parsed = str;
+    } catch (e) {}
+    const base = defaults && typeof defaults === 'object' ? defaults : {};
+    return normalizeCloudRetrySettings(parsed && typeof parsed === 'object' ? { ...base, ...parsed } : base);
+  }
 
   function getInitialCloudRetryDelayMs(attemptIndex, delays = INITIAL_CLOUD_RETRY_DELAYS_MS) {
     const list = (Array.isArray(delays) && delays.length) ? delays : INITIAL_CLOUD_RETRY_DELAYS_MS;
@@ -3803,9 +4059,9 @@
     const until = Number(quotaBlockedUntil || 0);
     const now = Number(nowMs || 0);
     if (Number.isFinite(until) && until > now) {
-      return Math.max(baseDelay, (until - now) + 1000);
+      return Math.min(MAX_SAFE_SET_TIMEOUT_MS, Math.max(baseDelay, (until - now) + 1000));
     }
-    return baseDelay;
+    return Math.min(MAX_SAFE_SET_TIMEOUT_MS, baseDelay);
   }
 
   function resolveEmptyCollectionUiState(opts) {
@@ -4174,6 +4430,372 @@
     return out;
   }
 
+  const TMDB_MIRROR_PERSIST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const TMDB_MIRROR_FAIL_COOLDOWN_MS = 2 * 60 * 1000;
+
+  function describeTmdbMirrorInfo(routeId, proxyOrigin = '') {
+    const id = String(routeId || '').trim();
+    const proxy = normalizeCustomTmdbProxyOrigin(proxyOrigin);
+    if (id === 'proxy') {
+      return {
+        id: 'proxy',
+        kind: 'proxy',
+        official: true,
+        label: proxy ? `Свой прокси (${proxy.replace(/^https?:\/\//i, '').replace(/\/3$/, '')})` : 'Свой прокси TMDB',
+        host: proxy.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
+      };
+    }
+    if (id === 'direct') {
+      return {
+        id: 'direct',
+        kind: 'direct',
+        official: true,
+        label: 'api.themoviedb.org (офиц.)',
+        host: 'api.themoviedb.org'
+      };
+    }
+    const foundApi = TMDB_API_ROUTES.find(r => r.id === id);
+    if (foundApi) {
+      const host = String(foundApi.origin || '').replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+      return {
+        id: foundApi.id,
+        kind: foundApi.kind || 'mirror',
+        official: false,
+        label: host + ' (зеркало)',
+        host
+      };
+    }
+    if (id === 'wsrv.nl') {
+      return {
+        id: 'wsrv.nl',
+        kind: 'proxy',
+        official: false,
+        label: 'wsrv.nl (прокси постеров)',
+        host: 'wsrv.nl'
+      };
+    }
+    const low = id.toLowerCase();
+    return {
+      id,
+      kind: 'mirror',
+      official: false,
+      label: TMDB_IMAGE_MIRROR_HOSTS.includes(low) ? `${low} (постеры)` : id,
+      host: low
+    };
+  }
+
+  function parseRememberedTmdbMirrorEntry(rawVal, allowedIds = null, opts = {}) {
+    if (rawVal == null) return null;
+    const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+    const ttlMs = Number.isFinite(Number(opts.ttlMs)) ? Math.max(1000, Number(opts.ttlMs)) : TMDB_MIRROR_PERSIST_TTL_MS;
+
+    /** @type {any} */
+    let parsed = null;
+    if (typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+      parsed = rawVal;
+    } else {
+      const rawStr = String(rawVal || '').trim();
+      if (!rawStr) return null;
+      if (rawStr.startsWith('{')) {
+        try {
+          parsed = JSON.parse(rawStr);
+        } catch (e) {
+          return null;
+        }
+      } else {
+        parsed = { id: rawStr, kind: '', latencyMs: 0, updatedAt: 0 };
+      }
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const id = String(parsed.id || '').trim();
+    if (!id) return null;
+
+    if (allowedIds) {
+      const allowedList = Array.isArray(allowedIds) ? allowedIds : [...allowedIds];
+      const matches = allowedList.some(x => String(x || '').trim().toLowerCase() === id.toLowerCase());
+      if (!matches) return null;
+    }
+
+    const updatedAt = Math.max(0, Number(parsed.updatedAt) || 0);
+    if (updatedAt > 0 && (nowMs - updatedAt) > ttlMs) {
+      return null;
+    }
+    const latencyMs = Math.max(0, Math.round(Number(parsed.latencyMs) || 0));
+    const meta = describeTmdbMirrorInfo(id);
+    return {
+      id: TMDB_IMAGE_MIRROR_HOSTS.includes(id.toLowerCase()) ? id.toLowerCase() : id,
+      kind: String(parsed.kind || meta.kind || 'mirror'),
+      latencyMs,
+      updatedAt,
+      label: String(parsed.label || meta.label || id)
+    };
+  }
+
+  function serializeRememberedTmdbMirrorEntry(entry, nowMs = Date.now()) {
+    if (!entry) return '';
+    const id = typeof entry === 'string' ? entry.trim() : String(entry.id || '').trim();
+    if (!id) return '';
+    const meta = describeTmdbMirrorInfo(id);
+    return JSON.stringify({
+      id,
+      kind: String((typeof entry === 'object' ? entry.kind : '') || meta.kind || 'mirror'),
+      latencyMs: typeof entry === 'object' ? Math.max(0, Math.round(Number(entry.latencyMs) || 0)) : 0,
+      updatedAt: (typeof entry === 'object' && Number(entry.updatedAt) > 0) ? Number(entry.updatedAt) : nowMs
+    });
+  }
+
+  function createTmdbMirrorHealthMonitor(opts = {}) {
+    const defaultCooldownMs = Math.max(5000, Number(opts.cooldownMs) || TMDB_MIRROR_FAIL_COOLDOWN_MS);
+    const routeOrder = [];
+    const routeStates = new Map();
+    let preferredId = String(opts.preferredId || '').trim();
+    let lastCheckedAt = 0;
+
+    const ensureRoute = r => {
+      const id = String(r?.id || r || '').trim();
+      if (!id) return null;
+      const meta = describeTmdbMirrorInfo(id, r?.origin || '');
+      const existing = routeStates.get(id);
+      if (existing) {
+        if (r?.kind) existing.kind = String(r.kind);
+        if (r?.origin) existing.origin = String(r.origin);
+        if (r?.label) existing.label = String(r.label);
+        if (typeof r?.official === 'boolean') existing.official = r.official;
+        return existing;
+      }
+      const created = {
+        id,
+        kind: String(r?.kind || meta.kind || 'mirror'),
+        origin: String(r?.origin || ''),
+        label: String(r?.label || meta.label || id),
+        official: typeof r?.official === 'boolean' ? r.official : Boolean(meta.official),
+        status: 'unknown',
+        latencyMs: 0,
+        lastOkAt: 0,
+        lastFailAt: 0,
+        lastCheckedAt: 0,
+        blockedUntil: 0,
+        okCount: 0,
+        failCount: 0,
+        lastError: ''
+      };
+      routeStates.set(id, created);
+      routeOrder.push(id);
+      return created;
+    };
+
+    const setRoutes = routesList => {
+      const nextIds = [];
+      (Array.isArray(routesList) ? routesList : []).forEach(r => {
+        const rec = ensureRoute(r);
+        if (rec && !nextIds.includes(rec.id)) nextIds.push(rec.id);
+      });
+      if (nextIds.length) {
+        routeOrder.length = 0;
+        nextIds.forEach(id => routeOrder.push(id));
+      }
+    };
+
+    setRoutes(opts.routes || TMDB_API_ROUTES);
+    if (preferredId && !routeStates.has(preferredId)) {
+      preferredId = '';
+    }
+
+    const isRouteBlockedAt = (rec, nowMs) => Boolean(rec && rec.blockedUntil > nowMs);
+
+    const chooseBestWorkingId = (nowMs = Date.now()) => {
+      const okActive = [];
+      for (const id of routeOrder) {
+        const rec = routeStates.get(id);
+        if (!rec || rec.status !== 'ok' || isRouteBlockedAt(rec, nowMs)) continue;
+        okActive.push(rec);
+      }
+      if (!okActive.length) {
+        return preferredId && routeStates.has(preferredId) && !isRouteBlockedAt(routeStates.get(preferredId), nowMs)
+          ? preferredId
+          : '';
+      }
+      const proxyOk = okActive.find(r => r.id === 'proxy');
+      if (proxyOk) return proxyOk.id;
+      const directOk = okActive.find(r => r.id === 'direct');
+      if (directOk && (directOk.latencyMs <= 0 || directOk.latencyMs <= 2500)) {
+        return directOk.id;
+      }
+      okActive.sort((a, b) => {
+        if (a.official !== b.official) return a.official ? -1 : 1;
+        const la = a.latencyMs > 0 ? a.latencyMs : Number.MAX_SAFE_INTEGER;
+        const lb = b.latencyMs > 0 ? b.latencyMs : Number.MAX_SAFE_INTEGER;
+        if (la !== lb) return la - lb;
+        if (a.id === preferredId && b.id !== preferredId) return -1;
+        if (b.id === preferredId && a.id !== preferredId) return 1;
+        return 0;
+      });
+      return okActive[0].id;
+    };
+
+    const recordSuccess = (id, latencyMs = 0, nowMs = Date.now(), recOpts = {}) => {
+      const cleanId = String(id || '').trim();
+      if (!cleanId) return null;
+      const rec = ensureRoute({ id: cleanId });
+      if (!rec) return null;
+      const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const lat = Math.max(1, Math.round(Number(latencyMs) || 0));
+      rec.status = 'ok';
+      rec.latencyMs = lat;
+      rec.lastOkAt = ts;
+      rec.lastCheckedAt = ts;
+      rec.blockedUntil = 0;
+      rec.lastError = '';
+      rec.okCount += 1;
+      lastCheckedAt = Math.max(lastCheckedAt, ts);
+      if (recOpts.promotePreferred !== false) {
+        preferredId = cleanId;
+      }
+      return rec;
+    };
+
+    const recordFailure = (id, errorMsg = '', nowMs = Date.now(), customCooldownMs) => {
+      const cleanId = String(id || '').trim();
+      if (!cleanId) return null;
+      const rec = ensureRoute({ id: cleanId });
+      if (!rec) return null;
+      const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const cooldown = Number.isFinite(Number(customCooldownMs))
+        ? Math.max(0, Number(customCooldownMs))
+        : defaultCooldownMs;
+      rec.status = cooldown > 0 ? 'blocked' : 'degraded';
+      rec.lastFailAt = ts;
+      rec.lastCheckedAt = ts;
+      rec.blockedUntil = cooldown > 0 ? ts + cooldown : 0;
+      rec.failCount += 1;
+      rec.lastError = String(errorMsg || 'недоступно').trim().slice(0, 120);
+      lastCheckedAt = Math.max(lastCheckedAt, ts);
+      if (preferredId === cleanId) {
+        preferredId = '';
+        const alt = chooseBestWorkingId(ts);
+        if (alt) preferredId = alt;
+      }
+      return rec;
+    };
+
+    const setPreferredId = (id, meta = {}) => {
+      const cleanId = String(id || '').trim();
+      if (!cleanId) {
+        preferredId = '';
+        return;
+      }
+      const rec = ensureRoute({ id: cleanId });
+      if (!rec) return;
+      if (Number(meta.latencyMs) > 0 && rec.latencyMs <= 0) {
+        rec.latencyMs = Math.round(Number(meta.latencyMs));
+      }
+      if (Number(meta.updatedAt) > 0 && rec.lastOkAt <= 0) {
+        rec.lastOkAt = Number(meta.updatedAt);
+      }
+      preferredId = cleanId;
+    };
+
+    const getSummary = (nowMs = Date.now()) => {
+      const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const routes = [];
+      let onlineCount = 0;
+      let degradedCount = 0;
+      let blockedCount = 0;
+      let unknownCount = 0;
+      let hasWorkingOfficial = false;
+
+      for (const id of routeOrder) {
+        const rec = routeStates.get(id);
+        if (!rec) continue;
+        let effStatus = rec.status;
+        if (rec.status === 'blocked' && rec.blockedUntil <= ts) {
+          effStatus = 'degraded';
+        }
+        if (effStatus === 'ok') {
+          onlineCount += 1;
+          if (rec.official) hasWorkingOfficial = true;
+        } else if (effStatus === 'blocked') {
+          blockedCount += 1;
+        } else if (effStatus === 'degraded') {
+          degradedCount += 1;
+        } else {
+          unknownCount += 1;
+        }
+        routes.push({
+          ...rec,
+          effectiveStatus: effStatus,
+          isPreferred: id === preferredId,
+          cooldownRemainingSec: rec.blockedUntil > ts ? Math.ceil((rec.blockedUntil - ts) / 1000) : 0
+        });
+      }
+
+      const prefRec = preferredId ? routeStates.get(preferredId) : null;
+      const prefSummary = prefRec ? routes.find(r => r.id === prefRec.id) : null;
+      const activeFallbackOnly = onlineCount > 0 && !hasWorkingOfficial;
+
+      return {
+        preferredId,
+        preferredLabel: prefSummary ? prefSummary.label : '',
+        preferredKind: prefSummary ? prefSummary.kind : '',
+        preferredOfficial: prefSummary ? Boolean(prefSummary.official) : false,
+        preferredLatencyMs: prefSummary ? Number(prefSummary.latencyMs || 0) : 0,
+        hasWorkingOfficial,
+        activeFallbackOnly,
+        onlineCount,
+        degradedCount,
+        blockedCount,
+        unknownCount,
+        totalCount: routes.length,
+        lastCheckedAt,
+        routes
+      };
+    };
+
+    return {
+      setRoutes,
+      setPreferredId,
+      chooseBestWorkingId,
+      recordSuccess,
+      recordFailure,
+      getSummary
+    };
+  }
+
+  function formatTmdbMirrorDiagnosticsSummaryRu(apiSummary, imgSummary) {
+    const api = apiSummary || { onlineCount: 0, totalCount: 0, preferredId: '', preferredLabel: '', hasWorkingOfficial: false, activeFallbackOnly: false };
+    const img = imgSummary || { onlineCount: 0, totalCount: 0, preferredId: '', preferredLabel: '' };
+    const apiOk = Number(api.onlineCount || 0) > 0;
+    const imgOk = Number(img.onlineCount || 0) > 0;
+    const warnOnlyUnofficial = apiOk && Boolean(api.activeFallbackOnly);
+
+    const apiText = apiOk
+      ? `${api.preferredLabel || api.preferredId || 'зеркало'}${api.preferredLatencyMs > 0 ? ` (${api.preferredLatencyMs} мс)` : ''}`
+      : (api.preferredId ? `запомнено: ${api.preferredLabel || api.preferredId} (сейчас не отвечает)` : 'нет доступных зеркал');
+
+    const imgText = imgOk
+      ? `${img.preferredLabel || img.preferredId || 'зеркало'}${img.preferredLatencyMs > 0 ? ` (${img.preferredLatencyMs} мс)` : ''}`
+      : (img.preferredId ? `запомнено: ${img.preferredLabel || img.preferredId}` : 'нет ответа от CDN');
+
+    let statusBadge = '✓ ОК';
+    if (!apiOk) statusBadge = '✕ Недоступно';
+    else if (warnOnlyUnofficial) statusBadge = '⚠ Неофиц. зеркало';
+
+    const noteText = !apiOk
+      ? 'Ни один маршрут TMDB сейчас не ответил — фильмы и сериалы будут опираться на резерв (TVMaze / iTunes).'
+      : warnOnlyUnofficial
+        ? 'Официальный api.themoviedb.org не отвечает — каталог работает через запомненное неофициальное зеркало сообщества.'
+        : 'Официальный маршрут или собственный прокси TMDB работает стабильно.';
+
+    return {
+      ok: apiOk,
+      imgOk,
+      warnOnlyUnofficial,
+      statusBadge,
+      shortDetail: `API: ${apiText} · Постеры: ${imgText}`,
+      noteText
+    };
+  }
+
   const TVMAZE_GENRE_TO_RU = {
     Action: 'Боевик',
     Adventure: 'Приключения',
@@ -4537,12 +5159,12 @@
       }
       case 'cloudDiag':
         return {
-          title: '🩺 Проверка подключения к облаку',
+          title: '🩺 Проверка облака и зеркал TMDB',
           message:
-            'Проверит связь с базой данных Firebase:\n' +
-            '• чтение твоих документов из облака;\n' +
+            'Проверит связь с базой данных Firebase и каталогом фильмов:\n' +
+            '• чтение твоих документов из облака и проверку профиля;\n' +
             '• запись и мгновенное удаление одного временного тестового документа;\n' +
-            '• проверку доступа к профилю и самопроверку парсеров импорта.\n\n' +
+            '• самопроверку парсеров импорта и мониторинг доступности зеркал TMDB (API и постеры) с запоминанием рабочего зеркала.\n\n' +
             'Твоя коллекция и настройки профиля при этом не изменятся.',
           okLabel: 'Запустить проверку',
           danger: false,
@@ -5487,7 +6109,8 @@
       pendingBreakdown = '',
       dismissedKey = '',
       canFlush = false,
-      canBackup = false
+      canBackup = false,
+      nowMs = Date.now()
     } = opts || {};
 
     if (!hasUser) {
@@ -5534,9 +6157,24 @@
       showDismiss = false;
     } else if (cloudAccessError === 'resource-exhausted' || isQuotaBlocked) {
       mode = 'is-quota';
-      dismissKey = 'quota_' + Math.floor((Number(cloudQuotaBlockedUntil) || 0) / 60000);
+      const quotaUntil = Number(cloudQuotaBlockedUntil) || 0;
+      const nowVal = Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+      dismissKey = 'quota_' + Math.floor(quotaUntil / 60000);
       title = '⏳ Исчерпан дневной лимит облака Firebase (Spark)';
-      desc = 'Бесплатный дневной лимит Firestore (50 000 чтений / 20 000 записей) временно исчерпан до суточного сброса (обычно ~10:00–11:00 МСК).'
+      let quotaWaitDetail = 'до суточного сброса (обычно ~10:00–11:00 МСК)';
+      if (quotaUntil > nowVal) {
+        const remainingMin = Math.max(1, Math.ceil((quotaUntil - nowVal) / 60000));
+        const clockLbl = formatUtcPlus3ClockLabel(quotaUntil);
+        if (remainingMin >= 60) {
+          const hrs = Math.floor(remainingMin / 60);
+          const mins = remainingMin % 60;
+          const durTxt = mins > 0 ? `~${hrs} ч ${mins} мин` : `~${hrs} ч`;
+          quotaWaitDetail = `— автоповтор отключён до сброса квоты (~${clockLbl}, ${durTxt})`;
+        } else {
+          quotaWaitDetail = `— автоповтор приостановлен на ~${remainingMin} мин. (до ~${clockLbl})`;
+        }
+      }
+      desc = `Бесплатный дневной лимит Firestore (50 000 чтений / 20 000 записей) временно исчерпан ${quotaWaitDetail}.`
         + (count
           ? ` Показана локальная копия (${count} тайтлов). Все новые изменения сохраняются в этом браузере.`
           : ' Твои облачные данные не удалены — они станут доступны после сброса квоты.');
@@ -8739,7 +9377,8 @@
         listMeta: (p.listMeta && typeof p.listMeta === 'object') ? { ...p.listMeta } : {},
         manualFolderName: p.manualFolderName || '',
         manualFolderMeta: (p.manualFolderMeta && typeof p.manualFolderMeta === 'object') ? { ...p.manualFolderMeta } : null,
-        favChars: Array.isArray(p.favChars) ? p.favChars.map(c => (c && typeof c === 'object' ? { ...c } : c)) : []
+        favChars: Array.isArray(p.favChars) ? p.favChars.map(c => (c && typeof c === 'object' ? { ...c } : c)) : [],
+        ...(p.cloudRetrySettings && typeof p.cloudRetrySettings === 'object' ? { cloudRetrySettings: normalizeCloudRetrySettings(p.cloudRetrySettings) } : {})
       },
       items: cleanedItems
     };
@@ -9085,9 +9724,15 @@
     if (isQuotaBlocked || cloudAccessError === 'resource-exhausted') {
       reasonCode = 'quota';
       const remainingMin = quotaUntil > nowMs ? Math.max(1, Math.ceil((quotaUntil - nowMs) / 60000)) : 0;
-      const cooldownHint = remainingMin > 0
-        ? `пауза повтора ~${remainingMin} мин.`
-        : 'сброс квоты ожидается ~10:00–11:00 МСК';
+      let cooldownHint = 'сброс квоты ожидается ~10:00–11:00 МСК';
+      if (remainingMin >= 60) {
+        const hrs = Math.floor(remainingMin / 60);
+        const mins = remainingMin % 60;
+        const clockLbl = formatUtcPlus3ClockLabel(quotaUntil);
+        cooldownHint = `автоповтор отключён до сброса квоты (~${clockLbl}, ~${hrs} ч${mins > 0 ? ' ' + mins + ' мин' : ''})`;
+      } else if (remainingMin > 0) {
+        cooldownHint = `пауза повтора ~${remainingMin} мин.`;
+      }
       shortReason = 'исчерпан лимит Firebase (квота)';
       message =
         `Бесплатный дневной лимит облака Firebase временно исчерпан (${cooldownHint}). ` +
@@ -9726,6 +10371,17 @@
     getAniListYuriFilterMode,
     matchesAniListYuriFilter,
     INITIAL_CLOUD_RETRY_DELAYS_MS,
+    DEFAULT_CLOUD_QUOTA_COOLDOWN_MIN,
+    DEFAULT_CLOUD_QUOTA_COOLDOWN_MS,
+    DEFAULT_CLOUD_QUOTA_RESET_HOUR_MSK,
+    CLOUD_RETRY_SETTINGS_STORAGE_KEY,
+    normalizeCloudRetryDelaysMs,
+    formatRetryDelaysSecondsText,
+    normalizeCloudRetrySettings,
+    formatUtcPlus3ClockLabel,
+    computeNextFirestoreQuotaResetMs,
+    resolveQuotaBlockedUntilMs,
+    resolveActiveCloudRetryConfig,
     getInitialCloudRetryDelayMs,
     computeInitialCloudNextDelayMs,
     resolveEmptyCollectionUiState,
@@ -9864,7 +10520,14 @@
     countDirtyItemsPure,
     buildSyncIndicatorRenderSignature,
     resolveCloudStatusBannerState,
-    resolveMassReplaceAvailability
+    resolveMassReplaceAvailability,
+    TMDB_MIRROR_PERSIST_TTL_MS,
+    TMDB_MIRROR_FAIL_COOLDOWN_MS,
+    describeTmdbMirrorInfo,
+    parseRememberedTmdbMirrorEntry,
+    serializeRememberedTmdbMirrorEntry,
+    createTmdbMirrorHealthMonitor,
+    formatTmdbMirrorDiagnosticsSummaryRu
   };
 
   if (typeof module !== 'undefined' && module.exports) {

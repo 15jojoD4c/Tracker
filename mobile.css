@@ -2640,4 +2640,48 @@ html[data-grid-size="sm"] .fr-count-badge {
   flex: 0 0 auto;
 }
 
+/* B13: Адаптация панели мониторинга зеркал TMDB на узких экранах */
+.cloud-diag-result-box {
+  padding: 8px;
+}
+.diag-table th,
+.diag-table td {
+  padding: 6px 5px;
+  font-size: 11.5px;
+  overflow-wrap: break-word;
+}
+.diag-table th:nth-child(2),
+.diag-table td:nth-child(2) {
+  white-space: normal;
+  min-width: 78px;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.tmdb-diag-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.tmdb-diag-stat {
+  white-space: normal;
+}
+
+/* B14: Адаптация настроек повторов и квоты на мобильных экранах */
+.pf-cloud-box {
+  padding: 10px;
+  gap: 8px;
+}
+.pf-cloud-box .row2 {
+  flex-direction: column;
+  gap: 8px;
+}
+.pf-cloud-footer {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.pf-cloud-footer .btn {
+  width: 100%;
+  min-height: 36px;
+}
 

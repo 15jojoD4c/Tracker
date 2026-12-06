@@ -1477,6 +1477,124 @@ function renderAuthProvidersInProfileModal() {
   box.append(eRow);
 }
 
+function populateCloudRetryResetHourOptions() {
+  const sel = $('pfQuotaResetHour');
+  if (!sel || sel.dataset.populated === '1') return;
+  const existing = new Set(Array.from(sel.options).map(o => o.value));
+  for (let h = 0; h < 24; h++) {
+    const val = `msk:${h}`;
+    if (existing.has(val)) continue;
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = `${String(h).padStart(2, '0')}:00 МСК`;
+    sel.append(opt);
+  }
+  sel.dataset.populated = '1';
+}
+
+function readCloudRetryFormDraft() {
+  const rawDelays = $('pfRetryDelays') ? $('pfRetryDelays').value : '';
+  const rawCooldown = $('pfQuotaCooldownMin') ? Number($('pfQuotaCooldownMin').value) : 15;
+  const waitUntilResetHour = $('pfQuotaWaitReset') ? Boolean($('pfQuotaWaitReset').checked) : true;
+  const hourVal = $('pfQuotaResetHour') ? String($('pfQuotaResetHour').value || 'pacific') : 'pacific';
+  let resetHourMode = 'pacific';
+  let resetHourMsk = 11;
+  if (hourVal.startsWith('msk:')) {
+    resetHourMode = 'msk';
+    resetHourMsk = Math.min(23, Math.max(0, Math.floor(Number(hourVal.slice(4)) || 11)));
+  }
+  const payload = {
+    retryDelaysSecText: rawDelays,
+    quotaCooldownMinutes: rawCooldown,
+    waitUntilResetHour,
+    resetHourMode,
+    resetHourMsk
+  };
+  return (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeCloudRetrySettings === 'function')
+    ? KirokuEngine.normalizeCloudRetrySettings(payload)
+    : {
+        initialRetryDelaysMs: [3000, 10000, 30000, 60000],
+        retryDelaysSecText: '3, 10, 30, 60',
+        quotaCooldownMinutes: 15,
+        quotaCooldownMs: 900000,
+        waitUntilResetHour,
+        resetHourMode,
+        resetHourMsk,
+        updatedAt: 0
+      };
+}
+
+function pfRefreshCloudRetryPreview() {
+  const draft = readCloudRetryFormDraft();
+  if ($('pfQuotaResetHour')) $('pfQuotaResetHour').disabled = !draft.waitUntilResetHour;
+  if ($('pfQuotaCooldownMin')) $('pfQuotaCooldownMin').disabled = Boolean(draft.waitUntilResetHour);
+  const prevEl = $('pfCloudQuotaPreview');
+  if (!prevEl) return;
+  const stepsTxt = draft.initialRetryDelaysMs.map(ms => {
+    const s = ms / 1000;
+    return (Number.isInteger(s) ? s : Math.round(s * 10) / 10) + ' с';
+  }).join(' → ');
+  if (draft.waitUntilResetHour && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeNextFirestoreQuotaResetMs === 'function') {
+    const resetInfo = KirokuEngine.computeNextFirestoreQuotaResetMs({
+      nowMs: Date.now(),
+      resetHourMode: draft.resetHourMode,
+      resetHourMsk: draft.resetHourMsk
+    });
+    prevEl.textContent = `Повторы при старте: ${stepsTxt}. При квоте запросы остановлены до сброса (~${resetInfo.labelMsk}).`;
+  } else {
+    prevEl.textContent = `Повторы при старте: ${stepsTxt}. Пауза при квоте: ${draft.quotaCooldownMinutes} мин.`;
+  }
+}
+
+function applyCloudRetrySettingsToForm(cfg) {
+  populateCloudRetryResetHourOptions();
+  const c = cfg || (typeof window.getCloudRetrySettings === 'function' ? window.getCloudRetrySettings() : {
+    retryDelaysSecText: '3, 10, 30, 60',
+    quotaCooldownMinutes: 15,
+    waitUntilResetHour: true,
+    resetHourMode: 'pacific',
+    resetHourMsk: 11
+  });
+  if ($('pfRetryDelays')) $('pfRetryDelays').value = c.retryDelaysSecText || '3, 10, 30, 60';
+  if ($('pfQuotaCooldownMin')) $('pfQuotaCooldownMin').value = String(c.quotaCooldownMinutes || 15);
+  if ($('pfQuotaWaitReset')) $('pfQuotaWaitReset').checked = c.waitUntilResetHour !== false;
+  if ($('pfQuotaResetHour')) {
+    $('pfQuotaResetHour').value = c.resetHourMode === 'msk' ? `msk:${Number(c.resetHourMsk ?? 11)}` : 'pacific';
+  }
+  pfRefreshCloudRetryPreview();
+}
+
+['pfRetryDelays', 'pfQuotaCooldownMin', 'pfQuotaWaitReset', 'pfQuotaResetHour'].forEach(id => {
+  const elNode = $(id);
+  if (elNode) {
+    elNode.addEventListener('input', pfRefreshCloudRetryPreview);
+    elNode.addEventListener('change', pfRefreshCloudRetryPreview);
+  }
+});
+
+if ($('pfCloudRetryResetBtn')) {
+  $('pfCloudRetryResetBtn').onclick = () => {
+    const defCfg = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeCloudRetrySettings === 'function')
+      ? KirokuEngine.normalizeCloudRetrySettings({})
+      : { retryDelaysSecText: '3, 10, 30, 60', quotaCooldownMinutes: 15, waitUntilResetHour: true, resetHourMode: 'pacific', resetHourMsk: 11 };
+    applyCloudRetrySettingsToForm(defCfg);
+    toast('Настройки повторов сброшены к стандартным (нажми «Сохранить» для применения)');
+  };
+}
+
+if ($('openCloudRetrySettingsBtn')) {
+  $('openCloudRetrySettingsBtn').onclick = () => {
+    hideModalElement('dataModal');
+    pfOpen();
+    setTimeout(() => {
+      const box = $('pfCloudRetryBox');
+      if (box && typeof box.scrollIntoView === 'function') {
+        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 60);
+  };
+}
+
 function pfOpen() {
   pf = {...prof};
   if ($('pfAuthInfoBanner')) {
@@ -1491,6 +1609,7 @@ function pfOpen() {
   $('pfBgAll').checked = !!pf.bgAll;
   $('pfCardStyle').value = pf.cardStyle || '';
   $('pfCustomColor').value = pf.customColor || (ACC[accIdx()] || ACC[0])[0];
+  applyCloudRetrySettingsToForm(typeof window.getCloudRetrySettings === 'function' ? window.getCloudRetrySettings() : null);
   pfDraw();
   $('profModal').style.display = 'flex';
 }
@@ -1545,6 +1664,10 @@ $('pfSave').onclick = () => {
   delete prof.dislike;
   delete prof.mood;
   delete prof.nickHistory;
+  const retryDraft = readCloudRetryFormDraft();
+  const savedRetryCfg = typeof window.setCloudRetrySettings === 'function'
+    ? window.setCloudRetrySettings(retryDraft)
+    : retryDraft;
   Object.assign(prof, {
     name: newName,
     displayName: newName,
@@ -1556,8 +1679,18 @@ $('pfSave').onclick = () => {
     coverColor: pf.coverColor || 0,
     bgAll: $('pfBgAll').checked,
     cardStyle: $('pfCardStyle').value,
-    customColor: pf.customColor || ''
+    customColor: pf.customColor || '',
+    cloudRetrySettings: savedRetryCfg
   });
+  if (typeof cloudQuotaBlockedUntil !== 'undefined' && cloudQuotaBlockedUntil > Date.now() && typeof KirokuEngine?.resolveQuotaBlockedUntilMs === 'function') {
+    const recalculated = KirokuEngine.resolveQuotaBlockedUntilMs({ nowMs: Date.now(), settings: savedRetryCfg, fallbackCooldownMs: savedRetryCfg.quotaCooldownMs });
+    cloudQuotaBlockedUntil = recalculated.blockedUntilMs;
+    try {
+      const uidScope = (user && user.uid) ? user.uid : 'anon';
+      localStorage.setItem('cloudQuotaUntil_' + uidScope, String(cloudQuotaBlockedUntil));
+    } catch (e) {}
+  }
+  if (typeof setSync === 'function') setSync();
   profCloud();
   profPaint();
   refresh();

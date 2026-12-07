@@ -5323,6 +5323,154 @@ window.openFavCharsTab = openFavCharsTab;
 
 class CharacterSeiyuuManager {
   static cache = new Map();
+  static _shikiUniverseSlugCache = new Map();
+  static _mapShikiFormat(kind, isRelAnime) {
+    const lk = String(kind || '').toLowerCase();
+    if (lk === 'movie') return 'MOVIE';
+    if (lk === 'tv') return 'TV';
+    if (lk === 'ova') return 'OVA';
+    if (lk === 'ona') return 'ONA';
+    if (lk === 'special') return 'SPECIAL';
+    if (lk === 'light_novel' || lk === 'novel') return 'NOVEL';
+    if (lk === 'one_shot') return 'ONE_SHOT';
+    return isRelAnime ? 'TV' : 'MANGA';
+  }
+  static async _fetchShikiUniverseEdges(targets = {}) {
+    if (typeof shikiGraphQL !== 'function') return [];
+    if (typeof isShikiGraphQLBlockedNow === 'function' && isShikiGraphQLBlockedNow()) return [];
+    const slugSet = new Set(
+      (Array.isArray(targets?.slugs) ? targets.slugs : [])
+        .map(s => String(s || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const needAnimeLookup = !targets?.animeSlug && Number(targets?.fallbackAnimeMalId) > 0;
+    const needMangaLookup = !targets?.mangaSlug && Number(targets?.fallbackMangaMalId) > 0;
+    if ((needAnimeLookup || needMangaLookup) && slugSet.size < 3) {
+      try {
+        const parts = [];
+        if (needAnimeLookup) parts.push(`a:animes(ids:"${Number(targets.fallbackAnimeMalId)}",limit:1){franchise related{relationKind anime{franchise} manga{franchise}}}`);
+        if (needMangaLookup) parts.push(`m:mangas(ids:"${Number(targets.fallbackMangaMalId)}",limit:1){franchise related{relationKind anime{franchise} manga{franchise}}}`);
+        if (parts.length) {
+          const lRes = await shikiGraphQL(`query{${parts.join(' ')}}`, {});
+          const collectFromNode = n => {
+            const ps = String(n?.franchise || '').trim().toLowerCase();
+            if (ps) slugSet.add(ps);
+            for (const rel of (Array.isArray(n?.related) ? n.related : [])) {
+              const rk = String(rel?.relationKind || '').trim().toLowerCase();
+              if (rk === 'character' || rk === 'other') continue;
+              const as = String(rel?.anime?.franchise || '').trim().toLowerCase();
+              const ms = String(rel?.manga?.franchise || '').trim().toLowerCase();
+              if (as) slugSet.add(as);
+              if (ms) slugSet.add(ms);
+            }
+          };
+          if (lRes?.a?.[0]) collectFromNode(lRes.a[0]);
+          if (lRes?.m?.[0]) collectFromNode(lRes.m[0]);
+        }
+      } catch (e) {}
+    }
+
+    const slugList = [...slugSet].slice(0, 3);
+    if (!slugList.length) return [];
+
+    const nowMs = Date.now();
+    const isPromoKind = k => ['pv', 'cm', 'music'].includes(String(k || '').trim().toLowerCase());
+    const mapEntryToEdge = (entry, isRelAnime) => {
+      if (!entry || isPromoKind(entry.kind)) return null;
+      const rus = String(entry.russian || '').trim();
+      const rom = String(entry.name || '').trim();
+      if (!rus && !rom) return null;
+      return {
+        relationType: 'FRANCHISE_PART',
+        node: {
+          id: 0,
+          idMal: Number(entry.malId || entry.id) || 0,
+          title: {
+            russian: rus,
+            english: rus || rom,
+            romaji: rom
+          },
+          format: CharacterSeiyuuManager._mapShikiFormat(entry.kind, isRelAnime),
+          type: isRelAnime ? 'ANIME' : 'MANGA',
+          coverImage: { large: typeof pickShikiGraphQLPoster === 'function' ? pickShikiGraphQLPoster(entry.poster) : '' },
+          startDate: entry.airedOn || null,
+          averageScore: entry.score ? Math.round(Number(entry.score) * 10) : 0
+        }
+      };
+    };
+
+    const perSlugResults = await Promise.all(slugList.map(async slug => {
+      const cached = CharacterSeiyuuManager._shikiUniverseSlugCache.get(slug);
+      if (cached && (nowMs - cached.ts) < 600000) return cached.edges;
+      try {
+        const gRes = await shikiGraphQL(
+          'query($f:String){animes(franchise:$f,limit:50){id malId name russian kind score airedOn{year} poster{mainUrl}} mangas(franchise:$f,limit:50){id malId name russian kind score airedOn{year} poster{mainUrl}}}',
+          { f: slug }
+        );
+        const edges = [];
+        for (const a of (Array.isArray(gRes?.animes) ? gRes.animes : [])) {
+          const ed = mapEntryToEdge(a, true);
+          if (ed) edges.push(ed);
+        }
+        for (const m of (Array.isArray(gRes?.mangas) ? gRes.mangas : [])) {
+          const ed = mapEntryToEdge(m, false);
+          if (ed) edges.push(ed);
+        }
+        CharacterSeiyuuManager._shikiUniverseSlugCache.set(slug, { ts: nowMs, edges });
+        if (CharacterSeiyuuManager._shikiUniverseSlugCache.size > 60) {
+          CharacterSeiyuuManager._shikiUniverseSlugCache.delete(CharacterSeiyuuManager._shikiUniverseSlugCache.keys().next().value);
+        }
+        return edges;
+      } catch (e) {
+        return [];
+      }
+    }));
+
+    return perSlugResults.flat();
+  }
+  static async _fetchAniListUniverseHopEdges(seedEdges = []) {
+    if (isAniListBlockedNow() || typeof fetchAniListGraphQL !== 'function') return [];
+    const prefOrder = rt => {
+      const r = String(rt || '').toUpperCase();
+      if (r === 'PREQUEL' || r === 'SEQUEL' || r === 'PARENT') return 0;
+      if (r === 'ADAPTATION' || r === 'SOURCE') return 1;
+      if (r === 'SIDE_STORY' || r === 'SPIN_OFF' || r === 'ALTERNATIVE') return 2;
+      return 3;
+    };
+    const seenIds = new Set();
+    const hopIds = [];
+    const candidates = (Array.isArray(seedEdges) ? seedEdges : [])
+      .filter(e => e?.node && Number(e.node.id) > 0 && !['CHARACTER', 'OTHER'].includes(String(e.relationType || '').toUpperCase()))
+      .sort((a, b) => prefOrder(a.relationType) - prefOrder(b.relationType));
+    for (const e of candidates) {
+      const nid = Number(e.node.id);
+      if (seenIds.has(nid)) continue;
+      seenIds.add(nid);
+      hopIds.push(nid);
+      if (hopIds.length >= 6) break;
+    }
+    if (!hopIds.length) return [];
+    try {
+      const aliases = hopIds.map((id, idx) =>
+        `n${idx}:Media(id:${id}){relations{edges{relationType node{id idMal title{romaji english} format type coverImage{large} startDate{year} averageScore}}}}`
+      );
+      const res = await fetchAniListGraphQL(`query{${aliases.join(' ')}}`, {}, 2800);
+      const data = res?.data || {};
+      const out = [];
+      for (let i = 0; i < hopIds.length; i++) {
+        const edges = data[`n${i}`]?.relations?.edges || [];
+        for (const edge of edges) {
+          if (!edge?.node) continue;
+          const rt = String(edge.relationType || '').toUpperCase();
+          if (rt === 'CHARACTER' || rt === 'OTHER') continue;
+          out.push({ ...edge, relationType: 'FRANCHISE_PART' });
+        }
+      }
+      return out;
+    } catch (e) {
+      return [];
+    }
+  }
   static async fetchChars(item) {
     if (!item) return { items: [] };
     if (item.src === 'Комиксы' || item.src === 'Google Books' || item.subKind === 'Комикс' || item.kind === 'Комикс') {
@@ -5433,7 +5581,7 @@ class CharacterSeiyuuManager {
               const field = isAnime ? 'animes' : 'mangas';
               const extraStudioField = isAnime ? 'studios{name}' : 'publishers{name}';
               return shikiGraphQL(
-                `query($ids:String){${field}(ids:$ids,limit:1){russian ${extraStudioField} characterRoles{rolesEn character{id name russian poster{originalUrl mainUrl}}}}}`,
+                `query($ids:String){${field}(ids:$ids,limit:1){russian kind franchise ${extraStudioField} related{relationKind anime{id malId name russian kind score airedOn{year} poster{mainUrl} franchise} manga{id malId name russian kind score airedOn{year} poster{mainUrl} franchise}} characterRoles{rolesEn character{id name russian poster{originalUrl mainUrl}}}}}`,
                 { ids: String(malId) }
               ).then(gChars => gChars?.[field]?.[0] || null).catch(() => null);
             })()
@@ -5444,6 +5592,29 @@ class CharacterSeiyuuManager {
           rawEdges = [...rawEdges, ...page2Edges];
         }
         shNode = fetchedShNode;
+
+        // Расширяем 1-hop связи AniList до полной вселенной франшизы (все части аниме + манги/ранобэ)
+        const baseRelEdges = Array.isArray(media.relations?.edges) ? media.relations.edges : [];
+        let universeEdges = [];
+        try {
+          const frTargets = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractShikimoriFranchiseTargets === 'function')
+            ? KirokuEngine.extractShikimoriFranchiseTargets(shNode, baseRelEdges)
+            : { slugs: [], animeSlug: '', mangaSlug: '', fallbackAnimeMalId: 0, fallbackMangaMalId: 0 };
+          universeEdges = await CharacterSeiyuuManager._fetchShikiUniverseEdges(frTargets);
+          if (!universeEdges.length && baseRelEdges.length) {
+            universeEdges = await CharacterSeiyuuManager._fetchAniListUniverseHopEdges(baseRelEdges);
+          }
+        } catch (e) {}
+        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.mergeFranchiseRelationEdges === 'function') {
+          media.relations = {
+            edges: KirokuEngine.mergeFranchiseRelationEdges(baseRelEdges, universeEdges, {
+              currentAniId: Number(media.id || item.aniId) || 0,
+              currentMalId: malId,
+              currentType: mType,
+              currentTitles: [media.title?.romaji, media.title?.english, media.title?.russian, item.title, item.titleEn, item.romaji]
+            })
+          };
+        }
 
         const staffEdges = media.staff?.edges || [];
         let aniAuthor = (typeof KirokuEngine !== 'undefined' && KirokuEngine.pickPrimaryAuthorsFromStaff)
@@ -5537,8 +5708,8 @@ class CharacterSeiyuuManager {
       let jikanChars = [];
       if (malId > 0) {
         const detailFields = isAnime
-          ? 'id malId name russian english japanese status kind score description airedOn{year month day} releasedOn{year month day} nextEpisodeAt duration episodes episodesAired studios{name} videos{url kind} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl}} manga{id malId name russian kind score airedOn{year} poster{mainUrl}}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}'
-          : 'id malId name russian english japanese status kind score description airedOn{year month day} releasedOn{year month day} chapters volumes publishers{name} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl}} manga{id malId name russian kind score airedOn{year} poster{mainUrl}}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}';
+          ? 'id malId name russian english japanese status kind franchise score description airedOn{year month day} releasedOn{year month day} nextEpisodeAt duration episodes episodesAired studios{name} videos{url kind} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl} franchise} manga{id malId name russian kind score airedOn{year} poster{mainUrl} franchise}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}'
+          : 'id malId name russian english japanese status kind franchise score description airedOn{year month day} releasedOn{year month day} chapters volumes publishers{name} related{relationKind relationText anime{id malId name russian kind score airedOn{year} poster{mainUrl} franchise} manga{id malId name russian kind score airedOn{year} poster{mainUrl} franchise}} characterRoles{rolesEn rolesRu character{id name russian poster{originalUrl mainUrl}}}';
         const shProm = shikiGraphQL(`query($ids:String){${field}(ids:$ids,limit:1){${detailFields}}}`, { ids: String(malId) })
           .then(d => d?.[field]?.[0] || null)
           .catch(() => null);
@@ -5584,17 +5755,7 @@ class CharacterSeiyuuManager {
         character: 'CHARACTER',
         other: 'OTHER'
       };
-      const mapShikiRelFmt = (knd, isRelAnime) => {
-        const lk = String(knd || '').toLowerCase();
-        if (lk === 'movie') return 'MOVIE';
-        if (lk === 'tv') return 'TV';
-        if (lk === 'ova') return 'OVA';
-        if (lk === 'ona') return 'ONA';
-        if (lk === 'special') return 'SPECIAL';
-        if (lk === 'light_novel' || lk === 'novel') return 'NOVEL';
-        if (lk === 'one_shot') return 'ONE_SHOT';
-        return isRelAnime ? 'TV' : 'MANGA';
-      };
+      const mapShikiRelFmt = (knd, isRelAnime) => CharacterSeiyuuManager._mapShikiFormat(knd, isRelAnime);
 
       let shYtId = '';
       if (Array.isArray(shMedia?.videos)) {
@@ -5602,7 +5763,7 @@ class CharacterSeiyuuManager {
         shYtId = cleanYoutubeId(pv?.url);
       }
 
-      const relEdges = (shMedia?.related || []).map(rel => {
+      const baseShRelEdges = (shMedia?.related || []).map(rel => {
         const isRelAnime = Boolean(rel.anime);
         const relObj = rel.anime || rel.manga;
         if (!relObj) return null;
@@ -5612,7 +5773,7 @@ class CharacterSeiyuuManager {
           node: {
             id: 0,
             idMal: Number(relObj.malId || relObj.id) || 0,
-            title: { english: relObj.russian || relObj.name || '', romaji: relObj.name || '' },
+            title: { russian: relObj.russian || '', english: relObj.russian || relObj.name || '', romaji: relObj.name || '' },
             format: mapShikiRelFmt(relObj.kind, isRelAnime),
             type: isRelAnime ? 'ANIME' : 'MANGA',
             coverImage: { large: pickShikiGraphQLPoster(relObj.poster) },
@@ -5621,6 +5782,24 @@ class CharacterSeiyuuManager {
           }
         };
       }).filter(Boolean);
+
+      let shUniverseEdges = [];
+      if (shMedia) {
+        try {
+          const shTargets = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractShikimoriFranchiseTargets === 'function')
+            ? KirokuEngine.extractShikimoriFranchiseTargets(shMedia, baseShRelEdges)
+            : { slugs: [], animeSlug: '', mangaSlug: '', fallbackAnimeMalId: 0, fallbackMangaMalId: 0 };
+          shUniverseEdges = await CharacterSeiyuuManager._fetchShikiUniverseEdges(shTargets);
+        } catch (e) {}
+      }
+      const relEdges = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.mergeFranchiseRelationEdges === 'function')
+        ? KirokuEngine.mergeFranchiseRelationEdges(baseShRelEdges, shUniverseEdges, {
+            currentAniId: Number(item.aniId) || 0,
+            currentMalId: Number(shMedia?.malId || malId) || 0,
+            currentType: isAnime ? 'ANIME' : 'MANGA',
+            currentTitles: [shMedia?.name, shMedia?.russian, shMedia?.english, item.title, item.titleEn, item.romaji]
+          })
+        : baseShRelEdges;
 
       let fbStudio = [...new Set((shMedia?.studios || shMedia?.publishers || []).map(x => x?.name).filter(Boolean))].slice(0, 2).join(', ');
       let fbAuthor = '';
@@ -7001,66 +7180,14 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // Дерево просмотра франшизы с пронумерованным маршрутом, отметками «✓ В коллекции» и защитой от дублирования одинаковых частей
   const rawRelEdges = mediaMeta?.relations?.edges || [];
-  const relEdges = (() => {
-    const out = [];
-    const seenKeys = new Map();
-    const edgeTitleKey = node => {
-      const t = node?.title?.russian || node?.title?.english || node?.title?.romaji || node?.title?.native || '';
-      const norm = normTitleStr(t);
-      const yr = Number(node?.startDate?.year) || 0;
-      const fmt = String(node?.format || node?.type || '').toUpperCase();
-      return (norm && yr) ? `${norm}|${yr}|${fmt}` : '';
-    };
-    const edgeScore = node => (Number(node?.averageScore) || 0) + (node?.coverImage?.large ? 100 : 0) + (hasRu(node?.title?.russian || node?.title?.english || '') ? 20 : 0);
-    for (const edge of rawRelEdges) {
-      const node = edge?.node;
-      if (!node) continue;
-      if (node.type === 'TMDB_SEASON') {
-        out.push(edge);
-        continue;
-      }
-      const keys = [];
-      if (node.tmdb) keys.push('tmdb:' + String(node.tmdb).toLowerCase());
-      if (Number(node.idMal) > 0) keys.push('mal:' + String(node.type || 'ANIME') + ':' + Number(node.idMal));
-      if (Number(node.id) > 0 && node.type !== 'TMDB_MOVIE') keys.push('ani:' + String(node.type || 'ANIME') + ':' + Number(node.id));
-      const tk = edgeTitleKey(node);
-      if (tk) keys.push('tk:' + tk);
-
-      let existingIdx = -1;
-      for (const k of keys) {
-        if (seenKeys.has(k)) { existingIdx = seenKeys.get(k); break; }
-      }
-      if (existingIdx >= 0) {
-        const prev = out[existingIdx];
-        if (edgeScore(node) > edgeScore(prev.node)) {
-          out[existingIdx] = {
-            ...edge,
-            node: {
-              ...prev.node,
-              ...node,
-              coverImage: node.coverImage?.large ? node.coverImage : prev.node.coverImage,
-              averageScore: Math.max(Number(prev.node?.averageScore) || 0, Number(node.averageScore) || 0) || node.averageScore || prev.node?.averageScore
-            }
-          };
-        } else {
-          out[existingIdx] = {
-            ...prev,
-            node: {
-              ...prev.node,
-              coverImage: prev.node.coverImage?.large ? prev.node.coverImage : node.coverImage,
-              averageScore: Math.max(Number(prev.node?.averageScore) || 0, Number(node.averageScore) || 0) || prev.node?.averageScore || node.averageScore
-            }
-          };
-        }
-        keys.forEach(k => seenKeys.set(k, existingIdx));
-      } else {
-        const idx = out.length;
-        out.push(edge);
-        keys.forEach(k => seenKeys.set(k, idx));
-      }
-    }
-    return out;
-  })();
+  const relEdges = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.mergeFranchiseRelationEdges === 'function')
+    ? KirokuEngine.mergeFranchiseRelationEdges(rawRelEdges, [], {
+        currentAniId: Number(activeItem.aniId || mediaMeta?.id) || 0,
+        currentMalId: Number(activeItem.mal || mediaMeta?.idMal) || 0,
+        currentType: isReadCategory(activeItem.category) ? 'MANGA' : (activeItem.category === 'Аниме' ? 'ANIME' : ''),
+        currentTitles: [activeItem.title, activeItem.titleEn, activeItem.romaji, mediaMeta?.title?.russian, mediaMeta?.title?.english, mediaMeta?.title?.romaji]
+      })
+    : rawRelEdges;
   franchiseBody.replaceChildren();
   franchiseTabsBar.replaceChildren();
   franchiseTabsBar.style.display = 'none';
@@ -7168,7 +7295,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
       const titleStr = node.title?.english || node.title?.romaji || 'Произведение';
       const resolvedCat = node.type === 'ANIME' ? 'Аниме' : node.format === 'NOVEL' ? 'Ранобэ' : 'Манга';
-      const matchedInCol = items.find(i => (node.id && Number(i.aniId) === Number(node.id)) || (node.idMal && Number(i.mal) === Number(node.idMal)) || same(i, { title: titleStr, category: resolvedCat }));
+      const resolvedIsRead = isReadCategory(resolvedCat);
+      const matchedInCol = items.find(i => (node.id && Number(i.aniId) === Number(node.id)) || (node.idMal && Number(i.mal) === Number(node.idMal) && isReadCategory(i.category) === resolvedIsRead && !(Number(i.aniId) > 0 && Number(node.id) > 0 && Number(i.aniId) !== Number(node.id))) || same(i, { title: titleStr, category: resolvedCat }));
       const card = el('div', 'tp-rel-card' + (matchedInCol ? ' in-col' : ''));
       const im = el('img');
       applyPosterImg(im, node.coverImage?.large, { mal: node.idMal, category: resolvedCat });

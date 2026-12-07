@@ -3206,3 +3206,95 @@ test('partitionFranchisePartsForModal separates mixed anime/manga parts cleanly 
   assert.deepEqual(mixed.tabs.map(t => t.key), ['anime', 'manga', 'all']);
 });
 
+test('extractShikimoriFranchiseTargets picks anime and manga slugs while excluding character/other crossovers and extracts fallback MAL IDs', () => {
+  const reZeroNode = {
+    kind: 'tv',
+    franchise: 're_zero',
+    related: [
+      { relationKind: 'character', anime: { franchise: 'isekai_quartet' } },
+      { relationKind: 'other', manga: { franchise: 'some_crossover' } },
+      { relationKind: 'adaptation', manga: { franchise: 're_zero_kara_hajimeru_isekai_seikatsu' } }
+    ]
+  };
+  const rzTargets = KirokuEngine.extractShikimoriFranchiseTargets(reZeroNode, []);
+  assert.deepEqual(rzTargets.slugs, ['re_zero', 're_zero_kara_hajimeru_isekai_seikatsu']);
+  assert.equal(rzTargets.slugs.includes('isekai_quartet'), false);
+  assert.equal(rzTargets.slugs.includes('some_crossover'), false);
+  assert.equal(rzTargets.animeSlug, 're_zero');
+  assert.equal(rzTargets.mangaSlug, 're_zero_kara_hajimeru_isekai_seikatsu');
+
+  // When AniList entry has idMal: null (e.g. SBR 4th-6th STAGE), shNode is null and fallback MAL IDs come from direct edges
+  const sbrSeedEdges = [
+    { relationType: 'CHARACTER', node: { id: 999, idMal: 99999, type: 'ANIME' } },
+    { relationType: 'PREQUEL', node: { id: 210482, idMal: 61469, type: 'ANIME' } },
+    { relationType: 'ADAPTATION', node: { id: 31706, idMal: 1706, type: 'MANGA' } }
+  ];
+  const sbrTargets = KirokuEngine.extractShikimoriFranchiseTargets(null, sbrSeedEdges);
+  assert.deepEqual(sbrTargets.slugs, []);
+  assert.equal(sbrTargets.fallbackAnimeMalId, 61469);
+  assert.equal(sbrTargets.fallbackMangaMalId, 1706);
+});
+
+test('mergeFranchiseRelationEdges merges full universe parts without collapsing distinct AniList stages sharing idMal or duplicating self', () => {
+  const primaryEdges = [
+    {
+      relationType: 'ADAPTATION',
+      node: { id: 31706, idMal: 1706, type: 'MANGA', format: 'MANGA', title: { romaji: 'Steel Ball Run', english: 'JoJo Part 7: Steel Ball Run' }, startDate: { year: 2004 }, averageScore: 92, coverImage: { large: 'https://ani/sbr-manga.jpg' } }
+    },
+    {
+      relationType: 'PREQUEL',
+      node: { id: 190327, idMal: 61469, type: 'ANIME', format: 'ONA', title: { romaji: 'Steel Ball Run - 1st STAGE', english: 'STEEL BALL RUN 1st STAGE' }, startDate: { year: 2026 }, averageScore: 87, coverImage: { large: 'https://ani/1st.jpg' } }
+    },
+    {
+      relationType: 'SEQUEL',
+      node: { id: 220622, idMal: 0, type: 'ANIME', format: 'ONA', title: { romaji: 'Steel Ball Run - 4th-6th STAGE', english: 'STEEL BALL RUN 4th - 6th STAGE' }, startDate: { year: 2027 }, coverImage: { large: 'https://ani/4th.jpg' } }
+    }
+  ];
+  const universeEdges = [
+    // Self entry on Shikimori (same idMal 61469, ani id 0) must be excluded, while 1st STAGE (190327) stays
+    {
+      relationType: 'FRANCHISE_PART',
+      node: { id: 0, idMal: 61469, type: 'ANIME', format: 'ONA', title: { russian: 'Невероятные приключения ДжоДжо: Стальной шар', english: 'Невероятные приключения ДжоДжо: Стальной шар', romaji: 'Steel Ball Run' }, startDate: { year: 2026 } }
+    },
+    // Same SBR Manga from Shikimori should merge into ADAPTATION edge (keep ADAPTATION, upgrade Russian title)
+    {
+      relationType: 'FRANCHISE_PART',
+      node: { id: 0, idMal: 1706, type: 'MANGA', format: 'MANGA', title: { russian: 'ДжоДжо: Гонка «Стальной шар»', english: 'ДжоДжо: Гонка «Стальной шар»', romaji: 'Steel Ball Run' }, startDate: { year: 2004 }, coverImage: { large: 'https://shiki/sbr.jpg' } }
+    },
+    // Earlier & later JoJo parts from universe expansion
+    {
+      relationType: 'FRANCHISE_PART',
+      node: { id: 0, idMal: 14719, type: 'ANIME', format: 'TV', title: { russian: 'Невероятные приключения ДжоДжо (2012)', english: 'Невероятные приключения ДжоДжо (2012)', romaji: 'JoJo (2012)' }, startDate: { year: 2012 }, averageScore: 79 }
+    },
+    {
+      relationType: 'FRANCHISE_PART',
+      node: { id: 0, idMal: 1517, type: 'MANGA', format: 'MANGA', title: { russian: 'Призрачная кровь', english: 'Призрачная кровь', romaji: 'Phantom Blood' }, startDate: { year: 1986 }, averageScore: 76 }
+    },
+    {
+      relationType: 'FRANCHISE_PART',
+      node: { id: 0, idMal: 139629, type: 'MANGA', format: 'MANGA', title: { russian: 'ДжоДжоЗемли', english: 'ДжоДжоЗемли', romaji: 'The JOJOLands' }, startDate: { year: 2023 }, averageScore: 84 }
+    }
+  ];
+
+  const merged = KirokuEngine.mergeFranchiseRelationEdges(primaryEdges, universeEdges, {
+    currentAniId: 210482,
+    currentMalId: 61469,
+    currentType: 'ANIME',
+    currentTitles: ['Steel Ball Run - 2nd & 3rd STAGE', 'STEEL BALL RUN 2nd - 3rd STAGE']
+  });
+
+  // 1st STAGE (190327), 4th-6th STAGE (220622), JoJo 2012 (14719), SBR Manga (1706), Phantom Blood (1517), The JOJOLands (139629) => 6 entries
+  assert.equal(merged.length, 6);
+  assert.ok(merged.some(e => e.node.id === 190327));
+  assert.ok(merged.some(e => e.node.id === 220622));
+  assert.ok(merged.some(e => e.node.idMal === 14719));
+  assert.ok(merged.some(e => e.node.idMal === 1517));
+  assert.ok(merged.some(e => e.node.idMal === 139629));
+
+  const sbrManga = merged.find(e => e.node.idMal === 1706);
+  assert.equal(sbrManga?.relationType, 'ADAPTATION');
+  assert.equal(sbrManga?.node.title.russian, 'ДжоДжо: Гонка «Стальной шар»');
+  assert.equal(sbrManga?.node.id, 31706);
+});
+
+

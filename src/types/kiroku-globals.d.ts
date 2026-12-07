@@ -204,6 +204,15 @@ declare const KirokuEngine: Record<string, any> & {
     tabs: Array<{ key: string; label: string; icon: string; count: number }>;
     totalCount: number;
   };
+  extractShikimoriFranchiseTargets?: (shNode: any, seedEdges?: any[]) => {
+    slugs: string[];
+    primarySlug: string;
+    animeSlug: string;
+    mangaSlug: string;
+    fallbackAnimeMalId: number;
+    fallbackMangaMalId: number;
+  };
+  mergeFranchiseRelationEdges?: (primaryEdges: any[], universeEdges: any[], opts?: any) => any[];
 };
 
 interface Window {

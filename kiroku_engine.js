@@ -9050,7 +9050,8 @@
     SPIN_OFF: 5,
     ADAPTATION: 6,
     SUMMARY: 7,
-    ALTERNATIVE: 8
+    ALTERNATIVE: 8,
+    FRANCHISE_PART: 9
   };
 
   function classifyFranchiseRelationMediaBucket(entry) {
@@ -9309,6 +9310,223 @@
       tabs,
       totalCount
     };
+  }
+
+  function extractShikimoriFranchiseTargets(shNode, seedEdges = []) {
+    const cleanSlug = v => String(v || '').trim().toLowerCase();
+    const isCrossoverRel = rawKind => {
+      const rk = String(rawKind || '').trim().toLowerCase();
+      return rk === 'character' || rk === 'other';
+    };
+
+    let animeSlug = '';
+    let mangaSlug = '';
+    const primarySlug = cleanSlug(shNode?.franchise);
+    if (primarySlug) {
+      const hasChapters = Number(shNode?.chapters) > 0 || Number(shNode?.volumes) > 0;
+      const isMangaKind = ['manga', 'manhwa', 'manhua', 'one_shot', 'doujin', 'novel', 'light_novel'].includes(String(shNode?.kind || '').toLowerCase());
+      if (hasChapters || isMangaKind) mangaSlug = primarySlug;
+      else animeSlug = primarySlug;
+    }
+
+    const relList = Array.isArray(shNode?.related) ? shNode.related : [];
+    for (const rel of relList) {
+      if (!rel || isCrossoverRel(rel.relationKind)) continue;
+      if (rel.anime?.franchise && !animeSlug) {
+        animeSlug = cleanSlug(rel.anime.franchise);
+      }
+      if (rel.manga?.franchise && !mangaSlug) {
+        mangaSlug = cleanSlug(rel.manga.franchise);
+      }
+    }
+
+    const edges = Array.isArray(seedEdges) ? seedEdges : [];
+    const sortedSeed = edges.filter(e => e && e.node && String(e.relationType || '').toUpperCase() !== 'CHARACTER');
+    let fallbackAnimeMalId = 0;
+    let fallbackMangaMalId = 0;
+    const edgeScorePref = rt => {
+      const r = String(rt || '').toUpperCase();
+      if (r === 'ADAPTATION' || r === 'SOURCE' || r === 'PARENT') return 0;
+      if (r === 'PREQUEL' || r === 'SEQUEL') return 1;
+      if (r === 'ALTERNATIVE' || r === 'SIDE_STORY' || r === 'SPIN_OFF') return 2;
+      return 3;
+    };
+    const prioritized = sortedSeed.slice().sort((a, b) => edgeScorePref(a.relationType) - edgeScorePref(b.relationType));
+    for (const edge of prioritized) {
+      const node = edge.node;
+      const malNum = Number(node?.idMal) || 0;
+      if (!malNum) continue;
+      const t = String(node?.type || '').toUpperCase();
+      if (t === 'ANIME' && !fallbackAnimeMalId) fallbackAnimeMalId = malNum;
+      else if (t === 'MANGA' && !fallbackMangaMalId) fallbackMangaMalId = malNum;
+    }
+
+    const slugSet = new Set();
+    if (primarySlug) slugSet.add(primarySlug);
+    if (animeSlug) slugSet.add(animeSlug);
+    if (mangaSlug) slugSet.add(mangaSlug);
+
+    return {
+      slugs: [...slugSet].slice(0, 2),
+      primarySlug,
+      animeSlug,
+      mangaSlug,
+      fallbackAnimeMalId,
+      fallbackMangaMalId
+    };
+  }
+
+  const FRANCHISE_REL_PRIORITY = {
+    PREQUEL: 100,
+    SEQUEL: 95,
+    PARENT: 90,
+    ADAPTATION: 88,
+    SOURCE: 86,
+    SIDE_STORY: 70,
+    SPIN_OFF: 65,
+    ALTERNATIVE: 60,
+    SUMMARY: 50,
+    COMPILATION: 45,
+    CONTAINS: 40,
+    CHARACTER: 20,
+    OTHER: 10,
+    FRANCHISE_PART: 5
+  };
+
+  function mergeFranchiseRelationEdges(primaryEdges, universeEdges, opts = {}) {
+    const combined = [
+      ...(Array.isArray(primaryEdges) ? primaryEdges : []),
+      ...(Array.isArray(universeEdges) ? universeEdges : [])
+    ];
+    const currentAniId = Number(opts?.currentAniId) || 0;
+    const currentMalId = Number(opts?.currentMalId) || 0;
+    const currentType = String(opts?.currentType || '').trim().toUpperCase();
+    const currentTitleSet = new Set(
+      (Array.isArray(opts?.currentTitles) ? opts.currentTitles : [])
+        .map(t => normTitleStr(t))
+        .filter(Boolean)
+    );
+
+    const hasCyrillic = s => /[а-яё]/i.test(String(s || ''));
+    const isSelfNode = node => {
+      if (!node || typeof node !== 'object') return false;
+      const nid = Number(node.id) || 0;
+      const nMal = Number(node.idMal) || 0;
+      const nType = String(node.type || '').toUpperCase();
+      if (currentAniId > 0 && nid > 0 && nid === currentAniId) return true;
+      if (currentMalId > 0 && nMal > 0 && nMal === currentMalId && (!currentType || !nType || currentType === nType)) {
+        // Если на AniList франшиза разбита на несколько стадий с общим MAL ID (например SBR 1st/2nd STAGE),
+        // не удаляем соседнюю стадию с другим AniList ID. Удаляем только запись без AniList ID (из Shikimori) или с совпадающим названием.
+        if (currentAniId > 0 && nid > 0 && nid !== currentAniId) {
+          const candidates = [node.title?.russian, node.title?.english, node.title?.romaji, node.title?.native]
+            .map(t => normTitleStr(t))
+            .filter(Boolean);
+          return candidates.some(c => currentTitleSet.has(c));
+        }
+        return true;
+      }
+      return false;
+    };
+
+    const edgeTitleKey = node => {
+      const t = node?.title?.romaji || node?.title?.english || node?.title?.russian || node?.title?.native || '';
+      const norm = normTitleStr(t);
+      const yr = Number(node?.startDate?.year) || 0;
+      const fmt = String(node?.format || node?.type || '').toUpperCase();
+      return (norm && yr) ? `${norm}|${yr}|${fmt}` : '';
+    };
+    const edgeScore = node => (Number(node?.averageScore) || 0)
+      + (node?.coverImage?.large ? 100 : 0)
+      + (hasCyrillic(node?.title?.russian || node?.title?.english || '') ? 25 : 0)
+      + (Number(node?.id) > 0 ? 15 : 0);
+
+    const relPrio = rt => FRANCHISE_REL_PRIORITY[String(rt || '').trim().toUpperCase()] || 10;
+
+    const out = [];
+    const seenKeys = new Map();
+
+    for (const edge of combined) {
+      const node = edge?.node;
+      if (!node || typeof node !== 'object') continue;
+      if (node.type === 'TMDB_SEASON') {
+        out.push(edge);
+        continue;
+      }
+      if (isSelfNode(node)) continue;
+
+      const tmdbKey = node.tmdb ? ('tmdb:' + String(node.tmdb).toLowerCase()) : '';
+      const aniKey = (Number(node.id) > 0 && node.type !== 'TMDB_MOVIE') ? ('ani:' + String(node.type || 'ANIME') + ':' + Number(node.id)) : '';
+      const malKey = Number(node.idMal) > 0 ? ('mal:' + String(node.type || 'ANIME') + ':' + Number(node.idMal)) : '';
+      const tkKey = edgeTitleKey(node) ? ('tk:' + edgeTitleKey(node)) : '';
+
+      const keys = [tmdbKey, aniKey, malKey, tkKey].filter(Boolean);
+      let existingIdx = -1;
+
+      for (const k of [tmdbKey, aniKey, tkKey]) {
+        if (k && seenKeys.has(k)) {
+          existingIdx = seenKeys.get(k);
+          break;
+        }
+      }
+      if (existingIdx < 0 && malKey && seenKeys.has(malKey)) {
+        const candIdx = seenKeys.get(malKey);
+        const prevNode = out[candIdx]?.node;
+        const prevAni = Number(prevNode?.id) || 0;
+        const curAni = Number(node.id) || 0;
+        if (!(prevAni > 0 && curAni > 0 && prevAni !== curAni)) {
+          existingIdx = candIdx;
+        }
+      }
+
+      if (existingIdx >= 0) {
+        const prev = out[existingIdx];
+        const prevNode = prev.node || {};
+        const preferNew = edgeScore(node) > edgeScore(prevNode);
+        const bestRelType = relPrio(prev.relationType) >= relPrio(edge.relationType)
+          ? prev.relationType
+          : edge.relationType;
+        const mergedTitle = {
+          ...(prevNode.title || {}),
+          ...(node.title || {}),
+          russian: node.title?.russian || prevNode.title?.russian || '',
+          english: (hasCyrillic(prevNode.title?.english) ? prevNode.title.english : '')
+            || (hasCyrillic(node.title?.english) ? node.title.english : '')
+            || (preferNew ? (node.title?.english || prevNode.title?.english) : (prevNode.title?.english || node.title?.english))
+            || '',
+          romaji: node.title?.romaji || prevNode.title?.romaji || ''
+        };
+        if (mergedTitle.russian && !hasCyrillic(mergedTitle.english)) {
+          mergedTitle.english = mergedTitle.russian;
+        }
+        out[existingIdx] = {
+          ...(preferNew ? edge : prev),
+          relationType: bestRelType,
+          node: {
+            ...(preferNew ? prevNode : node),
+            ...(preferNew ? node : prevNode),
+            id: Number(prevNode.id) || Number(node.id) || 0,
+            idMal: Number(prevNode.idMal) || Number(node.idMal) || 0,
+            title: mergedTitle,
+            coverImage: preferNew
+              ? (node.coverImage?.large ? node.coverImage : prevNode.coverImage)
+              : (prevNode.coverImage?.large ? prevNode.coverImage : node.coverImage),
+            averageScore: Math.max(Number(prevNode.averageScore) || 0, Number(node.averageScore) || 0) || node.averageScore || prevNode.averageScore
+          }
+        };
+        keys.forEach(k => {
+          if (k === malKey && seenKeys.has(malKey)) return;
+          seenKeys.set(k, existingIdx);
+        });
+      } else {
+        const idx = out.length;
+        out.push(edge);
+        keys.forEach(k => {
+          if (k === malKey && seenKeys.has(malKey)) return;
+          seenKeys.set(k, idx);
+        });
+      }
+    }
+    return out;
   }
 
   function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
@@ -11528,6 +11746,8 @@
     classifyFranchiseRelationMediaBucket,
     partitionFranchiseRelations,
     partitionFranchisePartsForModal,
+    extractShikimoriFranchiseTargets,
+    mergeFranchiseRelationEdges,
     resolveGithubRepoUrl,
     hasExternalCatalogIdPure,
     isItemEligibleForAutoCatalogLink,

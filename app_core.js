@@ -1044,7 +1044,7 @@ const REL_RU = {
   SIDE_STORY: 'Ответвление (Спин-офф)', ADAPTATION: 'Адаптация / Первоисточник',
   ALTERNATIVE: 'Альтернативная версия', SPIN_OFF: 'Спин-офф', SUMMARY: 'Рекап',
   CHARACTER: 'Общие персонажи', OTHER: 'Другое', SOURCE: 'Первоисточник',
-  COMPILATION: 'Компиляция', CONTAINS: 'Включает'
+  COMPILATION: 'Компиляция', CONTAINS: 'Включает', FRANCHISE_PART: 'Часть вселенной'
 };
 let selMode = false;
 const selSet = new Set();

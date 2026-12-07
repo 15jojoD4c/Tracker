@@ -1042,7 +1042,9 @@ const displayFormatLabel = i => {
 const REL_RU = {
   PREQUEL: 'Предыстория (Приквел)', SEQUEL: 'Продолжение (Сиквел)', PARENT: 'Основная вселенная',
   SIDE_STORY: 'Ответвление (Спин-офф)', ADAPTATION: 'Адаптация / Первоисточник',
-  ALTERNATIVE: 'Альтернативная версия', SPIN_OFF: 'Спин-офф', SUMMARY: 'Рекап'
+  ALTERNATIVE: 'Альтернативная версия', SPIN_OFF: 'Спин-офф', SUMMARY: 'Рекап',
+  CHARACTER: 'Общие персонажи', OTHER: 'Другое', SOURCE: 'Первоисточник',
+  COMPILATION: 'Компиляция', CONTAINS: 'Включает'
 };
 let selMode = false;
 const selSet = new Set();

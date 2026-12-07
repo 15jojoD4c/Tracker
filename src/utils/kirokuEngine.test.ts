@@ -3119,3 +3119,90 @@ test('mergeCatalogCharacterLists rescues manga characters omitted by AniList pag
   assert.equal(featherine.img, 'https://shikimori.io/uploads/poster/characters/36061/orig.jpg');
 });
 
+test('classifyFranchiseRelationMediaBucket distinguishes anime, manga/ranobe, and live-action/TMDB', () => {
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ node: { type: 'ANIME', format: 'TV' } }), 'anime');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ node: { type: 'ANIME', format: 'MOVIE' } }), 'anime');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ node: { type: 'MANGA', format: 'MANGA' } }), 'manga');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ node: { type: 'MANGA', format: 'NOVEL' } }), 'manga');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ category: 'Аниме' }), 'anime');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ category: 'Манга' }), 'manga');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ category: 'Ранобэ' }), 'manga');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ category: 'Фильм', isTmdbAnime: true }), 'other');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ node: { type: 'TMDB_SEASON', seasonNumber: 2 } }), 'other');
+  assert.equal(KirokuEngine.classifyFranchiseRelationMediaBucket({ node: { type: 'TMDB_MOVIE', format: 'MOVIE' } }), 'other');
+});
+
+test('partitionFranchiseRelations separates anime and manga into independent sorted lists with independent step numbering', () => {
+  const mixedEdges = [
+    { relationType: 'ADAPTATION', node: { id: 101, type: 'MANGA', format: 'MANGA', title: { romaji: 'Original Manga' }, startDate: { year: 2009 } } },
+    { relationType: 'SEQUEL', node: { id: 202, type: 'ANIME', format: 'TV', title: { romaji: 'Season 2' }, startDate: { year: 2017 } } },
+    { relationType: 'PREQUEL', node: { id: 201, type: 'ANIME', format: 'TV', title: { romaji: 'Season 1' }, startDate: { year: 2013 } } },
+    { relationType: 'SPIN_OFF', node: { id: 102, type: 'MANGA', format: 'NOVEL', title: { romaji: 'Spin-off LN' }, startDate: { year: 2014 } } },
+    { relationType: 'SIDE_STORY', node: { id: 203, type: 'ANIME', format: 'OVA', title: { romaji: 'Special OVA' }, startDate: { year: 2013 } } }
+  ];
+
+  const animePagePart = KirokuEngine.partitionFranchiseRelations(mixedEdges, { currentCategory: 'Аниме' });
+  assert.equal(animePagePart.hasSplit, true);
+  assert.equal(animePagePart.defaultTab, 'anime');
+  assert.equal(animePagePart.animeCount, 3);
+  assert.equal(animePagePart.mangaCount, 2);
+  assert.equal(animePagePart.mangaTabLabel, 'Манга и ранобэ');
+  assert.deepEqual(
+    animePagePart.anime.map(x => [x.stepNumber, x.edge.node.id]),
+    [[1, 201], [2, 203], [3, 202]]
+  );
+  assert.deepEqual(
+    animePagePart.manga.map(x => [x.stepNumber, x.edge.node.id]),
+    [[1, 101], [2, 102]]
+  );
+  assert.deepEqual(
+    animePagePart.tabs.map(t => [t.key, t.count]),
+    [['anime', 3], ['manga', 2], ['all', 5]]
+  );
+
+  const mangaPagePart = KirokuEngine.partitionFranchiseRelations(mixedEdges, { currentCategory: 'Манга' });
+  assert.equal(mangaPagePart.defaultTab, 'manga');
+
+  const animeOnlyPart = KirokuEngine.partitionFranchiseRelations(mixedEdges.filter(e => e.node.type === 'ANIME'), { currentCategory: 'Аниме' });
+  assert.equal(animeOnlyPart.hasSplit, false);
+  assert.equal(animeOnlyPart.tabs.length, 0);
+  assert.equal(animeOnlyPart.animeCount, 3);
+  assert.equal(animeOnlyPart.defaultTab, 'anime');
+
+  const tmdbSeasonPart = KirokuEngine.partitionFranchiseRelations([
+    { relationType: 'TV_SEASON', node: { type: 'TMDB_SEASON', seasonNumber: 2 } },
+    { relationType: 'TV_SEASON', node: { type: 'TMDB_SEASON', seasonNumber: 1 } }
+  ], { isTvSeasons: true });
+  assert.equal(tmdbSeasonPart.hasSplit, false);
+  assert.deepEqual(tmdbSeasonPart.other.map(x => x.stepNumber), [1, 2]);
+});
+
+test('partitionFranchisePartsForModal separates mixed anime/manga parts cleanly and preserves single-medium kickers', () => {
+  const animeOnly = KirokuEngine.partitionFranchisePartsForModal([
+    { id: 1, title: 'Part 1', category: 'Аниме' },
+    { id: 2, title: 'Part 2', category: 'Аниме' }
+  ]);
+  assert.equal(animeOnly.hasSplit, false);
+  assert.equal(animeOnly.modalKicker, '🎬 Аниме-франшиза');
+
+  const mangaOnly = KirokuEngine.partitionFranchisePartsForModal([
+    { id: 1, title: 'Manga 1', category: 'Манга' },
+    { id: 2, title: 'Manga 2', category: 'Манга' }
+  ]);
+  assert.equal(mangaOnly.hasSplit, false);
+  assert.equal(mangaOnly.modalKicker, '📖 Манга-франшиза');
+
+  const mixed = KirokuEngine.partitionFranchisePartsForModal([
+    { id: 1, title: 'Anime 1', category: 'Аниме' },
+    { id: 2, title: 'Manga 1', category: 'Манга' },
+    { id: 3, title: 'Anime 2', category: 'Аниме' }
+  ]);
+  assert.equal(mixed.hasSplit, true);
+  assert.equal(mixed.modalKicker, '📚 Франшиза');
+  assert.equal(mixed.animeEntries.length, 2);
+  assert.equal(mixed.mangaEntries.length, 1);
+  assert.deepEqual(mixed.animeEntries.map(x => x.stepNumber), [1, 2]);
+  assert.deepEqual(mixed.mangaEntries.map(x => x.stepNumber), [1]);
+  assert.deepEqual(mixed.tabs.map(t => t.key), ['anime', 'manga', 'all']);
+});
+

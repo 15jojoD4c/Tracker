@@ -1164,7 +1164,8 @@ function createFranchiseCollectionCardNode(group, renderMeta = null) {
   const partsPreview = group.items.slice(0, 4).map(p => p.title).join(' · ') + (group.count > 4 ? ` и ещё ${group.count - 4}` : '');
   ov.append(el('p', null, partsPreview || rep?.description || 'Нажмите, чтобы открыть все части франшизы.'));
 
-  const countBadge = el('div', 'fr-count-badge', `📚 ${formatFranchisePartsCountRu(group.count)}`);
+  const frIcon = group.mediaFamily === 'read' ? '📖' : '🎬';
+  const countBadge = el('div', 'fr-count-badge', `${frIcon} ${formatFranchisePartsCountRu(group.count)}`);
   countBadge.title = `Во франшизе ${formatFranchisePartsCountRu(group.count)}`;
 
   const domStatus = group.dominantStatus || rep?.status || 'В планах';
@@ -1218,7 +1219,7 @@ function createFranchiseCollectionCardNode(group, renderMeta = null) {
   const bd = el('div', 'bd2');
   const st2 = el('div', 'status', stShort);
   st2.dataset.s = domStatus;
-  bd.append(st2, el('span', 'chip', `📚 ${formatFranchisePartsCountRu(group.count)}`));
+  bd.append(st2, el('span', 'chip', `${frIcon} ${formatFranchisePartsCountRu(group.count)}`));
   if (group.favCount > 0) bd.append(el('span', 'chip', `❤ ${group.favCount}`));
 
   info.append(
@@ -1244,6 +1245,7 @@ function createFranchiseCollectionCardNode(group, renderMeta = null) {
 function renderFranchiseModalContent(group, mode = 'collection') {
   const titleEl = $('franchiseModalTitle');
   const sumEl = $('franchiseModalSummary');
+  const tabsEl = $('franchiseModalTabs');
   const listEl = $('franchiseModalList');
   const badgeEl = $('franchiseModalBadge');
   const kickerEl = $('franchiseModalKicker');
@@ -1254,13 +1256,19 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     ? KirokuEngine.deduplicateFranchiseParts(rawGroupItems)
     : rawGroupItems;
 
+  const partPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.partitionFranchisePartsForModal === 'function')
+    ? KirokuEngine.partitionFranchisePartsForModal(dedupParts, {
+        preferredTab: _activeFranchiseModalState?.activeTab || ''
+      })
+    : null;
+
   const partCountForBadge = Math.max(dedupParts.length, Number(group.partCount || group.count) || 0);
   const scopeInfo = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveFranchiseScopeInfo === 'function')
     ? KirokuEngine.resolveFranchiseScopeInfo({ ...group, partCount: partCountForBadge, parts: dedupParts })
     : { kind: partCountForBadge === 3 ? 'trilogy' : 'franchise', label: partCountForBadge === 3 ? 'Трилогия' : 'Франшиза', count: partCountForBadge };
 
   if (kickerEl) {
-    kickerEl.textContent = '📚 Франшиза';
+    kickerEl.textContent = partPlan ? partPlan.modalKicker : '📚 Франшиза';
   }
   if (badgeEl) {
     badgeEl.textContent = scopeInfo.label;
@@ -1272,7 +1280,7 @@ function renderFranchiseModalContent(group, mode = 'collection') {
   sumEl.replaceChildren();
   const addChip = txt => sumEl.append(el('span', 'fr-sum-chip', txt));
   addChip(`${scopeInfo.label} · ${formatFranchisePartsCountRu(partCountForBadge)}`);
-  if (group.category) addChip(group.category);
+  if (group.category && !(partPlan && partPlan.hasSplit)) addChip(group.category);
   const yrMin = Number(group.yearMin) || 0;
   const yrMax = Number(group.yearMax) || 0;
   if (yrMin && yrMax && yrMin !== yrMax) {
@@ -1305,6 +1313,10 @@ function renderFranchiseModalContent(group, mode = 'collection') {
   }
 
   listEl.replaceChildren();
+  if (tabsEl) {
+    tabsEl.replaceChildren();
+    tabsEl.style.display = 'none';
+  }
   const catIdx = mode === 'catalog' && typeof getCatalogLookupIndex === 'function' ? getCatalogLookupIndex(true) : null;
 
   if (!dedupParts.length) {
@@ -1317,7 +1329,7 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     return;
   }
 
-  dedupParts.forEach((rawPart, partIdx) => {
+  const createFranchisePartRowNode = (rawPart, displayNum) => {
     const liveMatch = mode === 'collection'
       ? (getVisibleItems().find(x => String(x.id) === String(rawPart.id)) || null)
       : null;
@@ -1344,7 +1356,7 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     applyPosterImg(pImg, livePart.poster, livePart);
 
     const body = el('div', 'fr-part-body');
-    const titleNode = el('div', 'fr-part-title', `${partIdx + 1}. ${livePart.title}`);
+    const titleNode = el('div', 'fr-part-title', `${displayNum}. ${livePart.title}`);
     const fmtStr = typeof displayFormatLabel === 'function' ? displayFormatLabel(livePart) : (livePart.format || livePart.category || '');
     const metaLine = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.formatMiniCardMetaLine === 'function')
       ? KirokuEngine.formatMiniCardMetaLine(livePart, fmtStr, { includeProgress: mode === 'collection' })
@@ -1407,8 +1419,59 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     row.onkeydown = e => {
       if (e.key === 'Enter') row.click();
     };
-    listEl.append(row);
-  });
+    return row;
+  };
+
+  if (partPlan && partPlan.hasSplit && tabsEl) {
+    const tabBtnsMap = {};
+    const renderModalTab = tabKey => {
+      if (_activeFranchiseModalState) _activeFranchiseModalState.activeTab = tabKey;
+      Object.entries(tabBtnsMap).forEach(([k, btnEl]) => {
+        const on = k === tabKey;
+        btnEl.classList.toggle('on', on);
+        btnEl.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      listEl.replaceChildren();
+      if (tabKey === 'anime') {
+        partPlan.animeEntries.forEach((e, idx) => listEl.append(createFranchisePartRowNode(e.item, e.stepNumber || (idx + 1))));
+      } else if (tabKey === 'manga') {
+        partPlan.mangaEntries.forEach((e, idx) => listEl.append(createFranchisePartRowNode(e.item, e.stepNumber || (idx + 1))));
+      } else if (tabKey === 'screen') {
+        partPlan.screenEntries.forEach((e, idx) => listEl.append(createFranchisePartRowNode(e.item, e.stepNumber || (idx + 1))));
+      } else {
+        const appendSubsec = (titleText, entries) => {
+          if (!entries.length) return;
+          const hdr = el('div', 'fr-modal-subhdr');
+          hdr.append(document.createTextNode(titleText + ' '), el('span', 'tp-fr-subcnt', `(${entries.length})`));
+          listEl.append(hdr);
+          entries.forEach((e, idx) => listEl.append(createFranchisePartRowNode(e.item, e.stepNumber || (idx + 1))));
+        };
+        appendSubsec(partPlan.animeSectionTitle, partPlan.animeEntries);
+        appendSubsec(partPlan.mangaSectionTitle, partPlan.mangaEntries);
+        appendSubsec(partPlan.screenSectionTitle, partPlan.screenEntries);
+      }
+    };
+
+    partPlan.tabs.forEach(tDef => {
+      const isSel = tDef.key === partPlan.defaultTab;
+      const b = el('button', 'tp-fr-tab' + (isSel ? ' on' : ''));
+      b.type = 'button';
+      b.dataset.tab = tDef.key;
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', isSel ? 'true' : 'false');
+      const lbl = tDef.icon ? `${tDef.icon} ${tDef.label}` : tDef.label;
+      b.append(document.createTextNode(lbl), el('span', 'tp-fr-tab-cnt', String(tDef.count)));
+      b.onclick = () => renderModalTab(tDef.key);
+      tabBtnsMap[tDef.key] = b;
+      tabsEl.append(b);
+    });
+    tabsEl.style.display = 'inline-flex';
+    renderModalTab(partPlan.defaultTab);
+  } else {
+    dedupParts.forEach((rawPart, partIdx) => {
+      listEl.append(createFranchisePartRowNode(rawPart, partIdx + 1));
+    });
+  }
 }
 
 function openFranchiseModal(group, mode = 'collection') {

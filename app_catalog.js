@@ -5612,7 +5612,8 @@ function cgFranchiseCard(group, idx = 0) {
   ov.append(el('p', null, previewNames || rep?.desc || 'Нажмите, чтобы открыть все части франшизы.'));
 
   const partsLbl = `${group.count} ${pluralRu(group.count, 'часть', 'части', 'частей')}`;
-  const badge = el('div', 'fr-count-badge', `📚 ${partsLbl}`);
+  const frIcon = group.mediaFamily === 'read' ? '📖' : '🎬';
+  const badge = el('div', 'fr-count-badge', `${frIcon} ${partsLbl}`);
   badge.title = `Во франшизе ${partsLbl}`;
   pc.append(img, ov, badge);
 

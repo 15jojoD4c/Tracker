@@ -9042,6 +9042,275 @@
     };
   }
 
+  const FRANCHISE_REL_ORDER_WEIGHT = {
+    PREQUEL: 1,
+    PARENT: 2,
+    SEQUEL: 3,
+    SIDE_STORY: 4,
+    SPIN_OFF: 5,
+    ADAPTATION: 6,
+    SUMMARY: 7,
+    ALTERNATIVE: 8
+  };
+
+  function classifyFranchiseRelationMediaBucket(entry) {
+    if (!entry || typeof entry !== 'object') return 'other';
+    const node = entry.node && typeof entry.node === 'object' ? entry.node : entry;
+    const rawType = String(node.type || entry.type || node.mediaType || entry.mediaType || '').trim().toUpperCase();
+    const rawCat = String(entry.category || node.category || '').trim();
+    const rawFmt = String(node.format || entry.format || '').trim().toUpperCase();
+
+    if (rawType === 'TMDB_SEASON' || rawType === 'TMDB_MOVIE') return 'other';
+    if (rawCat === 'Фильм' || rawCat === 'Сериал' || rawCat === 'Мультфильм') return 'other';
+    if (rawType === 'ANIME' || rawCat === 'Аниме' || node.isTmdbAnime === true || entry.isTmdbAnime === true) {
+      return 'anime';
+    }
+    if (
+      rawType === 'MANGA'
+      || rawCat === 'Манга'
+      || rawCat === 'Ранобэ'
+      || rawFmt === 'NOVEL'
+      || rawFmt === 'MANGA'
+      || rawFmt === 'ONE_SHOT'
+    ) {
+      return 'manga';
+    }
+    return 'other';
+  }
+
+  function _getFranchiseRelFormatRank(entry, bucket) {
+    const node = entry?.node && typeof entry.node === 'object' ? entry.node : entry;
+    const fmt = String(node?.format || entry?.format || '').trim().toUpperCase();
+    if (bucket === 'manga') {
+      if (fmt === 'NOVEL' || entry?.category === 'Ранобэ') return 0;
+      if (fmt === 'MANGA' || entry?.category === 'Манга') return 1;
+      if (fmt === 'ONE_SHOT') return 2;
+      return 1;
+    }
+    if (bucket === 'anime') {
+      if (fmt === 'TV') return 0;
+      if (fmt === 'TV_SHORT') return 1;
+      if (fmt === 'MOVIE') return 2;
+      if (fmt === 'ONA') return 3;
+      if (fmt === 'OVA') return 4;
+      if (fmt === 'SPECIAL') return 5;
+      if (fmt === 'MUSIC') return 6;
+      return 3;
+    }
+    return _getFranchisePartFormatRank(node || entry);
+  }
+
+  function _compareFranchiseRelEdges(a, b, bucket, isTvSeasons) {
+    const na = a?.node && typeof a.node === 'object' ? a.node : (a || {});
+    const nb = b?.node && typeof b.node === 'object' ? b.node : (b || {});
+    if (isTvSeasons) {
+      return (Number(na.seasonNumber) || 0) - (Number(nb.seasonNumber) || 0);
+    }
+    const ya = Number(na.startDate?.year ?? na.year) || 9999;
+    const yb = Number(nb.startDate?.year ?? nb.year) || 9999;
+    if (ya !== yb) return ya - yb;
+    const ra = String(a?.relationType || '').trim().toUpperCase();
+    const rb = String(b?.relationType || '').trim().toUpperCase();
+    const wa = FRANCHISE_REL_ORDER_WEIGHT[ra] || 9;
+    const wb = FRANCHISE_REL_ORDER_WEIGHT[rb] || 9;
+    if (wa !== wb) return wa - wb;
+    const fa = _getFranchiseRelFormatRank(a, bucket);
+    const fb = _getFranchiseRelFormatRank(b, bucket);
+    if (fa !== fb) return fa - fb;
+    const ta = String(na.title?.russian || na.title?.english || na.title?.romaji || na.title || '');
+    const tb = String(nb.title?.russian || nb.title?.english || nb.title?.romaji || nb.title || '');
+    return ta.localeCompare(tb, 'ru');
+  }
+
+  function _detectMangaBucketLabels(entries) {
+    let hasNovel = false;
+    let hasNonNovel = false;
+    for (const item of entries) {
+      const node = item?.node && typeof item.node === 'object' ? item.node : item;
+      const fmt = String(node?.format || item?.format || '').trim().toUpperCase();
+      const cat = String(item?.category || node?.category || '').trim();
+      if (fmt === 'NOVEL' || cat === 'Ранобэ') hasNovel = true;
+      else hasNonNovel = true;
+    }
+    const tabLabel = (hasNovel && hasNonNovel)
+      ? 'Манга и ранобэ'
+      : (hasNovel ? 'Ранобэ' : 'Манга');
+    const sectionTitle = (hasNovel && hasNonNovel)
+      ? '📖 Манга и ранобэ — первоисточник и адаптации'
+      : (hasNovel ? '📖 Ранобэ — первоисточник и тома' : '📖 Манга — первоисточник и адаптации');
+    return { hasNovel, hasNonNovel, tabLabel, sectionTitle };
+  }
+
+  function partitionFranchiseRelations(edges, opts = {}) {
+    const rawList = (Array.isArray(edges) ? edges : []).filter(e => e && typeof e === 'object');
+    const isTvSeasons = Boolean(opts?.isTvSeasons);
+    const animeRaw = [];
+    const mangaRaw = [];
+    const otherRaw = [];
+
+    if (isTvSeasons) {
+      rawList.forEach(e => otherRaw.push(e));
+    } else {
+      rawList.forEach(e => {
+        const b = classifyFranchiseRelationMediaBucket(e);
+        if (b === 'anime') animeRaw.push(e);
+        else if (b === 'manga') mangaRaw.push(e);
+        else otherRaw.push(e);
+      });
+    }
+
+    const anime = animeRaw
+      .slice()
+      .sort((a, b) => _compareFranchiseRelEdges(a, b, 'anime', false))
+      .map((edge, idx) => ({ edge, stepNumber: idx + 1, bucket: 'anime' }));
+    const manga = mangaRaw
+      .slice()
+      .sort((a, b) => _compareFranchiseRelEdges(a, b, 'manga', false))
+      .map((edge, idx) => ({ edge, stepNumber: idx + 1, bucket: 'manga' }));
+    const other = otherRaw
+      .slice()
+      .sort((a, b) => _compareFranchiseRelEdges(a, b, 'other', isTvSeasons))
+      .map((edge, idx) => {
+        const node = edge?.node && typeof edge.node === 'object' ? edge.node : edge;
+        const stepNumber = (isTvSeasons && Number(node?.seasonNumber) > 0)
+          ? Number(node.seasonNumber)
+          : (idx + 1);
+        return { edge, stepNumber, bucket: 'other' };
+      });
+
+    const animeTabLabel = 'Аниме';
+    const animeSectionTitle = '🎬 Аниме — порядок просмотра';
+    const mangaLabels = _detectMangaBucketLabels(mangaRaw);
+    const hasSplit = anime.length > 0 && manga.length > 0;
+
+    const currentType = String(opts?.currentType || '').trim().toUpperCase();
+    const currentIsRead = Boolean(opts?.currentIsRead)
+      || isReadCategory(opts?.currentCategory)
+      || currentType === 'MANGA';
+
+    let defaultTab = 'all';
+    if (hasSplit) {
+      const pref = String(opts?.preferredTab || '').trim().toLowerCase();
+      if (pref === 'anime' || pref === 'manga' || pref === 'all') {
+        defaultTab = pref;
+      } else {
+        defaultTab = currentIsRead ? 'manga' : 'anime';
+      }
+    } else if (anime.length > 0 && !other.length) {
+      defaultTab = 'anime';
+    } else if (manga.length > 0 && !other.length) {
+      defaultTab = 'manga';
+    }
+
+    const totalCount = anime.length + manga.length + other.length;
+    const tabs = hasSplit
+      ? [
+          { key: 'anime', label: animeTabLabel, icon: '🎬', count: anime.length },
+          { key: 'manga', label: mangaLabels.tabLabel, icon: '📖', count: manga.length },
+          { key: 'all', label: 'Все', icon: '', count: totalCount }
+        ]
+      : [];
+
+    return {
+      hasSplit,
+      isTvSeasons,
+      anime,
+      manga,
+      other,
+      animeCount: anime.length,
+      mangaCount: manga.length,
+      otherCount: other.length,
+      totalCount,
+      animeTabLabel,
+      animeSectionTitle,
+      mangaTabLabel: mangaLabels.tabLabel,
+      mangaSectionTitle: mangaLabels.sectionTitle,
+      hasNovel: mangaLabels.hasNovel,
+      hasNonNovelManga: mangaLabels.hasNonNovel,
+      defaultTab,
+      tabs
+    };
+  }
+
+  function partitionFranchisePartsForModal(parts, opts = {}) {
+    const rawParts = (Array.isArray(parts) ? parts : []).filter(p => p && typeof p === 'object');
+    const animeParts = [];
+    const mangaParts = [];
+    const screenParts = [];
+
+    for (const part of rawParts) {
+      const b = classifyFranchiseRelationMediaBucket(part);
+      if (b === 'anime') animeParts.push(part);
+      else if (b === 'manga') mangaParts.push(part);
+      else screenParts.push(part);
+    }
+
+    const animeEntries = animeParts.map((item, idx) => ({ item, stepNumber: idx + 1, bucket: 'anime' }));
+    const mangaEntries = mangaParts.map((item, idx) => ({ item, stepNumber: idx + 1, bucket: 'manga' }));
+    const screenEntries = screenParts.map((item, idx) => ({ item, stepNumber: idx + 1, bucket: 'other' }));
+
+    const mangaLabels = _detectMangaBucketLabels(mangaParts);
+    const hasAnimeAndManga = animeEntries.length > 0 && mangaEntries.length > 0;
+    const hasMixedWithScreen = screenEntries.length > 0 && (animeEntries.length > 0 || mangaEntries.length > 0);
+    const hasSplit = hasAnimeAndManga || hasMixedWithScreen;
+
+    let modalKicker = '📚 Франшиза';
+    if (animeEntries.length > 0 && !mangaEntries.length && !screenEntries.length) {
+      modalKicker = '🎬 Аниме-франшиза';
+    } else if (mangaEntries.length > 0 && !animeEntries.length && !screenEntries.length) {
+      modalKicker = (mangaLabels.hasNovel && !mangaLabels.hasNonNovel)
+        ? '📖 Ранобэ-франшиза'
+        : (mangaLabels.hasNovel ? '📖 Манга и ранобэ' : '📖 Манга-франшиза');
+    } else if (screenEntries.length > 0 && !animeEntries.length && !mangaEntries.length) {
+      const allSeries = screenParts.every(p => String(p?.category || '').trim() === 'Сериал');
+      modalKicker = allSeries ? '📺 Сериальная франшиза' : '🎬 Кинофраншиза';
+    }
+
+    const totalCount = animeEntries.length + mangaEntries.length + screenEntries.length;
+    const pref = String(opts?.preferredTab || '').trim().toLowerCase();
+    const isReadCurrent = Boolean(opts?.currentIsRead) || isReadCategory(opts?.currentCategory);
+    let defaultTab = 'all';
+    if (hasSplit) {
+      if ((pref === 'anime' && animeEntries.length)
+        || (pref === 'manga' && mangaEntries.length)
+        || (pref === 'screen' && screenEntries.length)
+        || pref === 'all') {
+        defaultTab = pref;
+      } else if (isReadCurrent && mangaEntries.length) {
+        defaultTab = 'manga';
+      } else if (animeEntries.length) {
+        defaultTab = 'anime';
+      } else if (mangaEntries.length) {
+        defaultTab = 'manga';
+      }
+    }
+
+    const tabs = [];
+    if (hasSplit) {
+      if (animeEntries.length) tabs.push({ key: 'anime', label: 'Аниме', icon: '🎬', count: animeEntries.length });
+      if (mangaEntries.length) tabs.push({ key: 'manga', label: mangaLabels.tabLabel, icon: '📖', count: mangaEntries.length });
+      if (screenEntries.length) tabs.push({ key: 'screen', label: 'Кино и сериалы', icon: '🎞', count: screenEntries.length });
+      tabs.push({ key: 'all', label: 'Все', icon: '', count: totalCount });
+    }
+
+    return {
+      hasSplit,
+      animeEntries,
+      mangaEntries,
+      screenEntries,
+      animeSectionTitle: '🎬 Аниме',
+      mangaSectionTitle: (mangaLabels.hasNovel && mangaLabels.hasNonNovel)
+        ? '📖 Манга и ранобэ'
+        : (mangaLabels.hasNovel ? '📖 Ранобэ' : '📖 Манга'),
+      screenSectionTitle: '🎞 Фильмы и сериалы',
+      mangaTabLabel: mangaLabels.tabLabel,
+      modalKicker,
+      defaultTab,
+      tabs,
+      totalCount
+    };
+  }
+
   function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
     const cleanFallback = String(fallbackUrl || 'https://github.com/Ueste/Kirokucho').trim().replace(/\/+$/, '');
     try {
@@ -11256,6 +11525,9 @@
     extractFranchiseRootInfo,
     groupItemsByFranchise,
     computeFranchiseStats,
+    classifyFranchiseRelationMediaBucket,
+    partitionFranchiseRelations,
+    partitionFranchisePartsForModal,
     resolveGithubRepoUrl,
     hasExternalCatalogIdPure,
     isItemEligibleForAutoCatalogLink,

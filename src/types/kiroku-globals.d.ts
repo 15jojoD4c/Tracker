@@ -170,6 +170,40 @@ declare const KirokuEngine: Record<string, any> & {
   rankCatalogCharacterMatches?: (candidates: any[], rawQuery: string, opts?: any) => any[];
   buildDidYouMeanSuggestions?: (opts: any) => any[];
   mergeCatalogCharacterLists?: (primaryItems: any[], extraRoles: any[], opts?: any) => any[];
+  classifyFranchiseRelationMediaBucket?: (entry: any) => 'anime' | 'manga' | 'other';
+  partitionFranchiseRelations?: (edges: any[], opts?: any) => {
+    hasSplit: boolean;
+    isTvSeasons: boolean;
+    anime: Array<{ edge: any; stepNumber: number; bucket: string }>;
+    manga: Array<{ edge: any; stepNumber: number; bucket: string }>;
+    other: Array<{ edge: any; stepNumber: number; bucket: string }>;
+    animeCount: number;
+    mangaCount: number;
+    otherCount: number;
+    totalCount: number;
+    animeTabLabel: string;
+    animeSectionTitle: string;
+    mangaTabLabel: string;
+    mangaSectionTitle: string;
+    hasNovel: boolean;
+    hasNonNovelManga: boolean;
+    defaultTab: string;
+    tabs: Array<{ key: string; label: string; icon: string; count: number }>;
+  };
+  partitionFranchisePartsForModal?: (parts: any[], opts?: any) => {
+    hasSplit: boolean;
+    animeEntries: Array<{ item: any; stepNumber: number; bucket: string }>;
+    mangaEntries: Array<{ item: any; stepNumber: number; bucket: string }>;
+    screenEntries: Array<{ item: any; stepNumber: number; bucket: string }>;
+    animeSectionTitle: string;
+    mangaSectionTitle: string;
+    screenSectionTitle: string;
+    mangaTabLabel: string;
+    modalKicker: string;
+    defaultTab: string;
+    tabs: Array<{ key: string; label: string; icon: string; count: number }>;
+    totalCount: number;
+  };
 };
 
 interface Window {

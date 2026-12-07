@@ -6493,7 +6493,12 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const franchiseSec = el('div'); franchiseSec.style.marginTop = '20px'; franchiseSec.style.display = isManualFp ? 'none' : 'block';
   const franchiseHdrRow = el('div', 'tp-fr-hdr-row');
   const franchiseHdr = el('h3', null, '🌳 Франшиза и порядок просмотра');
-  franchiseHdrRow.append(franchiseHdr);
+  const franchiseTabsBar = el('div', 'tp-fr-tabs');
+  franchiseTabsBar.setAttribute('role', 'tablist');
+  franchiseTabsBar.setAttribute('aria-label', 'Разделение франшизы на аниме и мангу');
+  franchiseTabsBar.style.display = 'none';
+  franchiseHdrRow.append(franchiseHdr, franchiseTabsBar);
+  const franchiseBody = el('div', 'tp-fr-body');
   const relGrid = el('div', 'tp-rel-grid');
   if (!isManualFp) {
     for (let i = 0; i < 3; i++) {
@@ -6505,7 +6510,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       relGrid.append(skRel);
     }
   }
-  franchiseSec.append(franchiseHdrRow, relGrid);
+  franchiseBody.append(relGrid);
+  franchiseSec.append(franchiseHdrRow, franchiseBody);
   const franchiseEmptyHint = el('div', 'tp-mob-empty', 'Связанных сезонов, сиквелов или адаптаций не найдено.');
   franchiseEmptyHint.style.display = 'none';
   franchisePanel.append(franchiseSec, franchiseEmptyHint);
@@ -7055,37 +7061,23 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     }
     return out;
   })();
-  relGrid.replaceChildren();
+  franchiseBody.replaceChildren();
+  franchiseTabsBar.replaceChildren();
+  franchiseTabsBar.style.display = 'none';
   franchisePanel.dataset.hasContent = relEdges.length > 0 ? '1' : '0';
   if (!relEdges.length) {
     franchiseSec.style.display = 'none';
   }
   if (relEdges.length) {
     const isTvSeasonsList = Boolean(mediaMeta?.franchiseIsTvSeasons);
-    if (isTvSeasonsList) {
-      franchiseHdr.textContent = '📺 Сезоны и порядок просмотра';
-      if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Сезоны (${relEdges.length})`;
-    } else {
-      if (mediaMeta?.franchiseTitle) {
-        franchiseHdr.textContent = `🌳 Франшиза: ${mediaMeta.franchiseTitle}`;
-      }
-      if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Франшиза (${relEdges.length})`;
-    }
+    const isTmdbMoviesList = !isTvSeasonsList && relEdges.every(e => e?.node?.type === 'TMDB_MOVIE');
     franchiseSec.style.display = 'block';
-    const ORDER_WEIGHT = { PREQUEL: 1, PARENT: 2, SEQUEL: 3, SIDE_STORY: 4, SPIN_OFF: 5, ADAPTATION: 6, SUMMARY: 7, ALTERNATIVE: 8 };
-    const sortedEdges = isTvSeasonsList
-      ? [...relEdges].sort((a, b) => (Number(a.node?.seasonNumber) || 0) - (Number(b.node?.seasonNumber) || 0))
-      : [...relEdges].sort((a, b) => {
-          const ya = Number(a.node?.startDate?.year) || 9999;
-          const yb = Number(b.node?.startDate?.year) || 9999;
-          if (ya !== yb) return ya - yb;
-          const wa = ORDER_WEIGHT[a.relationType] || 9, wb = ORDER_WEIGHT[b.relationType] || 9;
-          return wa - wb;
-        });
-    sortedEdges.forEach((edge, idx) => {
-      const node = edge.node; if (!node) return;
+
+    const buildTpRelCardNode = (edge, stepNum) => {
+      const node = edge?.node;
+      if (!node) return null;
       if (node.type === 'TMDB_SEASON') {
-        const sNum = Number(node.seasonNumber) || (idx + 1);
+        const sNum = Number(node.seasonNumber) || stepNum;
         const sEps = Number(node.episodeCount) || 0;
         const activeSeasonsMeta = (curMatch && Array.isArray(curMatch.seasonsMeta) && curMatch.seasonsMeta.length)
           ? curMatch.seasonsMeta
@@ -7132,8 +7124,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
             toast('Добавьте сериал в коллекцию, чтобы отмечать прогресс по сезонам');
           }
         };
-        relGrid.append(card);
-        return;
+        return card;
       }
 
       if (node.type === 'TMDB_MOVIE') {
@@ -7143,7 +7134,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         const im = el('img');
         applyPosterImg(im, node.coverImage?.large, { category: 'Фильм' });
         const inf = el('div'); inf.style.minWidth = '0';
-        const stepBadge = el('span', 'tp-step-num', `#${idx + 1} · ${node.isCurrent ? 'Текущая часть' : 'Часть серии'}`);
+        const stepBadge = el('span', 'tp-step-num', `#${stepNum} · ${node.isCurrent ? 'Текущая часть' : 'Часть серии'}`);
         const tBold = el('b', null, titleStr); tBold.style.cssText = 'font-size:13px;display:block;margin:2px 0';
         const metaLine = el('div', 'meta', [
           'Фильм',
@@ -7172,8 +7163,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
             tags: []
           });
         };
-        relGrid.append(card);
-        return;
+        return card;
       }
 
       const titleStr = node.title?.english || node.title?.romaji || 'Произведение';
@@ -7183,13 +7173,13 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       const im = el('img');
       applyPosterImg(im, node.coverImage?.large, { mal: node.idMal, category: resolvedCat });
       const inf = el('div'); inf.style.minWidth = '0';
-      const stepBadge = el('span', 'tp-step-num', `#${idx + 1} · ${REL_RU[edge.relationType] || edge.relationType}`);
+      const stepBadge = el('span', 'tp-step-num', `#${stepNum} · ${REL_RU[edge.relationType] || edge.relationType}`);
       const tBold = el('b', null, titleStr); tBold.style.cssText = 'font-size:13px;display:block;margin:2px 0';
       const metaLine = el('div', 'meta', [
         FORMAT_RU[node.format] || resolvedCat,
         node.startDate?.year || '',
         node.averageScore ? '★ ' + (node.averageScore / 10).toFixed(1) : '',
-        matchedInCol ? `✓ В коллекции (${matchedInCol.status})` : ''
+        matchedInCol ? `✓ В коллекции (${getStatusLabelForCategory(matchedInCol.status, matchedInCol.category)})` : ''
       ].filter(Boolean).join(' · '));
       metaLine.style.margin = '0';
       if (matchedInCol) metaLine.style.color = '#34d399';
@@ -7204,8 +7194,128 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
           format: node.format || '', category: resolvedCat, src: node.id ? 'AniList' : 'Shikimori', tags: []
         });
       };
-      relGrid.append(card);
-    });
+      return card;
+    };
+
+    const appendEntriesToGrid = (entries, targetGrid) => {
+      entries.forEach((entry, idx) => {
+        const card = buildTpRelCardNode(entry.edge || entry, entry.stepNumber || (idx + 1));
+        if (card) targetGrid.append(card);
+      });
+    };
+
+    if (isTvSeasonsList || isTmdbMoviesList) {
+      if (isTvSeasonsList) {
+        franchiseHdr.textContent = '📺 Сезоны и порядок просмотра';
+        if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Сезоны (${relEdges.length})`;
+      } else {
+        franchiseHdr.textContent = mediaMeta?.franchiseTitle
+          ? `🌳 Франшиза: ${mediaMeta.franchiseTitle}`
+          : '🌳 Франшиза и порядок просмотра';
+        if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Франшиза (${relEdges.length})`;
+      }
+      const ORDER_WEIGHT = { PREQUEL: 1, PARENT: 2, SEQUEL: 3, SIDE_STORY: 4, SPIN_OFF: 5, ADAPTATION: 6, SUMMARY: 7, ALTERNATIVE: 8 };
+      const sortedEdges = isTvSeasonsList
+        ? [...relEdges].sort((a, b) => (Number(a.node?.seasonNumber) || 0) - (Number(b.node?.seasonNumber) || 0))
+        : [...relEdges].sort((a, b) => {
+            const ya = Number(a.node?.startDate?.year) || 9999;
+            const yb = Number(b.node?.startDate?.year) || 9999;
+            if (ya !== yb) return ya - yb;
+            const wa = ORDER_WEIGHT[a.relationType] || 9, wb = ORDER_WEIGHT[b.relationType] || 9;
+            return wa - wb;
+          });
+      const singleGrid = el('div', 'tp-rel-grid');
+      sortedEdges.forEach((edge, idx) => {
+        const card = buildTpRelCardNode(edge, idx + 1);
+        if (card) singleGrid.append(card);
+      });
+      franchiseBody.append(singleGrid);
+    } else {
+      const frPart = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.partitionFranchiseRelations === 'function')
+        ? KirokuEngine.partitionFranchiseRelations(relEdges, {
+            currentCategory: activeItem.category,
+            currentType: isReadCategory(activeItem.category) ? 'MANGA' : (activeItem.category === 'Аниме' ? 'ANIME' : ''),
+            preferredTab: restoreUi?.franchiseTab || ''
+          })
+        : null;
+
+      if (mobTabBtns.franchise) mobTabBtns.franchise.textContent = `Франшиза (${relEdges.length})`;
+
+      if (frPart && frPart.hasSplit) {
+        franchiseHdr.textContent = '🌳 Франшиза и порядок просмотра';
+        const tabBtnsMap = {};
+        let activeFrTab = frPart.defaultTab || 'anime';
+
+        const renderFrPartitionTab = tabKey => {
+          activeFrTab = tabKey;
+          wrap.dataset.franchiseTab = tabKey;
+          Object.entries(tabBtnsMap).forEach(([k, btnEl]) => {
+            const on = k === tabKey;
+            btnEl.classList.toggle('on', on);
+            btnEl.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+          franchiseBody.replaceChildren();
+          if (tabKey === 'anime') {
+            const g = el('div', 'tp-rel-grid');
+            appendEntriesToGrid(frPart.anime, g);
+            franchiseBody.append(g);
+          } else if (tabKey === 'manga') {
+            const g = el('div', 'tp-rel-grid');
+            appendEntriesToGrid(frPart.manga, g);
+            franchiseBody.append(g);
+          } else {
+            const renderSubsec = (titleText, countVal, entries) => {
+              if (!entries.length) return;
+              const sec = el('div', 'tp-fr-subsec');
+              const sh = el('h4', 'tp-fr-subhdr');
+              sh.append(document.createTextNode(titleText + ' '), el('span', 'tp-fr-subcnt', `(${countVal})`));
+              const g = el('div', 'tp-rel-grid');
+              appendEntriesToGrid(entries, g);
+              sec.append(sh, g);
+              franchiseBody.append(sec);
+            };
+            renderSubsec(frPart.animeSectionTitle, frPart.animeCount, frPart.anime);
+            renderSubsec(frPart.mangaSectionTitle, frPart.mangaCount, frPart.manga);
+            if (frPart.otherCount > 0) renderSubsec('🎞 Другие части', frPart.otherCount, frPart.other);
+          }
+        };
+
+        frPart.tabs.forEach(tDef => {
+          const isSel = tDef.key === activeFrTab;
+          const b = el('button', 'tp-fr-tab' + (isSel ? ' on' : ''));
+          b.type = 'button';
+          b.dataset.tab = tDef.key;
+          b.setAttribute('role', 'tab');
+          b.setAttribute('aria-selected', isSel ? 'true' : 'false');
+          const lbl = tDef.icon ? `${tDef.icon} ${tDef.label}` : tDef.label;
+          b.append(document.createTextNode(lbl), el('span', 'tp-fr-tab-cnt', String(tDef.count)));
+          b.onclick = () => renderFrPartitionTab(tDef.key);
+          tabBtnsMap[tDef.key] = b;
+          franchiseTabsBar.append(b);
+        });
+        franchiseTabsBar.style.display = 'inline-flex';
+        renderFrPartitionTab(activeFrTab);
+      } else if (frPart) {
+        if (frPart.animeCount > 0 && frPart.mangaCount === 0 && frPart.otherCount === 0) {
+          franchiseHdr.textContent = '🎬 Аниме-франшиза и порядок просмотра';
+        } else if (frPart.mangaCount > 0 && frPart.animeCount === 0 && frPart.otherCount === 0) {
+          franchiseHdr.textContent = frPart.hasNovel
+            ? (frPart.hasNonNovelManga ? '📖 Франшиза · Манга и ранобэ' : '📖 Франшиза · Ранобэ')
+            : '📖 Франшиза · Манга';
+        } else {
+          franchiseHdr.textContent = '🌳 Франшиза и порядок просмотра';
+        }
+        const entries = frPart.anime.length ? frPart.anime : (frPart.manga.length ? frPart.manga : frPart.other);
+        const g = el('div', 'tp-rel-grid');
+        appendEntriesToGrid(entries, g);
+        franchiseBody.append(g);
+      } else {
+        franchiseHdr.textContent = '🌳 Франшиза и порядок просмотра';
+        const g = el('div', 'tp-rel-grid');
+        appendEntriesToGrid(relEdges.map((edge, idx) => ({ edge, stepNumber: idx + 1 })), g);
+        franchiseBody.append(g);
+      }
+    }
   }
   if (restoreUi && Number(restoreUi.scrollY) > 0) {
     requestAnimationFrame(() => {
@@ -8803,6 +8913,7 @@ function captureCurrentUiStateSnapshot() {
     return {
       scrollY,
       mobTab: tpWrap?.dataset.mobTab || 'about',
+      franchiseTab: tpWrap?.dataset.franchiseTab || '',
       descExpanded: descSec?.dataset.expanded === '1',
       altExpanded: Boolean(subNames && subNames.classList.contains('open') && !subNames.hidden),
       charsExpanded: charsSec?.dataset.charsExpanded === '1',

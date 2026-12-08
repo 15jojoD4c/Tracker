@@ -2281,7 +2281,7 @@ function openAdd(item, opts = {}) {
     $('otherTitlesBox').style.display = hasExtraNames ? 'flex' : 'none';
     $('toggleOtherTitlesBtn').textContent = (hasExtraNames ? '▾ ' : '▸ ') + 'Другие названия (Английское, Романдзи, Оригинальное, Синонимы)';
   }
-  setAddFormManualMode(true, false);
+  setAddFormManualMode();
 
   const c = i.criteria || null;
   criteriaActiveInForm = !!c;

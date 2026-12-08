@@ -1838,7 +1838,7 @@ function fillForm(r) {
   exTok++;
   if (typeof setAddModalPickedMeta === 'function') setAddModalPickedMeta(r);
   // После выбора результата автозаполнения открываем поля названий (Этап 3 п.5)
-  setAddFormManualMode(true, true);
+  setAddFormManualMode();
   if (!$('inputTitle').value.trim()) $('inputTitle').value = r.title;
   $('inputAuthor').value = r.author || '';
   $('inputStudio').value = r.studio || '';
@@ -4021,7 +4021,10 @@ function mapTmdbSingle(d, mediaType) {
     releaseStatus: d.status || '',
     year: relDateStr.slice(0, 4),
     ext: d.vote_count && d.vote_average ? d.vote_average.toFixed(1) : '',
-    tags: (d.genres || []).map(x => x.name || TG[x.id]).filter(Boolean),
+    // Детальный ответ TMDB содержит genres[{id,name}], а результаты поиска/find — только genre_ids: поддерживаем оба формата
+    tags: (Array.isArray(d.genres) && d.genres.length
+      ? d.genres.map(x => TG[x.id] || x.name)
+      : (Array.isArray(d.genre_ids) ? d.genre_ids : []).map(g => TG[g])).filter(Boolean),
     tmdb: `${mediaType}/${d.id}`,
     imdbId: d.imdb_id || d.external_ids?.imdb_id || '',
     src: 'TMDB',
@@ -7254,7 +7257,6 @@ function openSequelsCheckModal() {
   const m = $('sequelsModal');
   if (!m) return;
   m.style.display = 'flex';
-  if (typeof pushModalHistory === 'function') pushModalHistory();
   runSequelsCheckScan({ loadMore: false });
 }
 window.openSequelsCheckModal = openSequelsCheckModal;

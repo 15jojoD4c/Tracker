@@ -185,7 +185,7 @@
             </div>
             <div class="cg-tags-panel" id="cgTagsPanel" style="display:none"></div>
           </div>
-          <div class="cg-mob-filter-footer" id="cgMobFilterFooter">
+          <div class="cg-mob-filter-footer">
             <button class="btn" id="cgMobApplyBtn" type="button" style="flex:1">Применить и скрыть</button>
           </div>
         </div>
@@ -223,7 +223,7 @@
           <!-- Левая колонка -->
           <div class="hyb-left-col">
             <div class="hyb-avatar-row">
-              <div class="av-wrap" id="avWrap">
+              <div class="av-wrap">
                 <img id="avatar" referrerpolicy="no-referrer" alt="">
               </div>
             </div>
@@ -293,7 +293,7 @@
             <b style="font-size:14px">Мои подборки</b>
             <span class="meta" id="myListsCountMeta" style="margin:0">0 папок</span>
           </button>
-          <div class="row" style="gap:6px" id="myListsActionsRow">
+          <div class="row" style="gap:6px">
             <button class="btn btn-s" id="createListTopBtn" type="button" style="padding:6px 12px;font-size:12px">+ Подборка</button>
             <button class="btn btn-s" id="resetListFilterBtn" type="button" style="display:none;padding:6px 12px;font-size:12px">✕ Сбросить фильтр</button>
           </div>
@@ -310,7 +310,7 @@
           <button class="hyb-st-tab" data-st="Просмотрено/Прочитано" type="button">Просмотрено / Прочитано (0)</button>
           <button class="hyb-st-tab" data-st="Отложено" type="button">Отложено (0)</button>
           <button class="hyb-st-tab" data-st="Брошено" type="button">Брошено (0)</button>
-          <button class="hyb-st-tab" data-st="Любимое" id="favStatusTabBtn" type="button">Любимое (0)</button>
+          <button class="hyb-st-tab" data-st="Любимое" type="button">Любимое (0)</button>
           <button class="hyb-st-tab" data-st="__review__" id="reviewTabBtn" type="button" style="display:none">Разобрать (0)</button>
         </div>
         <div class="row col-stats-wrap" style="gap:6px">
@@ -402,7 +402,7 @@
         <div class="filters" id="catFilters">
           <div class="cat-dd-wrap" id="colCatDropdownWrap">
             <button class="cat-dd-btn" id="colCatDropdownBtn" type="button">Категория: Все типы ▾</button>
-            <div class="cat-dd-menu" id="colCatDropdownMenu">
+            <div class="cat-dd-menu">
               <button class="fb on" data-c="Всё" type="button">Все типы</button>
               <button class="fb" data-c="Аниме" type="button">Аниме</button>
               <button class="fb" data-c="Кино и сериалы" type="button">Фильмы и сериалы</button>
@@ -415,7 +415,7 @@
           </div>
           <div class="cat-dd-wrap" id="animeKindFilters" style="display:none">
             <button class="cat-dd-btn" id="colAnimeKindDropdownBtn" type="button">Вид: Все аниме ▾</button>
-            <div class="cat-dd-menu" id="colAnimeKindDropdownMenu">
+            <div class="cat-dd-menu">
               <button class="kb on" data-ak="Все" type="button">Вид: Все аниме</button>
               <button class="kb" data-ak="Сериал" type="button">Аниме-сериалы</button>
               <button class="kb" data-ak="Фильм" type="button">Аниме-фильмы</button>
@@ -423,7 +423,7 @@
           </div>
           <div class="cat-dd-wrap" id="videoKindFilters" style="display:none">
             <button class="cat-dd-btn" id="colVideoKindDropdownBtn" type="button">Вид: Все ▾</button>
-            <div class="cat-dd-menu" id="colVideoKindDropdownMenu">
+            <div class="cat-dd-menu">
               <button class="kb on" data-vk="Все" type="button">Вид: Все</button>
               <button class="kb" data-vk="Фильм" type="button">Фильмы</button>
               <button class="kb" data-vk="Сериал" type="button">Сериалы</button>
@@ -431,7 +431,7 @@
           </div>
           <div class="cat-dd-wrap" id="kindFilters" style="display:none">
             <button class="cat-dd-btn" id="colKindDropdownBtn" type="button">Вид: Все виды ▾</button>
-            <div class="cat-dd-menu" id="colKindDropdownMenu">
+            <div class="cat-dd-menu">
               <button class="kb on" data-k="Все" type="button">Все виды</button>
               <button class="kb" data-k="Манга" type="button">Манга</button>
               <button class="kb" data-k="Манхва" type="button">Манхва</button>
@@ -453,7 +453,7 @@
     <!-- Внутренняя полная страница тайтла (с деревом франшизы, трейлером YouTube и OP/ED AnimeThemes) -->
     <div id="titlePageView" style="display:none"></div>
 
-    <footer class="site-footer" id="siteFooter">
+    <footer class="site-footer">
       <span class="site-footer-brand">Kirokucho</span>
       <span class="site-footer-dot" aria-hidden="true">·</span>
       <button type="button" class="site-footer-link" id="footerAboutBtn">О сайте</button>
@@ -553,7 +553,7 @@
   </div>
 
   <div class="fs">Жанры, подборки и описание</div>
-  <div class="add-tags-row" id="addTagsRow">
+  <div class="add-tags-row">
     <input id="inputTags" placeholder="Жанры и теги (через запятую)">
     <button type="button" class="btn btn-s add-tags-pick-btn" id="addSysTagsBtn" title="Выбрать жанры и теги из системного списка">🏷 Выбрать</button>
   </div>

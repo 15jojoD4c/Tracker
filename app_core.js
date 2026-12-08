@@ -1069,7 +1069,7 @@ let _cloudEmptyNoticeDismissed = false;
 const INITIAL_CLOUD_RETRY_DELAYS_MS = [3000, 10000, 30000, 60000];
 let profTried = false;
 let prof = /** @type {Record<string, any>} */ ({name: '', bio: '', mood: '', realName: '', bday: '', avatar: '', cover: '', coverColor: 0, bgAll: false});
-let pf = /** @type {File | null} */ (null), pfTarget = '';
+let pf = /** @type {Record<string, any> | null} */ (null), pfTarget = '';
 const grid = $('itemsGrid');
 
 const resetProfObjectToDefault = () => {

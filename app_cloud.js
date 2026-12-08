@@ -1487,6 +1487,18 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       }
 
       if (decision.action === 'sync_before_write') {
+        // Не ждём активную загрузку из облака — она сама ждёт flushPendingCloudChanges (избегаем deadlock)
+        if (_cloudSyncInFlight) {
+          try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
+          if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
+          setSync();
+          if (opts.throwOnError) {
+            const busyErr = new Error('Идёт загрузка изменений из облака — запись отложена и будет повторена автоматически.');
+            busyErr.code = 'unavailable';
+            throw busyErr;
+          }
+          return false;
+        }
         const pd = pSnap.data();
         const profConfirmedFromServer = Boolean(pSnap && pSnap.exists() && !pSnap.metadata?.fromCache);
         applyServerProfileDocToLocal(uid, pd, !profConfirmedFromServer);
@@ -1590,55 +1602,11 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       };
   const revVal = writeRevState.colRev;
   const nextColClearedRev = Number(writeRevState.colClearedRev || 0);
-  const activeChunkPrefix = isTransactionalReplace
-    ? (chunks.length > 0
-        ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildChunkPrefixForRev === 'function')
-            ? KirokuEngine.buildChunkPrefixForRev(uid, revVal)
-            : `prof_col_${uid}_r${revVal}_`)
-        : '')
-    : (chunks.length > 0 ? prevPrefix : '');
-  const writeChunkPrefix = activeChunkPrefix || defaultPrefix;
-  const profStoredChunkPrefix = (activeChunkPrefix && activeChunkPrefix !== defaultPrefix) ? activeChunkPrefix : '';
-  const activeChunkDocIdSet = new Set(chunks.map(ch => `${writeChunkPrefix}${ch.chunkIdx}`));
-  const stalePendingChunkDeletes = committedPendingDeletes.filter(
-    dId => dId && String(dId).startsWith(defaultPrefix) && !activeChunkDocIdSet.has(String(dId))
-  );
-
   try {
     // 1. Готовим батчи чанков, список лишних старых чанков и метаданные профиля prof_${uid}
     const chunkBatches = (typeof KirokuEngine !== 'undefined' && KirokuEngine.splitChunksIntoBatches)
       ? KirokuEngine.splitChunksIntoBatches(chunks, 8, 5500000)
       : (chunks.length ? [chunks] : []);
-
-    const prefixChanged = isTransactionalReplace || (prevPrefix !== writeChunkPrefix) || (chunks.length === 0 && prevPrefix !== defaultPrefix);
-    let excessList = [];
-    if (prefixChanged && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectSupersededChunkDocIds === 'function') {
-      excessList = KirokuEngine.collectSupersededChunkDocIds({
-        uid,
-        activePrefix: activeChunkPrefix,
-        newChunkCount: chunks.length,
-        prevPrefix,
-        prevChunkCount: prevCount,
-        discoveredChunkDocIds: [
-          ...(Array.isArray(opts.extraOldChunkDocIds) ? opts.extraOldChunkDocIds : []),
-          ...stalePendingChunkDeletes
-        ]
-      });
-    } else {
-      const excessChunkIds = new Set();
-      for (let oldIdx = chunks.length; oldIdx < prevCount; oldIdx++) {
-        const candidateId = `${prevPrefix}${oldIdx}`;
-        if (!activeChunkDocIdSet.has(candidateId)) excessChunkIds.add(candidateId);
-      }
-      if (Array.isArray(opts.extraOldChunkDocIds)) {
-        opts.extraOldChunkDocIds.forEach(dId => {
-          const id = dId ? String(dId) : '';
-          if (id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid) excessChunkIds.add(id);
-        });
-      }
-      stalePendingChunkDeletes.forEach(id => excessChunkIds.add(String(id)));
-      excessList = [...excessChunkIds];
-    }
 
     let autoDirtyProf = false;
     if (!opts.extraProfPayload) {
@@ -1648,105 +1616,105 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
       ? opts.extraProfPayload
       : (autoDirtyProf ? buildCleanProfPayloadForCloud(uid, false) : null);
 
-    const profMetaUpdate = stripUndefinedDeep({
-      ...(effectiveExtraProf || {}),
-      kind: 'profile',
-      isProfile: true,
-      userId: uid,
-      colStorageV2: true,
-      colChunkPrefix: profStoredChunkPrefix,
-      colChunkCount: chunks.length,
-      colChunkRev: revVal,
-      colChunkWriter: SESSION_WRITER_ID,
-      colRev: revVal,
-      colCount: packSnapshot.length,
-      ...(nextColClearedRev > 0 ? { colClearedRev: nextColClearedRev } : {}),
-      schemaMigratedV4: true
-    });
-    const profMetaBytes = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.utf8ByteLength === 'function')
-      ? KirokuEngine.utf8ByteLength(JSON.stringify(profMetaUpdate))
-      : JSON.stringify(profMetaUpdate).length * 2;
+    // План записи: useVersionedPrefix=false — «на месте» в 1 writeBatch; true — под новым префиксом prof_col_{uid}_r{rev}_
+    const buildChunkWritePlan = useVersionedPrefix => {
+      const activeChunkPrefix = useVersionedPrefix
+        ? (chunks.length > 0
+            ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildChunkPrefixForRev === 'function')
+                ? KirokuEngine.buildChunkPrefixForRev(uid, revVal)
+                : `prof_col_${uid}_r${revVal}_`)
+            : '')
+        : (chunks.length > 0 ? prevPrefix : '');
+      const writeChunkPrefix = activeChunkPrefix || defaultPrefix;
+      const profStoredChunkPrefix = (activeChunkPrefix && activeChunkPrefix !== defaultPrefix) ? activeChunkPrefix : '';
+      const activeChunkDocIdSet = new Set(chunks.map(ch => `${writeChunkPrefix}${ch.chunkIdx}`));
+      const stalePendingChunkDeletes = committedPendingDeletes.filter(
+        dId => dId && String(dId).startsWith(defaultPrefix) && !activeChunkDocIdSet.has(String(dId))
+      );
 
-    const combineInOneBatch = !isTransactionalReplace && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.canCombineChunksAndProfileInSingleBatch === 'function')
-      ? KirokuEngine.canCombineChunksAndProfileInSingleBatch(chunkBatches, excessList.length, profMetaBytes)
-      : false);
-
-    if (isTransactionalReplace) {
-      // B9: Строго 3-фазный транзакционный импорт с заменой:
-      // Фаза 1 — пишем новые чанки под новым rev (старые чанки и prof_{uid} не трогаются)
-      for (const batchChunks of chunkBatches) {
-        const b = writeBatch(db);
-        batchChunks.forEach(ch => {
-          b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
-            kind: 'profile',
-            isProfile: true,
-            isColChunk: true,
-            userId: uid,
-            chunkIdx: ch.chunkIdx,
-            chunkTotal: ch.chunkTotal,
-            chunkRev: revVal,
-            count: ch.count,
-            payloadJson: ch.payloadJson
-          });
+      const prefixChanged = useVersionedPrefix || (prevPrefix !== writeChunkPrefix) || (chunks.length === 0 && prevPrefix !== defaultPrefix);
+      let excessList = [];
+      if (prefixChanged && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectSupersededChunkDocIds === 'function') {
+        excessList = KirokuEngine.collectSupersededChunkDocIds({
+          uid, activePrefix: activeChunkPrefix, newChunkCount: chunks.length, prevPrefix, prevChunkCount: prevCount,
+          discoveredChunkDocIds: [...(Array.isArray(opts.extraOldChunkDocIds) ? opts.extraOldChunkDocIds : []), ...stalePendingChunkDeletes]
         });
-        await track(b.commit());
+      } else {
+        const excessChunkIds = new Set();
+        for (let oldIdx = chunks.length; oldIdx < prevCount; oldIdx++) {
+          const candidateId = `${prevPrefix}${oldIdx}`;
+          if (!activeChunkDocIdSet.has(candidateId)) excessChunkIds.add(candidateId);
+        }
+        if (Array.isArray(opts.extraOldChunkDocIds)) {
+          opts.extraOldChunkDocIds.forEach(dId => {
+            const id = dId ? String(dId) : '';
+            if (id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid) excessChunkIds.add(id);
+          });
+        }
+        stalePendingChunkDeletes.forEach(id => excessChunkIds.add(String(id)));
+        excessList = [...excessChunkIds];
       }
-      // Фаза 2 — переключаем указатель в prof_{uid} на новый rev/colChunkPrefix
-      await track(setDoc(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true }));
-    } else if (combineInOneBatch) {
+
+      const profMetaUpdate = stripUndefinedDeep({
+        ...(effectiveExtraProf || {}),
+        kind: 'profile', isProfile: true, userId: uid, colStorageV2: true,
+        colChunkPrefix: profStoredChunkPrefix, colChunkCount: chunks.length, colChunkRev: revVal,
+        colChunkWriter: SESSION_WRITER_ID, colRev: revVal, colCount: packSnapshot.length,
+        ...(nextColClearedRev > 0 ? { colClearedRev: nextColClearedRev } : {}),
+        schemaMigratedV4: true
+      });
+      const profMetaBytes = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.utf8ByteLength === 'function')
+        ? KirokuEngine.utf8ByteLength(JSON.stringify(profMetaUpdate))
+        : JSON.stringify(profMetaUpdate).length * 2;
+      const canCombineInOneBatch = !useVersionedPrefix && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.canCombineChunksAndProfileInSingleBatch === 'function')
+        ? KirokuEngine.canCombineChunksAndProfileInSingleBatch(chunkBatches, excessList.length, profMetaBytes)
+        : false);
+
+      return { writeChunkPrefix, profStoredChunkPrefix, activeChunkDocIdSet, excessList, profMetaUpdate, canCombineInOneBatch };
+    };
+
+    // Импорт с заменой и большие коллекции (>1 батча) пишутся 3-фазно под новым rev, чтобы обрыв не смешал чанки версий
+    let useVersionedChunkWrite = isTransactionalReplace;
+    let writePlan = buildChunkWritePlan(useVersionedChunkWrite);
+    if (!useVersionedChunkWrite && !writePlan.canCombineInOneBatch) {
+      useVersionedChunkWrite = true;
+      writePlan = buildChunkWritePlan(true);
+    }
+    const { writeChunkPrefix, profStoredChunkPrefix, activeChunkDocIdSet, excessList, profMetaUpdate } = writePlan;
+
+    if (useVersionedChunkWrite) {
+      // Фаза 1–2: пишем новые чанки под новым rev, затем переключаем указатель в prof_{uid}
+      try {
+        for (const batchChunks of chunkBatches) {
+          const b = writeBatch(db);
+          batchChunks.forEach(ch => {
+            b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
+              kind: 'profile', isProfile: true, isColChunk: true, userId: uid,
+              chunkIdx: ch.chunkIdx, chunkTotal: ch.chunkTotal, chunkRev: revVal, count: ch.count, payloadJson: ch.payloadJson
+            });
+          });
+          await track(b.commit());
+        }
+        await track(setDoc(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true }));
+      } catch (versionedWriteErr) {
+        if (writeChunkPrefix !== prevPrefix && writeChunkPrefix !== defaultPrefix) {
+          const orphanIds = [...activeChunkDocIdSet].filter(id => id && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid);
+          if (orphanIds.length) addPendingDeletes(orphanIds, uid);
+        }
+        throw versionedWriteErr;
+      }
+    } else {
       // Быстрый атомарный путь: 1 writeBatch (чанки + удаление лишних + prof_${uid}) вместо 2 последовательных round-trip!
       const singleBatch = writeBatch(db);
       (chunkBatches[0] || []).forEach(ch => {
         singleBatch.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
-          kind: 'profile',
-          isProfile: true,
-          isColChunk: true,
-          userId: uid,
-          chunkIdx: ch.chunkIdx,
-          chunkTotal: ch.chunkTotal,
-          chunkRev: revVal,
-          count: ch.count,
-          payloadJson: ch.payloadJson
+          kind: 'profile', isProfile: true, isColChunk: true, userId: uid,
+          chunkIdx: ch.chunkIdx, chunkTotal: ch.chunkTotal, chunkRev: revVal, count: ch.count, payloadJson: ch.payloadJson
         });
       });
       excessList.forEach(dId => singleBatch.delete(doc(db, 'items', dId)));
       singleBatch.set(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true });
       await track(singleBatch.commit());
-    } else {
-      // Многобатчевый путь для очень больших коллекций (>1 батча или >300 лишних чанков)
-      for (const batchChunks of chunkBatches) {
-        const b = writeBatch(db);
-        batchChunks.forEach(ch => {
-          b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
-            kind: 'profile',
-            isProfile: true,
-            isColChunk: true,
-            userId: uid,
-            chunkIdx: ch.chunkIdx,
-            chunkTotal: ch.chunkTotal,
-            chunkRev: revVal,
-            count: ch.count,
-            payloadJson: ch.payloadJson
-          });
-        });
-        await track(b.commit());
-      }
-
-      let tailDeletes = excessList;
-      if (excessList.length > 300) {
-        const preDeletes = excessList.slice(0, excessList.length - 300);
-        tailDeletes = excessList.slice(excessList.length - 300);
-        for (let i = 0; i < preDeletes.length; i += 350) {
-          const bDel = writeBatch(db);
-          preDeletes.slice(i, i + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
-          await track(bDel.commit());
-        }
-      }
-
-      const finalBatch = writeBatch(db);
-      tailDeletes.forEach(dId => finalBatch.delete(doc(db, 'items', dId)));
-      finalBatch.set(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true });
-      await track(finalBatch.commit());
     }
 
     prof.colStorageV2 = true;
@@ -1780,7 +1748,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
 
     // Фаза 3 (после переключения указателя в prof_{uid}): удаляем устаревшие старые чанки.
     // Если очистка оборвалась (квота/сеть), новая коллекция уже активна на сервере, а остаток старых чанков ставится в pendingDeletes.
-    if (isTransactionalReplace && excessList.length) {
+    if (useVersionedChunkWrite && excessList.length) {
       let delIdx = 0;
       try {
         for (; delIdx < excessList.length; delIdx += 350) {
@@ -2422,8 +2390,21 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
   const uid = user.uid;
   if (!isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return false;
 
+  // Ждём текущую запись чанков, но не бесконечно: при превышении лимита откладываем отправку и повторяем позже
+  const flushWaitDeadline = Date.now() + 90000;
   while (_chunkSyncInFlight || _chunkCommitInFlight) {
-    await Promise.allSettled([_chunkSyncInFlight, _chunkCommitInFlight].filter(Boolean));
+    const waitLeftMs = flushWaitDeadline - Date.now();
+    if (waitLeftMs <= 0) {
+      if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
+      setSync();
+      return false;
+    }
+    let flushWaitTimer = 0;
+    await Promise.race([
+      Promise.allSettled([_chunkSyncInFlight, _chunkCommitInFlight].filter(Boolean)),
+      new Promise(resolve => { flushWaitTimer = setTimeout(resolve, waitLeftMs); })
+    ]);
+    clearTimeout(flushWaitTimer);
   }
   if (isAccountDeletionInProgress()) return false;
   if (!user || user.isLocal || user.uid !== uid || isCloudWriteBlocked()) return false;

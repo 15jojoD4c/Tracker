@@ -4000,6 +4000,37 @@ async function fetchCatalogComics(page, q, mode) {
   return combined.filter(verifyCatalogItemMatchesFilters);
 }
 
+// Маппер одного результата TMDB (фильм/сериал) в карточку каталога — общий для прямого поиска по ID и подсказок «Возможно, вы имели в виду»
+function mapTmdbSingle(d, mediaType) {
+  if (!d || !d.id || d.success === false) return null;
+  const orig = d.original_title || d.original_name || '';
+  const relDateStr = d.release_date || d.first_air_date || '';
+  const p342 = d.poster_path ? 'https://image.tmdb.org/t/p/w342' + d.poster_path : '';
+  const p500 = d.poster_path ? 'https://image.tmdb.org/t/p/w500' + d.poster_path : '';
+  return {
+    title: d.title || d.name || orig || `TMDB #${d.id}`,
+    en: d.original_language === 'en' ? orig : '',
+    orig,
+    alt: '',
+    isAdult: Boolean(d.adult),
+    poster: p342,
+    posterFallbacks: [p342, p500].filter(Boolean),
+    banner: d.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : '',
+    ongoing: d.status === 'Returning Series' || d.status === 'In Production',
+    upcoming: Boolean(relDateStr && new Date(relDateStr).getTime() > Date.now()),
+    releaseStatus: d.status || '',
+    year: relDateStr.slice(0, 4),
+    ext: d.vote_count && d.vote_average ? d.vote_average.toFixed(1) : '',
+    tags: (d.genres || []).map(x => x.name || TG[x.id]).filter(Boolean),
+    tmdb: `${mediaType}/${d.id}`,
+    imdbId: d.imdb_id || d.external_ids?.imdb_id || '',
+    src: 'TMDB',
+    url: `https://www.themoviedb.org/${mediaType}/${d.id}`,
+    desc: d.overview || '',
+    category: mediaType === 'tv' ? 'Сериал' : 'Фильм'
+  };
+}
+
 // Прямой поиск произведения по ID (число, al:123, mal:21, shiki:21, tmdb:tv/1396, tt..., md:uuid)
 async function fetchCatalogByDirectId(idInfo, g, signal = null) {
   if (!idInfo) return [];
@@ -4008,36 +4039,6 @@ async function fetchCatalogByDirectId(idInfo, g, signal = null) {
   const allowManga = g === 'Все' || g === 'Манга' || g === 'Ранобэ';
   const allowMovie = g === 'Все' || g === 'Кино и сериалы' || g === 'Фильм';
   const allowTv = g === 'Все' || g === 'Кино и сериалы' || g === 'Сериал';
-
-  const mapTmdbSingle = (d, mediaType) => {
-    if (!d || !d.id || d.success === false) return null;
-    const orig = d.original_title || d.original_name || '';
-    const relDateStr = d.release_date || d.first_air_date || '';
-    const p342 = d.poster_path ? 'https://image.tmdb.org/t/p/w342' + d.poster_path : '';
-    const p500 = d.poster_path ? 'https://image.tmdb.org/t/p/w500' + d.poster_path : '';
-    return {
-      title: d.title || d.name || orig || `TMDB #${d.id}`,
-      en: d.original_language === 'en' ? orig : '',
-      orig,
-      alt: '',
-      isAdult: Boolean(d.adult),
-      poster: p342,
-      posterFallbacks: [p342, p500].filter(Boolean),
-      banner: d.backdrop_path ? 'https://image.tmdb.org/t/p/w780' + d.backdrop_path : '',
-      ongoing: d.status === 'Returning Series' || d.status === 'In Production',
-      upcoming: Boolean(relDateStr && new Date(relDateStr).getTime() > Date.now()),
-      releaseStatus: d.status || '',
-      year: relDateStr.slice(0, 4),
-      ext: d.vote_count && d.vote_average ? d.vote_average.toFixed(1) : '',
-      tags: (d.genres || []).map(x => x.name || TG[x.id]).filter(Boolean),
-      tmdb: `${mediaType}/${d.id}`,
-      imdbId: d.imdb_id || d.external_ids?.imdb_id || '',
-      src: 'TMDB',
-      url: `https://www.themoviedb.org/${mediaType}/${d.id}`,
-      desc: d.overview || '',
-      category: mediaType === 'tv' ? 'Сериал' : 'Фильм'
-    };
-  };
 
   if (idInfo.source === 'mangadex' && idInfo.mdId) {
     if (allowManga) {
@@ -4548,7 +4549,7 @@ async function searchFuzzyTitleFallbacks(q, g, signal = null) {
       try {
         const j = await fetchTmdbJson(`https://api.themoviedb.org/3/search/${ep}?api_key=${encodeURIComponent(k)}&language=ru-RU&query=${encodeURIComponent(titleTerms[0])}`, 3500);
         (j?.results || []).slice(0, 6).forEach(x => {
-          const card = _mapTmdbListNode(x, ep);
+          const card = mapTmdbSingle(x, ep);
           if (card && verifyCatalogItemMatchesFilters(card) && cgPass(card)) pushTitleCand(card);
         });
       } catch (e) {}

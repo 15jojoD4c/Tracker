@@ -4947,6 +4947,21 @@ function renderCharacterExtendedUI(extWrap, factsRow, bioBox, info, isLoading = 
 async function openCharacterPopup(ch) {
   const modal = $('charPopupModal'); if (!modal || !ch) return;
   const reqTok = ++_charPopupReqTok;
+  // Окно персонажа одно на весь сайт: пока грузится новая картинка, браузер продолжает показывать старую
+  // (аватарку предыдущего открытого персонажа). Поэтому перед загрузкой сразу очищаем постер и аватар сэйю.
+  const resetCharPopupImg = imgEl => {
+    if (!imgEl) return;
+    imgEl.onload = null;
+    imgEl.onerror = null;
+    if (imgEl._posterStallTimer) {
+      clearTimeout(imgEl._posterStallTimer);
+      imgEl._posterStallTimer = 0;
+    }
+    imgEl.classList.remove('ld');
+    imgEl.removeAttribute('src');
+  };
+  resetCharPopupImg($('charPopPoster'));
+  resetCharPopupImg($('charPopVaAv'));
   applyPosterImg($('charPopPoster'), ch.img, null);
   const badge = $('charPopBadge');
   badge.textContent = ch.role === 'MAIN' ? 'Главный персонаж' : 'Второстепенный персонаж';
@@ -5215,38 +5230,8 @@ function renderFavCharsTab() {
     const isMain = String(fc.role || 'MAIN').toUpperCase() === 'MAIN';
     art.append(el('span', 'fav-char-role' + (isMain ? ' is-main' : ''), isMain ? 'Главный' : 'Второстепенный'));
 
-    const rmBtn = el('button', 'fav-char-rm', '✕');
-    rmBtn.type = 'button';
-    rmBtn.title = 'Убрать из любимых персонажей';
-    rmBtn.setAttribute('aria-label', `Убрать персонажа ${fc.name || fc.enName || ''} из любимых`);
-    rmBtn.onclick = e => {
-      e.stopPropagation();
-      const snap = Array.isArray(prof.favChars) ? prof.favChars.slice() : [];
-      const key = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getFavCharacterKey === 'function')
-        ? KirokuEngine.getFavCharacterKey(fc)
-        : String(fc.enName || fc.name || '').trim().toLowerCase();
-      prof.favChars = snap.filter(item => {
-        const itemKey = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getFavCharacterKey === 'function')
-          ? KirokuEngine.getFavCharacterKey(item)
-          : String(item?.enName || item?.name || '').trim().toLowerCase();
-        return itemKey !== key;
-      });
-      profCloud();
-      renderFavCharsTab();
-      if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
-      if (typeof profStats === 'function') profStats();
-      toast(`Персонаж «${fc.name || fc.enName}» убран из любимых`, false, {
-        label: 'Отменить',
-        fn: () => {
-          prof.favChars = snap;
-          profCloud();
-          renderFavCharsTab();
-          if (typeof syncHybridStatusTabsUI === 'function') syncHybridStatusTabsUI();
-          if (typeof profStats === 'function') profStats();
-        }
-      });
-    };
-    art.append(rmBtn);
+    // Кнопка-крестик удаления убрана, чтобы персонажа нельзя было удалить случайным нажатием.
+    // Убрать персонажа из любимых можно в его окне: кнопка «Убрать из любимых персонажей».
 
     const info = el('div', 'fav-char-info');
     info.append(el('div', 'fav-char-name', fc.name || fc.enName || 'Персонаж'));

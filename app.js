@@ -5535,7 +5535,8 @@ class CharacterSeiyuuManager {
       let media = null;
       if (!isAniListBlockedNow()) {
         try {
-          const j = await fetchAniListGraphQL(q, vars, 2800);
+          // AniList сейчас отвечает медленно (ограничен до 30 запросов в минуту): даём основному запросу страницы тайтла больше времени
+          const j = await fetchAniListGraphQL(q, vars, 6000);
           media = j?.data?.Media || null;
         } catch (aniErr) {}
       }
@@ -5884,9 +5885,14 @@ class CharacterSeiyuuManager {
         });
       }
 
-      const fbRes = { mediaMeta, author: fbAuthor, studio: fbStudio, isAnime, isLiveAction: false, items: charItems };
-      this.cache.set(k, fbRes);
-      if (this.cache.size > 120) this.cache.delete(this.cache.keys().next().value);
+      // Ни AniList, ни Shikimori не ответили — это сбой сети/сервера, а не «у тайтла нет франшизы»
+      const fbLoadFailed = !shMedia && !charItems.length;
+      const fbRes = { mediaMeta, author: fbAuthor, studio: fbStudio, isAnime, isLiveAction: false, items: charItems, loadFailed: fbLoadFailed };
+      // Неудачный результат не запоминаем, чтобы при повторном открытии тайтла данные загрузились заново
+      if (!fbLoadFailed) {
+        this.cache.set(k, fbRes);
+        if (this.cache.size > 120) this.cache.delete(this.cache.keys().next().value);
+      }
       return fbRes;
     }
     const tk = getActiveTmdbKey();
@@ -6108,7 +6114,7 @@ class CharacterSeiyuuManager {
         w.append(b); box.append(w);
       }
       return data;
-    } catch (e) { box.style.display = 'none'; return { items: [] }; }
+    } catch (e) { box.style.display = 'none'; return { items: [], loadFailed: true }; }
   }
 }
 
@@ -7178,7 +7184,26 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   franchiseTabsBar.style.display = 'none';
   franchisePanel.dataset.hasContent = relEdges.length > 0 ? '1' : '0';
   if (!relEdges.length) {
-    franchiseSec.style.display = 'none';
+    if (cachedData?.loadFailed && !isManualFp) {
+      // Сервер не ответил: не прячем блок молча, а объясняем и даём повторить загрузку
+      franchisePanel.dataset.hasContent = '1';
+      franchiseSec.style.display = 'block';
+      franchiseHdr.textContent = '\uD83C\uDF33 Франшиза и порядок просмотра';
+      const failBox = el('div', 'tp-mob-empty');
+      failBox.style.display = 'block';
+      failBox.append(el('div', null, 'Не удалось загрузить франшизу и персонажей: сервер аниме-базы сейчас не ответил. Обычно помогает повторить через несколько секунд.'));
+      const retryBtn = el('button', 'btn btn-s', '\uD83D\uDD04 Повторить загрузку');
+      retryBtn.type = 'button';
+      retryBtn.style.marginTop = '10px';
+      retryBtn.onclick = () => {
+        const uiSnap = typeof captureCurrentUiStateSnapshot === 'function' ? captureCurrentUiStateSnapshot() : null;
+        openFullTitlePage(itemObj, true, { instantScroll: true, restoreUi: uiSnap });
+      };
+      failBox.append(retryBtn);
+      franchiseBody.append(failBox);
+    } else {
+      franchiseSec.style.display = 'none';
+    }
   }
   if (relEdges.length) {
     const isTvSeasonsList = Boolean(mediaMeta?.franchiseIsTvSeasons);

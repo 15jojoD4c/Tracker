@@ -540,9 +540,18 @@ async function shikiGraphQL(query, variables = {}, extSignal = null) {
             err429.isRateLimit = true;
             throw err429;
           }
-          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          if (!resp.ok) {
+            const httpErr = new Error('HTTP ' + resp.status);
+            // 400/404/422 — ошибка конкретного запроса, а не недоступность сервера
+            if (resp.status >= 400 && resp.status < 500 && resp.status !== 403) httpErr.isQueryError = true;
+            throw httpErr;
+          }
           const j = await resp.json();
-          if (j.errors && !j.data) throw new Error(j.errors[0]?.message || 'Shikimori GraphQL error');
+          if (j.errors && !j.data) {
+            const gqlErr = new Error(j.errors[0]?.message || 'Shikimori GraphQL error');
+            gqlErr.isQueryError = true;
+            throw gqlErr;
+          }
           return j.data || {};
         } catch (e) {
           lastErr = e;
@@ -550,6 +559,9 @@ async function shikiGraphQL(query, variables = {}, extSignal = null) {
           if (e?.status === 429 || e?.isRateLimit) {
             hit429 = true;
             break;
+          } else if (e?.isQueryError) {
+            // Сервер работает, просто этот запрос не подошёл: не отключаем Shikimori для всех остальных функций сайта
+            throw e;
           } else {
             const isTimeout = e && e.name === 'AbortError';
             const blockMs = ep.includes('shikimori.one') ? 5 * 60 * 1000 : (isTimeout ? 45 * 1000 : 2 * 60 * 1000);

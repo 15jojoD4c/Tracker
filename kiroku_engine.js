@@ -191,7 +191,8 @@
       filterFn = null,
       dedupFn = null,
       signal = null,
-      hedgeDelayMs = 0
+      hedgeDelayMs = 0,
+      parallelFallbacks = false
     } = opts;
 
     const list = (Array.isArray(sources) ? sources : []).filter(Boolean);
@@ -291,6 +292,33 @@
       if (merged.length >= minEnough) {
         return { items: merged, usedSources, aborted: Boolean(signal && signal.aborted) };
       }
+    }
+
+    if (parallelFallbacks && startIndex < list.length - 1) {
+      if (signal && signal.aborted) {
+        return { items: merged, usedSources, aborted: true };
+      }
+      const restSources = list.slice(startIndex);
+      const restResults = await Promise.all(restSources.map(async src => {
+        if (signal && signal.aborted) return { name: src.name || 'source', items: [] };
+        let raw = [];
+        try {
+          raw = await raceWithTimeout(src.run(signal), src.timeoutMs || 3000, []);
+        } catch (e) {
+          raw = [];
+        }
+        return { name: src.name || 'source', items: applyFilter(Array.isArray(raw) ? raw : []) };
+      }));
+      if (signal && signal.aborted) {
+        return { items: merged, usedSources, aborted: true };
+      }
+      for (const part of restResults) {
+        if (part.items.length > 0) {
+          usedSources.push(part.name);
+          merged = merged.length ? applyDedup([merged, part.items]) : applyDedup([part.items]);
+        }
+      }
+      return { items: merged, usedSources, aborted: Boolean(signal && signal.aborted) };
     }
 
     for (let i = startIndex; i < list.length; i++) {
@@ -441,7 +469,7 @@
   const DEFAULT_MANUAL_LIST_NAME = 'Добавлено вручную';
 
   const EXTERNAL_CATALOG_SOURCES = new Set([
-    'anilist', 'shikimori', 'jikan', 'mangadex', 'tmdb', 'google books', 'комиксы'
+    'anilist', 'shikimori', 'jikan', 'mangadex', 'kitsu', 'tmdb', 'google books', 'комиксы'
   ]);
   const CATALOG_ONLY_EXT_SOURCES = new Set([
     'google books', 'комиксы'
@@ -452,6 +480,7 @@
     if (Number(item.aniId) > 0) return false;
     if (Number(item.mal) > 0) return false;
     if (Number(item.shikiId) > 0) return false;
+    if (Number(item.kitsuId) > 0) return false;
     if (item.mdId && String(item.mdId).trim()) return false;
     if (item.tmdb && String(item.tmdb).includes('/')) return false;
     if (item.imdbId && String(item.imdbId).trim()) return false;
@@ -461,7 +490,7 @@
     const extSrcLower = String(item.extSrc || '').trim().toLowerCase();
     if (extSrcLower && CATALOG_ONLY_EXT_SOURCES.has(extSrcLower)) return false;
     const urlStr = String(item.url || '').trim().toLowerCase();
-    if (urlStr && /(anilist\.co|shikimori\.(io|one)|myanimelist\.net|themoviedb\.org|mangadex\.org)/.test(urlStr)) {
+    if (urlStr && /(anilist\.co|shikimori\.(io|one)|myanimelist\.net|themoviedb\.org|mangadex\.org|kitsu\.io)/.test(urlStr)) {
       return false;
     }
     return true;
@@ -9896,6 +9925,98 @@
     return out.slice(0, maxItems).map(({ _favs, ...rest }) => rest);
   }
 
+  /**
+   * @param {Record<string, any>|null} kitsuItem
+   * @param {string} [type]
+   * @param {Record<string, any>} [opts]
+   */
+  function mapKitsuCatalogNodeToCard(kitsuItem, type = 'ANIME', opts = {}) {
+    if (!kitsuItem || typeof kitsuItem !== 'object') return null;
+    const attr = kitsuItem.attributes || {};
+    const rawType = String(kitsuItem.type || '').toLowerCase();
+    const isAnime = rawType ? (rawType === 'anime') : (type === 'ANIME' || type === 'Аниме');
+    const isNovelHint = Boolean(opts.isNovelHint || opts.format === 'NOVEL');
+    const subtypeLow = String(attr.subtype || '').trim().toLowerCase();
+    const isNovel = !isAnime && (isNovelHint || subtypeLow === 'novel');
+    const catName = isAnime ? 'Аниме' : (isNovel ? 'Ранобэ' : 'Манга');
+    const subK = catName === 'Манга'
+      ? (subtypeLow === 'doujin' ? 'Додзинси'
+        : subtypeLow === 'manhwa' ? 'Манхва'
+          : subtypeLow === 'manhua' ? 'Маньхуа'
+            : subtypeLow === 'oel' ? 'Комикс'
+              : 'Манга')
+      : '';
+    const fmt = isAnime
+      ? (subtypeLow === 'movie' ? 'MOVIE' : subtypeLow === 'ova' ? 'OVA' : subtypeLow === 'ona' ? 'ONA' : subtypeLow === 'special' ? 'SPECIAL' : subtypeLow === 'music' ? 'MUSIC' : 'TV')
+      : (catName === 'Ранобэ' ? 'NOVEL' : subtypeLow === 'doujin' ? 'DOUJIN' : subtypeLow === 'oneshot' ? 'ONE_SHOT' : 'MANGA');
+
+    const titles = attr.titles || {};
+    const enTitle = String(titles.en || attr.canonicalTitle || titles.en_jp || '').trim();
+    const romajiTitle = String(titles.en_jp || attr.canonicalTitle || enTitle || '').trim();
+    const origTitle = String(titles.ja_jp || '').trim();
+    const mainTitle = enTitle || romajiTitle || origTitle || 'Без названия';
+    const altNames = [...new Set([romajiTitle, ...(Array.isArray(attr.abbreviatedTitles) ? attr.abbreviatedTitles : [])].filter(s => s && s !== mainTitle && s !== enTitle))];
+
+    const validPosterFn = typeof opts.validPosterFn === 'function'
+      ? opts.validPosterFn
+      : (u => typeof u === 'string' && /^https?:\/\//i.test(u));
+    const pObj = attr.posterImage || {};
+    const posterFallbacks = [pObj.large, pObj.medium, pObj.original, pObj.small].filter(validPosterFn);
+    const posterUrl = posterFallbacks[0] || '';
+
+    const rawStart = String(attr.startDate || '').trim();
+    const rawEnd = String(attr.endDate || '').trim();
+    const yr = /^\d{4}/.test(rawStart) ? rawStart.slice(0, 4) : '';
+    const endYr = /^\d{4}/.test(rawEnd) ? rawEnd.slice(0, 4) : '';
+    const avgNum = Number(attr.averageRating);
+    const stLow = String(attr.status || '').trim().toLowerCase();
+    const rawGenres = Array.isArray(opts.genres) ? opts.genres.filter(Boolean) : [];
+    const translateGenre = typeof opts.genreTranslator === 'function' ? opts.genreTranslator : (g => g);
+    const ruTags = [...new Set(rawGenres.map(translateGenre).filter(Boolean))];
+    const kitsuIdNum = Number(kitsuItem.id) || 0;
+    const slug = String(attr.slug || kitsuItem.id || '').trim();
+    const desc = String(attr.synopsis || attr.description || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').trim();
+
+    return {
+      aniId: 0,
+      mal: 0,
+      kitsuId: kitsuIdNum,
+      isAdult: Boolean(attr.nsfw) || String(attr.ageRating || '').toUpperCase() === 'R18',
+      format: fmt,
+      banner: String(attr.coverImage?.large || attr.coverImage?.original || '').trim(),
+      upcoming: stLow === 'upcoming' || stLow === 'tba',
+      trailerId: attr.youtubeVideoId ? String(attr.youtubeVideoId).trim() : '',
+      rawGenres,
+      rawTags: rawGenres,
+      vols: !isAnime ? (Number(attr.volumeCount) || 0) : 0,
+      eps: isAnime ? (Number(attr.episodeCount) || 0) : (Number(attr.chapterCount) || 0),
+      dur: isAnime ? (Number(attr.episodeLength) || 0) : 0,
+      title: mainTitle,
+      en: enTitle,
+      romaji: romajiTitle,
+      orig: origTitle,
+      alt: altNames.slice(0, 5).join(', '),
+      author: '',
+      studio: '',
+      source: '',
+      ongoing: stLow === 'current',
+      releaseStatus: stLow || '',
+      src: 'Kitsu',
+      url: slug ? `https://kitsu.io/${isAnime ? 'anime' : 'manga'}/${slug}` : 'https://kitsu.io',
+      poster: posterUrl,
+      posterFallbacks: [...new Set(posterFallbacks)],
+      year: yr,
+      endYear: endYr,
+      endDate: rawEnd || endYr,
+      ext: Number.isFinite(avgNum) && avgNum > 0 ? (avgNum / 10).toFixed(1) : '',
+      tags: ruTags,
+      desc,
+      category: catName,
+      kind: subK || catName,
+      subKind: subK
+    };
+  }
+
   function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
     const cleanFallback = String(fallbackUrl || 'https://github.com/Ueste/Kirokucho').trim().replace(/\/+$/, '');
     try {
@@ -12121,6 +12242,7 @@
     mapShikimoriRestRolesToCharItems,
     mapKitsuRelationshipsToEdges,
     mapKitsuCharactersToCharItems,
+    mapKitsuCatalogNodeToCard,
     resolveGithubRepoUrl,
     hasExternalCatalogIdPure,
     isItemEligibleForAutoCatalogLink,

@@ -299,9 +299,11 @@ function _drainShikiQueue() {
     })();
   }
 }
-function _enqueueShiki(fn) {
+function _enqueueShiki(fn, opts = {}) {
   return new Promise((resolve, reject) => {
-    _shikiQueue.push({ fn, resolve, reject });
+    const job = { fn, resolve, reject };
+    if (opts && opts.priority === 'high') _shikiQueue.unshift(job);
+    else _shikiQueue.push(job);
     _drainShikiQueue();
   });
 }
@@ -333,13 +335,15 @@ function _drainJikanQueue() {
     })();
   }
 }
-function _enqueueJikan(fn) {
+function _enqueueJikan(fn, opts = {}) {
   return new Promise((resolve, reject) => {
-    _jikanQueue.push({ fn, resolve, reject });
+    const job = { fn, resolve, reject };
+    if (opts && opts.priority === 'high') _jikanQueue.unshift(job);
+    else _jikanQueue.push(job);
     _drainJikanQueue();
   });
 }
-async function _jikanJson(url, ms = 5500) {
+async function _jikanJson(url, ms = 5500, opts = {}) {
   const cached = _jikanRespCache.get(url);
   if (cached && (Date.now() - cached.t) < 300000) return cached.data;
   if (!_hostCircuitBreaker.canTry('api.jikan.moe')) {
@@ -368,7 +372,7 @@ async function _jikanJson(url, ms = 5500) {
       }
     }
     throw lastErr || new Error('Jikan request failed');
-  }).finally(() => {
+  }, opts).finally(() => {
     _jikanInflight.delete(url);
   });
   _jikanInflight.set(url, prom);
@@ -464,14 +468,14 @@ async function _mangadexJson(url, ms = 4200) {
 }
 
 let _shikiDirectBlockedUntil = 0;
-async function shiki(path) {
+async function shiki(path, opts = {}) {
   return _enqueueShiki(async () => {
     let lastErr = null;
     if (Date.now() >= _shikiDirectBlockedUntil) {
       for (let attempt = 0; attempt < 2; attempt++) {
         for (const d of SHD) {
           try {
-            return await ruJson('https://' + d + path, 6000);
+            return await ruJson('https://' + d + path, 3800);
           } catch (e) {
             lastErr = e;
             if (e?.status === 429 || /429/.test(e?.message || '')) break;
@@ -504,10 +508,11 @@ async function shiki(path) {
       }
     }
     throw lastErr || new Error('Shikimori REST error');
-  });
+  }, opts);
 }
 
 const _shikiGqlBlockedHosts = new Map();
+let _preferredShikiGqlEp = '';
 function isShikiGraphQLBlockedNow() {
   const now = Date.now();
   return (_shikiGqlBlockedHosts.get('https://shikimori.io/api/graphql') || 0) > now
@@ -516,13 +521,14 @@ function isShikiGraphQLBlockedNow() {
 function resetShikiGraphQLBlockCooldown() {
   _shikiGqlBlockedHosts.clear();
   _shikiDirectBlockedUntil = 0;
+  _preferredShikiGqlEp = '';
   if (typeof window !== 'undefined' && window._hostCircuitBreaker && typeof window._hostCircuitBreaker.reset === 'function') {
     window._hostCircuitBreaker.reset('shiki_proxies');
   }
 }
 window.resetShikiGraphQLBlockCooldown = resetShikiGraphQLBlockCooldown;
 
-async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs = 4500) {
+async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs = 4500, opts = {}) {
   if (isShikiGraphQLBlockedNow()) {
     throw new Error('Shikimori GraphQL temporarily unavailable');
   }
@@ -530,45 +536,131 @@ async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs =
   return _enqueueShiki(async () => {
     if (extSignal && extSignal.aborted) throw new Error('Aborted');
     const now = Date.now();
-    const endpoints = ['https://shikimori.io/api/graphql', 'https://shikimori.one/api/graphql']
+    const rawEndpoints = ['https://shikimori.io/api/graphql', 'https://shikimori.one/api/graphql']
       .filter(ep => (_shikiGqlBlockedHosts.get(ep) || 0) <= now);
-    if (!endpoints.length) throw new Error('Shikimori GraphQL temporarily unavailable');
+    if (!rawEndpoints.length) throw new Error('Shikimori GraphQL temporarily unavailable');
+    const endpoints = (_preferredShikiGqlEp && rawEndpoints.includes(_preferredShikiGqlEp))
+      ? [_preferredShikiGqlEp, ...rawEndpoints.filter(ep => ep !== _preferredShikiGqlEp)]
+      : rawEndpoints;
+
+    const callEndpoint = async (ep, epTimeoutMs, cancelSignal = null) => {
+      if ((extSignal && extSignal.aborted) || (cancelSignal && cancelSignal.aborted)) throw new Error('Aborted');
+      const ctrl = new AbortController();
+      const onExtAbort = () => ctrl.abort();
+      if (extSignal) extSignal.addEventListener('abort', onExtAbort, { once: true });
+      if (cancelSignal) cancelSignal.addEventListener('abort', onExtAbort, { once: true });
+      const timer = setTimeout(() => ctrl.abort(), epTimeoutMs);
+      try {
+        const resp = await fetch(ep, {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query, variables })
+        });
+        if (resp.status === 429) {
+          const err429 = new Error('HTTP 429');
+          err429.status = 429;
+          err429.isRateLimit = true;
+          throw err429;
+        }
+        if (!resp.ok) {
+          const httpErr = new Error('HTTP ' + resp.status);
+          // 400/404/422 — ошибка конкретного запроса, а не недоступность сервера
+          if (resp.status >= 400 && resp.status < 500 && resp.status !== 403) httpErr.isQueryError = true;
+          throw httpErr;
+        }
+        const j = await resp.json();
+        if (j.errors && !j.data) {
+          const gqlErr = new Error(j.errors[0]?.message || 'Shikimori GraphQL error');
+          gqlErr.isQueryError = true;
+          throw gqlErr;
+        }
+        _preferredShikiGqlEp = ep;
+        return j.data || {};
+      } catch (e) {
+        if ((extSignal && extSignal.aborted) || (cancelSignal && cancelSignal.aborted)) throw e;
+        if (!e?.status && e?.name !== 'AbortError' && _preferredShikiGqlEp === ep) {
+          _preferredShikiGqlEp = '';
+        }
+        if (e?.status !== 429 && !e?.isRateLimit && !e?.isQueryError) {
+          if (_preferredShikiGqlEp === ep) _preferredShikiGqlEp = '';
+          const isTimeout = e && e.name === 'AbortError';
+          const blockMs = isTimeout ? 45 * 1000 : (ep.includes('shikimori.one') ? 2 * 60 * 1000 : 90 * 1000);
+          _shikiGqlBlockedHosts.set(ep, Date.now() + blockMs);
+        }
+        throw e;
+      } finally {
+        clearTimeout(timer);
+        if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
+        if (cancelSignal) cancelSignal.removeEventListener('abort', onExtAbort);
+      }
+    };
 
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      let hit429 = false;
-      for (const ep of endpoints) {
-        if (extSignal && extSignal.aborted) throw new Error('Aborted');
-        const ctrl = new AbortController();
-        const onExtAbort = () => ctrl.abort();
-        if (extSignal) extSignal.addEventListener('abort', onExtAbort, { once: true });
-        const timer = setTimeout(() => ctrl.abort(), reqTimeout);
+      // На холодном старте при 2 доступных зеркалах запускаем резервное через 450 мс, чтобы не ждать двойной таймаут при зависании одного домена
+      if (attempt === 0 && endpoints.length >= 2 && !_preferredShikiGqlEp) {
         try {
-          const resp = await fetch(ep, {
-            method: 'POST',
-            signal: ctrl.signal,
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-            body: JSON.stringify({ query, variables })
+          return await new Promise((resolve, reject) => {
+            let settled = false;
+            let pending = 2;
+            let err0 = null;
+            let err1 = null;
+            const raceCtrl = new AbortController();
+            const runOne = (idx, delayMs) => {
+              const exec = () => {
+                if (settled) return;
+                callEndpoint(endpoints[idx], reqTimeout, raceCtrl.signal).then(
+                  data => {
+                    if (!settled) {
+                      settled = true;
+                      raceCtrl.abort();
+                      resolve(data);
+                    }
+                  },
+                  e => {
+                    if (idx === 0) err0 = e; else err1 = e;
+                    if (!settled && e?.isQueryError) {
+                      settled = true;
+                      raceCtrl.abort();
+                      reject(e);
+                      return;
+                    }
+                    pending--;
+                    if (!settled && pending <= 0) {
+                      settled = true;
+                      reject(err1 || err0);
+                    }
+                  }
+                );
+              };
+              if (delayMs > 0) {
+                const t = setTimeout(exec, delayMs);
+                if (extSignal) extSignal.addEventListener('abort', () => clearTimeout(t), { once: true });
+                raceCtrl.signal.addEventListener('abort', () => clearTimeout(t), { once: true });
+              } else exec();
+            };
+            runOne(0, 0);
+            runOne(1, 450);
           });
-          if (resp.status === 429) {
-            const err429 = new Error('HTTP 429');
-            err429.status = 429;
-            err429.isRateLimit = true;
-            throw err429;
+        } catch (hedgedErr) {
+          lastErr = hedgedErr;
+          if (extSignal && extSignal.aborted) throw hedgedErr;
+          if (hedgedErr?.isQueryError) throw hedgedErr;
+          if (hedgedErr?.status === 429 || hedgedErr?.isRateLimit) {
+            await ruWait(1200);
+            continue;
           }
-          if (!resp.ok) {
-            const httpErr = new Error('HTTP ' + resp.status);
-            // 400/404/422 — ошибка конкретного запроса, а не недоступность сервера
-            if (resp.status >= 400 && resp.status < 500 && resp.status !== 403) httpErr.isQueryError = true;
-            throw httpErr;
-          }
-          const j = await resp.json();
-          if (j.errors && !j.data) {
-            const gqlErr = new Error(j.errors[0]?.message || 'Shikimori GraphQL error');
-            gqlErr.isQueryError = true;
-            throw gqlErr;
-          }
-          return j.data || {};
+          break;
+        }
+      }
+
+      let hit429 = false;
+      for (let i = 0; i < endpoints.length; i++) {
+        const ep = endpoints[i];
+        const epTimeout = (endpoints.length > 1 && i === 0) ? Math.min(reqTimeout, 2800) : reqTimeout;
+        try {
+          return await callEndpoint(ep, epTimeout);
         } catch (e) {
           lastErr = e;
           if (extSignal && extSignal.aborted) throw e;
@@ -576,16 +668,8 @@ async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs =
             hit429 = true;
             break;
           } else if (e?.isQueryError) {
-            // Сервер работает, просто этот запрос не подошёл: не отключаем Shikimori для всех остальных функций сайта
             throw e;
-          } else {
-            const isTimeout = e && e.name === 'AbortError';
-            const blockMs = isTimeout ? 45 * 1000 : (ep.includes('shikimori.one') ? 2 * 60 * 1000 : 90 * 1000);
-            _shikiGqlBlockedHosts.set(ep, Date.now() + blockMs);
           }
-        } finally {
-          clearTimeout(timer);
-          if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
         }
       }
       if (hit429 && attempt === 0) {
@@ -596,7 +680,7 @@ async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs =
       break;
     }
     throw lastErr || new Error('Shikimori GraphQL error');
-  });
+  }, opts);
 }
 
 function pickShikiGraphQLPoster(p) {

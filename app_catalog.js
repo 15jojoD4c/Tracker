@@ -317,9 +317,11 @@ function _drainAnilistQueue() {
   }
 }
 
-function _enqueueAnilist(fn, extSignal = null) {
+function _enqueueAnilist(fn, extSignal = null, opts = {}) {
   return new Promise((resolve, reject) => {
-    _anilistQueue.push({ fn, resolve, reject, extSignal });
+    const job = { fn, resolve, reject, extSignal };
+    if (opts && opts.priority === 'high') _anilistQueue.unshift(job);
+    else _anilistQueue.push(job);
     _drainAnilistQueue();
   });
 }
@@ -411,7 +413,7 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
       }
       throw e;
     }
-  }, extSignal);
+  }, extSignal, opts);
 }
 
 const SHIKI_ANIME_GENRE_IDS = {
@@ -983,7 +985,117 @@ async function _mangadexCatalogRaw(search, o = {}) {
   return mapped;
 }
 
-// Фоллбэк каталога через официальный Shikimori GraphQL API + Jikan v4 + MangaDex (работает в РФ без VPN и с VPN)
+async function _kitsuCatalogRaw(search, type, o = {}, extSignal = null) {
+  if (extSignal && extSignal.aborted) return [];
+  const cb = typeof window !== 'undefined' ? window._hostCircuitBreaker : null;
+  if (cb && !cb.canTry('kitsu.io')) return [];
+
+  const isAnime = type === 'ANIME' || type === 'Аниме';
+  const isNovel = o.format === 'NOVEL';
+  const ep = isAnime ? 'anime' : 'manga';
+  const limit = Math.min(20, Math.max(1, Number(o.per) || 20));
+  const page = Math.max(1, Number(o.page) || 1);
+  const p = new URLSearchParams();
+  p.set('page[limit]', String(limit));
+  p.set('page[offset]', String((page - 1) * limit));
+  p.set('include', 'categories');
+
+  if (search) p.set('filter[text]', String(search));
+  if (o.status === 'RELEASING') p.set('filter[status]', 'current');
+  else if (o.status === 'NOT_YET_RELEASED') p.set('filter[status]', 'upcoming');
+  else if (o.status === 'FINISHED') p.set('filter[status]', 'finished');
+
+  if (isAnime) {
+    if (o.format === 'MOVIE') p.set('filter[subtype]', 'movie');
+    else if (o.fn === 'MOVIE') p.set('filter[subtype]', 'TV,OVA,ONA,special');
+  } else if (isNovel) {
+    p.set('filter[subtype]', 'novel');
+  } else if (o.doujin) {
+    p.set('filter[subtype]', 'doujin');
+  } else if (o.country === 'KR') {
+    p.set('filter[subtype]', 'manhwa');
+  } else if (o.country === 'CN') {
+    p.set('filter[subtype]', 'manhua');
+  } else if (o.fn === 'NOVEL') {
+    p.set('filter[subtype]', 'manga,manhwa,manhua,oneshot,doujin');
+  }
+
+  const yrFrom = Number(o.yrFrom) || (o.sg ? Math.floor((Number(o.sg) + 100) / 10000) : 0);
+  const yrTo = Number(o.yrTo) || (o.sl ? (Math.floor(Number(o.sl) / 10000) - (Number(o.sl) % 10000 <= 101 ? 1 : 0)) : 0);
+  if (yrFrom && yrFrom === yrTo) p.set('filter[seasonYear]', String(yrFrom));
+
+  if (!search) {
+    const sortVal = (o.sort && o.sort[0]) || 'POPULARITY_DESC';
+    if (sortVal === 'SCORE_DESC') p.set('sort', '-averageRating');
+    else if (sortVal === 'START_DATE_DESC') p.set('sort', '-startDate');
+    else p.set('sort', '-userCount');
+  }
+
+  const reqCats = [...(o.genre || []), ...(o.tag || [])]
+    .map(n => String(n || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
+    .filter(Boolean)
+    .slice(0, 3);
+  if (reqCats.length) p.set('filter[categories]', reqCats.join(','));
+
+  const url = `https://kitsu.io/api/edge/${ep}?${p.toString()}`;
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (extSignal) extSignal.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), 3400);
+  let jResp = null;
+  try {
+    const resp = await fetch(url, { signal: ctrl.signal, headers: { Accept: 'application/vnd.api+json' } });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    jResp = await resp.json();
+    if (cb) cb.recordSuccess('kitsu.io');
+  } catch (e) {
+    if (cb && !extSignal?.aborted && (!e?.status || e.status >= 500 || e.name === 'AbortError')) {
+      cb.recordFailure('kitsu.io');
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (extSignal) extSignal.removeEventListener('abort', onAbort);
+  }
+
+  const catTitleById = new Map();
+  (Array.isArray(jResp?.included) ? jResp.included : []).forEach(inc => {
+    if (inc && inc.id && String(inc.type || '').toLowerCase() === 'categories') {
+      const title = String(inc.attributes?.title || '').trim();
+      if (title) catTitleById.set(String(inc.id), title);
+    }
+  });
+
+  const mapper = typeof KirokuEngine !== 'undefined' ? KirokuEngine.mapKitsuCatalogNodeToCard : null;
+  if (!mapper) return [];
+
+  let mapped = (Array.isArray(jResp?.data) ? jResp.data : []).map(item => {
+    const catRefs = item?.relationships?.categories?.data || [];
+    const genres = catRefs.map(ref => catTitleById.get(String(ref?.id))).filter(Boolean);
+    return mapper(item, type, {
+      isNovelHint: isNovel,
+      format: o.format,
+      genres,
+      validPosterFn: isValidPosterUrl,
+      genreTranslator: g => RU[g] || ruTag(g) || g
+    });
+  }).filter(Boolean);
+
+  if (yrFrom) mapped = mapped.filter(x => !x.year || parseInt(x.year) >= yrFrom);
+  if (yrTo) mapped = mapped.filter(x => !x.year || parseInt(x.year) <= yrTo);
+  if (isNovel) mapped = mapped.filter(x => x.category === 'Ранобэ');
+  else if (!isAnime && o.fn === 'NOVEL') mapped = mapped.filter(x => x.category === 'Манга');
+  if (isAnime) {
+    if (o.el) mapped = mapped.filter(x => !x.eps || x.eps < o.el);
+    if (o.eg) mapped = mapped.filter(x => x.eps > o.eg);
+  } else {
+    if (o.cl) mapped = mapped.filter(x => !x.eps || x.eps < o.cl);
+    if (o.cg) mapped = mapped.filter(x => x.eps > o.cg);
+  }
+  return mapped;
+}
+
+// Фоллбэк каталога через официальный Shikimori GraphQL API + Jikan v4 + MangaDex + Kitsu (работает в РФ без VPN и с VPN)
 async function _shikiCatalogFallback(search, type, o = {}) {
   const isAnime = type === 'ANIME';
   try {
@@ -992,7 +1104,10 @@ async function _shikiCatalogFallback(search, type, o = {}) {
     }
     return await _shikiDirectOnly(search, type, o);
   } catch (gqlErr) {
-    const fbTasks = [_jikanCatalogRaw(search, type, o).catch(() => [])];
+    const fbTasks = [
+      _jikanCatalogRaw(search, type, o).catch(() => []),
+      _kitsuCatalogRaw(search, type, o).catch(() => [])
+    ];
     if (!isAnime && !o.idMal && !o.idMalIn) fbTasks.push(_mangadexCatalogRaw(search, o).catch(() => []));
     const fbLists = await Promise.all(fbTasks);
     let mapped = interleaveAndDedupCatalogLists(fbLists);
@@ -1024,9 +1139,12 @@ async function _shikiDirectOnly(search, type, o = {}, extSignal = null) {
   const gql = `query(${typeDefs}){${field}(${argPass}){id malId name russian english japanese synonyms franchise kind status score airedOn{year month day} releasedOn{year month day} isCensored genres{id name russian} description poster{originalUrl mainUrl} ${extraFields}}}`;
 
   const incAll = [...(o.genre || []), ...(o.tag || [])];
+  const excAll = [...(o.genreNot || []), ...(o.tagNot || [])];
   const hasShoujoAi = incAll.some(t => t === 'Shoujo Ai' || t === "Girls' Love" || t === 'Girls Love');
   const hasYuri = incAll.some(t => t === 'Yuri');
   const hasYaoi = incAll.some(t => t === 'Yaoi' || t === "Boys' Love" || t === 'Boys Love' || t === 'Shounen Ai');
+  const needsExactYuriYaoiCheck = hasShoujoAi || hasYuri || hasYaoi
+    || excAll.some(t => ['Shoujo Ai', "Girls' Love", 'Girls Love', 'Yuri', 'Yaoi', "Boys' Love", 'Boys Love', 'Shounen Ai'].includes(t));
   const queryHint = { queriedShoujoAi: hasShoujoAi, queriedYuri: hasYuri, queriedYaoi: hasYaoi };
   let optsList = [o];
   // Сёдзё-ай (129/73) и Юри (34/75) на Shikimori — отдельные жанры, НЕ смешиваем их!
@@ -1057,7 +1175,31 @@ async function _shikiDirectOnly(search, type, o = {}, extSignal = null) {
     return filteredList.map(d => mapShikimoriGraphQLNode(d, type, isNovel, queryHint));
   }));
   let mapped = lists.length === 1 ? lists[0] : interleaveAndDedupCatalogLists(lists);
-  if (!isAnime) await resolveSuspiciousShikiMangaGenres(mapped, extSignal);
+  // Не тормозим выдачу каталога манги массовыми REST-дозапросами: синхронно уточняем (с коротким лимитом 900мс) только при активных фильтрах Юри/Сёдзё-ай/Яой
+  if (!isAnime && mapped.length) {
+    for (const c of mapped) {
+      if (!c || !c._shikiSuspiciousYaoiOnly || !c.mal) continue;
+      const ep = SHK[c.category] || 'mangas';
+      const cachedGenres = _shikiRestGenresCache.get(ep + ':' + c.mal);
+      if (Array.isArray(cachedGenres) && cachedGenres.length) {
+        const cleanRaw = cachedGenres.map(g => g.name).filter(Boolean);
+        const cleanRu = cachedGenres.map(g => g.russian || RU[g.name] || ruTag(g.name) || g.name).filter(Boolean);
+        if (cleanRaw.length) { c.rawGenres = cleanRaw; c.rawTags = cleanRaw; }
+        if (cleanRu.length) {
+          c.tags = (typeof KirokuEngine !== 'undefined' && KirokuEngine.sanitizeSuspiciousShikiTags)
+            ? KirokuEngine.sanitizeSuspiciousShikiTags(c.tags, cleanRu)
+            : cleanRu;
+        }
+        c._shikiSuspiciousYaoiOnly = false;
+      }
+    }
+    if (needsExactYuriYaoiCheck) {
+      await Promise.race([
+        resolveSuspiciousShikiMangaGenres(mapped, extSignal).catch(() => mapped),
+        new Promise(res => setTimeout(res, 900))
+      ]);
+    }
+  }
   if (isAnime) {
     if (o.el) mapped = mapped.filter(x => !x.eps || x.eps < o.el);
     if (o.eg) mapped = mapped.filter(x => x.eps > o.eg);
@@ -4738,31 +4880,87 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
           resolveRuSearchPlan(q, 'MANGA', allBase, signal).catch(() => null)
         ])
       : [null, null];
-    const primaryAnime = () => (q
-      ? Promise.all([
-          !isAniListBlockedNow() ? _anilistDirectOnly(q, 'ANIME', { ...allBase, _ruPlan: ruPlanAnime }, signal).catch(() => []) : Promise.resolve([]),
-          (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) ? _shikiDirectOnly(q, 'ANIME', allBase, signal).catch(() => []) : Promise.resolve([])
-        ]).then(lists => interleaveAndDedupCatalogLists(lists))
-      : (!isAniListBlockedNow()
-          ? _anilistDirectOnly(null, 'ANIME', allBase, signal)
-              .then(res => (res && res.length) ? res : _shikiDirectOnly('', 'ANIME', allBase, signal))
-          : _shikiDirectOnly('', 'ANIME', allBase, signal)
-        )
-    ).catch(() => []);
-    const primaryManga = () => (q
-      ? Promise.all([
-          !isAniListBlockedNow() ? _anilistDirectOnly(q, 'MANGA', { ...allBase, _ruPlan: ruPlanManga }, signal).catch(() => []) : Promise.resolve([]),
-          (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) ? _shikiDirectOnly(q, 'MANGA', allBase, signal).catch(() => []) : Promise.resolve([])
-        ]).then(lists => interleaveAndDedupCatalogLists(lists))
-      : (!isAniListBlockedNow()
-          ? _anilistDirectOnly(null, 'MANGA', allBase, signal)
-              .then(res => (res && res.length) ? res : _shikiDirectOnly('', 'MANGA', allBase, signal))
-          : _shikiDirectOnly('', 'MANGA', allBase, signal)
-        )
-    ).catch(() => []);
+    const fetchAllCategoryMedia = async (mType, ruPlan) => {
+      if (q) {
+        const qTasks = [];
+        if (!isAniListBlockedNow()) {
+          qTasks.push(_anilistDirectOnly(q, mType, { ...allBase, _ruPlan: ruPlan }, signal).catch(() => []));
+        }
+        if (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) {
+          qTasks.push(_shikiDirectOnly(q, mType, allBase, signal).catch(() => []));
+        }
+        if (mType === 'MANGA') {
+          qTasks.push(_mangadexCatalogRaw(ruPlan?.bestEnQuery || q, allBase).catch(() => []));
+        }
+        let mergedQ = interleaveAndDedupCatalogLists(await Promise.all(qTasks)).filter(verifyCatalogItemMatchesFilters);
+        if (mergedQ.length < 4 && !(signal && signal.aborted)) {
+          const enQ = (hasRu(q) ? ruPlan?.bestEnQuery : q) || '';
+          const fbQ = await Promise.all([
+            enQ ? _jikanCatalogRaw(enQ, mType, allBase).catch(() => []) : Promise.resolve([]),
+            enQ ? _kitsuCatalogRaw(enQ, mType, allBase, signal).catch(() => []) : Promise.resolve([])
+          ]);
+          mergedQ = interleaveAndDedupCatalogLists([mergedQ, ...fbQ]).filter(verifyCatalogItemMatchesFilters);
+        }
+        return mergedQ;
+      }
+
+      const allSources = [];
+      if (!isAniListBlockedNow()) {
+        allSources.push({
+          name: 'AniList',
+          timeoutMs: 2800,
+          run: sig => _anilistDirectOnly(null, mType, allBase, sig)
+        });
+      }
+      if (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) {
+        allSources.push({
+          name: 'Shikimori',
+          timeoutMs: 3000,
+          run: sig => _shikiDirectOnly('', mType, allBase, sig)
+        });
+      }
+      if (mType === 'MANGA') {
+        allSources.push({
+          name: 'MangaDex',
+          timeoutMs: 2800,
+          run: () => _mangadexCatalogRaw('', allBase)
+        });
+      }
+      allSources.push({
+        name: 'Jikan',
+        timeoutMs: 2800,
+        run: () => _jikanCatalogRaw('', mType, allBase)
+      });
+      allSources.push({
+        name: 'Kitsu',
+        timeoutMs: 2800,
+        run: sig => _kitsuCatalogRaw('', mType, allBase, sig)
+      });
+
+      if (typeof window !== 'undefined' && window.KirokuEngine && window.KirokuEngine.runPrimaryFirstWaterfall) {
+        const wf = await window.KirokuEngine.runPrimaryFirstWaterfall(allSources, {
+          minEnough: 6,
+          filterFn: verifyCatalogItemMatchesFilters,
+          dedupFn: interleaveAndDedupCatalogLists,
+          signal,
+          hedgeDelayMs: 550,
+          parallelFallbacks: true
+        });
+        return Array.isArray(wf?.items) ? wf.items : [];
+      }
+      for (const s of allSources) {
+        if (signal && signal.aborted) break;
+        try {
+          const part = (await s.run(signal)).filter(verifyCatalogItemMatchesFilters);
+          if (part.length) return part;
+        } catch (e) {}
+      }
+      return [];
+    };
+
     const [aRes, mRes, fRes, sRes] = await Promise.all([
-      primaryAnime(),
-      primaryManga(),
+      fetchAllCategoryMedia('ANIME', ruPlanAnime).catch(() => []),
+      fetchAllCategoryMedia('MANGA', ruPlanManga).catch(() => []),
       cgFetchSingleVideo('movie', effPage, q, mode).catch(() => []),
       cgFetchSingleVideo('tv', effPage, q, mode).catch(() => [])
     ]);
@@ -4888,8 +5086,11 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     const baseLists = await Promise.all(searchTasks);
     let mergedSearch = interleaveAndDedupCatalogLists([cachedHits, ...baseLists]).filter(verifyCatalogItemMatchesFilters);
     if (mergedSearch.length < 8 && !(signal && signal.aborted) && resolvedEnQ) {
-      const jikanList = await _jikanCatalogRaw(resolvedEnQ, mType, { ...o, per: Math.min(16, o.per || 16) }).catch(() => []);
-      mergedSearch = interleaveAndDedupCatalogLists([mergedSearch, jikanList]).filter(verifyCatalogItemMatchesFilters);
+      const fbSearchLists = await Promise.all([
+        _jikanCatalogRaw(resolvedEnQ, mType, { ...o, per: Math.min(16, o.per || 16) }).catch(() => []),
+        _kitsuCatalogRaw(resolvedEnQ, mType, { ...o, per: Math.min(16, o.per || 16) }, signal).catch(() => [])
+      ]);
+      mergedSearch = interleaveAndDedupCatalogLists([mergedSearch, ...fbSearchLists]).filter(verifyCatalogItemMatchesFilters);
     }
     if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.rankCatalogSearchResults === 'function') {
       mergedSearch = KirokuEngine.rankCatalogSearchResults(mergedSearch, q, ruPlan);
@@ -4903,14 +5104,14 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
   if (!isAniListBlockedNow() && !o.doujin) {
     sources.push({
       name: 'AniList',
-      timeoutMs: 3600,
+      timeoutMs: 3000,
       run: sig => _anilistDirectOnly(q || null, mType, o, sig)
     });
   }
   if (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) {
     sources.push({
       name: 'Shikimori',
-      timeoutMs: 3600,
+      timeoutMs: 3200,
       run: sig => _shikiDirectOnly(q || '', mType, o, sig)
     });
   }
@@ -4918,14 +5119,19 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     if (mType === 'MANGA') {
       sources.push({
         name: 'MangaDex',
-        timeoutMs: 3200,
+        timeoutMs: 2800,
         run: () => _mangadexCatalogRaw(q || '', { ...o, per: Math.min(20, o.per || 20) })
       });
     }
     sources.push({
       name: 'Jikan',
-      timeoutMs: 3000,
+      timeoutMs: 2800,
       run: () => _jikanCatalogRaw(q || '', mType, { ...o, per: Math.min(20, o.per || 20) })
+    });
+    sources.push({
+      name: 'Kitsu',
+      timeoutMs: 2800,
+      run: sig => _kitsuCatalogRaw(q || '', mType, { ...o, per: Math.min(20, o.per || 20) }, sig)
     });
   } else if (sources.length > 1) {
     sources.length = 1;
@@ -4938,8 +5144,9 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
       filterFn: optsOverride ? null : verifyCatalogItemMatchesFilters,
       dedupFn: interleaveAndDedupCatalogLists,
       signal,
-      timeoutMs: 3600,
-      hedgeDelayMs: optsOverride?.primaryOnly ? 0 : 900
+      timeoutMs: 3200,
+      hedgeDelayMs: optsOverride?.primaryOnly ? 0 : 600,
+      parallelFallbacks: !optsOverride?.primaryOnly
     });
     const wfItems = Array.isArray(wf?.items) ? wf.items : [];
     merged = cachedHits.length ? interleaveAndDedupCatalogLists([cachedHits, wfItems]) : wfItems;

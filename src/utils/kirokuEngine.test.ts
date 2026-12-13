@@ -3430,5 +3430,88 @@ test('mapKitsuRelationshipsToEdges and mapKitsuCharactersToCharItems normalize K
   assert.equal(kChars[1].role, 'SUP');
 });
 
+test('mapKitsuCatalogNodeToCard normalizes Kitsu anime, manga, manhwa, and novel catalog nodes', () => {
+  const animeCard = KirokuEngine.mapKitsuCatalogNodeToCard({
+    id: '11',
+    type: 'anime',
+    attributes: {
+      slug: 'naruto',
+      canonicalTitle: 'Naruto',
+      titles: { en: 'Naruto', en_jp: 'Naruto', ja_jp: 'ナルト' },
+      subtype: 'TV',
+      status: 'finished',
+      episodeCount: 220,
+      episodeLength: 23,
+      averageRating: '79.5',
+      startDate: '2002-10-03',
+      endDate: '2007-02-08',
+      posterImage: { large: 'https://media.kitsu.io/anime/poster_images/11/large.jpg' },
+      youtubeVideoId: 'abc123'
+    }
+  }, 'ANIME', { genres: ['Action', 'Adventure'] });
+  assert.ok(animeCard);
+  assert.equal(animeCard.category, 'Аниме');
+  assert.equal(animeCard.format, 'TV');
+  assert.equal(animeCard.eps, 220);
+  assert.equal(animeCard.dur, 23);
+  assert.equal(animeCard.ext, '8.0');
+  assert.equal(animeCard.src, 'Kitsu');
+  assert.equal(animeCard.kitsuId, 11);
+  assert.equal(KirokuEngine.isManualTitleItem(animeCard), false);
+
+  const novelCard = KirokuEngine.mapKitsuCatalogNodeToCard({
+    id: '2500',
+    type: 'manga',
+    attributes: {
+      canonicalTitle: 'Overlord',
+      subtype: 'novel',
+      status: 'current',
+      volumeCount: 16,
+      chapterCount: 120,
+      averageRating: '85.2'
+    }
+  }, 'MANGA');
+  assert.ok(novelCard);
+  assert.equal(novelCard.category, 'Ранобэ');
+  assert.equal(novelCard.format, 'NOVEL');
+  assert.equal(novelCard.ongoing, true);
+
+  const manhwaCard = KirokuEngine.mapKitsuCatalogNodeToCard({
+    id: '9001',
+    type: 'manga',
+    attributes: {
+      canonicalTitle: 'Solo Leveling',
+      subtype: 'manhwa',
+      ageRating: 'R18'
+    }
+  }, 'MANGA');
+  assert.ok(manhwaCard);
+  assert.equal(manhwaCard.category, 'Манга');
+  assert.equal(manhwaCard.subKind, 'Манхва');
+  assert.equal(manhwaCard.isAdult, true);
+});
+
+test('runPrimaryFirstWaterfall runs fallback sources concurrently when parallelFallbacks is true', async () => {
+  const started: string[] = [];
+  const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
+  const t0 = Date.now();
+  const res = await KirokuEngine.runPrimaryFirstWaterfall(
+    [
+      { name: 'Primary', timeoutMs: 200, run: async () => { started.push('Primary'); throw new Error('down'); } },
+      { name: 'Secondary', timeoutMs: 200, run: async () => { started.push('Secondary'); return []; } },
+      { name: 'FallbackA', timeoutMs: 500, run: async () => { started.push('FallbackA'); await delay(60); return [{ id: 1, title: 'FA' }]; } },
+      { name: 'FallbackB', timeoutMs: 500, run: async () => { started.push('FallbackB'); await delay(60); return [{ id: 2, title: 'FB' }]; } },
+      { name: 'FallbackC', timeoutMs: 500, run: async () => { started.push('FallbackC'); await delay(60); return [{ id: 3, title: 'FC' }]; } }
+    ],
+    { minEnough: 12, hedgeDelayMs: 20, parallelFallbacks: true }
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(res.items.length, 3);
+  assert.deepEqual(res.usedSources, ['FallbackA', 'FallbackB', 'FallbackC']);
+  assert.equal(started.includes('FallbackA') && started.includes('FallbackB') && started.includes('FallbackC'), true);
+  assert.ok(elapsed < 160, `Expected parallel fallbacks to finish fast, took ${elapsed}ms`);
+});
+
+
 
 

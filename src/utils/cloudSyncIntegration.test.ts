@@ -1731,8 +1731,15 @@ test('Integration (B10): Storage 403/quota preserves local base64 safely, and ex
       metadata: { creationTime: '2025-01-01T00:00:00.000Z' },
       getIdToken: async () => 'tok',
     });
-    // Wait for scheduled 1500ms background legacy media migration
-    await new Promise(r => setTimeout(r, 1750));
+    // Wait for the migrated URL in the committed chunk, not just the upload.
+    const deadline = Date.now() + 10000;
+    while (true) {
+      const url = String(h.sandbox.items[0]?.poster || '');
+      const payload = h.getServerDoc(`prof_col_${uid}_0`)?.payloadJson;
+      if (url.startsWith('https://firebasestorage.googleapis.com/') && payload?.includes(url)) break;
+      assert.ok(Date.now() < deadline, 'Migrated poster URL missing from Firestore');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
     const chunkAfterMigrate = h.getServerDoc(`prof_col_${uid}_0`);
     assert.ok(chunkAfterMigrate?.payloadJson);
     assert.equal(String(chunkAfterMigrate.payloadJson).includes('data:image/'), false);

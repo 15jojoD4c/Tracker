@@ -7560,30 +7560,16 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const atUrl = `https://api.animethemes.moe/anime?filter[has]=resources&filter[site]=MyAnimeList&filter[external_id]=${encodeURIComponent(malId)}&include=animethemes.animethemeentries.videos.audio,animethemes.song.artists`;
     const fetchAnimeThemes = async () => {
       const cb = window._hostCircuitBreaker;
-      if (!window._animeThemesCorsBlocked && (!cb || cb.canTry('api.animethemes.moe'))) {
+      if (!cb || cb.canTry('api.animethemes.moe')) {
         try {
           const d = await ruJson(atUrl, 3800);
           if (cb) cb.recordSuccess('api.animethemes.moe');
           return d;
         } catch (e) {
-          window._animeThemesCorsBlocked = true;
           if (cb) cb.recordFailure('api.animethemes.moe', { immediate: true, cooldownMs: 5 * 60 * 1000 });
         }
       }
-      if (cb && !cb.canTry('animethemes_proxies')) {
-        throw new Error('AnimeThemes proxies paused');
-      }
-      try {
-        const d = await Promise.any([
-          ruJson('https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(atUrl), 4500),
-          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(atUrl), 4500)
-        ]);
-        if (cb) cb.recordSuccess('animethemes_proxies');
-        return d;
-      } catch (e) {
-        if (cb) cb.recordFailure('animethemes_proxies', { immediate: true, cooldownMs: 4 * 60 * 1000 });
-        throw e;
-      }
+      return fetchPublicJson('themes', atUrl, 4500, data => Array.isArray(data?.anime));
     };
     fetchAnimeThemes()
       .then(j => {

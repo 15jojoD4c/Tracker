@@ -129,7 +129,7 @@ async function resolveRuSearchPlan(qStr, type, o = {}, extSignal = null) {
       const qSh = isAnime
         ? 'query($s:String,$c:Boolean,$k:AnimeKindString){animes(search:$s,limit:12,censored:$c,kind:$k){id malId name russian english synonyms kind score franchise}}'
         : 'query($s:String,$c:Boolean,$k:MangaKindString){mangas(search:$s,limit:12,censored:$c,kind:$k){id malId name russian english synonyms kind score franchise}}';
-      const dSh = await shikiGraphQL(qSh, { s: rawQ, c: o.ad === false, k: shikiKind }, extSignal);
+      const dSh = await shikiGraphQL(qSh, { s: rawQ, c: o.ad === false, k: shikiKind }, extSignal, 4500, { priority: 'high' });
       const rawNodes = Array.isArray(dSh?.[field]) ? dSh[field] : [];
       if (rawNodes.length) {
         if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.rankShikimoriRuCandidates === 'function') {
@@ -841,7 +841,7 @@ async function _jikanCatalogRaw(search, type, o = {}) {
     p.set('sort', sortVal === 'POPULARITY_DESC' ? 'asc' : 'desc');
   }
 
-  const jResp = await _jikanJson(`https://api.jikan.moe/v4/${jEp}?${p.toString()}`, 6000);
+  const jResp = await _jikanJson(`https://api.jikan.moe/v4/${jEp}?${p.toString()}`, 6000, { priority: search ? 'high' : 'normal' });
   let mapped = (Array.isArray(jResp?.data) ? jResp.data : []).map(x => mapJikanNode(x, isAnime, isNovel));
   if (isNovel) mapped = mapped.filter(x => x.category === 'Ранобэ');
   else if (!isAnime && o.fn === 'NOVEL') mapped = mapped.filter(x => x.category === 'Манга');
@@ -978,7 +978,7 @@ async function _mangadexCatalogRaw(search, o = {}) {
   else if (sortVal === 'START_DATE_DESC') p.set('order[year]', 'desc');
   else p.set('order[followedCount]', 'desc');
 
-  const jResp = await _mangadexJson(`https://api.mangadex.org/manga?${p.toString()}`, 6500);
+  const jResp = await _mangadexJson(`https://api.mangadex.org/manga?${p.toString()}`, 6500, { priority: search ? 'high' : 'normal' });
   let mapped = (Array.isArray(jResp?.data) ? jResp.data : []).map(d => mapMangaDexNode(d, isNovel));
   if (yrFrom) mapped = mapped.filter(x => !x.year || parseInt(x.year) >= yrFrom);
   if (yrTo) mapped = mapped.filter(x => !x.year || parseInt(x.year) <= yrTo);
@@ -1162,7 +1162,7 @@ async function _shikiDirectOnly(search, type, o = {}, extSignal = null) {
 
   const lists = await Promise.all(optsList.map(async optItem => {
     const vars = buildShikiGraphQLVars(search, type, optItem);
-    const data = await shikiGraphQL(gql, vars, extSignal);
+    const data = await shikiGraphQL(gql, vars, extSignal, 4500, { priority: search ? 'high' : 'normal' });
     const list = data?.[field];
     if (!Array.isArray(list)) return [];
     const filteredList = (hasShoujoAi !== hasYuri && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.classifyShikimoriYuriSubtype === 'function')
@@ -4312,8 +4312,8 @@ async function searchCatalogCreators(q, g, signal = null) {
       try {
         const out = [];
         const [pRes, stRes] = await Promise.all([
-          shiki(`/api/people/search?search=${encodeURIComponent(cleanQ)}`).catch(() => []),
-          shiki(`/api/studios?search=${encodeURIComponent(cleanQ)}`).catch(() => [])
+          shiki(`/api/people/search?search=${encodeURIComponent(cleanQ)}`, { priority: 'high' }).catch(() => []),
+          shiki(`/api/studios?search=${encodeURIComponent(cleanQ)}`, { priority: 'high' }).catch(() => [])
         ]);
         if (Array.isArray(pRes)) {
           pRes.slice(0, 3).forEach(p => {

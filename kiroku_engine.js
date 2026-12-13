@@ -9529,6 +9529,373 @@
     return out;
   }
 
+  function _mapShikiKindToFormat(kind, isRelAnime) {
+    const lk = String(kind || '').trim().toLowerCase();
+    if (lk === 'movie' || lk === 'фильм') return 'MOVIE';
+    if (lk === 'tv' || lk === 'tv сериал' || lk === 'tv-сериал' || lk === 'сериал') return 'TV';
+    if (lk === 'ova') return 'OVA';
+    if (lk === 'ona') return 'ONA';
+    if (lk === 'special' || lk === 'tv_special' || lk === 'спецвыпуск' || lk === 'спешл') return 'SPECIAL';
+    if (lk === 'light_novel' || lk === 'novel' || lk === 'ранобэ') return 'NOVEL';
+    if (lk === 'one_shot' || lk === 'ваншот') return 'ONE_SHOT';
+    return isRelAnime ? 'TV' : 'MANGA';
+  }
+
+  function _normalizeShikiRestImgUrl(rawUrl, fallbackHost = 'https://shikimori.io') {
+    const s = String(rawUrl || '').trim();
+    if (!s || /missing_/i.test(s) || /\/assets\/globals\//i.test(s)) return '';
+    if (/^https?:\/\//i.test(s)) return s;
+    if (s.startsWith('//')) return 'https:' + s;
+    return s.startsWith('/') ? (fallbackHost + s) : (fallbackHost + '/' + s);
+  }
+
+  function mapShikimoriRestRelatedToEdges(relatedList, opts = {}) {
+    if (!Array.isArray(relatedList)) return [];
+    const REL_MAP = {
+      prequel: 'PREQUEL',
+      sequel: 'SEQUEL',
+      'side story': 'SIDE_STORY',
+      side_story: 'SIDE_STORY',
+      adaptation: 'ADAPTATION',
+      'alternative version': 'ALTERNATIVE',
+      'alternative setting': 'ALTERNATIVE',
+      alternative: 'ALTERNATIVE',
+      summary: 'SUMMARY',
+      'parent story': 'PARENT',
+      parent_story: 'PARENT',
+      'spin-off': 'SPIN_OFF',
+      spin_off: 'SPIN_OFF',
+      character: 'CHARACTER',
+      other: 'OTHER'
+    };
+    const isPromoKind = k => ['pv', 'cm', 'music'].includes(String(k || '').trim().toLowerCase());
+    const out = [];
+    for (const rel of relatedList) {
+      if (!rel || typeof rel !== 'object') continue;
+      const isRelAnime = Boolean(rel.anime);
+      const obj = rel.anime || rel.manga;
+      if (!obj || isPromoKind(obj.kind)) continue;
+      const malId = Number(obj.malId || obj.myanimelist_id || obj.id) || 0;
+      const rus = String(obj.russian || '').trim();
+      const rom = String(obj.name || '').trim();
+      if (!malId && !rus && !rom) continue;
+      const rawDate = String(obj.aired_on || obj.released_on || '').trim();
+      const yr = /^\d{4}/.test(rawDate) ? Number(rawDate.slice(0, 4)) : (Number(obj.airedOn?.year) || 0);
+      const rawImg = obj.image?.original || obj.image?.preview || obj.poster?.mainUrl || '';
+      const posterUrl = _normalizeShikiRestImgUrl(rawImg, opts.host || 'https://shikimori.io');
+      const rk = REL_MAP[String(rel.relation || rel.relationKind || '').trim().toLowerCase()] || 'OTHER';
+      out.push({
+        relationType: rk,
+        node: {
+          id: 0,
+          idMal: malId,
+          title: {
+            russian: rus,
+            english: rus || rom,
+            romaji: rom
+          },
+          format: _mapShikiKindToFormat(obj.kind, isRelAnime),
+          type: isRelAnime ? 'ANIME' : 'MANGA',
+          coverImage: { large: posterUrl },
+          startDate: yr > 0 ? { year: yr } : null,
+          averageScore: obj.score ? Math.round(Number(obj.score) * 10) : 0
+        }
+      });
+    }
+    return out;
+  }
+
+  function mapShikimoriRestFranchiseToEdges(franchiseData, opts = {}) {
+    const nodes = Array.isArray(franchiseData?.nodes) ? franchiseData.nodes : [];
+    if (!nodes.length) return [];
+    const currentId = Number(opts.currentMalId || franchiseData?.current_id || 0);
+    const defaultType = String(opts.defaultType || 'ANIME').trim().toUpperCase() === 'MANGA' ? 'MANGA' : 'ANIME';
+    const isPromoKind = k => ['pv', 'cm', 'music'].includes(String(k || '').trim().toLowerCase());
+    const relByTargetId = new Map();
+    const REL_MAP = {
+      prequel: 'PREQUEL',
+      sequel: 'SEQUEL',
+      side_story: 'SIDE_STORY',
+      adaptation: 'ADAPTATION',
+      alternative_version: 'ALTERNATIVE',
+      alternative_setting: 'ALTERNATIVE',
+      summary: 'SUMMARY',
+      parent_story: 'PARENT',
+      spin_off: 'SPIN_OFF',
+      character: 'CHARACTER',
+      other: 'OTHER'
+    };
+    for (const link of (Array.isArray(franchiseData?.links) ? franchiseData.links : [])) {
+      if (!link || !currentId) continue;
+      if (Number(link.source_id) === currentId && Number(link.target_id) > 0) {
+        const mapped = REL_MAP[String(link.relation || '').trim().toLowerCase()];
+        if (mapped) relByTargetId.set(Number(link.target_id), mapped);
+      }
+    }
+
+    const out = [];
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object' || isPromoKind(node.kind)) continue;
+      const nid = Number(node.id) || 0;
+      const urlStr = String(node.url || '').toLowerCase();
+      const isMangaUrl = /\/mangas\/|\/ranobe\//.test(urlStr);
+      const isAnimeUrl = /\/animes\//.test(urlStr);
+      const isRelAnime = isAnimeUrl ? true : (isMangaUrl ? false : defaultType === 'ANIME');
+      const rawTitle = String(node.name || '').trim();
+      if (!rawTitle && !nid) continue;
+      const hasCyr = /[а-яё]/i.test(rawTitle);
+      const yr = Number(node.year) || 0;
+      const posterUrl = _normalizeShikiRestImgUrl(node.image_url, opts.host || 'https://shikimori.io');
+      out.push({
+        relationType: relByTargetId.get(nid) || 'FRANCHISE_PART',
+        node: {
+          id: 0,
+          idMal: nid,
+          title: {
+            russian: hasCyr ? rawTitle : '',
+            english: rawTitle,
+            romaji: hasCyr ? '' : rawTitle
+          },
+          format: _mapShikiKindToFormat(node.kind, isRelAnime),
+          type: isRelAnime ? 'ANIME' : 'MANGA',
+          coverImage: { large: posterUrl },
+          startDate: yr > 0 ? { year: yr } : null,
+          averageScore: 0
+        }
+      });
+    }
+    return out;
+  }
+
+  function mapJikanRelationsToEdges(jikanData) {
+    const groups = Array.isArray(jikanData)
+      ? jikanData
+      : (Array.isArray(jikanData?.data) ? jikanData.data : []);
+    if (!groups.length) return [];
+    const REL_MAP = {
+      prequel: 'PREQUEL',
+      sequel: 'SEQUEL',
+      'side story': 'SIDE_STORY',
+      adaptation: 'ADAPTATION',
+      'alternative version': 'ALTERNATIVE',
+      'alternative setting': 'ALTERNATIVE',
+      summary: 'SUMMARY',
+      'parent story': 'PARENT',
+      'spin-off': 'SPIN_OFF',
+      character: 'CHARACTER',
+      other: 'OTHER'
+    };
+    const out = [];
+    for (const grp of groups) {
+      if (!grp || typeof grp !== 'object') continue;
+      const rk = REL_MAP[String(grp.relation || '').trim().toLowerCase()] || 'OTHER';
+      for (const entry of (Array.isArray(grp.entry) ? grp.entry : [])) {
+        if (!entry || !entry.name) continue;
+        const isAnime = String(entry.type || '').trim().toLowerCase() !== 'manga';
+        out.push({
+          relationType: rk,
+          node: {
+            id: 0,
+            idMal: Number(entry.mal_id) || 0,
+            title: {
+              russian: '',
+              english: String(entry.name).trim(),
+              romaji: String(entry.name).trim()
+            },
+            format: isAnime ? 'TV' : 'MANGA',
+            type: isAnime ? 'ANIME' : 'MANGA',
+            coverImage: { large: '' },
+            startDate: null,
+            averageScore: 0
+          }
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * @param {any[]} rolesList
+   * @param {Map<string, any>|null} [jikanMap]
+   * @param {Record<string, any>} [opts]
+   */
+  function mapShikimoriRestRolesToCharItems(rolesList, jikanMap, opts = {}) {
+    if (!Array.isArray(rolesList)) return [];
+    const normFn = typeof opts.normFn === 'function' ? opts.normFn : (s => String(s || '').toLowerCase().replace(/[^a-z0-9а-яё]+/g, ''));
+    const validPosterFn = typeof opts.validPosterFn === 'function' ? opts.validPosterFn : (u => Boolean(u));
+    const maxItems = Number(opts.maxItems) > 0 ? Number(opts.maxItems) : 80;
+    const jMap = jikanMap instanceof Map ? jikanMap : null;
+    const charEntries = [];
+    for (const r of rolesList) {
+      if (!r || !r.character) continue;
+      const ch = r.character;
+      const en = String(ch.name || '').trim();
+      const ru = String(ch.russian || '').trim();
+      if (!en && !ru) continue;
+      const roleTokens = [...(Array.isArray(r.roles) ? r.roles : []), ...(Array.isArray(r.roles_russian) ? r.roles_russian : [])];
+      const isMain = roleTokens.some(tok => /main|главн/i.test(String(tok || '')));
+      const jHit = jMap ? jMap.get(normFn(en || ru)) : null;
+      const rawImg = ch.image?.original || ch.image?.preview || '';
+      const shImg = _normalizeShikiRestImgUrl(rawImg, opts.host || 'https://shikimori.io');
+      charEntries.push({
+        name: ru || en,
+        enName: en || ru,
+        role: isMain ? 'MAIN' : 'SUP',
+        img: (shImg && validPosterFn(shImg)) ? shImg : (jHit?.img || ''),
+        vaName: jHit?.vaName || '',
+        vaImg: jHit?.vaImg || '',
+        isLiveActor: false,
+        shikiCharId: Number(ch.id) || 0,
+        malCharId: Number(jHit?.malCharId) || 0,
+        _favs: Number(jHit?.favorites) || 0
+      });
+    }
+    charEntries.sort((a, b) => {
+      const am = a.role === 'MAIN' ? 0 : 1;
+      const bm = b.role === 'MAIN' ? 0 : 1;
+      if (am !== bm) return am - bm;
+      return b._favs - a._favs;
+    });
+    return charEntries.slice(0, maxItems).map(({ _favs, ...rest }) => rest);
+  }
+
+  /**
+   * @param {Record<string, any>|null} kitsuRelJson
+   * @param {Record<string, any>} [opts]
+   */
+  function mapKitsuRelationshipsToEdges(kitsuRelJson, opts = {}) {
+    const dataArr = Array.isArray(kitsuRelJson?.data) ? kitsuRelJson.data : [];
+    const incArr = Array.isArray(kitsuRelJson?.included) ? kitsuRelJson.included : [];
+    if (!dataArr.length || !incArr.length) return [];
+
+    const incByKey = new Map();
+    for (const item of incArr) {
+      if (!item || !item.id || !item.type) continue;
+      incByKey.set(`${String(item.type).toLowerCase()}:${String(item.id)}`, item);
+    }
+
+    const REL_MAP = {
+      prequel: 'PREQUEL',
+      sequel: 'SEQUEL',
+      side_story: 'SIDE_STORY',
+      adaptation: 'ADAPTATION',
+      alternative_setting: 'ALTERNATIVE',
+      alternative_version: 'ALTERNATIVE',
+      summary: 'SUMMARY',
+      parent_story: 'PARENT',
+      full_story: 'PARENT',
+      spinoff: 'SPIN_OFF',
+      spin_off: 'SPIN_OFF',
+      character: 'CHARACTER',
+      other: 'OTHER'
+    };
+
+    const out = [];
+    for (const rel of dataArr) {
+      const dst = rel?.relationships?.destination?.data;
+      if (!dst?.id || !dst?.type) continue;
+      const dstType = String(dst.type).toLowerCase();
+      if (dstType !== 'anime' && dstType !== 'manga') continue;
+      const media = incByKey.get(`${dstType}:${String(dst.id)}`);
+      const attr = media?.attributes;
+      if (!attr) continue;
+      const subtypeLow = String(attr.subtype || '').trim().toLowerCase();
+      if (subtypeLow === 'music') continue;
+
+      const isRelAnime = dstType === 'anime';
+      const titleEn = String(attr.titles?.en || attr.canonicalTitle || attr.titles?.en_jp || '').trim();
+      const titleRom = String(attr.titles?.en_jp || attr.canonicalTitle || titleEn || '').trim();
+      if (!titleEn && !titleRom) continue;
+
+      const rawDate = String(attr.startDate || '').trim();
+      const yr = /^\d{4}/.test(rawDate) ? Number(rawDate.slice(0, 4)) : 0;
+      const poster = String(attr.posterImage?.medium || attr.posterImage?.large || attr.posterImage?.original || attr.posterImage?.small || '').trim();
+      const avg = Number(attr.averageRating);
+      const rk = opts.relationOverride || REL_MAP[String(rel?.attributes?.role || '').trim().toLowerCase()] || 'OTHER';
+
+      out.push({
+        relationType: rk,
+        kitsuId: Number(dst.id) || 0,
+        node: {
+          id: 0,
+          idMal: 0,
+          kitsuId: Number(dst.id) || 0,
+          title: {
+            russian: '',
+            english: titleEn || titleRom,
+            romaji: titleRom || titleEn
+          },
+          format: _mapShikiKindToFormat(subtypeLow, isRelAnime),
+          type: isRelAnime ? 'ANIME' : 'MANGA',
+          coverImage: { large: poster },
+          startDate: yr > 0 ? { year: yr } : null,
+          averageScore: Number.isFinite(avg) && avg > 0 ? Math.round(avg) : 0
+        }
+      });
+    }
+    return out;
+  }
+
+  /**
+   * @param {Record<string, any>|null} kitsuCharsJson
+   * @param {Map<string, any>|null} [jikanMap]
+   * @param {Record<string, any>} [opts]
+   */
+  function mapKitsuCharactersToCharItems(kitsuCharsJson, jikanMap, opts = {}) {
+    const dataArr = Array.isArray(kitsuCharsJson?.data) ? kitsuCharsJson.data : [];
+    const incArr = Array.isArray(kitsuCharsJson?.included) ? kitsuCharsJson.included : [];
+    if (!dataArr.length || !incArr.length) return [];
+
+    const normFn = typeof opts.normFn === 'function' ? opts.normFn : (s => String(s || '').toLowerCase().replace(/[^a-z0-9а-яё]+/g, ''));
+    const validPosterFn = typeof opts.validPosterFn === 'function' ? opts.validPosterFn : (u => Boolean(u));
+    const maxItems = Number(opts.maxItems) > 0 ? Number(opts.maxItems) : 80;
+    const jMap = jikanMap instanceof Map ? jikanMap : null;
+
+    const charById = new Map();
+    for (const ch of incArr) {
+      if (ch && ch.id && String(ch.type || '').toLowerCase() === 'characters') {
+        charById.set(String(ch.id), ch);
+      }
+    }
+
+    const out = [];
+    const seen = new Set();
+    for (const mc of dataArr) {
+      const cid = mc?.relationships?.character?.data?.id;
+      if (!cid || seen.has(String(cid))) continue;
+      const chObj = charById.get(String(cid));
+      const attr = chObj?.attributes;
+      if (!attr) continue;
+      const en = String(attr.canonicalName || attr.name || attr.names?.en || '').trim();
+      if (!en) continue;
+      seen.add(String(cid));
+
+      const isMain = String(mc?.attributes?.role || '').trim().toLowerCase() === 'main';
+      const jHit = jMap ? jMap.get(normFn(en)) : null;
+      const kImg = String(attr.image?.original || attr.image?.large || attr.image?.medium || '').trim();
+      out.push({
+        name: en,
+        enName: en,
+        role: isMain ? 'MAIN' : 'SUP',
+        img: (kImg && validPosterFn(kImg)) ? kImg : (jHit?.img || ''),
+        vaName: jHit?.vaName || '',
+        vaImg: jHit?.vaImg || '',
+        isLiveActor: false,
+        kitsuCharId: Number(cid) || 0,
+        malCharId: Number(jHit?.malCharId) || 0,
+        _favs: Number(jHit?.favorites) || 0
+      });
+    }
+
+    out.sort((a, b) => {
+      const am = a.role === 'MAIN' ? 0 : 1;
+      const bm = b.role === 'MAIN' ? 0 : 1;
+      if (am !== bm) return am - bm;
+      return b._favs - a._favs;
+    });
+    return out.slice(0, maxItems).map(({ _favs, ...rest }) => rest);
+  }
+
   function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
     const cleanFallback = String(fallbackUrl || 'https://github.com/Ueste/Kirokucho').trim().replace(/\/+$/, '');
     try {
@@ -11748,6 +12115,12 @@
     partitionFranchisePartsForModal,
     extractShikimoriFranchiseTargets,
     mergeFranchiseRelationEdges,
+    mapShikimoriRestRelatedToEdges,
+    mapShikimoriRestFranchiseToEdges,
+    mapJikanRelationsToEdges,
+    mapShikimoriRestRolesToCharItems,
+    mapKitsuRelationshipsToEdges,
+    mapKitsuCharactersToCharItems,
     resolveGithubRepoUrl,
     hasExternalCatalogIdPure,
     isItemEligibleForAutoCatalogLink,

@@ -3297,4 +3297,138 @@ test('mergeFranchiseRelationEdges merges full universe parts without collapsing 
   assert.equal(sbrManga?.node.id, 31706);
 });
 
+test('mapShikimoriRestRelatedToEdges and mapShikimoriRestFranchiseToEdges normalize REST fallback payloads cleanly', () => {
+  const restRelated = [
+    {
+      relation: 'Adaptation',
+      anime: null,
+      manga: {
+        id: 13,
+        name: 'One Piece',
+        russian: 'Ван-Пис',
+        kind: 'manga',
+        score: '9.2',
+        aired_on: '1997-07-22',
+        image: { original: '/system/mangas/original/13.jpg' }
+      }
+    },
+    {
+      relation: 'Side Story',
+      anime: {
+        id: 459,
+        name: 'One Piece Movie 01',
+        russian: 'Ван-Пис: Фильм 1',
+        kind: 'movie',
+        score: '7.1',
+        aired_on: '2000-03-04',
+        image: { original: '/system/animes/original/459.jpg' }
+      },
+      manga: null
+    },
+    {
+      relation: 'Other',
+      anime: { id: 999, name: 'Promo PV', kind: 'pv' },
+      manga: null
+    }
+  ];
+  const relEdges = KirokuEngine.mapShikimoriRestRelatedToEdges(restRelated);
+  assert.equal(relEdges.length, 2);
+  assert.equal(relEdges[0].relationType, 'ADAPTATION');
+  assert.equal(relEdges[0].node.type, 'MANGA');
+  assert.equal(relEdges[0].node.idMal, 13);
+  assert.equal(relEdges[0].node.title.russian, 'Ван-Пис');
+  assert.equal(relEdges[0].node.coverImage.large, 'https://shikimori.io/system/mangas/original/13.jpg');
+  assert.equal(relEdges[0].node.startDate.year, 1997);
+  assert.equal(relEdges[1].relationType, 'SIDE_STORY');
+  assert.equal(relEdges[1].node.format, 'MOVIE');
+
+  const frPayload = {
+    current_id: 21,
+    nodes: [
+      { id: 21, name: 'Ван-Пис', url: '//shikimori.io/animes/z21-one-piece', year: 1999, kind: 'TV Сериал', image_url: '/system/animes/preview/21.jpg' },
+      { id: 459, name: 'Ван-Пис: Фильм 1', url: '//shikimori.io/animes/459-movie', year: 2000, kind: 'Фильм', image_url: 'https://shikimori.io/assets/globals/missing_x96.jpg' },
+      { id: 13, name: 'One Piece', url: '//shikimori.io/mangas/z13-one-piece', year: 1997, kind: 'Манга', image_url: '/system/mangas/preview/13.jpg' }
+    ],
+    links: [
+      { source_id: 21, target_id: 459, relation: 'side_story' }
+    ]
+  };
+  const frEdges = KirokuEngine.mapShikimoriRestFranchiseToEdges(frPayload, { currentMalId: 21 });
+  assert.equal(frEdges.length, 3);
+  assert.equal(frEdges[1].relationType, 'SIDE_STORY');
+  assert.equal(frEdges[1].node.format, 'MOVIE');
+  assert.equal(frEdges[1].node.coverImage.large, '');
+  assert.equal(frEdges[2].node.type, 'MANGA');
+  assert.equal(frEdges[2].node.title.romaji, 'One Piece');
+});
+
+test('mapJikanRelationsToEdges and mapShikimoriRestRolesToCharItems handle Jikan & Shikimori REST character fallbacks', () => {
+  const jEdges = KirokuEngine.mapJikanRelationsToEdges({
+    data: [
+      { relation: 'Sequel', entry: [{ mal_id: 200, type: 'anime', name: 'Season 2' }] },
+      { relation: 'Adaptation', entry: [{ mal_id: 13, type: 'manga', name: 'Original Manga' }] }
+    ]
+  });
+  assert.equal(jEdges.length, 2);
+  assert.equal(jEdges[0].relationType, 'SEQUEL');
+  assert.equal(jEdges[0].node.type, 'ANIME');
+  assert.equal(jEdges[1].relationType, 'ADAPTATION');
+  assert.equal(jEdges[1].node.type, 'MANGA');
+
+  const jMap = new Map([
+    ['monkeydluffy', { img: 'https://jikan/luffy.jpg', vaName: 'Mayumi Tanaka', vaImg: 'https://jikan/va.jpg', malCharId: 40, favorites: 150000 }]
+  ]);
+  const chars = KirokuEngine.mapShikimoriRestRolesToCharItems([
+    { roles: ['Supporting'], character: { id: 2, name: 'Shanks', russian: 'Шанкс', image: { original: '/system/characters/2.jpg' } } },
+    { roles: ['Main'], character: { id: 1, name: 'Monkey D. Luffy', russian: 'Манки Д. Луффи', image: { original: '/assets/globals/missing_original.jpg' } } }
+  ], jMap);
+  assert.equal(chars.length, 2);
+  assert.equal(chars[0].name, 'Манки Д. Луффи');
+  assert.equal(chars[0].role, 'MAIN');
+  assert.equal(chars[0].vaName, 'Mayumi Tanaka');
+  assert.equal(chars[0].img, 'https://jikan/luffy.jpg');
+  assert.equal(chars[1].img, 'https://shikimori.io/system/characters/2.jpg');
+});
+
+test('mapKitsuRelationshipsToEdges and mapKitsuCharactersToCharItems normalize Kitsu JSON:API payloads cleanly', () => {
+  const kRelEdges = KirokuEngine.mapKitsuRelationshipsToEdges({
+    data: [
+      { id: '1', attributes: { role: 'sequel' }, relationships: { destination: { data: { id: '1555', type: 'anime' } } } },
+      { id: '2', attributes: { role: 'adaptation' }, relationships: { destination: { data: { id: '35', type: 'manga' } } } },
+      { id: '3', attributes: { role: 'spinoff' }, relationships: { destination: { data: { id: '405', type: 'anime' } } } }
+    ],
+    included: [
+      { id: '1555', type: 'anime', attributes: { canonicalTitle: 'Naruto: Shippuuden', subtype: 'TV', startDate: '2007-02-15', averageRating: '82.5', posterImage: { medium: 'https://kitsu/1555.jpg' } } },
+      { id: '35', type: 'manga', attributes: { canonicalTitle: 'Naruto', subtype: 'manga', startDate: '1999-09-21', averageRating: '80.1', posterImage: { medium: 'https://kitsu/35.jpg' } } },
+      { id: '405', type: 'anime', attributes: { canonicalTitle: 'Naruto Movie 1', subtype: 'movie', startDate: '2004-08-21', averageRating: '71.4' } }
+    ]
+  });
+  assert.equal(kRelEdges.length, 3);
+  assert.equal(kRelEdges[0].relationType, 'SEQUEL');
+  assert.equal(kRelEdges[0].node.type, 'ANIME');
+  assert.equal(kRelEdges[0].node.format, 'TV');
+  assert.equal(kRelEdges[0].node.startDate.year, 2007);
+  assert.equal(kRelEdges[0].node.averageScore, 83);
+  assert.equal(kRelEdges[1].relationType, 'ADAPTATION');
+  assert.equal(kRelEdges[1].node.type, 'MANGA');
+  assert.equal(kRelEdges[2].relationType, 'SPIN_OFF');
+  assert.equal(kRelEdges[2].node.format, 'MOVIE');
+
+  const kChars = KirokuEngine.mapKitsuCharactersToCharItems({
+    data: [
+      { attributes: { role: 'supporting' }, relationships: { character: { data: { id: '219', type: 'characters' } } } },
+      { attributes: { role: 'main' }, relationships: { character: { data: { id: '17', type: 'characters' } } } }
+    ],
+    included: [
+      { id: '219', type: 'characters', attributes: { canonicalName: 'Kakashi Hatake', image: { original: 'https://kitsu/kakashi.jpg' } } },
+      { id: '17', type: 'characters', attributes: { canonicalName: 'Naruto Uzumaki', image: { original: 'https://kitsu/naruto.jpg' } } }
+    ]
+  });
+  assert.equal(kChars.length, 2);
+  assert.equal(kChars[0].name, 'Naruto Uzumaki');
+  assert.equal(kChars[0].role, 'MAIN');
+  assert.equal(kChars[1].role, 'SUP');
+});
+
+
 

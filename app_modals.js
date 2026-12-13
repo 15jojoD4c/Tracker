@@ -475,6 +475,7 @@ async function shiki(path) {
           } catch (e) {
             lastErr = e;
             if (e?.status === 429 || /429/.test(e?.message || '')) break;
+            if (e?.status >= 400 && e?.status < 500 && e?.status !== 403) break;
           }
         }
         if (attempt === 0) {
@@ -484,17 +485,23 @@ async function shiki(path) {
         }
       }
     }
-    // Если прямой доступ к Shikimori заблокирован в РФ без VPN — пробуем через CORS-прокси
-    if (!lastErr || (lastErr.status !== 429)) {
+    const isDirectClientErr = lastErr?.status >= 400 && lastErr?.status < 500 && lastErr?.status !== 403 && lastErr?.status !== 429;
+    if (isDirectClientErr) throw lastErr;
+    // Если прямой доступ к Shikimori заблокирован в РФ без VPN — пробуем через CORS-прокси (с предохранителем от зависания)
+    const cb = typeof window !== 'undefined' ? window._hostCircuitBreaker : null;
+    if ((!lastErr || (lastErr.status !== 429)) && (!cb || cb.canTry('shiki_proxies'))) {
       try {
         const target = 'https://shikimori.one' + path;
         const pData = await Promise.any([
-          ruJson('https://corsproxy.io/?' + encodeURIComponent(target), 6000),
-          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(target), 6000)
+          ruJson('https://corsproxy.io/?' + encodeURIComponent(target), 3000),
+          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(target), 3000)
         ]);
+        if (cb) cb.recordSuccess('shiki_proxies');
         _shikiDirectBlockedUntil = Date.now() + 3 * 60 * 1000;
         return pData;
-      } catch (proxyErr) {}
+      } catch (proxyErr) {
+        if (cb) cb.recordFailure('shiki_proxies', { immediate: true, cooldownMs: 2 * 60 * 1000 });
+      }
     }
     throw lastErr || new Error('Shikimori REST error');
   });
@@ -506,11 +513,20 @@ function isShikiGraphQLBlockedNow() {
   return (_shikiGqlBlockedHosts.get('https://shikimori.io/api/graphql') || 0) > now
     && (_shikiGqlBlockedHosts.get('https://shikimori.one/api/graphql') || 0) > now;
 }
+function resetShikiGraphQLBlockCooldown() {
+  _shikiGqlBlockedHosts.clear();
+  _shikiDirectBlockedUntil = 0;
+  if (typeof window !== 'undefined' && window._hostCircuitBreaker && typeof window._hostCircuitBreaker.reset === 'function') {
+    window._hostCircuitBreaker.reset('shiki_proxies');
+  }
+}
+window.resetShikiGraphQLBlockCooldown = resetShikiGraphQLBlockCooldown;
 
-async function shikiGraphQL(query, variables = {}, extSignal = null) {
+async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs = 4500) {
   if (isShikiGraphQLBlockedNow()) {
     throw new Error('Shikimori GraphQL temporarily unavailable');
   }
+  const reqTimeout = Math.max(1500, Number(timeoutMs) || 4500);
   return _enqueueShiki(async () => {
     if (extSignal && extSignal.aborted) throw new Error('Aborted');
     const now = Date.now();
@@ -526,7 +542,7 @@ async function shikiGraphQL(query, variables = {}, extSignal = null) {
         const ctrl = new AbortController();
         const onExtAbort = () => ctrl.abort();
         if (extSignal) extSignal.addEventListener('abort', onExtAbort, { once: true });
-        const timer = setTimeout(() => ctrl.abort(), 4500);
+        const timer = setTimeout(() => ctrl.abort(), reqTimeout);
         try {
           const resp = await fetch(ep, {
             method: 'POST',
@@ -564,7 +580,7 @@ async function shikiGraphQL(query, variables = {}, extSignal = null) {
             throw e;
           } else {
             const isTimeout = e && e.name === 'AbortError';
-            const blockMs = ep.includes('shikimori.one') ? 5 * 60 * 1000 : (isTimeout ? 45 * 1000 : 2 * 60 * 1000);
+            const blockMs = isTimeout ? 45 * 1000 : (ep.includes('shikimori.one') ? 2 * 60 * 1000 : 90 * 1000);
             _shikiGqlBlockedHosts.set(ep, Date.now() + blockMs);
           }
         } finally {

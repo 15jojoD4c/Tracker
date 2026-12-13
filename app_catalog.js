@@ -274,7 +274,14 @@ function mapAniListMediaNode(m, type = 'ANIME') {
 
 let _anilistDirectBlockedUntil = 0;
 let _anilistRateLimitUntil = 0;
+let _anilistConsecutiveTimeouts = 0;
 const isAniListBlockedNow = () => Date.now() < Math.max(_anilistDirectBlockedUntil, _anilistRateLimitUntil);
+function resetAniListBlockCooldown() {
+  _anilistDirectBlockedUntil = 0;
+  _anilistRateLimitUntil = 0;
+  _anilistConsecutiveTimeouts = 0;
+}
+window.resetAniListBlockCooldown = resetAniListBlockCooldown;
 
 const _anilistQueue = [];
 let _anilistActiveCount = 0;
@@ -317,16 +324,19 @@ function _enqueueAnilist(fn, extSignal = null) {
   });
 }
 
-async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extSignal = null) {
+async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extSignal = null, opts = {}) {
   if (extSignal && extSignal.aborted) {
     const ab = new Error('Aborted');
     ab.name = 'AbortError';
     throw ab;
   }
-  if (isAniListBlockedNow()) {
+  const now = Date.now();
+  const isRateLimited = now < _anilistRateLimitUntil;
+  const isDirectBlocked = now < _anilistDirectBlockedUntil;
+  if (isRateLimited || (isDirectBlocked && !opts?.bypassDirectCooldown)) {
     const err = new Error('AniList unavailable (cached)');
     err.isAniListBlocked = true;
-    if (Date.now() < _anilistRateLimitUntil) err.isRateLimit = true;
+    if (isRateLimited) err.isRateLimit = true;
     throw err;
   }
 
@@ -355,9 +365,14 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
           ab.name = 'AbortError';
           throw ab;
         }
-        // Таймаут отдельного запроса не должен циклично блокировать поток каждые 20 секунд
         const isTimeout = netErr && netErr.name === 'AbortError';
-        _anilistDirectBlockedUntil = Date.now() + (isTimeout ? 5 * 60 * 1000 : 90 * 1000);
+        if (isTimeout) {
+          _anilistConsecutiveTimeouts += 1;
+          const cooldownMs = _anilistConsecutiveTimeouts >= 2 ? 90 * 1000 : 35 * 1000;
+          _anilistDirectBlockedUntil = Date.now() + cooldownMs;
+        } else {
+          _anilistDirectBlockedUntil = Date.now() + 90 * 1000;
+        }
         throw netErr;
       } finally {
         clearTimeout(timer);
@@ -370,11 +385,13 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
         throw err429;
       }
       if (!r.ok) {
-        if (r.status >= 500 || r.status === 403) _anilistDirectBlockedUntil = Date.now() + 2 * 60 * 1000;
+        if (r.status >= 500 || r.status === 403) _anilistDirectBlockedUntil = Date.now() + 90 * 1000;
         throw new Error('HTTP ' + r.status);
       }
       const j = await r.json();
       if (j.errors) throw new Error(j.errors[0].message);
+      _anilistConsecutiveTimeouts = 0;
+      _anilistDirectBlockedUntil = 0;
       return j;
     };
 

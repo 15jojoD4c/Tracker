@@ -3923,23 +3923,8 @@ window.startApp = function startApp() {
   if (_appStarted) return;
   _appStarted = true;
 
-  // Мгновенно показываем интерфейс из локального IndexedDB/localStorage БЕЗ дублирующего запуска запросов в Firestore
-  if (localStorage.getItem('useLocalMode') === '1') {
-    document.body.classList.remove('auth-checking');
-    startLocalMode();
-  } else {
-    const cachedUid = localStorage.getItem('lastCloudUid');
-    if (cachedUid && !user) {
-      document.body.classList.remove('auth-checking');
-      hydrateLocalSessionView({
-        uid: cachedUid,
-        email: localStorage.getItem('lastCloudEmail') || '',
-        displayName: localStorage.getItem('lastCloudName') || 'Моя коллекция',
-        photoURL: ''
-      });
-    }
-  }
-
+  // Дождаться onAuthStateChanged. Сохранённый UID сам по себе не подтверждает
+  // текущую сессию. При недоступности SDK действует штатный офлайн-обработчик.
   getRedirectResult(auth).catch(e => {
     if (e && e.code === 'auth/unauthorized-domain') {
       startLocalMode('Домен ' + location.hostname + ' не добавлен в Firebase Authorized Domains. Включён локальный режим.');

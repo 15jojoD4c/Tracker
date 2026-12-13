@@ -23,18 +23,74 @@
 <meta property="og:type" content="website">
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
-<style>html,body{background:#0a0b12;color:#f1f3f9;margin:0}html[data-theme=white],html[data-theme=white] body{background:#f4f6fb;color:#14161f}body.auth-checking > *{display:none!important}</style>
-<link rel="preload" href="./kiroku_engine.js?v=20261311" as="script">
-<link rel="preload" href="./app_core.js?v=20261311" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261311" as="script">
-<link rel="preload" href="./app_collection.js?v=20261311" as="script">
-<link rel="preload" href="./app_modals.js?v=20261311" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261311" as="script">
-<link rel="preload" href="./app.js?v=20261311" as="script">
-<link rel="stylesheet" href="./style.css?v=20261311">
-<link rel="stylesheet" href="./mobile.css?v=20261311" media="(max-width: 768px)">
+<style>
+html,body{background:var(--bg,#0f1115);color:var(--tx,#f1f3f9);margin:0}
+html[data-theme=white]{--bg:#f4f5f8;--tx:#14161f}
+html[data-theme=black]{--bg:#000}
+html[data-theme=neon]{--bg:#090812}
+html[data-theme=mocha]{--bg:#14110f}
+body.auth-checking > :not(#bootScreen){display:none!important}
+body:not(.auth-checking) #bootScreen{display:none}
+#bootScreen{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;padding:24px;text-align:center;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
+#bootScreen strong{font-size:24px;letter-spacing:-.03em}
+#bootScreen .auth-logo{background:var(--ac,#5c6ac4);color:white;border-radius:14px;width:52px;line-height:52px;font-size:21px}
+#bootMessage{max-width:23em;min-height:3em;margin:0}
+#bootScreen progress{width:128px;height:6px;accent-color:var(--ach,#7c89e8)}
+#bootScreen [hidden]{display:none}
+</style>
+<link rel="preload" href="./kiroku_engine.js?v=20261312" as="script">
+<link rel="preload" href="./app_core.js?v=20261312" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261312" as="script">
+<link rel="preload" href="./app_collection.js?v=20261312" as="script">
+<link rel="preload" href="./app_modals.js?v=20261312" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261312" as="script">
+<link rel="preload" href="./app.js?v=20261312" as="script">
+<link rel="stylesheet" href="./style.css?v=20261312">
+<link rel="stylesheet" href="./mobile.css?v=20261312" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
+<div id="bootScreen">
+  <div class="auth-logo" aria-hidden="true">▶</div>
+  <strong>Kirokucho</strong>
+  <progress aria-label="Загрузка"></progress>
+  <p id="bootMessage" role="status">Открываем приложение…</p>
+  <button type="button" class="btn" hidden>Обновить страницу</button>
+</div>
+<script>
+(() => {
+  const screen = document.getElementById('bootScreen');
+  const message = document.getElementById('bootMessage');
+  const retry = screen.querySelector('button');
+  retry.onclick = () => location.reload();
+  const slow = setTimeout(() => {
+    message.textContent = 'Загрузка занимает больше времени. Проверяем подключение…';
+  }, 2500);
+  const stalled = setTimeout(() => { retry.hidden = false; }, 15000);
+  function finish() {
+    clearTimeout(slow);
+    clearTimeout(stalled);
+    observer.disconnect();
+    window.removeEventListener('error', scriptError, true);
+  }
+  function fail() {
+    finish();
+    screen.dataset.failed = '1';
+    message.textContent = 'Не удалось запустить приложение. Проверьте подключение и обновите страницу.';
+    screen.querySelector('progress').hidden = true;
+    retry.hidden = false;
+  }
+  function scriptError(event) {
+    if (event.target instanceof HTMLScriptElement || event.filename?.startsWith(location.origin + '/')) fail();
+  }
+  screen.addEventListener('boot-failed', fail, { once: true });
+  const observer = new MutationObserver(() => {
+    if (!document.body.classList.contains('auth-checking')) finish();
+  });
+  observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  window.addEventListener('error', scriptError, true);
+})();
+</script>
+
 
 <div id="authScreen">
   <div class="auth-logo">▶</div>
@@ -985,7 +1041,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261311";
+const APP_VER = "20261312";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1256,14 +1312,17 @@ const loadScript = src => new Promise((resolve, reject) => {
   s.src = src;
   s.onload = resolve;
   s.onerror = () => {
-    document.body.classList.remove("auth-checking");
     reject(new Error("Не удалось загрузить " + src));
   };
   document.body.appendChild(s);
 });
 
 // Запускаем загрузку и парсинг kiroku_engine.js параллельно с Firebase SDK, чтобы сократить холодный старт
-const engineLoadPromise = loadScript("./kiroku_engine.js?v=" + APP_VER);
+const boot = document.getElementById("bootScreen");
+const engineLoadPromise = loadScript("./kiroku_engine.js?v=" + APP_VER).catch(err => {
+  boot.dispatchEvent(new Event("boot-failed"));
+  return err;
+});
 
 try {
   const [fbApp, fbAuth, fbDb] = await Promise.all(
@@ -1327,14 +1386,14 @@ const loadScriptOrdered = src => new Promise((resolve, reject) => {
   s.async = false;
   s.onload = resolve;
   s.onerror = () => {
-    document.body.classList.remove("auth-checking");
     reject(new Error("Не удалось загрузить " + src));
   };
   document.body.appendChild(s);
 });
 
 try {
-  await engineLoadPromise;
+  const engineResult = await engineLoadPromise;
+  if (engineResult instanceof Error) throw engineResult;
   await Promise.all([
     loadScriptOrdered("./app_core.js?v=" + APP_VER),
     loadScriptOrdered("./app_cloud.js?v=" + APP_VER),
@@ -1343,12 +1402,12 @@ try {
     loadScriptOrdered("./app_catalog.js?v=" + APP_VER),
     loadScriptOrdered("./app.js?v=" + APP_VER)
   ]);
-  if (typeof window.startApp === "function") window.startApp();
+  if (boot.dataset.failed || typeof window.startApp !== "function") throw new Error("Ошибка запуска Kirokucho");
+  window.startApp();
   if (window.__FIREBASE_OFFLINE_FALLBACK) startFirebaseFallbackAutoRecovery();
 } catch (err) {
+  boot.dispatchEvent(new Event("boot-failed"));
   console.error(err);
-} finally {
-  document.body.classList.remove("auth-checking");
 }
 </script>
 </body>

@@ -5815,6 +5815,7 @@ function cgCard(r, idx = 0) {
   card.onkeydown = e => { if (e.key === 'Enter') showPreview(r, false); };
   card.style.setProperty('--card-i', String(cgGrid.children.length));
   cgGrid.append(card);
+  ruCardSession?.watch(card);
 }
 
 function cgFranchiseCard(group, idx = 0) {
@@ -5883,6 +5884,7 @@ function cgFranchiseCard(group, idx = 0) {
 
 function rerenderCatalogGridFromSeen() {
   if (!cgGrid || !Array.isArray(cgSeenItems) || !cgSeenItems.length) return;
+  ruCardSession?.clear();
   cgGrid.replaceChildren();
   if (cg.groupFranchises && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
     const grouped = KirokuEngine.groupItemsByFranchise(cgSeenItems);
@@ -6005,6 +6007,7 @@ async function expandCatalogSeenFranchisesIfNeeded(token, signal = null) {
 }
 
 async function cgLoad(reset) {
+  if (reset) resetRuCards();
   window._cgInCreatorView = false;
   window._cgCurrentCreator = null;
   clearTimeout(_cgTagDebounceTimer);
@@ -6957,6 +6960,7 @@ async function cgThree() {
     if (!res.length && rp > 1) res = await cgFetch(1, 24, cg.q, md);
     const pool = res.filter(r => !has(r) && cgPass(r) && !rndSeen.has(cgKey(r))).sort(() => Math.random() - 0.5).slice(0, 3);
     if (!pool.length) throw new Error('ничего подходящего');
+    resetRuCards();
     cgGrid.replaceChildren(); pool.forEach(cgCard); cgMarks(); $('cgMore').style.display = 'none';
     toast('Три случайных варианта — выбирай'); ruCards();
   } catch (e) { toast('Не удалось подобрать: ' + e.message, true); }

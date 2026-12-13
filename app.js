@@ -7948,6 +7948,7 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
     if ($('cgCharacterMatchesBar')) { $('cgCharacterMatchesBar').style.display = 'none'; $('cgCharacterMatchesBar').replaceChildren(); }
     if ($('cgDidYouMeanBar')) { $('cgDidYouMeanBar').style.display = 'none'; $('cgDidYouMeanBar').replaceChildren(); }
   }
+  resetRuCards();
   const myCreatorReq = (typeof cg !== 'undefined') ? ++cg.t : 0;
   window._cgInCreatorView = true;
   window._cgCurrentCreator = { kindType: String(kindType || 'author'), nameStr: String(nameStr).trim(), itemCat: String(itemCat || '') };

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import {
@@ -3523,3 +3524,59 @@ test('runPrimaryFirstWaterfall runs fallback sources concurrently when parallelF
 
 
 
+function browserSection(file: string, start: string, end: string, globals: Record<string, any>) {
+  const code = fs.readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
+  const from = code.indexOf(start), to = code.indexOf(end, from);
+  assert.ok(from >= 0 && to > from);
+  const scope = vm.createContext({ AbortController, setTimeout, clearTimeout, ...globals });
+  vm.runInContext(code.slice(from, to), scope);
+  return scope;
+}
+
+test('ruCards batches visible titles, joins active requests and ignores cancelled results', async () => {
+  const cards = [1, 2, 1, 3].map(mal => ({
+    _r: { mal, category: 'Аниме', title: 'Title' } as any, querySelector: () => null
+  }));
+  let notify: any, flush: any, finish: any, signal: any;
+  const calls: number[][] = [];
+  const s = browserSection('app_modals.js', 'const getRuCacheKey =', 'const spl =', {
+    SHK: { 'Аниме': 'animes' }, RUC: {}, hasRu: (t: string) => /[а-я]/i.test(t),
+    document: { querySelectorAll: () => [] }, saveRuCacheLocal() {},
+    cgGrid: { children: cards, contains: (c: any) => cards.includes(c) },
+    IntersectionObserver: class {
+      constructor(fn: any) { notify = (...targets: any[]) => fn(targets.map(target => ({ target, isIntersecting: true }))); }
+      observe() {} disconnect() {}
+    },
+    setTimeout(fn: any) { flush = fn; return 1; }, clearTimeout() {},
+    ruTitles(_: string, ids: number[], sig: AbortSignal) {
+      calls.push([...ids]);
+      signal = sig;
+      return new Promise(r => { finish = r; });
+    }
+  });
+  s.ruCards();
+  assert.equal(calls.length, 0);
+  notify(cards[0], cards[1]);
+  const first = flush();
+  notify(cards[2]);
+  await flush();
+  assert.deepEqual(calls, [[1, 2]]);
+  finish({ 1: 'Название' });
+  await first;
+  assert.equal(cards[2]._r.title, 'Название');
+  assert.ok(!cards[1]._r.ruTitle);
+  notify(cards[1]);
+  const retry = flush();
+  assert.deepEqual(calls[1], [2]);
+  s.resetRuCards();
+  assert.equal(signal.aborted, true);
+  finish({ 2: 'Старый поиск' });
+  await retry;
+  assert.equal(cards[1]._r.title, 'Title');
+  cards[0]._r.desc = 'Text';
+  s.ruTranslate = async () => { throw Error('offline'); };
+  await s.ensureCardRuDescription(cards[0]);
+  s.ruTranslate = async () => 'Текст';
+  await s.ensureCardRuDescription(cards[0]);
+  assert.equal(cards[0]._r.desc, 'Текст');
+});

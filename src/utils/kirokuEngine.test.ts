@@ -3611,3 +3611,19 @@ test('public proxies isolate failures, prefer recent valid replies and cancel lo
   assert.equal(cancelled, true);
   assert.equal(cb.canTry('api.codetabs.com'), true);
 });
+
+test('collection append reuses sorted rows and keeps the offset across a viewport change', () => {
+  const rendered: number[] = [];
+  const page = { renderEntries: Array.from({ length: 155 }, (_, i) => i), suffix: '' };
+  const button = { style: {}, textContent: '' };
+  const s = browserSection('app_collection.js', 'function appendCollectionPage(', "if ($('colLoadMoreBtn'))", {
+    currentRenderLimit: 48, getActiveRenderPageSize: () => 60, window: { innerWidth: 1366 },
+    $: () => button, document: { createDocumentFragment: () => ({ append() {} }) },
+    createCollectionCardNode: (id: number) => rendered.push(id), grid: { append() {} }
+  });
+  s.appendCollectionPage(page, true);
+  assert.deepEqual(rendered, page.renderEntries.slice(48, 108));
+  s.appendCollectionPage(page, true);
+  assert.deepEqual(rendered, page.renderEntries.slice(48));
+  assert.equal((button.style as any).display, 'none');
+});

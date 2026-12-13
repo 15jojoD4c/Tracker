@@ -4339,7 +4339,7 @@ function renderReviewItemsTab() {
 }
 
 // Безопасная отрисовка баннера выборки (без XSS через название подборки!)
-function renderStatusAndCategoryBanner() {
+function renderStatusAndCategoryBanner(knownFranchises) {
   const banner = $('statusSummaryBanner'); if (!banner) return;
   const vis = getVisibleItems();
   const st = $('statusFilter').value, lf = $('listFilter').value;
@@ -4353,7 +4353,7 @@ function renderStatusAndCategoryBanner() {
   const addP = (l, v) => { const p = el('span', 'status-metric-pill'); p.append(document.createTextNode(l + ': '), el('b', null, v)); right.append(p); };
   addP('Тайтлов', String(lastList.length));
   if (lastList.length > 0 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
-    const frCnt = KirokuEngine.groupItemsByFranchise(lastList).totalFranchises;
+    const frCnt = knownFranchises ?? KirokuEngine.groupItemsByFranchise(lastList).totalFranchises;
     if (frCnt > 0 && frCnt < lastList.length) addP('📚 Франшиз', String(frCnt));
   }
   const an = lastList.filter(i => i.category === 'Аниме');
@@ -9828,16 +9828,20 @@ function refresh(opts = {}) {
     const curSort = $('sortSelect')?.value || 'dateDesc';
     const curStFilter = $('statusFilter')?.value || 'Все';
     const needsResortOrRefilter = curSort === 'dateDesc' || curSort === 'dateAsc' || curSort === 'ratingDesc' || curStFilter !== 'Все';
-    if (needsResortOrRefilter) {
-      render(false);
+    if (needsResortOrRefilter || colGroupFranchises) {
+      render(false, true);
+      refreshOpenFranchiseModal();
     } else {
+      const previousPage = collectionPage;
       updateSingleItemCardInDOM(opts.itemId);
-      syncHybridStatusTabsUI();
+      if (previousPage === collectionPage) {
+        syncHybridStatusTabsUI();
+        renderStatusAndCategoryBanner();
+      }
     }
     catCounts();
     refreshTags();
     refreshLists();
-    renderStatusAndCategoryBanner();
     if (pview === 'catalog') cgMarks();
     if (pview === 'profile') {
       _profileViewDirty = false;
@@ -9850,20 +9854,10 @@ function refresh(opts = {}) {
     return;
   }
   if (opts && Array.isArray(opts.removedIds) && opts.removedIds.length) {
-    const remSet = new Set(opts.removedIds.map(String));
-    remSet.forEach(rid => {
-      const node = grid.querySelector(`.card[data-id="${CSS.escape(rid)}"]`);
-      if (node) node.remove();
-    });
-    lastList = (lastList || []).filter(x => !remSet.has(String(x.id)));
-    const visLen = getVisibleItems().length;
-    if ($('countInfo')) $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, lastList.length)} из ${lastList.length} (всего: ${visLen})`;
-    if (!lastList.length) render(false);
     refreshTags();
     refreshLists();
-    syncHybridStatusTabsUI();
+    render(false, true);
     catCounts();
-    renderStatusAndCategoryBanner();
     if (pview === 'catalog') cgMarks();
     if (pview === 'profile') {
       _profileViewDirty = false;
@@ -9893,7 +9887,6 @@ function refresh(opts = {}) {
   render(false);
   catCounts();
   updateProfileMetaAndPrivacyUI();
-  renderStatusAndCategoryBanner();
   if (pview === 'catalog' || !pview) cgMarks();
   if (pview === 'profile' || !pview) {
     _profileViewDirty = false;

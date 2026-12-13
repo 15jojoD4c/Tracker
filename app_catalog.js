@@ -3852,8 +3852,10 @@ function getCatalogItemDedupKeys(r) {
   return keys;
 }
 
+const changedCatalogCards = new WeakSet();
 function enrichCatalogCardInPlace(target, src) {
   if (!target || !src) return;
+  changedCatalogCards.add(target);
   if (!Number(target.aniId) && Number(src.aniId) > 0) target.aniId = src.aniId;
   if (!Number(target.mal) && Number(src.mal) > 0) target.mal = src.mal;
   if (!Number(target.shikiId) && Number(src.shikiId) > 0) target.shikiId = src.shikiId;
@@ -5884,17 +5886,37 @@ function cgFranchiseCard(group, idx = 0) {
 
 function rerenderCatalogGridFromSeen() {
   if (!cgGrid || !Array.isArray(cgSeenItems) || !cgSeenItems.length) return;
-  ruCardSession?.clear();
-  cgGrid.replaceChildren();
-  if (cg.groupFranchises && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
-    const grouped = KirokuEngine.groupItemsByFranchise(cgSeenItems);
-    grouped.groups.forEach((g, idx) => {
-      if (g.isFranchise) cgFranchiseCard(g, idx);
-      else cgCard(g.items[0], idx);
-    });
-  } else {
-    cgSeenItems.forEach((r, idx) => cgCard(r, idx));
+  const groups = cg.groupFranchises && typeof KirokuEngine?.groupItemsByFranchise === 'function'
+    ? KirokuEngine.groupItemsByFranchise(cgSeenItems).groups
+    : cgSeenItems.map(item => ({ items: [item] }));
+  // Сохраняем карточки и уже загруженные постеры при расширении выдачи.
+  const old = new Map();
+  for (const card of cgGrid.children) {
+    const key = card._r || card._franchiseGroup?.items[0];
+    if (key) old.set(key, card);
   }
+  groups.forEach((group, idx) => {
+    const first = group.items[0];
+    let card = old.get(first);
+    const previous = card?._franchiseGroup;
+    const reusable = group.isFranchise
+      ? previous && previous.items.length === group.items.length &&
+        group.items.every((item, i) => previous.items[i] === item && !changedCatalogCards.has(item))
+      : card?._r === first && !changedCatalogCards.has(first);
+    if (!reusable) {
+      if (group.isFranchise) cgFranchiseCard(group, idx);
+      else cgCard(first, idx);
+      card = cgGrid.lastElementChild;
+    }
+    const here = cgGrid.children[idx];
+    if (card !== here) cgGrid.insertBefore(card, here);
+  });
+  while (cgGrid.children.length > groups.length) {
+    const stale = cgGrid.lastElementChild;
+    ruCardSession?.forget(stale);
+    stale.remove();
+  }
+  cgSeenItems.forEach(item => changedCatalogCards.delete(item));
   cgMarks();
 }
 window.rerenderCatalogGridFromSeen = rerenderCatalogGridFromSeen;

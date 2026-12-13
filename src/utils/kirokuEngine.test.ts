@@ -3493,23 +3493,31 @@ test('mapKitsuCatalogNodeToCard normalizes Kitsu anime, manga, manhwa, and novel
 
 test('runPrimaryFirstWaterfall runs fallback sources concurrently when parallelFallbacks is true', async () => {
   const started: string[] = [];
-  const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
-  const t0 = Date.now();
+  let startedAtFirstFinish: string[] | undefined;
+  const fallback = (name: string, id: number, title: string) => ({
+    name, timeoutMs: 500,
+    run: async () => {
+      started.push(name);
+      // Give concurrent siblings a chance to start before the first result.
+      await Promise.resolve();
+      startedAtFirstFinish ??= started.filter(s => s.startsWith('Fallback'));
+      return [{ id, title }];
+    }
+  });
   const res = await KirokuEngine.runPrimaryFirstWaterfall(
     [
       { name: 'Primary', timeoutMs: 200, run: async () => { started.push('Primary'); throw new Error('down'); } },
       { name: 'Secondary', timeoutMs: 200, run: async () => { started.push('Secondary'); return []; } },
-      { name: 'FallbackA', timeoutMs: 500, run: async () => { started.push('FallbackA'); await delay(60); return [{ id: 1, title: 'FA' }]; } },
-      { name: 'FallbackB', timeoutMs: 500, run: async () => { started.push('FallbackB'); await delay(60); return [{ id: 2, title: 'FB' }]; } },
-      { name: 'FallbackC', timeoutMs: 500, run: async () => { started.push('FallbackC'); await delay(60); return [{ id: 3, title: 'FC' }]; } }
+      fallback('FallbackA', 1, 'FA'),
+      fallback('FallbackB', 2, 'FB'),
+      fallback('FallbackC', 3, 'FC')
     ],
     { minEnough: 12, hedgeDelayMs: 20, parallelFallbacks: true }
   );
-  const elapsed = Date.now() - t0;
   assert.equal(res.items.length, 3);
   assert.deepEqual(res.usedSources, ['FallbackA', 'FallbackB', 'FallbackC']);
   assert.equal(started.includes('FallbackA') && started.includes('FallbackB') && started.includes('FallbackC'), true);
-  assert.ok(elapsed < 160, `Expected parallel fallbacks to finish fast, took ${elapsed}ms`);
+  assert.deepEqual(startedAtFirstFinish, ['FallbackA', 'FallbackB', 'FallbackC']);
 });
 
 

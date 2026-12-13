@@ -3580,3 +3580,34 @@ test('ruCards batches visible titles, joins active requests and ignores cancelle
   await s.ensureCardRuDescription(cards[0]);
   assert.equal(cards[0]._r.desc, 'Текст');
 });
+
+test('public proxies isolate failures, prefer recent valid replies and cancel losers', async () => {
+  const cb = KirokuEngine.createHostCircuitBreaker();
+  const calls: string[] = [];
+  let cancelled = false;
+  const s = browserSection('app_modals.js', 'const publicProxyRoutes', '// Троттлинг-очередь для Shikimori', {
+    _hostCircuitBreaker: cb,
+    ruJson: async (url: string) => {
+      calls.push(new URL(url).hostname);
+      return url.includes('corsproxy.io') ? { error: true } : [1];
+    }
+  });
+  const fetchList = () => s.fetchPublicJson('shiki', 'https://shikimori.one/api/animes', 3000, Array.isArray);
+  assert.deepEqual(await fetchList(), [1]);
+  assert.equal(cb.canTry('corsproxy.io'), false);
+  assert.equal(cb.canTry('api.allorigins.win'), true);
+  cb.reset();
+  calls.length = 0;
+  await fetchList();
+  assert.deepEqual(calls, ['api.allorigins.win']);
+  s.ruJson = async (url: string, _: number, signal: AbortSignal) => {
+    if (url.includes('allorigins')) return { anime: [] };
+    return new Promise((_, reject) => signal.addEventListener('abort', () => {
+      cancelled = true;
+      reject(Error('cancelled'));
+    }));
+  };
+  await s.fetchPublicJson('themes', 'https://api.animethemes.moe/anime', 4500, (v: any) => Array.isArray(v.anime));
+  assert.equal(cancelled, true);
+  assert.equal(cb.canTry('api.codetabs.com'), true);
+});

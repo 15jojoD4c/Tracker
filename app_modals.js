@@ -292,6 +292,68 @@ const ruJson = async (url, ms = 7000, signal = null) => {
   }
 };
 
+// Публичные прокси только для открытых данных Shikimori, MangaDex и AnimeThemes.
+const publicProxyRoutes = {
+  'corsproxy.io': 'https://corsproxy.io/?',
+  'api.allorigins.win': 'https://api.allorigins.win/raw?url=',
+  'api.codetabs.com': 'https://api.codetabs.com/v1/proxy?quest='
+};
+const recentProxy = new Map();
+
+async function fetchPublicJson(source, url, timeout, validate, signal = null) {
+  const hosts = [source === 'themes' ? 'api.codetabs.com' : 'corsproxy.io', 'api.allorigins.win'];
+  const available = hosts.filter(host => _hostCircuitBreaker.canTry(host));
+  if (!available.length) throw new Error('Public proxies temporarily paused');
+  const recent = recentProxy.get(source);
+  const preferred = recent && recent.until > Date.now() && available.includes(recent.host);
+  if (preferred && available[0] !== recent.host) available.reverse();
+
+  const ctrl = new AbortController();
+  const cancel = () => ctrl.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const request = async host => {
+    try {
+      const data = await ruJson(publicProxyRoutes[host] + encodeURIComponent(url), timeout, ctrl.signal);
+      ctrl.signal.throwIfAborted();
+      if (!validate(data)) throw new Error('Unexpected proxy response');
+      _hostCircuitBreaker.recordSuccess(host);
+      return { data, host };
+    } catch (err) {
+      // Остановка проигравшего запроса и отсутствие конкретной записи не означают сбой прокси.
+      if (!ctrl.signal.aborted && (!err.status || err.status >= 500 || [403, 429].includes(err.status))) {
+        _hostCircuitBreaker.recordFailure(host, { immediate: true, cooldownMs: 120000 });
+      }
+      throw err;
+    }
+  };
+
+  let timer;
+  try {
+    const first = request(available[0]);
+    const attempts = [first];
+    if (available.length > 1) {
+      // Если прошлый победитель не отвечает, не ждём весь таймаут.
+      const headStart = new Promise(resolve => {
+        if (!preferred) return resolve();
+        timer = setTimeout(resolve, 220);
+        first.catch(resolve);
+      });
+      attempts.push(headStart.then(() => {
+        ctrl.signal.throwIfAborted();
+        return request(available[1]);
+      }));
+    }
+    const result = await Promise.any(attempts);
+    recentProxy.set(source, { host: result.host, until: Date.now() + 300000 });
+    return result.data;
+  } finally {
+    clearTimeout(timer);
+    cancel();
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
 // Троттлинг-очередь для Shikimori (макс. 2 одновременных запроса, интервал >= 260 мс, 1 авто-повтор при 429)
 const _shikiQueue = [];
 let _shikiActive = 0;
@@ -404,7 +466,6 @@ let _mangadexLastRunAt = 0;
 const _mangadexRespCache = new Map();
 const _mangadexInflight = new Map();
 let _mangadexDirectBlockedUntil = 0;
-let _mangadexProxyBlockedUntil = 0;
 function _drainMangadexQueue() {
   while (_mangadexActive < 3 && _mangadexQueue.length > 0) {
     const job = _mangadexQueue.shift();
@@ -426,35 +487,21 @@ function _drainMangadexQueue() {
     })();
   }
 }
-function _enqueueMangaDex(fn) {
+function _enqueueMangaDex(fn, opts) {
   return new Promise((resolve, reject) => {
-    _mangadexQueue.push({ fn, resolve, reject });
+    const job = { fn, resolve, reject };
+    if (opts.priority === 'high') _mangadexQueue.unshift(job);
+    else _mangadexQueue.push(job);
     _drainMangadexQueue();
   });
 }
-async function _mangadexJson(url, ms = 4200) {
+async function _mangadexJson(url, ms = 4200, opts = {}) {
   const cached = _mangadexRespCache.get(url);
   if (cached && (Date.now() - cached.t) < 300000) return cached.data;
-  if (Date.now() < _mangadexDirectBlockedUntil && Date.now() < _mangadexProxyBlockedUntil) {
-    throw new Error('MangaDex temporarily unavailable (cached)');
-  }
   if (_mangadexInflight.has(url)) return _mangadexInflight.get(url);
   const prom = _enqueueMangaDex(async () => {
-    const tryProxy = async () => {
-      if (Date.now() < _mangadexProxyBlockedUntil) {
-        throw new Error('MangaDex proxy temporarily unavailable');
-      }
-      const proxies = [
-        'https://corsproxy.io/?' + encodeURIComponent(url),
-        'https://api.allorigins.win/raw?url=' + encodeURIComponent(url)
-      ];
-      try {
-        return await Promise.any(proxies.map(pu => ruJson(pu, 3200)));
-      } catch (proxyErr) {
-        _mangadexProxyBlockedUntil = Date.now() + 2 * 60 * 1000;
-        throw proxyErr;
-      }
-    };
+    const tryProxy = () => fetchPublicJson('mangadex', url, 3200,
+      data => data?.result === 'ok' && data.data != null);
     let data = null;
     if (Date.now() >= _mangadexDirectBlockedUntil) {
       try {
@@ -478,7 +525,7 @@ async function _mangadexJson(url, ms = 4200) {
     _mangadexRespCache.set(url, { t: Date.now(), data });
     if (_mangadexRespCache.size > 120) _mangadexRespCache.delete(_mangadexRespCache.keys().next().value);
     return data;
-  }).finally(() => {
+  }, opts).finally(() => {
     _mangadexInflight.delete(url);
   });
   _mangadexInflight.set(url, prom);
@@ -512,21 +559,12 @@ async function shiki(path, opts = {}) {
     const isDirectClientErr = lastErr?.status >= 400 && lastErr?.status < 500 && lastErr?.status !== 403 && lastErr?.status !== 429;
     if (isDirectClientErr) throw lastErr;
     // Если прямой доступ к Shikimori заблокирован в РФ без VPN — пробуем через CORS-прокси (с предохранителем от зависания)
-    const cb = typeof window !== 'undefined' ? window._hostCircuitBreaker : null;
-    if ((!lastErr || (lastErr.status !== 429)) && (!cb || cb.canTry('shiki_proxies'))) {
-      try {
-        const target = 'https://shikimori.one' + path;
-        const pData = await Promise.any([
-          ruJson('https://corsproxy.io/?' + encodeURIComponent(target), 3000, opts.signal),
-          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(target), 3000, opts.signal)
-        ]);
-        if (cb) cb.recordSuccess('shiki_proxies');
-        _shikiDirectBlockedUntil = Date.now() + 3 * 60 * 1000;
-        return pData;
-      } catch (proxyErr) {
-        opts.signal?.throwIfAborted();
-        if (cb) cb.recordFailure('shiki_proxies', { immediate: true, cooldownMs: 2 * 60 * 1000 });
-      }
+    if (lastErr?.status !== 429) {
+      const target = 'https://shikimori.one' + path;
+      const data = await fetchPublicJson('shiki', target, 3000,
+        value => Array.isArray(value) || Boolean(value && (value.id || value.links || value.nodes)), opts.signal);
+      _shikiDirectBlockedUntil = Date.now() + 3 * 60 * 1000;
+      return data;
     }
     throw lastErr || new Error('Shikimori REST error');
   }, opts);
@@ -544,7 +582,8 @@ function resetShikiGraphQLBlockCooldown() {
   _shikiDirectBlockedUntil = 0;
   _preferredShikiGqlEp = '';
   if (typeof window !== 'undefined' && window._hostCircuitBreaker && typeof window._hostCircuitBreaker.reset === 'function') {
-    window._hostCircuitBreaker.reset('shiki_proxies');
+    window._hostCircuitBreaker.reset('corsproxy.io');
+    window._hostCircuitBreaker.reset('api.allorigins.win');
   }
 }
 window.resetShikiGraphQLBlockCooldown = resetShikiGraphQLBlockCooldown;

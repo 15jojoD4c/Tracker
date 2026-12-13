@@ -1115,7 +1115,7 @@ function createRuCardSession() {
       schedule();
     });
   }
-  session.clear = () => { session.observer?.disconnect(); visible.clear(); };
+  session.forget = card => { session.observer?.unobserve(card); visible.delete(card); };
   session.watch = card => {
     const r = card._r, key = getRuCacheKey(r);
     const cached = RUC['t_' + key] || RUC[SHK[r.category] + r.mal];

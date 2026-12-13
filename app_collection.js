@@ -393,7 +393,7 @@ function syncHybridStatusTabsUI() {
       })();
 
   const counts = computed.counts;
-  const reviewCount = items.filter(i => i.needsReview && matchesSelectedCategory(i)).length;
+  const reviewCount = computed.reviewCount;
 
   const revBtn = $('reviewTabBtn');
   if (revBtn) {
@@ -1098,7 +1098,7 @@ function itemMatchesCurrentCollectionFilter(i) {
 let colGroupFranchises = (() => {
   try { return localStorage.getItem('colGroupFranchises') === '1'; } catch (e) { return false; }
 })();
-let lastGroupedList = [];
+let collectionPage = null;
 let _activeFranchiseModalState = null;
 
 function syncColFranchiseBtnUI() {
@@ -1329,10 +1329,11 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     return;
   }
 
+  const liveById = mode === 'collection'
+    ? new Map(getVisibleItems().map(item => [String(item.id), item]))
+    : null;
   const createFranchisePartRowNode = (rawPart, displayNum) => {
-    const liveMatch = mode === 'collection'
-      ? (getVisibleItems().find(x => String(x.id) === String(rawPart.id)) || null)
-      : null;
+    const liveMatch = liveById?.get(String(rawPart.id));
     // Если часть была склеена из дублей разных баз внутри окна франшизы, сохраняем её лучший постер и рейтинг поверх живой записи
     const livePart = (mode === 'collection' && liveMatch)
       ? (Array.isArray(rawPart._mergedPartIds) && rawPart._mergedPartIds.length > 1
@@ -1525,7 +1526,7 @@ window.refreshOpenFranchiseModal = refreshOpenFranchiseModal;
 
 function updateSingleItemCardInDOM(itemId) {
   if (colGroupFranchises) {
-    render(false);
+    render(false, true);
     refreshOpenFranchiseModal();
     return true;
   }
@@ -1539,30 +1540,28 @@ function updateSingleItemCardInDOM(itemId) {
     refreshOpenFranchiseModal();
     return true;
   }
-  if (existingNode && !matches) {
-    existingNode.remove();
-    lastList = lastList.filter(x => String(x.id) !== String(itemId));
-    const visLen = getVisibleItems().length;
-    $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, lastList.length)} из ${lastList.length} (всего: ${visLen})`;
-    if (!lastList.length) render(false);
+  if (!matches && (existingNode || lastList.some(x => String(x.id) === String(itemId)))) {
+    render(false, true);
     refreshOpenFranchiseModal();
     return true;
   }
   if (!existingNode && matches) {
-    render(false);
+    render(false, true);
     refreshOpenFranchiseModal();
     return true;
   }
   return false;
 }
 
-function render(appendMore = false) {
-  const isAppend = appendMore === true;
-  const pageSize = getActiveRenderPageSize();
-  if (!isAppend) {
-    currentRenderLimit = pageSize;
-    grid.replaceChildren();
+function render(appendMore = false, keepDepth = false) {
+  if (appendMore === true && collectionPage) {
+    appendCollectionPage(collectionPage, true);
+    return;
   }
+  const pageSize = getActiveRenderPageSize();
+  currentRenderLimit = keepDepth ? Math.max(pageSize, currentRenderLimit) : pageSize;
+  collectionPage = null;
+  grid.replaceChildren();
   grid.className = 'grid' + (view === 'list' ? ' list' : '');
   if (typeof syncColSearchClearBtn === 'function') syncColSearchClearBtn();
   if ($('viewBtn')) {
@@ -1699,6 +1698,8 @@ function render(appendMore = false) {
     && typeof KirokuEngine.groupItemsByFranchise === 'function'
   );
   let renderEntries = list;
+  let selectionFranchises;
+  let suffix;
   if (canGroupFranchises) {
     const grouped = KirokuEngine.groupItemsByFranchise(list);
     const sortedGroups = grouped.groups.slice().sort((a, b) => {
@@ -1707,19 +1708,18 @@ function render(appendMore = false) {
       }
       return (Number(b.lastActionAt) || 0) - (Number(a.lastActionAt) || 0);
     });
-    lastGroupedList = sortedGroups;
+    selectionFranchises = grouped.totalFranchises;
     renderEntries = sortedGroups;
-    const shownG = Math.min(currentRenderLimit, sortedGroups.length);
     const frWord = pluralRu(sortedGroups.length, 'франшиза', 'франшизы', 'франшиз');
     const titWord = pluralRu(list.length, 'тайтл', 'тайтла', 'тайтлов');
-    $('countInfo').textContent = `Показано: ${shownG} из ${sortedGroups.length} ${frWord} (${list.length} ${titWord}${list.length !== visItems.length ? `, всего: ${visItems.length}` : ''})`;
+    suffix = ` ${frWord} (${list.length} ${titWord}${list.length !== visItems.length ? `, всего: ${visItems.length}` : ''})`;
   } else {
-    lastGroupedList = [];
     const visFrCount = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function' && visItems.length > 0)
       ? KirokuEngine.groupItemsByFranchise(visItems).totalFranchises
       : 0;
     const frHint = visFrCount > 0 && visFrCount < visItems.length ? `, франшиз: ${visFrCount}` : '';
-    $('countInfo').textContent = `Показано: ${Math.min(currentRenderLimit, list.length)} из ${list.length} (всего: ${visItems.length}${frHint})`;
+    if (list.length === visItems.length) selectionFranchises = visFrCount;
+    suffix = ` (всего: ${visItems.length}${frHint})`;
   }
 
   const xb = $('xfBtn');
@@ -1727,8 +1727,9 @@ function render(appendMore = false) {
     // xf теперь отображается в общей полосе чипов #chips вместе с быстрым сбросом всех фильтров
     xb.style.display = 'none';
   }
-  renderStatusAndCategoryBanner();
+  renderStatusAndCategoryBanner(selectionFranchises);
   if (!renderEntries.length) {
+    $('countInfo').textContent = `Показано: 0 из 0${suffix}`;
     const emptyBox = el('div', 'msg col-empty-filtered');
     emptyBox.append(el('div', null, 'Ничего не найдено по выбранным фильтрам.'));
     const hasActiveFilters = Boolean(
@@ -1744,8 +1745,19 @@ function render(appendMore = false) {
     return grid.append(emptyBox);
   }
 
-  const startIdx = isAppend ? Math.max(0, currentRenderLimit - pageSize) : 0;
+  collectionPage = { renderEntries, canGroupFranchises, suffix };
+  appendCollectionPage(collectionPage, false);
+}
+
+// При догрузке используем уже отсортированную выборку. Полный render сбрасывает её.
+function appendCollectionPage(page, isAppend) {
+  const { renderEntries, canGroupFranchises, suffix } = page;
+  const moreBtn = $('colLoadMoreBtn');
+  const pageSize = getActiveRenderPageSize();
+  const startIdx = isAppend ? currentRenderLimit : 0;
+  if (isAppend) currentRenderLimit += pageSize;
   const slice = renderEntries.slice(startIdx, currentRenderLimit);
+  $('countInfo').textContent = `Показано: ${startIdx + slice.length} из ${renderEntries.length}${suffix}`;
   const isMobileVp = window.innerWidth <= 768;
   const frag = document.createDocumentFragment();
   slice.forEach((entry, idx) => {
@@ -1768,17 +1780,13 @@ function render(appendMore = false) {
 }
 
 if ($('colLoadMoreBtn')) {
-  $('colLoadMoreBtn').onclick = () => {
-    currentRenderLimit += getActiveRenderPageSize();
-    render(true);
+  const loadNext = () => {
+    if (collectionPage && collectionPage.renderEntries.length > currentRenderLimit) render(true);
   };
+  $('colLoadMoreBtn').onclick = loadNext;
   if ('IntersectionObserver' in window) {
     const io = new IntersectionObserver(entries => {
-      const totalAvail = lastGroupedList.length ? lastGroupedList.length : lastList.length;
-      if (entries[0]?.isIntersecting && totalAvail > currentRenderLimit) {
-        currentRenderLimit += getActiveRenderPageSize();
-        render(true);
-      }
+      if (entries[0]?.isIntersecting) loadNext();
     }, { rootMargin: '600px 0px' });
     io.observe($('colLoadMoreBtn'));
   }

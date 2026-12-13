@@ -1945,3 +1945,23 @@ test('Integration (B14): quota pauses requests until known reset hour by default
     h.dispose();
   }
 });
+
+test('Startup keeps the previous account hidden until authentication resolves', async () => {
+  const uid = 'current_user';
+  const h = createCloudTestHarness({ server: createSharedServer({}), uid, online: true });
+  try {
+    let revealed = false;
+    h.sandbox.document.body.classList.remove = (name: string) => {
+      if (name === 'auth-checking') revealed = true;
+    };
+    h.sandbox.localStorage.setItem('lastCloudUid', 'previous_user');
+    h.api.startApp();
+    await Promise.resolve();
+    assert.equal(revealed, false);
+    await h.triggerAuthSignIn();
+    assert.equal(revealed, true);
+    assert.notEqual(h.api.getState().user?.uid, 'previous_user');
+  } finally {
+    h.dispose();
+  }
+});

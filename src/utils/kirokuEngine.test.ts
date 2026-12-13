@@ -3627,3 +3627,58 @@ test('collection append reuses sorted rows and keeps the offset across a viewpor
   assert.deepEqual(rendered, page.renderEntries.slice(48));
   assert.equal((button.style as any).display, 'none');
 });
+
+for (const fault of ['QuotaExceededError', 'write error', 'unconfirmed write', 'read error', 'success']) {
+  test('weekly snapshot keeps the previous copy and verifies metadata: ' + fault, async () => {
+    const before = { id: 'old', ts: 1000, count: 1, json: '[1]' };
+    const entry = { id: 'new', ts: 2000, count: 2, sizeBytes: 5, json: '[1,2]' };
+    let history = [before];
+    let meta: any = { lastAutoBackupTs: before.ts, latestSnapshotId: before.id };
+    let writes = 0, warnings = 0, reads = 0;
+    const s = browserSection('app.js', 'async function saveVerifiedAutoSnapshot', 'async function persistPreOpSnapshot', {
+      KirokuEngine, getBackupScopeUid: () => 'local_user',
+      getWeeklyAutoBackupMeta: () => meta,
+      setWeeklyAutoBackupMeta(next: any) { meta = next; },
+      toast() { warnings++; },
+      idbVault: {
+        async get() {
+          reads++;
+          return fault === 'read error' ? null : structuredClone(history);
+        },
+        async set(_: string, value: any) {
+          writes++;
+          if (fault === 'QuotaExceededError') throw new DOMException('Full', fault);
+          if (fault === 'write error') throw Error('Aborted transaction');
+          if (fault === 'success') history = value;
+          // idbVault can also handle the exception internally and return normally.
+        }
+      }
+    });
+    const ok = fault === 'success';
+    assert.equal(await s.saveVerifiedAutoSnapshot('local_user', entry), ok);
+    assert.equal(writes, fault === 'read error' ? 0 : 1);
+    assert.equal(warnings, ok ? 0 : 1);
+    assert.equal(meta.lastAutoBackupTs, ok ? entry.ts : before.ts);
+    assert.equal(meta.latestSnapshotId, ok ? entry.id : before.id);
+    assert.deepEqual(history.at(-1), before);
+    if (ok) assert.equal(reads, 2);
+    else assert.deepEqual(history, [before]);
+  });
+}
+
+test('failed automatic snapshots still allow one file download without marking the backup as saved', async () => {
+  let downloads = 0, updates = 0;
+  const s = browserSection('app.js', 'async function maybeRunWeeklyAutoBackup()', 'window.maybeRunWeeklyAutoBackup =', {
+    KirokuEngine, _weeklyBackupInFlight: null, _fallbackDownloadTimes: new Map(),
+    items: [{ id: 1, title: 'Тест' }], user: { isLocal: true }, loaded: true,
+    prof: {}, localStorage: { getItem: () => null }, document: { documentElement: { dataset: {} } },
+    getBackupScopeUid: () => 'local_user', getManualBackupMeta: () => ({}), getWeeklyAutoBackupMeta: () => ({}),
+    isWeeklyAutoDownloadEnabled: () => true, saveVerifiedAutoSnapshot: async () => false,
+    setWeeklyAutoBackupMeta() { updates++; }, setManualBackupMeta() { updates++; },
+    refreshDataModalTimestamps() {}, triggerJsonDownload() { downloads++; }
+  });
+  assert.equal(await s.maybeRunWeeklyAutoBackup(), false);
+  assert.equal(await s.maybeRunWeeklyAutoBackup(), false);
+  assert.equal(downloads, 1);
+  assert.equal(updates, 0);
+});

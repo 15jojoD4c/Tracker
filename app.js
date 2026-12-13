@@ -36,6 +36,8 @@ function setDataSyncStatusBox(kind, text, spinning = false) {
 const AUTO_BACKUP_DEFAULT_SNOOZE_DAYS = 7;
 let _weeklyBackupTimer = 0;
 let _weeklyBackupInFlight = null;
+// При отказе IndexedDB не запускаем скачивание после каждой правки.
+const _fallbackDownloadTimes = new Map();
 
 function getBackupScopeUid() {
   return (typeof user !== 'undefined' && user && user.uid) ? String(user.uid) : 'local_user';
@@ -330,8 +332,47 @@ function downloadPreOpJsonSnapshot(snapshotState) {
   return true;
 }
 
+// idbVault сам обрабатывает ошибки. Проверяем запись чтением до обновления даты.
+async function saveVerifiedAutoSnapshot(uid, entry) {
+  const key = 'weeklyAutoBackups_' + uid;
+  try {
+    const previous = await idbVault.get(key);
+    // undefined — первая запись, null — не удалось прочитать хранилище.
+    if (previous !== undefined && !Array.isArray(previous)) throw new Error('Backup history unavailable');
+    const next = KirokuEngine.appendWeeklyAutoBackupSnapshot(previous, entry, 3);
+    if (next[0]?.id !== entry.id) throw new Error('A newer backup exists');
+    // Не вытесняем последнюю рабочую копию, даже если снимки сделаны в одну минуту.
+    const last = previous?.[0];
+    if (last?.json && !next.some(snapshot => snapshot.id === last.id)) {
+      next.splice(1, 0, last);
+      next.length = Math.min(next.length, 3);
+    }
+    await idbVault.set(key, next);
+    const saved = await idbVault.get(key);
+    if (!Array.isArray(saved) || saved[0]?.id !== entry.id || saved[0]?.json !== entry.json) {
+      throw new Error('Backup not confirmed');
+    }
+    setWeeklyAutoBackupMeta({
+      ...getWeeklyAutoBackupMeta(uid),
+      lastAutoBackupTs: entry.ts,
+      lastAutoBackupCount: entry.count,
+      latestSnapshotId: entry.id,
+      latestSizeBytes: entry.sizeBytes,
+      history: saved.map(({ id, ts, count, sizeBytes }) => ({ id, ts, count, sizeBytes }))
+    }, uid);
+    return true;
+  } catch (error) {
+    console.warn('Не удалось подтвердить запись снимка', error);
+    if (uid === getBackupScopeUid()) {
+      toast('Не удалось подтвердить сохранение копии в браузере. Скачайте JSON вручную и проверьте свободное место.', true);
+    }
+    return false;
+  }
+}
+
 async function persistPreOpSnapshotToSafetyCache(snapshotState) {
   if (!snapshotState || !snapshotState.itemCount || !Array.isArray(items) || !items.length) return;
+  const uid = getBackupScopeUid();
   try {
     const safetyKey = getUidStorageKey('safetyBackup');
     const cleanArr = items
@@ -339,26 +380,14 @@ async function persistPreOpSnapshotToSafetyCache(snapshotState) {
       .map(({ dirty, ...r }) => r);
     await idbVault.set(safetyKey, cleanArr);
   } catch (e) {}
-  try {
-    const uid = getBackupScopeUid();
-    const list = await idbVault.get('weeklyAutoBackups_' + uid);
-    if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.appendWeeklyAutoBackupSnapshot === 'function') {
-      const nextList = KirokuEngine.appendWeeklyAutoBackupSnapshot(list, {
-        id: 'preop_' + snapshotState.createdAt,
-        ts: snapshotState.createdAt,
-        count: snapshotState.itemCount,
-        sizeBytes: snapshotState.byteLength,
-        json: snapshotState.json
-      }, 3);
-      await idbVault.set('weeklyAutoBackups_' + uid, nextList);
-      setWeeklyAutoBackupMeta({
-        ...getWeeklyAutoBackupMeta(uid),
-        lastAutoBackupTs: snapshotState.createdAt,
-        lastAutoBackupCount: snapshotState.itemCount
-      }, uid);
-      refreshDataModalTimestamps();
-    }
-  } catch (e) {}
+  await saveVerifiedAutoSnapshot(uid, {
+    id: 'preop_' + snapshotState.createdAt,
+    ts: snapshotState.createdAt,
+    count: snapshotState.itemCount,
+    sizeBytes: snapshotState.byteLength,
+    json: snapshotState.json
+  });
+  refreshDataModalTimestamps();
 }
 
 function createPreOpSnapshotOfferElement(snapshotState) {
@@ -500,7 +529,7 @@ async function maybeRunWeeklyAutoBackup() {
           lastAutoSnapshotTs: Number(autoMeta.lastAutoBackupTs || 0),
           lastManualBackupTs: manualMeta.ts,
           autoDownloadEnabled: isWeeklyAutoDownloadEnabled(uid),
-          lastAutoDownloadTs: Number(autoMeta.lastAutoDownloadTs || 0),
+          lastAutoDownloadTs: Math.max(Number(autoMeta.lastAutoDownloadTs || 0), _fallbackDownloadTimes.get(uid) || 0),
           nowMs: Date.now()
         })
       : { shouldSaveAutoSnapshot: false, shouldAutoDownloadFile: false };
@@ -524,47 +553,30 @@ async function maybeRunWeeklyAutoBackup() {
       : null;
     if (!payload || !payload.items.length) return false;
     const jsonStr = JSON.stringify(payload);
-    const nextMeta = { ...autoMeta };
-
-    if (plan.shouldSaveAutoSnapshot) {
-      const idbKey = 'weeklyAutoBackups_' + uid;
-      let existing = [];
-      try { existing = await idbVault.get(idbKey); } catch (e) {}
-      const entryId = 'wb_' + nowMs;
-      const updatedSnapshots = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.appendWeeklyAutoBackupSnapshot === 'function')
-        ? KirokuEngine.appendWeeklyAutoBackupSnapshot(existing, {
-            id: entryId,
-            ts: nowMs,
-            count: payload.items.length,
-            sizeBytes: jsonStr.length,
-            json: jsonStr
-          })
-        : [{ id: entryId, ts: nowMs, count: payload.items.length, sizeBytes: jsonStr.length, json: jsonStr }];
-      try {
-        await idbVault.set(idbKey, updatedSnapshots);
-        nextMeta.lastAutoBackupTs = nowMs;
-        nextMeta.lastAutoBackupCount = payload.items.length;
-        nextMeta.latestSnapshotId = entryId;
-        nextMeta.latestSizeBytes = jsonStr.length;
-        nextMeta.history = updatedSnapshots.map(s => ({ id: s.id, ts: s.ts, count: s.count, sizeBytes: s.sizeBytes }));
-      } catch (e) {}
-    }
-
+    const confirmed = !plan.shouldSaveAutoSnapshot || await saveVerifiedAutoSnapshot(uid, {
+      id: 'wb_' + nowMs,
+      ts: nowMs,
+      count: payload.items.length,
+      sizeBytes: jsonStr.length,
+      json: jsonStr
+    });
+    if (uid !== getBackupScopeUid()) return false;
     if (plan.shouldAutoDownloadFile) {
-      nextMeta.lastAutoDownloadTs = nowMs;
-      setWeeklyAutoBackupMeta(nextMeta, uid);
       try {
         const prettyJson = JSON.stringify(payload, null, 2);
         triggerJsonDownload(prettyJson, `Kirokucho_FullBackup_${new Date(nowMs).toISOString().slice(0, 10)}.json`);
-        setManualBackupMeta(nowMs, payload.items.length, uid);
-        toast('Еженедельный авто-бэкап (.json) скачан ✓');
+        if (!confirmed) _fallbackDownloadTimes.set(uid, nowMs);
+        else {
+          _fallbackDownloadTimes.delete(uid);
+          setWeeklyAutoBackupMeta({ ...getWeeklyAutoBackupMeta(uid), lastAutoDownloadTs: nowMs }, uid);
+          setManualBackupMeta(nowMs, payload.items.length, uid);
+          toast('Запущена загрузка еженедельной копии (.json)');
+        }
       } catch (e) {}
-    } else {
-      setWeeklyAutoBackupMeta(nextMeta, uid);
     }
 
     refreshDataModalTimestamps();
-    return true;
+    return confirmed;
   })();
   _weeklyBackupInFlight = runPromise;
   try {

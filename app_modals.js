@@ -272,7 +272,25 @@ $('inputCategory').onchange = afHint;
 const SHK = {'Аниме': 'animes', 'Манга': 'mangas', 'Ранобэ': 'ranobe'}, SHD = ['shikimori.io', 'shikimori.one'], WDP = {animes: 'P4086', mangas: 'P4087', ranobe: 'P4087'};
 const hasRu = t => /[а-яё]/i.test(t || ''), ruN = t => (t || '').toLowerCase().replace(/[^a-z0-9а-яё]+/g, ''), ruWait = ms => new Promise(r => setTimeout(r, ms));
 const ruClean = t => (t || '').replace(/\[(character|person|anime|manga|ranobe|url|user)[^\]]*\]([^\[]*)\[\/\1\]/gi, '$2').replace(/\[\/?[a-z_]+(?:=[^\]]*)?\]/gi, '').replace(/\n{3,}/g, '\n\n').trim();
-const ruJson = async (u, ms = 7000) => { const c = new AbortController(), t = setTimeout(() => c.abort(), ms); try { const r = await fetch(u, {signal: c.signal}); if (!r.ok) { const err = new Error('HTTP ' + r.status); err.status = r.status; throw err; } return await r.json(); } finally { clearTimeout(t); } };
+const ruJson = async (url, ms = 7000, signal = null) => {
+  const ctrl = new AbortController();
+  const cancel = () => ctrl.abort();
+  if (signal?.aborted) cancel();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(cancel, ms);
+  try {
+    const response = await fetch(url, { signal: ctrl.signal });
+    if (!response.ok) {
+      const error = new Error('HTTP ' + response.status);
+      error.status = response.status;
+      throw error;
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+};
 
 // Троттлинг-очередь для Shikimori (макс. 2 одновременных запроса, интервал >= 260 мс, 1 авто-повтор при 429)
 const _shikiQueue = [];
@@ -470,13 +488,15 @@ async function _mangadexJson(url, ms = 4200) {
 let _shikiDirectBlockedUntil = 0;
 async function shiki(path, opts = {}) {
   return _enqueueShiki(async () => {
+    opts.signal?.throwIfAborted();
     let lastErr = null;
     if (Date.now() >= _shikiDirectBlockedUntil) {
       for (let attempt = 0; attempt < 2; attempt++) {
         for (const d of SHD) {
           try {
-            return await ruJson('https://' + d + path, 3800);
+            return await ruJson('https://' + d + path, 3800, opts.signal);
           } catch (e) {
+            opts.signal?.throwIfAborted();
             lastErr = e;
             if (e?.status === 429 || /429/.test(e?.message || '')) break;
             if (e?.status >= 400 && e?.status < 500 && e?.status !== 403) break;
@@ -497,13 +517,14 @@ async function shiki(path, opts = {}) {
       try {
         const target = 'https://shikimori.one' + path;
         const pData = await Promise.any([
-          ruJson('https://corsproxy.io/?' + encodeURIComponent(target), 3000),
-          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(target), 3000)
+          ruJson('https://corsproxy.io/?' + encodeURIComponent(target), 3000, opts.signal),
+          ruJson('https://api.allorigins.win/raw?url=' + encodeURIComponent(target), 3000, opts.signal)
         ]);
         if (cb) cb.recordSuccess('shiki_proxies');
         _shikiDirectBlockedUntil = Date.now() + 3 * 60 * 1000;
         return pData;
       } catch (proxyErr) {
+        opts.signal?.throwIfAborted();
         if (cb) cb.recordFailure('shiki_proxies', { immediate: true, cooldownMs: 2 * 60 * 1000 });
       }
     }
@@ -766,9 +787,9 @@ async function ruTranslate(t) {
   for (const p of parts) out += (out ? ' ' : '') + await ruChunk(p);
   return out.trim() || cleaned;
 }
-async function wdBatch(mals, prop) {
+async function wdBatch(mals, prop, signal = null) {
   const q = `SELECT ?m ?l ?a WHERE { VALUES ?m { ${mals.map(m => `"${m}"`).join(' ')} } ?i wdt:${prop} ?m . OPTIONAL { ?i rdfs:label ?l FILTER(LANG(?l)="ru") } OPTIONAL { ?a schema:about ?i; schema:isPartOf <https://ru.wikipedia.org/> } }`;
-  const j = await ruJson('https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(q), 9000), out = {};
+  const j = await ruJson('https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(q), 9000, signal), out = {};
   j.results.bindings.forEach(b => { out[b.m.value] = {ru: b.l ? b.l.value : '', wiki: b.a ? decodeURIComponent(b.a.value.split('/wiki/')[1] || '') : ''}; }); return out;
 }
 const ruWikiDesc = async t => (await ruJson('https://ru.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(t), 6000)).extract || '';
@@ -790,7 +811,7 @@ async function ruToEn(q, type = '') {
   const e = await ruJson('https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=labels&languages=en&ids=' + c.id, 5500);
   return e.entities?.[c.id]?.labels?.en?.value || '';
 }
-async function ruTitles(kind, mals) {
+async function ruTitles(kind, mals, signal = null) {
   const out = {};
   const cleanIds = [...new Set((mals || []).map(Number).filter(n => n > 0))];
   if (!cleanIds.length) return out;
@@ -799,23 +820,24 @@ async function ruTitles(kind, mals) {
     const q = `query($ids:String,$limit:PositiveInt){${field}(ids:$ids,limit:$limit){id malId name russian poster{originalUrl mainUrl}}}`;
     for (let i = 0; i < cleanIds.length; i += 50) {
       const slice = cleanIds.slice(i, i + 50);
-      const data = await shikiGraphQL(q, { ids: slice.join(','), limit: slice.length });
+      const data = await shikiGraphQL(q, { ids: slice.join(','), limit: slice.length }, signal);
       (data?.[field] || []).forEach(x => {
         const mid = Number(x.malId || x.id);
         if (mid && x.russian) out[mid] = x.russian;
       });
     }
   } catch (e) {
+    if (signal?.aborted) return out;
     try {
       for (let i = 0; i < cleanIds.length; i += 50) {
-        (await shiki(`/api/${kind}?ids=${cleanIds.slice(i, i + 50).join(',')}&limit=50`)).forEach(x => {
+        (await shiki(`/api/${kind}?ids=${cleanIds.slice(i, i + 50).join(',')}&limit=50`, { signal })).forEach(x => {
           if (x.russian) out[x.id] = x.russian;
         });
       }
     } catch (e2) {}
   }
   const miss = cleanIds.filter(m => !out[m]);
-  if (miss.length) { try { const w = await wdBatch(miss, WDP[kind]); miss.forEach(m => { if (w[m] && hasRu(w[m].ru)) out[m] = w[m].ru; }); } catch (e) {} }
+  if (miss.length && !signal?.aborted) { try { const w = await wdBatch(miss, WDP[kind], signal); miss.forEach(m => { if (w[m] && hasRu(w[m].ru)) out[m] = w[m].ru; }); } catch (e) {} }
   return out;
 }
 function ruFull(r) {
@@ -934,8 +956,8 @@ async function ruPreview(r) {
 const getRuCacheKey = r => (SHK[r.category] || 'media') + '_' + (r.mal || r.aniId || r.tmdb || ruN(r.title));
 const ruSet = (c, ru) => {
   const r = c._r;
-  r.ruTitle = 1;
   if (!ru) return;
+  r.ruTitle = 1;
   if (!r.en) r.en = r.title;
   r.title = ru;
   const h = c.querySelector('.title');
@@ -978,39 +1000,99 @@ async function ensureCardRuDescription(c) {
         saveRuCacheLocal();
       }
     } catch (e) {}
-  })();
+  })().finally(() => { delete r._descTranslating; });
   return r._descTranslating;
 }
 
-async function ruCards() {
-  const allCards = [...cgGrid.children].filter(c => c._r);
-  allCards.forEach(c => {
-    const tKey = getRuCacheKey(c._r);
-    if (!hasRu(c._r.title) && RUC['t_' + tKey] && hasRu(RUC['t_' + tKey])) {
-      ruSet(c, RUC['t_' + tKey]);
-    }
-    const dKey = 'd_' + tKey;
-    if (RUC[dKey] && hasRu(RUC[dKey])) ruSetDesc(c, RUC[dKey]);
-  });
+let ruCardSession;
 
-  const cards = allCards.filter(c => c._r.mal && SHK[c._r.category] && !c._r.ruTitle);
-  const key = c => SHK[c._r.category] + c._r.mal;
-  cards.filter(c => RUC[key(c)]).forEach(c => ruSet(c, RUC[key(c)]));
-  for (const kind of ['animes', 'mangas', 'ranobe']) {
-    const grp = cards.filter(c => !c._r.ruTitle && SHK[c._r.category] === kind);
-    if (!grp.length) continue;
-    try {
-      const t = await ruTitles(kind, [...new Set(grp.map(c => c._r.mal))]);
-      let addedNew = false;
-      grp.forEach(c => {
-        const ru = t[c._r.mal];
-        if (ru && RUC[kind + c._r.mal] !== ru) addedNew = true;
-        if (ru) RUC[kind + c._r.mal] = ru;
-        ruSet(c, ru);
-      });
-      saveRuCacheLocal();
-    } catch (e) {}
+function resetRuCards() {
+  if (!ruCardSession) return;
+  ruCardSession.observer?.disconnect();
+  clearTimeout(ruCardSession.timer);
+  ruCardSession.controller.abort();
+  ruCardSession = null;
+}
+
+function createRuCardSession() {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const visible = new Set();
+  const running = new Map();
+  const session = { controller, observer: null, timer: 0 };
+
+  async function flush() {
+    session.timer = 0;
+    if (signal.aborted) return;
+    const groups = new Map();
+    for (const card of visible) {
+      const r = card._r;
+      if (!cgGrid.contains(card) || r.ruTitle) continue;
+      const kind = SHK[r.category], id = Number(r.mal);
+      if (!kind || !id) continue;
+      const key = kind + id;
+      if (RUC[key]) { ruSet(card, RUC[key]); continue; }
+      if (!running.has(key)) {
+        running.set(key, new Set());
+        if (!groups.has(kind)) groups.set(kind, []);
+        groups.get(kind).push(id);
+      }
+      running.get(key).add(card);
+    }
+    for (const [kind, ids] of groups) {
+      for (let i = 0; i < ids.length; i += 50) {
+        if (signal.aborted) return;
+        const batch = ids.slice(i, i + 50);
+        const wanted = batch.filter(id => [...running.get(kind + id)].some(c => visible.has(c) && cgGrid.contains(c)));
+        const titles = wanted.length ? await ruTitles(kind, wanted, signal).catch(() => ({})) : {};
+        if (signal.aborted) return;
+        let changed = false;
+        for (const id of batch) {
+          const key = kind + id, title = titles[id];
+          if (title) {
+            RUC[key] = title;
+            changed = true;
+            for (const card of running.get(key)) {
+              if (cgGrid.contains(card)) ruSet(card, title);
+            }
+          }
+          running.delete(key);
+        }
+        if (changed) saveRuCacheLocal();
+      }
+    }
   }
+
+  function schedule() {
+    if (!session.timer && !signal.aborted) session.timer = setTimeout(flush, 60);
+  }
+
+  if (typeof IntersectionObserver !== 'undefined') {
+    session.observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) visible.add(entry.target);
+        else visible.delete(entry.target);
+      }
+      schedule();
+    });
+  }
+  session.clear = () => { session.observer?.disconnect(); visible.clear(); };
+  session.watch = card => {
+    const r = card._r, key = getRuCacheKey(r);
+    const cached = RUC['t_' + key] || RUC[SHK[r.category] + r.mal];
+    if (!hasRu(r.title) && cached) ruSet(card, cached);
+    if (hasRu(RUC['d_' + key])) ruSetDesc(card, RUC['d_' + key]);
+    if (r.ruTitle || !r.mal || !SHK[r.category]) return;
+    if (session.observer) session.observer.observe(card);
+    else { visible.add(card); schedule(); }
+  };
+  return session;
+}
+
+function ruCards() {
+  if (ruCardSession) return;
+  ruCardSession = createRuCardSession();
+  for (const card of cgGrid.children) if (card._r) ruCardSession.watch(card);
 }
 
 const spl = v => (v || '').split(',').map(x => x.trim()).filter(Boolean);

@@ -46,9 +46,6 @@ header,
 /* === Базовая планшетная и мобильная адаптация (<= 768px, перенесено из style.css) === */
 .app-container{padding:0 12px 80px}
 .hdr-inner{padding:8px 12px}
-#detailModal .mc{grid-template-columns:1fr}
-#detailModal .mc>*,#detailModal #detailPoster{grid-column:1;grid-row:auto}
-#detailModal #detailPoster,#rndModal #rndPoster{width:130px!important;max-width:130px!important;margin:0 auto 6px!important}
 .tp-hero{grid-template-columns:1fr}
 .tp-poster{max-width:190px;margin:0 auto}
 .tp-hero-art-bg{width:100%;height:260px;top:-12px;right:0;opacity:.2}
@@ -1562,132 +1559,6 @@ html[data-theme=white] .modal .mc::before {
   gap: 8px !important;
 }
 
-#detailModal .mc {
-  grid-template-columns: 1fr !important;
-}
-
-#detailModal .mc > *,
-#detailModal #detailPoster {
-  grid-column: 1 !important;
-  grid-row: auto !important;
-}
-
-#detailModal #detailPoster,
-#rndModal #rndPoster {
-  width: 136px !important;
-  max-width: 136px !important;
-  margin: 0 auto 6px !important;
-}
-
-#detailModal #detailStatusSel {
-  max-width: 100% !important;
-  width: 100%;
-}
-
-#detailModal .mc > .mb:last-child {
-  display: grid !important;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-  gap: 8px !important;
-  width: 100% !important;
-  margin-top: 6px !important;
-}
-
-#detailModal .mc > .mb:last-child > .row {
-  display: contents !important;
-}
-
-#detailModal .mc > .mb:last-child .btn {
-  width: 100% !important;
-  min-width: 0 !important;
-  height: 36px !important;
-  min-height: 36px !important;
-  padding: 0 8px !important;
-  font-size: 12px !important;
-  line-height: 1 !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  justify-content: center !important;
-  align-items: center !important;
-  flex: none !important;
-}
-
-#openFullPageFromDetailBtn {
-  grid-column: 1 / -1 !important;
-  order: 1 !important;
-}
-
-#bindToBaseBtn {
-  order: 2 !important;
-  grid-column: 1 / -1 !important;
-}
-
-#editItemBtn {
-  order: 3 !important;
-}
-
-#deleteItemBtn {
-  order: 4 !important;
-}
-
-#closeDetailBtn {
-  display: none !important;
-}
-
-/* Нижние кнопки маленькой карточки (#rndModal): ровная сетка, единая высота, без дубля «Закрыть» */
-#rndModal .mc .row {
-  width: 100%;
-  gap: 6px;
-}
-
-#rndModal .mc > .row:last-child {
-  display: grid !important;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-  gap: 7px !important;
-  width: 100% !important;
-  margin-top: 6px !important;
-  align-items: stretch !important;
-}
-
-#rndModal .mc > .row:last-child > .btn {
-  width: 100% !important;
-  min-width: 0 !important;
-  height: 36px !important;
-  min-height: 36px !important;
-  padding: 0 8px !important;
-  font-size: 12px !important;
-  font-weight: 600 !important;
-  line-height: 1 !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  justify-content: center !important;
-  align-items: center !important;
-  flex: none !important;
-  border-radius: 9px !important;
-}
-
-#rndAdd {
-  grid-column: 1 / -1 !important;
-  height: 38px !important;
-  min-height: 38px !important;
-  font-size: 13px !important;
-  font-weight: 700 !important;
-}
-
-#rndMore {
-  grid-column: 1 / -1 !important;
-}
-
-#rndClose {
-  display: none !important;
-}
-
-#rndModal.over-dlg #rndClose {
-  display: flex !important;
-  grid-column: 1 / -1 !important;
-}
-
 .cand-row-actions {
   flex-direction: column;
   align-items: stretch;
@@ -2194,10 +2065,6 @@ html[data-grid-size="sm"] .fr-count-badge {
 /* C1: Полировка мобильного экрана 390x844 (модалки, длинные названия, кнопки страницы тайтла) */
 .modal .mc {
   overflow-x: hidden !important;
-}
-#detailModal .mc > .mb:last-child:has(#editItemBtn[style*="display: none"]) #bindToBaseBtn,
-#detailModal .mc > .mb:last-child:has(#editItemBtn[style*="display:none"]) #bindToBaseBtn {
-  grid-column: auto !important;
 }
 .tp-acts {
   display: flex !important;

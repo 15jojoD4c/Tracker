@@ -41,7 +41,6 @@ declare const KirokuEngine: Record<string, any> & {
     allowSafetyShrink: boolean;
   };
   pickFresherLocalItems?: (opts: any) => { items: any[]; source?: string };
-  resolveAddModalReturnTarget?: (...args: any[]) => any;
   isRasterBase64DataUrl?: (val: any, minLength?: number) => boolean;
   parseBase64ImageDataUrl?: (dataUrl: string) => { mimeType: string; ext: string; base64Body: string; estimatedBytes: number } | null;
   computeMediaFingerprintHex?: (rawStr: string) => string;
@@ -266,7 +265,7 @@ declare const GoogleAuthProvider: {
 declare function _jikanJson(url: string, timeoutMs?: number): Promise<any>;
 declare function fetchTmdbJson(url: string, timeoutMs?: number): Promise<any>;
 declare function getActiveTmdbKey(): string;
-declare function hideModalElement(el: HTMLElement | null): void;
+declare function hideModalElement(el: HTMLElement | null, fromPopState?: boolean): void;
 declare function hasExternalCatalogId(item: any): boolean;
 declare function same(a: any, b: any): boolean;
 declare function toast(msg: string, isErr?: boolean, act?: { label: string; fn: () => void } | null): void;

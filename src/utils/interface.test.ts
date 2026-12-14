@@ -237,3 +237,28 @@ test('Без общего футера доступны оба входа в «�
   assert.match(about, /href="https:\/\/github.com\/Ueste\/Kirokucho"/);
   assert.match(about, /href="https:\/\/t.me\/Ueste"/);
 });
+
+test('Все сценарии тайтла обходятся без двух старых окон', () => {
+  const sources = [html, ...['app_core.js', 'app_catalog.js', 'app_modals.js', 'app_collection.js', 'app.js', 'style.css', 'mobile.css'].map(read)];
+  for (const source of sources) {
+    assert.doesNotMatch(source, /\b(openDetail|showPreview|rndModal|detailModal|rndPoster|detailPoster)\b/);
+  }
+  assert.match(read('app_collection.js'), /openFullTitlePage\(card\._item \|\| i\)/);
+  assert.match(read('app_catalog.js'), /openFullTitlePage\(pick, false, \{ random: true \}\)/);
+});
+
+test('Возврат в коллекцию восстанавливает фильтры и вторую порцию до прокрутки', () => {
+  const code = read('app.js').match(/function restoreCollectionHistorySnapshot\([\s\S]*?\n}/)![0];
+  const fields: Record<string, any> = {
+    searchInput: {}, statusFilter: { options: [{value: 'Отложено'}] }
+  };
+  const ctx = vm.createContext({
+    currentRenderLimit: 48, $: (id: string) => fields[id],
+    render(append: boolean, keep: boolean) { assert.equal(append, false); assert.equal(keep, true); }
+  });
+  vm.runInContext(code, ctx);
+  ctx.restoreCollectionHistorySnapshot({q:'История', status:'Отложено'}, 96);
+  assert.equal(fields.searchInput.value, 'История');
+  assert.equal(fields.statusFilter.value, 'Отложено');
+  assert.equal(ctx.currentRenderLimit, 96);
+});

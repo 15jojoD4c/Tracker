@@ -10863,15 +10863,6 @@
     return { forceEmpty, allowSafetyShrink: forceEmpty };
   }
 
-  function resolveAddModalReturnTarget(/** @type {any} */ opts = null, isEdit = false) {
-    const raw = opts && typeof opts === 'object' && opts.returnTarget !== undefined
-      ? String(opts.returnTarget || '').trim()
-      : '';
-    if (raw === 'fullPage' || raw === 'detail') return raw;
-    if (opts && typeof opts === 'object' && opts.returnTarget === '') return '';
-    return isEdit ? 'detail' : '';
-  }
-
   async function executeReplaceAllWriteBeforeDelete(opts) {
     const {
       writePhase,
@@ -12279,7 +12270,6 @@
     normTitleStr,
     extractSeasonPartMarker,
     normalizeLocalSaveOptions,
-    resolveAddModalReturnTarget,
     isRasterBase64DataUrl,
     parseBase64ImageDataUrl,
     computeMediaFingerprintHex,

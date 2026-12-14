@@ -7411,6 +7411,17 @@
     return false;
   }
 
+  // У сериала и дополнительных выпусков может совпасть один из ID после
+  // обогащения из разных баз. Явный формат важнее такого совпадения.
+  function catalogIdentityConflict(a, b) {
+    if (_itemsHaveConflictingExternalIds(a, b)) return true;
+    if (!a.format || !b.format) return false;
+    const fa = normalizeContentTypeBucket(a);
+    const fb = normalizeContentTypeBucket(b);
+    const extra = f => f === 'SPECIAL' || f === 'MOVIE' || f === 'OVA';
+    return (fa === 'SERIES' && extra(fb)) || (fb === 'SERIES' && extra(fa));
+  }
+
   function _itemsHaveConflictingExternalIds(a, b) {
     if (!a || !b) return false;
     const idA = extractItemExternalIdSet(a);
@@ -7525,7 +7536,7 @@
   // 2) Полное совпадение оригинального/канонического названия, года выхода и типа контента (фильм/сериал/OVA/спешл/манга/ранобэ).
   function isExactCrossSourceDuplicate(a, b) {
     if (!a || !b || a === b) return { isDuplicate: false, reason: '' };
-    if (_itemsHaveConflictingExternalIds(a, b)) return { isDuplicate: false, reason: '' };
+    if (catalogIdentityConflict(a, b)) return { isDuplicate: false, reason: '' };
     if (haveSharedExternalCatalogId(a, b)) return { isDuplicate: true, reason: 'shared_id' };
 
     const nsA = getItemMediaNamespace(a);
@@ -7658,7 +7669,7 @@
           // Проверяем совместимость со ВСЕМИ уже вошедшими в группу элементами (защита от транзитивного моста между разными сезонами)
           for (const gIdx of groupIndices) {
             const member = list[gIdx];
-            if (_itemsHaveConflictingExternalIds(member, cand)) return;
+            if (catalogIdentityConflict(member, cand)) return;
             // Общий внешний ID (mal_id / shikiId / aniId / tmdb / imdbId / mdId) или точное совпадение (оригинал + год + тип)
             // считаются авторитетным совпадением и не должны отбрасываться из-за различий SPECIAL vs MOVIE между базами
             const exactMem = isExactCrossSourceDuplicate(member, cand);
@@ -12253,6 +12264,7 @@
     getItemMediaNamespace,
     extractItemExternalIdSet,
     haveSharedExternalCatalogId,
+    catalogIdentityConflict,
     normalizeContentTypeBucket,
     isExactCrossSourceDuplicate,
     pickBestPosterForMergedItem,

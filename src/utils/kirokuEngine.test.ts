@@ -3682,3 +3682,31 @@ test('failed automatic snapshots still allow one file download without marking t
   assert.equal(downloads, 1);
   assert.equal(updates, 0);
 });
+
+test('Скажи, что любишь меня — сериал и отдельные выпуски не делят статус и прогресс даже при коллизии ID', () => {
+  const scope = browserSection('app_collection.js', 'const KINO =', 'function getVisibleItems()', { KirokuEngine });
+  const findMatch = vm.runInContext('findDuplicateMatch', scope);
+  const catalog = fs.readFileSync(new URL('../../app_catalog.js', import.meta.url), 'utf8');
+  vm.runInContext(catalog.slice(catalog.indexOf('function buildCollectionLookupIndex('), catalog.indexOf('async function quickAdd(')), scope);
+  const tv = { id: 1, title: 'Скажи, что любишь меня', en: 'Say I Love You', romaji: 'Sukitte Ii na yo.',
+    category: 'Аниме', format: 'TV', year: 2012, eps: 13, mal: 14289, aniId: 111, status: 'Смотрю/Читаю', watchedEps: 4 };
+  for (const format of ['SPECIAL', 'OVA', 'MOVIE']) {
+    const extra = { ...tv, id: 2, title: 'Скажи, что любишь меня: Мэй и Машумайреш',
+      romaji: 'Sukitte Ii na yo.: Mei to Mashumairesh!!', format, eps: format === 'MOVIE' ? 1 : 10,
+      mal: 222, status: 'В планах', watchedEps: 0 };
+    const card = { ...extra, id: undefined };
+    assert.equal(findMatch(card, [tv]), null);
+    assert.equal(scope.createFastDuplicateIndex([tv]).find(card), null);
+    assert.equal(scope.findInCollectionWithIndex(card, scope.buildCollectionLookupIndex([tv])), null);
+    assert.equal(KirokuEngine.isExactCrossSourceDuplicate(tv, { ...card, mal: tv.mal }).isDuplicate, false);
+    assert.equal(KirokuEngine.clusterDuplicateItemGroups([tv, extra], () => false).length, 0);
+    for (const pool of [[tv, extra], [extra, tv]]) {
+      const index = scope.buildCollectionLookupIndex(pool);
+      assert.equal(scope.findInCollectionWithIndex({ ...tv, id: undefined }, index), tv);
+      assert.equal(scope.findInCollectionWithIndex(card, index), extra);
+      assert.equal(scope.createFastDuplicateIndex(pool).find(card), extra);
+    }
+  }
+  assert.equal(findMatch({ ...tv, id: undefined, mal: 999 }, [tv]), null);
+  assert.equal(findMatch({ category: 'Аниме', shikiId: tv.mal, format: 'TV' }, [tv]), tv);
+});

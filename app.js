@@ -7825,8 +7825,11 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
       const titleStr = node.title?.english || node.title?.romaji || 'Произведение';
       const resolvedCat = node.type === 'ANIME' ? 'Аниме' : node.format === 'NOVEL' ? 'Ранобэ' : 'Манга';
-      const resolvedIsRead = isReadCategory(resolvedCat);
-      const matchedInCol = items.find(i => (node.id && Number(i.aniId) === Number(node.id)) || (node.idMal && Number(i.mal) === Number(node.idMal) && isReadCategory(i.category) === resolvedIsRead && !(Number(i.aniId) > 0 && Number(node.id) > 0 && Number(i.aniId) !== Number(node.id))) || same(i, { title: titleStr, category: resolvedCat }));
+      const relatedTitle = {
+        title: titleStr, category: resolvedCat, format: node.format,
+        aniId: node.id, mal: node.idMal, year: node.startDate?.year
+      };
+      const matchedInCol = items.find(i => same(i, relatedTitle));
       const card = el('div', 'tp-rel-card' + (matchedInCol ? ' in-col' : ''));
       const im = el('img');
       applyPosterImg(im, node.coverImage?.large, { mal: node.idMal, category: resolvedCat });

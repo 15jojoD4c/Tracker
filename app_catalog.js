@@ -2508,7 +2508,7 @@ function profStrips() {
       im.alt = '';
       im.loading = 'lazy'; applyPosterImg(im, i.poster, i);
       m.append(im, el('span', null, i.title));
-      m.onclick = () => openDetail(i.id);
+      m.onclick = () => openFullTitlePage(i);
       w.append(m);
     });
     card.append(w);
@@ -2563,7 +2563,7 @@ $('accProfile').onclick = () => { document.querySelector('.tab[data-v="profile"]
 
 $('rndBtn').onclick = () => {
   if (!lastList.length) return toast('В текущем списке пусто. Попробуй сбросить фильтры.');
-  openDetail(lastList[Math.floor(Math.random() * lastList.length)].id);
+  openFullTitlePage(lastList[Math.floor(Math.random() * lastList.length)]);
 };
 
 // ---------- Чипы активных фильтров «Моей коллекции» с быстрым сбросом в один клик (Идея №4) ----------
@@ -6707,7 +6707,7 @@ if ($('cgPick')) {
     const planned = items.filter(i => i.status === 'В планах');
     if (planned.length) {
       const pick = planned[Math.floor(Math.random() * planned.length)];
-      openDetail(pick.id);
+      openFullTitlePage(pick);
       toast(`🧭 Выбрал из твоего списка «В планах»: ${pick.title}`);
     } else {
       cgRandom();
@@ -6715,36 +6715,10 @@ if ($('cgPick')) {
   };
 }
 
-// ---------- Предпросмотр каталога (с кэшем рекомендаций simPreview!) ----------
-let rndR = null;
+// Случайный выбор и рекомендации на странице тайтла
 const rndSeen = new Set();
 const simPreviewCache = new Map();
 try { JSON.parse(localStorage.getItem('rndSeen') || '[]').forEach(k => rndSeen.add(k)); } catch (e) {}
-
-function rndTagChips(r) {
-  const b = $('rndTags'); b.replaceChildren();
-  (r.tags || []).forEach(t => {
-    const c = el('button', 'chip', t); c.type = 'button';
-    c.onclick = () => {
-      const isVideo = cg.g === 'Кино и сериалы' || cg.g === 'Фильм' || cg.g === 'Сериал';
-      let foundKey = '';
-      if (isVideo) {
-        const k = Object.keys(TG).find(id => TG[id].toLowerCase() === t.toLowerCase());
-        if (k) foundKey = String(k);
-      } else {
-        const allAni = [...CLASSIC_GENRES, ...ROMANCE_REL_TAGS, ...THEME_PLOT_TAGS, ...EXTRA_SENSITIVE_TAGS];
-        const hit = allAni.find(([k, l]) => l.toLowerCase().includes(t.toLowerCase()) || ruTag(k.slice(2)).toLowerCase() === t.toLowerCase());
-        if (hit) foundKey = hit[0];
-      }
-      if (!foundKey) return toast('Для этого тега нет быстрого фильтра в текущей категории');
-      closeAll();
-      cgTagState.set(foundKey, 1);
-      cgGenres();
-      cgLoad(true);
-    };
-    b.append(c);
-  });
-}
 
 // Загрузка похожих тайтлов ТОЛЬКО по нажатию кнопки «🔗 Похожие» с сохранением кэша simPreviewCache (Этап 3 п.6)
 async function loadSimilarTitlesIntoBox(r, targetBox) {
@@ -6844,139 +6818,6 @@ async function loadSimilarTitlesIntoBox(r, targetBox) {
   }
 }
 
-function renderOnDemandSimilarButton(r, container) {
-  if (!container) return;
-  container.replaceChildren();
-  const canFetchSim = Boolean((['Аниме', 'Манга', 'Ранобэ'].includes(r.category) && (r.aniId || r.mal)) || (r.tmdb && String(r.tmdb).includes('/')));
-  if (!canFetchSim) return;
-  const btn = el('button', 'btn btn-s', '🔗 Похожие');
-  btn.type = 'button';
-  btn.style.fontSize = '12px';
-  btn.style.padding = '6px 12px';
-  const simBox = el('div', 'chips');
-  simBox.style.width = '100%';
-  simBox.style.marginTop = '8px';
-  simBox.style.display = 'none';
-  let loaded = false;
-  let open = false;
-  btn.onclick = async () => {
-    if (loaded) {
-      open = !open;
-      simBox.style.display = open ? 'flex' : 'none';
-      btn.textContent = open ? '🔗 Похожие ▴' : '🔗 Похожие ▾';
-      return;
-    }
-    btn.disabled = true;
-    btn.textContent = '⏳ Ищу похожие…';
-    simBox.style.display = 'flex';
-    try {
-      await loadSimilarTitlesIntoBox(r, simBox);
-      loaded = true;
-      open = true;
-      btn.textContent = '🔗 Похожие ▴';
-    } finally {
-      btn.disabled = false;
-    }
-  };
-  container.append(btn, simBox);
-}
-
-function formatRndMetaLine(r) {
-  if (!r) return '';
-  const rndRelState = typeof getItemReleaseState === 'function' ? getItemReleaseState(r) : (r.ongoing ? 'ongoing' : r.upcoming ? 'upcoming' : 'finished');
-  const rndRelLabel = rndRelState === 'ongoing' ? 'Онгоинг' : rndRelState === 'upcoming' ? 'Анонс' : 'Завершён';
-  const parts = [r.year, catLabel(r), r.ext ? '★ ' + r.ext + (r.src ? ' (' + r.src + ')' : '') : ''];
-  if (r.category === 'Сериал' && (num(r.seasons) > 0 || num(r.eps) > 0)) {
-    const sTxt = num(r.seasons) > 0 ? `${num(r.seasons)} сез.` : '';
-    const eTxt = num(r.eps) > 0 ? `${num(r.eps)} эп.` : '';
-    parts.push([sTxt, eTxt].filter(Boolean).join(' · '));
-  } else if (r.category === 'Аниме' && num(r.eps) > 0) {
-    parts.push(`${num(r.eps)} эп.`);
-  } else if ((r.category === 'Манга' || r.category === 'Ранобэ') && (num(r.vols) > 0 || num(r.eps) > 0)) {
-    parts.push([num(r.vols) > 0 ? `${num(r.vols)} т.` : '', num(r.eps) > 0 ? `${num(r.eps)} гл.` : ''].filter(Boolean).join(' · '));
-  }
-  if (num(r.dur) > 0 && r.category !== 'Манга' && r.category !== 'Ранобэ') {
-    parts.push(`${num(r.dur)} мин.`);
-  }
-  parts.push(rndRelLabel);
-  return parts.filter(Boolean).join(' | ');
-}
-
-function syncRndAddBtnUI(r) {
-  const a = $('rndAdd');
-  if (!a || !r) return;
-  const m = items.find(i => same(i, r));
-  a.disabled = false;
-  a.classList.add('qa-trigger');
-  const stLbl = m ? getStatusLabelForCategory(m.status, m.category || r.category) : '';
-  a.textContent = m ? `${SHORT_ST_ICON[m.status] || '●'} ${stLbl || m.status}${m.fav ? ' ❤' : ''} ▾` : '＋ Выбрать статус ▾';
-}
-
-function showPreview(r, rnd, opts = {}) {
-  if (!r) return;
-  const overDialog = Boolean(opts && opts.overDialog);
-  if (rnd) {
-    rndSeen.add(cgKey(r));
-    try { localStorage.setItem('rndSeen', JSON.stringify([...rndSeen].slice(-300))); } catch (e) {}
-  }
-  rndR = r;
-  applyPosterImg($('rndPoster'), r.poster, r);
-  if (typeof renderCollapsibleAltTitlesUI === 'function') {
-    renderCollapsibleAltTitlesUI($('rndTitle'), $('rndNames'), r, null);
-  } else {
-    $('rndTitle').textContent = r.title;
-    $('rndNames').textContent = '';
-  }
-  $('rndMeta').textContent = formatRndMetaLine(r);
-  $('rndCredits').textContent = [r.author && 'Автор: ' + r.author, r.studio && 'Студия: ' + r.studio, r.source && 'Источник: ' + r.source].filter(Boolean).join('  •  ');
-  rndTagChips(r);
-  const dKeyRnd = 'd_' + getRuCacheKey(r);
-  const bestRndDesc = (typeof KirokuEngine !== 'undefined' && KirokuEngine.resolveBestTitleDescription)
-    ? KirokuEngine.resolveBestTitleDescription(r, null, RUC[dKeyRnd] || '')
-    : (r.desc || RUC[dKeyRnd] || '');
-  if (bestRndDesc && !r.desc) r.desc = bestRndDesc;
-  $('rndDesc').textContent = bestRndDesc || 'Описание отсутствует.';
-  const extUrl = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildExternalSourceUrlForCandidate === 'function')
-    ? KirokuEngine.buildExternalSourceUrlForCandidate(r)
-    : (r.url || '');
-  $('rndLink').href = extUrl || '#';
-  $('rndLink').style.display = extUrl ? '' : 'none';
-  $('rndMore').style.display = (rnd && !overDialog) ? '' : 'none';
-  if ($('rndAdd')) $('rndAdd').style.display = overDialog ? 'none' : '';
-  if ($('openFullPageFromRndBtn')) $('openFullPageFromRndBtn').style.display = overDialog ? 'none' : '';
-  if ($('rndClose')) $('rndClose').textContent = overDialog ? '← Назад к выбору' : 'Закрыть';
-  if (!overDialog) syncRndAddBtnUI(r);
-  const modalEl = $('rndModal');
-  modalEl.classList.toggle('over-dlg', overDialog);
-  modalEl.style.display = 'flex';
-  ruPreview(r);
-  if ($('rndSim')) {
-    $('rndSim').replaceChildren();
-    if (!overDialog) renderOnDemandSimilarButton(r, $('rndSim'));
-  }
-  if ($('rndCharsSec')) {
-    const chSec = $('rndCharsSec');
-    chSec.replaceChildren();
-    if (overDialog) {
-      chSec.style.display = 'none';
-    } else {
-      chSec.style.display = 'block';
-      const hintText = (r.category === 'Фильм' || r.category === 'Сериал')
-        ? '🎬 Актёры, трейлер, сезоны и франшиза доступны на полной странице тайтла →'
-        : (r.category === 'Манга' || r.category === 'Ранобэ')
-          ? '📖 Персонажи, подробности и франшиза доступны на полной странице тайтла →'
-          : '👤 Персонажи, сэйю, трейлер и франшиза доступны на полной странице тайтла →';
-      const hintBtn = el('button', 'chars-fullpage-hint', hintText);
-      hintBtn.type = 'button';
-      hintBtn.onclick = () => {
-        $('rndModal').style.display = 'none';
-        if (typeof openFullTitlePage === 'function') openFullTitlePage(r);
-      };
-      chSec.append(hintBtn);
-    }
-  }
-}
-
 async function cgRandom() {
   $('cgPickMenuPop')?.classList.remove('open');
   const b = $('cgRand'); if (b) b.disabled = true;
@@ -6987,7 +6828,10 @@ async function cgRandom() {
     if (!res.length && rp > 1) res = await cgFetch(1, 24, q, md);
     const fresh = res.filter(r => !has(r) && cgPass(r) && !rndSeen.has(cgKey(r))), pool = fresh.length ? fresh : res;
     if (!pool.length) throw new Error('ничего не пришло');
-    showPreview(pool[Math.floor(Math.random() * pool.length)], true);
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    rndSeen.add(cgKey(pick));
+    try { localStorage.setItem('rndSeen', JSON.stringify([...rndSeen].slice(-300))); } catch (e) {}
+    openFullTitlePage(pick, false, { random: true });
   } catch (e) { toast('Не удалось получить случайный тайтл: ' + e.message, true); }
   if (b) b.disabled = false;
 }
@@ -7010,12 +6854,6 @@ async function cgThree() {
 
 $('cgThree').onclick = cgThree;
 $('cgRand').onclick = cgRandom;
-$('rndMore').onclick = cgRandom;
-$('rndAdd').onclick = e => {
-  e.stopPropagation();
-  openQuickAddStatusMenu($('rndAdd'), rndR, () => syncRndAddBtnUI(rndR));
-};
-
 // ---------- Проверка вышедших и анонсированных сиквелов по коллекции ----------
 let _sequelsScanAbort = null;
 let _sequelsLastResults = [];

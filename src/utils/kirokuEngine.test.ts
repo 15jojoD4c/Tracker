@@ -1912,7 +1912,7 @@ test('split core modules stay modular, syntactically valid, registered in asset 
     ['app_core.js', /const\s+saveLocalItems\s*=/],
     ['app_cloud.js', /window\.startApp\s*=\s*function\s+startApp\s*\(/],
     ['app_collection.js', /function\s+createCollectionCardNode\s*\(/],
-    ['app_modals.js', /function\s+openDetail\s*\(/],
+    ['app_modals.js', /function\s+openAdd\s*\(/],
   ];
 
   for (const [file, requiredSymbolRe] of expectedCoreSplits) {
@@ -1935,7 +1935,7 @@ test('split core modules stay modular, syntactically valid, registered in asset 
   }
 });
 
-test('normalizeLocalSaveOptions and resolveAddModalReturnTarget resolve explicit options cleanly without globals', () => {
+test('normalizeLocalSaveOptions resolves explicit options cleanly without globals', () => {
   assert.deepEqual(KirokuEngine.normalizeLocalSaveOptions(false), { forceEmpty: false, allowSafetyShrink: false });
   assert.deepEqual(KirokuEngine.normalizeLocalSaveOptions(true), { forceEmpty: true, allowSafetyShrink: true });
   assert.deepEqual(
@@ -1947,11 +1947,6 @@ test('normalizeLocalSaveOptions and resolveAddModalReturnTarget resolve explicit
     { forceEmpty: true, allowSafetyShrink: true }
   );
 
-  assert.equal(KirokuEngine.resolveAddModalReturnTarget({ returnTarget: 'fullPage' }, true), 'fullPage');
-  assert.equal(KirokuEngine.resolveAddModalReturnTarget({ returnTarget: 'detail' }, true), 'detail');
-  assert.equal(KirokuEngine.resolveAddModalReturnTarget({}, true), 'detail');
-  assert.equal(KirokuEngine.resolveAddModalReturnTarget({}, false), '');
-  assert.equal(KirokuEngine.resolveAddModalReturnTarget({ returnTarget: '' }, true), '');
 });
 
 test('client modules contain zero legacy window-global mutable sync/delete/modal flags (B3)', () => {

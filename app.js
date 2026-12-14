@@ -3953,10 +3953,10 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
   cList.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:8px';
   box.append(cList);
 
-  const openCandPreview = cand => {
-    if (typeof showPreview === 'function') {
-      showPreview(cand, false, { overDialog: true });
-    }
+  const openCandidatePage = cand => {
+    // Закрываем диалог без асинхронного history.back(). Страница займёт его место.
+    if (dlgDone) dlgDone(null, true);
+    openFullTitlePage(cand);
   };
 
   const renderCandidates = list => {
@@ -3971,14 +3971,14 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
 
       const posterBtn = el('button', 'cand-preview-poster-btn');
       posterBtn.type = 'button';
-      posterBtn.title = 'Открыть описание и детали (не закрывая это окно)';
-      posterBtn.setAttribute('aria-label', `Предпросмотр постера: ${cand.title || cand.en || 'вариант'}`);
+      posterBtn.title = 'Открыть страницу тайтла';
+      posterBtn.setAttribute('aria-label', `Открыть страницу: ${cand.title || cand.en || 'вариант'}`);
       const im = el('img');
       im.src = safePosterUrl(cand.poster);
       im.alt = cand.title || '';
       im.style.borderRadius = '6px';
       posterBtn.append(im);
-      posterBtn.onclick = () => openCandPreview(cand);
+      posterBtn.onclick = () => openCandidatePage(cand);
 
       const inf = el('div');
       inf.style.cssText = 'flex:1;min-width:0';
@@ -3988,8 +3988,8 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
 
       const titleBtn = el('button', 'cand-preview-title-btn', cand.title || candOrig || 'Без названия');
       titleBtn.type = 'button';
-      titleBtn.title = 'Открыть описание и детали (не закрывая это окно)';
-      titleBtn.onclick = () => openCandPreview(cand);
+      titleBtn.title = 'Открыть страницу тайтла';
+      titleBtn.onclick = () => openCandidatePage(cand);
       inf.append(titleBtn);
 
       if (candOrig && candOrig !== cand.title) {
@@ -4009,9 +4009,9 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
       const actions = el('div', 'cand-row-actions');
       const eyeBtn = el('button', 'btn btn-s cand-preview-eye-btn', '👁');
       eyeBtn.type = 'button';
-      eyeBtn.title = 'Открыть предпросмотр тайтла поверх окна';
+      eyeBtn.title = 'Открыть страницу тайтла';
       eyeBtn.setAttribute('aria-label', `Подробнее: ${cand.title || candOrig || 'вариант'}`);
-      eyeBtn.onclick = () => openCandPreview(cand);
+      eyeBtn.onclick = () => openCandidatePage(cand);
 
       const pickB = el('button', 'btn', 'Привязать');
       pickB.type = 'button';
@@ -4079,7 +4079,7 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
     $('dlgTitle').textContent = hasExternalCatalogId(it)
       ? `🔄 Перепривязать тайтл: ${it.title}`
       : `🔗 Привязать к базе: ${it.title}`;
-    $('dlgText').textContent = 'Выбери официальный тайтл (нажми на постер или название для предпросмотра). Если такой тайтл уже есть в коллекции, записи объединятся без дубля; если нет — карточка обновится и выйдет из «Добавлено вручную».';
+    $('dlgText').textContent = 'Выбери официальный тайтл (нажми на постер или название для перехода на страницу тайтла). Если такой тайтл уже есть в коллекции, записи объединятся без дубля; если нет — карточка обновится и выйдет из «Добавлено вручную».';
     const body = $('dlgBody');
     body.replaceChildren();
     const card = buildMatchCandidatePickerCard(it, cands, {
@@ -4439,7 +4439,7 @@ function renderAnixartHeroAndCategoryCards() {
       applyPosterImg($('hybNwPoster'), watchingItem.poster, watchingItem);
       $('hybNwTitle').textContent = watchingItem.title;
       $('hybNwSub').textContent = `${catLabel(watchingItem)}${volStr}`;
-      nwBox.onclick = () => openDetail(watchingItem.id);
+      nwBox.onclick = () => openFullTitlePage(watchingItem);
       const closeNwBtn = $('hybNwCloseBtn');
       if (closeNwBtn) {
         closeNwBtn.onclick = e => {
@@ -6650,9 +6650,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
   if (!fromHistory) {
-    // Снимок каталога уже под окном франшизы. Заменяем окно в истории,
-    // чтобы «Назад» сразу восстановила ленту с её прокруткой.
-    pushAppHistoryState({ tab: curTab, fullPage: true, titleKey: stateKey }, history.state?.modal === 'franchiseModal');
+    // Под окном уже есть снимок исходной страницы. Пропускаем закрытое окно при возврате.
+    pushAppHistoryState({ tab: curTab, fullPage: true, titleKey: stateKey }, Boolean(history.state?.modal));
   }
 
   page.replaceChildren();
@@ -6999,10 +6998,30 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     if (!window._readOnlyMode) {
       const edit = el('button', 'btn btn-s', item.myNote ? 'Изменить' : '＋ Добавить');
       edit.type = 'button';
-      edit.onclick = () => openAdd(item, { returnTarget: 'fullPage' });
+      edit.onclick = () => openAdd(item);
       heading.append(edit);
     }
     notes.append(heading, el('p', null, item.myNote || 'Заметок пока нет'));
+    if (item.recBy) notes.append(el('span', 'meta', 'Посоветовал(а): ' + item.recBy));
+    if (window._readOnlyMode) return;
+    const tools = el('div', 'row');
+    const pin = el('button', 'btn btn-s', item.pin ? 'Открепить' : 'Закрепить');
+    pin.type = 'button';
+    pin.onclick = () => {
+      item.pin = !item.pin;
+      cloudSave(item);
+      refresh({ onlyList: true });
+      pin.textContent = item.pin ? 'Открепить' : 'Закрепить';
+    };
+    const remove = el('button', 'btn btn-d', 'Удалить из коллекции');
+    remove.type = 'button';
+    remove.onclick = async () => {
+      if (!(await uiConfirm('Точно удалить этот тайтл из коллекции?', 'Удалить', true))) return;
+      removeItem(item.id, true);
+      openFullTitlePage(item, true);
+    };
+    tools.append(pin, remove);
+    notes.append(tools);
   };
   let curMatch = items.find(x => (activeItem.id && String(x.id) === String(activeItem.id)) || same(x, activeItem));
   {
@@ -7020,6 +7039,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       e.stopPropagation();
       openQuickAddStatusMenu(stB, curMatch || activeItem, updated => {
         curMatch = updated || null;
+        const edit = actRow.querySelector('#tpEditRating');
+        if (edit) edit.style.display = curMatch ? '' : 'none';
         stB.textContent = fmtFullPageStatusBtn(updated);
         const nextLbl = updated ? getStatusLabelForCategory(updated.status, updated.category || activeItem.category) : 'В каталоге';
         stPill.textContent = nextLbl;
@@ -7053,14 +7074,25 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       };
       actRow.append(bindB);
     }
-    if (curMatch && isManualItemEditable(curMatch)) {
-      const edB = el('button', 'btn btn-s', '✏ Редактировать');
-      edB.type = 'button';
-      edB.onclick = () => {
-        openAdd(curMatch, { returnTarget: 'fullPage' });
+    if (!window._readOnlyMode) {
+      const edit = el('button', 'btn btn-s', '★ Оценка и правка');
+      edit.id = 'tpEditRating';
+      edit.title = KirokuEngine.formatTitleRatingLine(curMatch) || 'Поставить оценку';
+      edit.type = 'button';
+      edit.style.display = curMatch ? '' : 'none';
+      edit.onclick = () => {
+        if (!curMatch) return;
+        openAdd(curMatch);
+        $('inputRating')?.scrollIntoView({ block: 'center' });
       };
-      actRow.append(edB);
+      actRow.append(edit);
     }
+  }
+  if (opts.random) {
+    const more = el('button', 'btn btn-s', '🎲 Ещё');
+    more.type = 'button';
+    more.onclick = () => cgRandom();
+    actRow.append(more);
   }
   const simBtnFp = el('button', 'btn btn-s', '🔗 Похожие');
   simBtnFp.type = 'button';
@@ -7145,7 +7177,18 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const overview = el('div', 'tp-overview');
   const story = el('div', 'tp-story');
   const facts = el('section', 'tp-facts');
-  story.append(descHdr, descBody, descToggleBtn, tagsBox, fullPageListsBox, notes);
+  const sources = el('div', 'chips');
+  const sourceUrl = KirokuEngine.buildExternalSourceUrlForCandidate(activeItem);
+  const wikiUrl = 'https://ru.wikipedia.org/w/index.php?search=' + encodeURIComponent(activeItem.title);
+  for (const [label, href] of [['Источник', sourceUrl], ['В Википедии', wikiUrl]]) {
+    if (!href) continue;
+    const link = el('a', 'chip', label);
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    sources.append(link);
+  }
+  story.append(descHdr, descBody, descToggleBtn, tagsBox, fullPageListsBox, sources, notes);
   facts.append(el('h3', null, 'О произведении'), specsGrid);
   overview.append(story, facts);
   descSec.append(overview);
@@ -8219,9 +8262,6 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
   }
 }
 
-if ($('openFullPageFromDetailBtn')) $('openFullPageFromDetailBtn').onclick = () => { const it = items.find(x => x.id === curId); if (it) openFullTitlePage(it); };
-if ($('openFullPageFromRndBtn')) $('openFullPageFromRndBtn').onclick = () => { if (rndR) openFullTitlePage(rndR); };
-
 // ---------- Управление аккаунтом и диагностика облака (режим одного пользователя) ----------
 async function wipeAllUserDataFromFirestore(targetUid) {
   if (!targetUid || !auth.currentUser) {
@@ -8978,7 +9018,7 @@ document.addEventListener('keydown', e => {
   }
 });
 
-// Делегированный обработчик клика по постерам в маленьких окнах (#detailPoster, #rndPoster, #charPopPoster, #posterPreview) и на полной странице (.tp-poster)
+// Просмотр постера на странице, в карточке персонажа и форме редактирования.
 const _readCleanLightboxHeading = elNode => {
   if (!elNode) return '';
   const mainSpan = elNode.querySelector && elNode.querySelector('.title-alt-text');
@@ -8987,13 +9027,7 @@ const _readCleanLightboxHeading = elNode => {
 document.addEventListener('click', e => {
   const t = e.target;
   if (!t || t.tagName !== 'IMG') return;
-  if (t.id === 'detailPoster') {
-    e.stopPropagation();
-    openPosterLightbox(t.src, _readCleanLightboxHeading($('detailTitle')) || 'Постер');
-  } else if (t.id === 'rndPoster') {
-    e.stopPropagation();
-    openPosterLightbox(t.src, _readCleanLightboxHeading($('rndTitle')) || 'Постер');
-  } else if (t.classList.contains('tp-poster')) {
+  if (t.classList.contains('tp-poster')) {
     e.stopPropagation();
     const h1 = _readCleanLightboxHeading(document.querySelector('#titlePageView h1')) || 'Постер';
     openPosterLightbox(t.src, h1);
@@ -9588,6 +9622,13 @@ function captureCurrentUiStateSnapshot() {
   const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
   return {
     scrollY,
+    collectionLimit: curTab === 'collection' ? currentRenderLimit : 0,
+    // Сохраняем измеренные высоты и заглушки content-visibility:auto.
+    // Без них в длинном списке браузер ограничивает scrollY первой оценкой высоты.
+    collectionLayout: curTab === 'collection' && scrollY > 0 ? {
+      width: grid.clientWidth,
+      heights: Array.from(grid.children, card => card.offsetHeight)
+    } : null,
     favCharsOpen: Boolean(curTab === 'collection' && $('favCharsViewBox')?.style.display !== 'none')
   };
 }
@@ -9622,7 +9663,7 @@ function captureCollectionHistorySnapshot() {
     : raw;
 }
 
-function restoreCollectionHistorySnapshot(snap) {
+function restoreCollectionHistorySnapshot(snap, limit = 0) {
   if (!snap || typeof snap !== 'object') return false;
   const s = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildCollectionHistorySnapshot === 'function')
     ? KirokuEngine.buildCollectionHistorySnapshot(snap)
@@ -9653,7 +9694,9 @@ function restoreCollectionHistorySnapshot(snap) {
   if (typeof syncListFilterActionButtons === 'function') syncListFilterActionButtons();
   if (typeof renderMyListsFolderBlock === 'function') renderMyListsFolderBlock();
   if (typeof catCounts === 'function') catCounts();
-  render(false);
+  // Сначала возвращаем догруженные порции, иначе браузер обрежет scrollY.
+  if (limit > 0) currentRenderLimit = limit;
+  render(false, limit > 0);
   return true;
 }
 
@@ -10392,7 +10435,14 @@ window.addEventListener('popstate', e => {
       if (typeof renderCatalogActiveChipsBar === 'function') renderCatalogActiveChipsBar();
       if (typeof cgLoad === 'function') cgLoad(true);
     } else if (targetTab === 'collection' && e.state && e.state.collectionSnap && typeof restoreCollectionHistorySnapshot === 'function') {
-      restoreCollectionHistorySnapshot(e.state.collectionSnap);
+      restoreCollectionHistorySnapshot(e.state.collectionSnap, savedUi?.collectionLimit);
+      const layout = savedUi?.collectionLayout;
+      if (layout && layout.width === grid.clientWidth) {
+        Array.from(grid.children).forEach((card, index) => {
+          const height = layout.heights[index];
+          if (height > 0) card.style.containIntrinsicBlockSize = 'auto ' + height + 'px';
+        });
+      }
     }
     if (savedUi && savedUi.favCharsOpen && targetTab === 'collection' && typeof openFavCharsTab === 'function') {
       openFavCharsTab();

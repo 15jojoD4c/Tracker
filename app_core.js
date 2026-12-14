@@ -595,14 +595,14 @@ const $ = id => document.getElementById(id);
 const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 
 // ---- Диалоги внутри страницы
-let dlgDone = /** @type {((v: any) => void) | null} */ (null);
+let dlgDone = /** @type {((v: any, keepHistory?: boolean) => void) | null} */ (null);
 function dlgOpen(build, okLabel, danger, getVal) {
   return new Promise(res => {
     if (dlgDone) dlgDone(null);
-    const m = $('dlgModal'), done = v => {
+    const m = $('dlgModal'), done = (v, keepHistory = false) => {
       if (dlgDone !== done) return;
       dlgDone = null;
-      hideModalElement(m);
+      hideModalElement(m, keepHistory);
       res(v);
     };
     dlgDone = done;
@@ -1058,7 +1058,7 @@ function formatAddedDateRu(it) {
 }
 const FALL = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="280" viewBox="0 0 200 280"><rect width="200" height="280" fill="%23222534"/><text x="50%" y="50%" fill="%23777" font-family="Arial, sans-serif" font-size="16" text-anchor="middle" dominant-baseline="middle">Нет постера</text></svg>';
 
-let user = /** @type {any} */ (null), items = /** @type {any[]} */ ([]), loaded = false, cat = 'Всё', kind = 'Все', curId = /** @type {any} */ (null), unsub = /** @type {any} */ (null), posterValue = '', view = (localStorage.getItem('view') === 'list' ? 'list' : 'grid'), ongOnly = false, finOnly = false, progFilter = 'all', xf = /** @type {any} */ (null), lastList = /** @type {any[]} */ ([]), afTok = 0;
+let user = /** @type {any} */ (null), items = /** @type {any[]} */ ([]), loaded = false, cat = 'Всё', kind = 'Все', unsub = /** @type {any} */ (null), posterValue = '', view = (localStorage.getItem('view') === 'list' ? 'list' : 'grid'), ongOnly = false, finOnly = false, progFilter = 'all', xf = /** @type {any} */ (null), lastList = /** @type {any[]} */ ([]), afTok = 0;
 let isInitialCloudLoading = false;
 let _manualCloudSyncActive = false;
 let _initialCloudRetryTimer = /** @type {ReturnType<typeof setTimeout> | number} */ (0);

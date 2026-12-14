@@ -1006,9 +1006,9 @@ function createCollectionCardNode(i, renderMeta = null) {
   card.tabIndex = 0;
   card.onclick = () => {
     if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
-    openDetail((card._item || i).id);
+    openFullTitlePage(card._item || i);
   };
-  card.onkeydown = e => { if (e.key === 'Enter') openDetail((card._item || i).id); };
+  card.onkeydown = e => { if (e.target === card && e.key === 'Enter') card.click(); };
   return card;
 }
 
@@ -1454,11 +1454,7 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     row.append(pImg, body, right);
     row.onclick = () => {
       if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
-      if (mode === 'collection') {
-        openDetail(livePart.id);
-      } else {
-        openFullTitlePage(colMatch || livePart);
-      }
+      openFullTitlePage(colMatch || livePart);
     };
     row.onkeydown = e => {
       if (e.target === row && e.key === 'Enter') row.click();

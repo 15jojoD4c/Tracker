@@ -1629,8 +1629,8 @@ html[data-theme=white] .modal .mc::before {
 #titlePageView .tp-act-row { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px }
 .tp-act-row .qa-trigger,.tp-act-row > :last-child:nth-child(even) { grid-column:1/-1 }
 #titlePageView .tp-act-row .btn { padding:7px 4px;font-size:12px;white-space:normal }
-#titlePageView .tp-mob-tabs { grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:15px 0 20px }
-#titlePageView .tp-mob-tab { font-size:13px;min-height:44px;padding:6px }
+#titlePageView .tp-mob-tabs { grid-template-columns:1.2fr 1.15fr 1fr;gap:5px;margin:15px 0 20px }
+#titlePageView .tp-mob-tab { font-size:13px;min-width:0;min-height:44px;padding:6px 3px;white-space:normal;overflow-wrap:anywhere }
 #titlePageView .tp-overview { grid-template-columns:minmax(0,1fr);gap:20px }
 #titlePageView .tp-overview h3 { font-size:21px }
 #titlePageView .tp-facts { padding:14px }

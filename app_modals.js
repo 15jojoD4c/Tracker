@@ -1150,6 +1150,8 @@ try { setTheme(localStorage.getItem('theme') || '', true); } catch (e) {}
 function applyAccent() {
   const r = document.documentElement.style, c = String(prof.customColor || '');
   const index = accIdx();
+  $('pfCustomColor').value = c || (ACC[index] || ACC[0])[0];
+  $('pfColReset').disabled = !c;
   [...$('accSw').children].forEach((button, k) => {
     const selected = c ? c.toLowerCase() === ACC[k][0] : k === index;
     button.setAttribute('aria-pressed', String(selected));
@@ -1179,6 +1181,30 @@ ACC.forEach(([a], k) => {
 applyAccent();
 
 const GRAD = ['linear-gradient(135deg,#6d28d9,#be185d)', 'linear-gradient(135deg,#ff5d8f,#f59e0b)', 'linear-gradient(135deg,#0f766e,#2dd4bf)', 'linear-gradient(135deg,#111827,#4b5563)', 'linear-gradient(135deg,#7c2d12,#f59e0b)', 'linear-gradient(135deg,#1e3a8a,#a78bfa)'];
+
+function applyCardStyle(style) {
+  document.body.classList.toggle('cs-sharp', style === 'sharp');
+  document.body.classList.toggle('cs-minimal', style === 'minimal');
+  $('pfCardStyle').value = style || '';
+  if (window.KirokuEngine?.getProfileCardStyleHint) {
+    $('pfCardStyleHint').textContent = KirokuEngine.getProfileCardStyleHint(style);
+  }
+}
+
+$('pfCardStyle').onchange = e => {
+  prof.cardStyle = e.target.value;
+  applyCardStyle(prof.cardStyle);
+  profSaveLocal(true);
+  uiSync();
+};
+function saveCustomAccent(color) {
+  prof.customColor = color;
+  applyAccent();
+  profSaveLocal(true);
+  uiSync();
+}
+$('pfCustomColor').onchange = e => saveCustomAccent(e.target.value);
+$('pfColReset').onclick = () => saveCustomAccent('');
 
 if ($('accThemeModalBtn')) {
   $('accThemeModalBtn').onclick = () => {
@@ -1268,8 +1294,7 @@ function profPaint() {
   if ($('quickCoverChangeBtn')) $('quickCoverChangeBtn').style.display = '';
   document.documentElement.style.setProperty('--bgimg', bg || 'none');
   document.body.classList.toggle('bgimg', !!(settings.bgAll && bg));
-  document.body.classList.remove('cs-sharp', 'cs-minimal');
-  if (settings.cardStyle) document.body.classList.add('cs-' + settings.cardStyle);
+  applyCardStyle(settings.cardStyle);
 
   if (viewChanged && loaded && typeof render === 'function') {
     render(false);
@@ -1417,10 +1442,6 @@ function openImageCropperModal(file, targetW, targetH, quality = 0.78, titleText
 function pfSyncHints() {
   if (!pf) return;
   const eng = window.KirokuEngine;
-  const styleHintEl = $('pfCardStyleHint');
-  if (styleHintEl && eng?.getProfileCardStyleHint) {
-    styleHintEl.textContent = eng.getProfileCardStyleHint($('pfCardStyle')?.value || '');
-  }
   const bgHintEl = $('pfBgAllHint');
   if (bgHintEl && eng?.getProfileBgAllHint) {
     const hasBg = Boolean(pf.cover || pf.coverColor);
@@ -1708,8 +1729,6 @@ function pfOpen() {
   $('pfBday').value = pf.bday || '';
   $('pfBio').value = pf.bio || '';
   $('pfBgAll').checked = !!pf.bgAll;
-  $('pfCardStyle').value = pf.cardStyle || '';
-  $('pfCustomColor').value = pf.customColor || (ACC[accIdx()] || ACC[0])[0];
   pfDraw();
   $('profModal').style.display = 'flex';
 }
@@ -1753,10 +1772,6 @@ $('pfAvDel').onclick = () => { pf.avatar = ''; pfDraw(); };
 $('pfCvDel').onclick = () => { pf.cover = ''; pf.coverColor = 0; pfDraw(); };
 $('pfCancel').onclick = () => hideModalElement('profModal');
 if ($('pfBgAll')) $('pfBgAll').onchange = pfSyncHints;
-if ($('pfCardStyle')) $('pfCardStyle').onchange = pfSyncHints;
-$('pfCustomColor').oninput = () => { pf.customColor = $('pfCustomColor').value; };
-$('pfColReset').onclick = () => { pf.customColor = ''; $('pfCustomColor').value = ACC[0][0]; };
-
 $('pfSave').onclick = () => {
   const oldName = (prof.name || (user && user.displayName) || '').trim();
   const newName = $('pfName').value.trim() || oldName || 'Пользователь';
@@ -1773,9 +1788,7 @@ $('pfSave').onclick = () => {
     avatar: pf.avatar || '',
     cover: pf.cover || '',
     coverColor: pf.coverColor || 0,
-    bgAll: $('pfBgAll').checked,
-    cardStyle: $('pfCardStyle').value,
-    customColor: pf.customColor || ''
+    bgAll: $('pfBgAll').checked
   });
   if (typeof setSync === 'function') setSync();
   profCloud();

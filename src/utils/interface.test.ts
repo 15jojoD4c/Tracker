@@ -214,7 +214,7 @@ test('Сброс оформления требует подтверждения 
   assert.deepEqual(calls,[]);
   confirm=true;
   await button.onclick();
-  assert.deepEqual(prof,{...previous,theme:'',acc:0,cardView:'grid',customColor:'',cardSize:190});
+  assert.deepEqual(prof,{...previous,theme:'',acc:0,cardView:'grid',customColor:'',cardSize:190,cardStyle:''});
   assert.deepEqual(calls,['paint','save','sync']);
 });
 
@@ -348,4 +348,61 @@ test('Размер сразу сохраняется при выборе, вос
   assert.equal(grid.value,'240');
   assert.deepEqual(ctx.prof,{cardSize:240});
   assert.deepEqual(calls,['local:true','sync']);
+});
+
+test('Описание остаётся над вкладками, старый выбор «О тайтле» открывает персонажей', () => {
+  const source = read('app.js');
+  const code = source.slice(source.indexOf('const mobTabDefs ='), source.indexOf('  page.append(backWrap, wrap)'));
+  function node() {
+    return {dataset:{} as Record<string,string>, hidden:false, classList:{toggle(){}}, setAttribute(){}, onclick(){}};
+  }
+  for (const mobTab of ['about','chars','media','franchise']) {
+    const buttons:ReturnType<typeof node>[] = [];
+    const order:unknown[] = [];
+    const descSec=node(), mobTabsBar={append:(b:ReturnType<typeof node>)=>buttons.push(b)};
+    const panels=[node(),node(),node()];
+    vm.runInNewContext(code, {
+      el:node, restoreUi:{mobTab}, hero:node(), descSec, mobTabsBar,
+      charsPanel:panels[0], franchisePanel:panels[1], mediaPanel:panels[2],
+      wrap:{dataset:{},append:(...args:unknown[])=>order.push(...args)}
+    });
+    assert.equal(order[1],descSec);
+    assert.equal(order[2],mobTabsBar);
+    assert.deepEqual(buttons.map(b=>b.dataset.tab),['chars','franchise','media']);
+    assert.equal(buttons[panels.findIndex(p=>!p.hidden)].dataset.tab,mobTab==='about'?'chars':mobTab);
+    buttons.forEach((b,i)=>{
+      b.onclick();
+      assert.equal(descSec.hidden,false);
+      assert.deepEqual(panels.map(p=>p.hidden),panels.map((_,j)=>j!==i));
+    });
+  }
+});
+
+test('Кнопка чтения появляется только после пяти строк и позволяет свернуть текст', () => {
+  const source=read('app.js');
+  const code=source.slice(source.indexOf('let descUserExpanded ='),source.indexOf('  const overview =',source.indexOf('let descUserExpanded =')));
+  const button={hidden:false,onclick(){},setAttribute(){}};
+  const descBody={scrollHeight:120},descSec={dataset:{expanded:''}};
+  const sync=vm.runInNewContext(code+'\nsyncDescCollapsible',{
+    el:()=>button, descBody, descSec, restoreUi:null, getComputedStyle:()=>({lineHeight:'24px'})
+  });
+  sync();
+  assert.equal(button.hidden,true);
+  descBody.scrollHeight=144;
+  sync();
+  assert.equal(button.hidden,false);
+  button.onclick();
+  assert.equal(descSec.dataset.expanded,'1');
+  button.onclick();
+  assert.equal(descSec.dataset.expanded,'0');
+});
+
+test('Стиль и цвет доступны в оформлении, сохранение профиля их не меняет', () => {
+  const theme = html.slice(html.indexOf('id="themeModal"'),html.indexOf('id="doneThemeModalBtn"'));
+  for (const id of ['pfCardStyle','pfCustomColor','pfColReset']) {
+    assert.ok(theme.includes('id="'+id+'"'));
+    assert.equal(html.split('id="'+id+'"').length,2);
+  }
+  const save = read('app_modals.js').match(/\$\('pfSave'\).onclick = [\s\S]*?\n};/)![0];
+  assert.doesNotMatch(save,/cardStyle|customColor|pfCardStyle|pfCustomColor/);
 });

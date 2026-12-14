@@ -636,8 +636,8 @@ if ($('autoWeeklyDownloadChk')) {
 }
 
 $('accReset').onclick = async () => {
-  if (!(await uiConfirm('Сбросить оформление (цвет, тема, размер карточек, вид)? Коллекция не пострадает.', 'Сбросить'))) return;
-  Object.assign(prof, { acc: 0, customColor: '', theme: '', cardSize: 190, cardView: 'grid' });
+  if (!(await uiConfirm('Сбросить оформление (цвет, тема, размер и стиль карточек, вид)? Коллекция не пострадает.', 'Сбросить'))) return;
+  Object.assign(prof, { acc: 0, customColor: '', theme: '', cardSize: 190, cardStyle: '', cardView: 'grid' });
   profPaint();
   profSaveLocal();
   uiSync();
@@ -6672,8 +6672,6 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // Карточка тайтла в стиле Jut-su (Скриншот 5): слева постер, по центру информация, справа — мягкий фоновый арт главного героя / баннера
   const wrap = el('div', 'tp-wrap'), hero = el('div', 'tp-hero');
-  const initialMobTab = (restoreUi && ['about', 'chars', 'franchise', 'media'].includes(restoreUi.mobTab)) ? restoreUi.mobTab : 'about';
-  wrap.dataset.mobTab = initialMobTab;
   wrap.dataset.simOpen = restoreUi && restoreUi.simExpanded ? '1' : '0';
   const heroArtBg = el('div', 'tp-hero-art-bg');
   const initialArt = safePosterUrl(activeItem.banner || activeItem.poster);
@@ -7138,7 +7136,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   }
   const isManualFp = isManualItemEditable(activeItem);
 
-  const descSec = el('div', 'tp-desc-sec tp-tab-panel tp-about-panel');
+  const descSec = el('div', 'tp-desc-sec');
   const descHdr = el('h3', null, 'Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
   const descBody = el('div', 'tp-desc-body');
   descBody.style.cssText = 'background:rgba(0,0,0,.25);padding:14px;border-radius:var(--radius-md);line-height:1.6;white-space:pre-wrap';
@@ -7152,29 +7150,25 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     skLines.append(el('div', 'sk-line w96'), el('div', 'sk-line w90'), el('div', 'sk-line w65'));
     descBody.append(skLines);
   }
-  let descUserExpanded = Boolean(restoreUi && restoreUi.descExpanded);
-  const descToggleBtn = el('button', 'tp-desc-toggle-btn', 'Показать полностью ▾');
+  let descUserExpanded = Boolean(restoreUi?.descExpanded);
+  const descToggleBtn = el('button', 'tp-desc-toggle-btn');
   descToggleBtn.type = 'button';
-  descToggleBtn.style.display = 'none';
-  const syncDescCollapsible = txt => {
-    const clean = String(txt || '').trim();
-    const isLong = clean.length > 185 || (clean.match(/\n/g) || []).length >= 4;
-    descSec.dataset.collapsible = isLong ? '1' : '0';
-    if (!isLong) {
-      descSec.dataset.expanded = '0';
-      descToggleBtn.textContent = 'Показать полностью ▾';
-    } else if (descUserExpanded) {
-      descSec.dataset.expanded = '1';
-      descToggleBtn.textContent = 'Свернуть ▴';
-    }
+  descBody.id = 'title-description';
+  descToggleBtn.setAttribute('aria-controls', descBody.id);
+  const syncDescCollapsible = () => {
+    const line = parseFloat(getComputedStyle(descBody).lineHeight);
+    const collapsible = descBody.scrollHeight > 5 * line + 1;
+    const expanded = collapsible && descUserExpanded;
+    descSec.dataset.collapsible = collapsible ? '1' : '0';
+    descSec.dataset.expanded = expanded ? '1' : '0';
+    descToggleBtn.hidden = !collapsible;
+    descToggleBtn.setAttribute('aria-expanded', String(expanded));
+    descToggleBtn.textContent = expanded ? 'Свернуть ▴' : 'Читать полностью ▾';
   };
   descToggleBtn.onclick = () => {
-    const exp = descSec.dataset.expanded === '1';
-    descUserExpanded = !exp;
-    descSec.dataset.expanded = descUserExpanded ? '1' : '0';
-    descToggleBtn.textContent = descUserExpanded ? 'Свернуть ▴' : 'Показать полностью ▾';
+    descUserExpanded = !descUserExpanded;
+    syncDescCollapsible();
   };
-  syncDescCollapsible(initialDesc || '');
   const overview = el('div', 'tp-overview');
   const story = el('div', 'tp-story');
   const facts = el('section', 'tp-facts');
@@ -7240,12 +7234,11 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   mobTabsBar.setAttribute('role', 'tablist');
   mobTabsBar.setAttribute('aria-label', 'Разделы тайтла');
   const mobTabDefs = [
-    ['about', 'О тайтле'],
     ['chars', 'Персонажи'],
     ['franchise', 'Франшиза'],
     ['media', 'Медиа']
   ];
-  const panels = { about: descSec, chars: charsPanel, franchise: franchisePanel, media: mediaPanel };
+  const panels = { chars: charsPanel, franchise: franchisePanel, media: mediaPanel };
   const mobTabBtns = {};
   const activateTab = key => {
     wrap.dataset.mobTab = key;
@@ -7270,7 +7263,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     b.setAttribute('aria-controls', panel.id);
     b.onclick = () => activateTab(key);
     b.onkeydown = e => {
-      const step = { ArrowRight:1, ArrowLeft:-1, ArrowDown:2, ArrowUp:-2 }[e.key];
+      const step = { ArrowRight:1, ArrowLeft:-1, ArrowDown:1, ArrowUp:-1 }[e.key];
       if (!step && e.key !== 'Home' && e.key !== 'End') return;
       e.preventDefault();
       const last = mobTabDefs.length - 1;
@@ -7282,10 +7275,15 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     mobTabBtns[key] = b;
     mobTabsBar.append(b);
   });
-  activateTab(initialMobTab);
+  const savedTab = restoreUi?.mobTab;
+  activateTab(mobTabDefs.some(([id]) => id === savedTab) ? savedTab : 'chars');
 
-  wrap.append(hero, mobTabsBar, descSec, mediaPanel, charsPanel, franchisePanel);
+  wrap.append(hero, descSec, mobTabsBar, charsPanel, franchisePanel, mediaPanel);
   page.append(backWrap, wrap);
+  syncDescCollapsible();
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(syncDescCollapsible).observe(descBody);
+  }
   if (restoreUi && restoreUi.simExpanded) {
     openOrToggleSimilarFp(true);
   }
@@ -7303,7 +7301,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     if (window._fullPageRenderTok !== pageRenderTok) return;
     if (text) {
       descBody.textContent = text;
-      syncDescCollapsible(text);
+      syncDescCollapsible();
       if (hasRu(text)) RUC[dKeyFp] = text;
       if (inCol && inCol.description !== text) {
         inCol.description = text;
@@ -7313,7 +7311,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       if (itemObj && !itemObj.desc) itemObj.desc = text;
     } else {
       descBody.textContent = 'Описание отсутствует.';
-      syncDescCollapsible('');
+      syncDescCollapsible();
     }
   };
 
@@ -9612,7 +9610,7 @@ function captureCurrentUiStateSnapshot() {
     const charsSec = page.querySelector('.jutsu-chars-sec');
     return {
       scrollY,
-      mobTab: tpWrap?.dataset.mobTab || 'about',
+      mobTab: tpWrap?.dataset.mobTab || 'chars',
       franchiseTab: tpWrap?.dataset.franchiseTab || '',
       descExpanded: descSec?.dataset.expanded === '1',
       altExpanded: Boolean(subNames && subNames.classList.contains('open') && !subNames.hidden),

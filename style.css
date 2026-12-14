@@ -314,7 +314,7 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 .fld>label{font-size:12px;color:var(--mu);font-weight:500}
 
 .pin-badge{background:#d97706;color:#fff;width:22px;height:22px;border-radius:var(--radius-circle);display:grid;place-items:center;font-size:11px}
-body.cs-sharp .pc,body.cs-sharp .card{border-radius:var(--radius-md)!important}
+body.cs-sharp .pc,body.cs-sharp .card{border-radius:0!important}
 body.cs-minimal .ci .tg,body.cs-minimal .ci .cm{display:none}
 #cgFilters,#colToolbar{background:var(--card);border:1px solid var(--bd);border-radius:var(--radius-md);padding:10px 12px}
 .c-swatches{display:flex;gap:6px;flex-wrap:wrap}
@@ -3733,20 +3733,20 @@ body[data-pview=collection] .collection-heading {
 .tp-ep-tracker-wrap progress { width:100%;height:8px;margin-top:8px;accent-color:var(--ac) }
 .tp-ep-tracker-wrap .ep-step-btn { min-width:40px;height:40px }
 .tp-ep-tracker-wrap .ep-step-btn:last-child { background:var(--ac);color:var(--on);font-size:14px }
-.tp-mob-tabs { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:22px 0 26px }
+.tp-mob-tabs { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:22px 0 26px }
 .tp-mob-tab { border-radius:var(--radius-pill) }
 .tp-desc-toggle-btn { border-radius:var(--radius-sm) }
 .tp-mob-tab,.tp-desc-toggle-btn { font:600 15px system-ui;cursor:pointer;background:var(--card);border:1px solid var(--bd);color:var(--tx);min-height:46px }
 .tp-mob-tab.on,.tp-mob-tab:hover { color:var(--link);background:var(--tint);border-color:var(--link) }
 .tp-tab-panel[hidden] { display:none!important }
 .tp-tab-panel[data-has-content="0"] .tp-mob-empty { display:block!important;color:var(--mu);padding:16px;border:1px dashed var(--bd);border-radius:var(--radius-md) }
-.tp-overview { display:grid;grid-template-columns:minmax(0,1.3fr) minmax(340px,1fr);gap:28px;align-items:start }
+.tp-overview { margin-top:22px;display:grid;grid-template-columns:minmax(0,1.3fr) minmax(340px,1fr);gap:28px;align-items:start }
 .tp-overview h3 { font:700 24px/1.2 var(--display);letter-spacing:-.03em;margin:0 0 13px!important }
 .tp-overview .tp-desc-body { font-size:16px;line-height:1.6;padding:0!important;background:none!important;overflow-wrap:anywhere }
 .tp-desc-sec[data-collapsible="1"]:not([data-expanded="1"]) .tp-desc-body {
-  max-height:8em;overflow:hidden;mask-image:linear-gradient(#000 65%,transparent);
+  max-height:8em;overflow:hidden;
 }
-.tp-desc-sec[data-collapsible="1"] .tp-desc-toggle-btn { display:block!important;color:var(--link);width:100%;margin-top:12px;font-size:14px }
+.tp-desc-toggle-btn:not([hidden]) { display:block;color:var(--link);width:100%;margin-top:12px;font-size:14px }
 .tp-tags-row:not(:empty)::before { content:"Жанры и теги";flex-basis:100%;font:700 21px var(--display);margin:10px 0 5px }
 .tp-tags-row .chip { font-size:13px;padding:6px 9px;border-radius:var(--radius-pill);background:var(--inp);color:var(--tx) }
 .tp-notes { margin-top:24px }

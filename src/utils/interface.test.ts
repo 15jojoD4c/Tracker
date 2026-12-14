@@ -279,7 +279,29 @@ test('Три размера доступны в каталоге и коллек
     assert.equal(nodes.sectionName.textContent,name);
     assert.equal(nodes.gridSizes.hidden,['profile','title'].includes(mode));
   }
-  assert.deepEqual([...html.matchAll(/<button type="button" data-size="(\d+)"/g)].map(m=>m[1]),['150','190','240']);
+  const select = html.match(/<select id="gridSizes"[^>]*>([\s\S]*?)<\/select>/)![1];
+  assert.deepEqual([...select.matchAll(/value="(\d+)"[^>]*>([^<]+)/g)].map(m=>m.slice(1)),
+    [['150','Мелкие'],['190','Средние'],['240','Крупные']]);
+});
+
+test('Сохранение профиля не перезаписывает настройки повторов и паузу облака', () => {
+  assert.doesNotMatch(html, /pfCloudRetryBox|openCloudRetrySettingsBtn|pfRetryDelays|pfQuota/);
+  const code = read('app_modals.js').match(/\$\('pfSave'\)\.onclick = [\s\S]*?\n};/)![0];
+  const retry = {quotaCooldownMinutes:42, updatedAt:123};
+  const prof = {name:'Лена', cloudRetrySettings:retry};
+  const save = {onclick:()=>{}};
+  const noop = () => {};
+  const ctx = {
+    prof, pf:{}, cloudQuotaBlockedUntil:Date.now()+60000,
+    $:(id:string)=>id==='pfSave' ? save : {value:id==='pfName'?'Мира':''},
+    profCloud:noop,profPaint:noop,refresh:noop,hideModalElement:noop,toast:noop
+  };
+  const pause = ctx.cloudQuotaBlockedUntil;
+  vm.runInNewContext(code,ctx);
+  save.onclick();
+  assert.equal(prof.name,'Мира');
+  assert.equal(prof.cloudRetrySettings,retry);
+  assert.equal(ctx.cloudQuotaBlockedUntil,pause);
 });
 
 test('Шторка закрывается только при свайпе вниз с начала списка', () => {
@@ -305,4 +327,25 @@ test('Шторка закрывается только при свайпе вн�
   assert.equal(closed,0);
   drag(8,110);
   assert.equal(closed,1);
+});
+
+test('Размер сразу сохраняется при выборе, восстановление из профиля не отправляет его повторно', () => {
+  const grid = {value:'', onchange:(_:unknown)=>{}};
+  const calls:string[] = [];
+  const code = read('app_collection.js').split('const setSize = ')[1];
+  const ctx = {
+    $:()=>grid, prof:{}, document:{documentElement:{style:{setProperty(){}},dataset:{}}},
+    localStorage:{getItem:()=> '190', setItem(){}},
+    profSaveLocal:(immediate:boolean)=>calls.push('local:'+immediate),
+    uiSync:()=>calls.push('sync'), toast:()=>{}
+  };
+  const setSize = vm.runInNewContext('const setSize = '+code+'\nsetSize',ctx);
+  assert.equal(grid.value,'190');
+  setSize(150,false,false);
+  assert.equal(grid.value,'150');
+  assert.deepEqual(calls,[]);
+  grid.onchange({target:{value:'240'}});
+  assert.equal(grid.value,'240');
+  assert.deepEqual(ctx.prof,{cardSize:240});
+  assert.deepEqual(calls,['local:true','sync']);
 });

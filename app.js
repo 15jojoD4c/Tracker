@@ -6650,7 +6650,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
   if (!fromHistory) {
-    pushAppHistoryState({ tab: curTab, fullPage: true, titleKey: stateKey });
+    // Снимок каталога уже под окном франшизы. Заменяем окно в истории,
+    // чтобы «Назад» сразу восстановила ленту с её прокруткой.
+    pushAppHistoryState({ tab: curTab, fullPage: true, titleKey: stateKey }, history.state?.modal === 'franchiseModal');
   }
 
   page.replaceChildren();

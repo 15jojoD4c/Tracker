@@ -115,6 +115,34 @@ test('Привязка ручных записей доступна при св�
   assert.equal(details.open,true);
 });
 
+test('Клик и Enter открывают тайтл, а кнопка статуса действует отдельно', () => {
+  const calls: string[] = [];
+  const nodes = new Map<string, any>();
+  const el = (_tag: string, cls: string) => {
+    const node: any = {
+      style: { setProperty() {} }, classList: { add() {} }, children: [],
+      append() {}, addEventListener() {}, click() { node.onclick(); }
+    };
+    nodes.set(cls, node);
+    return node;
+  };
+  const title = { title: 'История', tags: [] };
+  const code = read('app_catalog.js').match(/function cgCard\([\s\S]*?\n}/)![0];
+  const render = vm.runInNewContext(code + '\ncgCard', {
+    el, cgGrid: el('div', 'grid'), ruCardSession: null, $: () => null,
+    applyPosterImg() {}, displayFormatLabel() { return ''; },
+    openFullTitlePage(item: unknown) { assert.equal(item, title); calls.push('page'); },
+    openQuickAddStatusMenu(_btn: unknown, item: unknown) { assert.equal(item, title); calls.push('menu'); }
+  });
+  render(title);
+  const card = nodes.get('card'), button = nodes.get('qa');
+  card.click();
+  card.onkeydown({ key: 'Enter', target: card });
+  card.onkeydown({ key: 'Enter', target: button });
+  button.onclick({ stopPropagation() { calls.push('stop'); } });
+  assert.deepEqual(calls, ['page', 'page', 'stop', 'menu']);
+});
+
 test('Стрелки каталога перелистывают по ширине экрана с переходом через край', () => {
   const code = read('app_catalog.js').match(/function moveCatalogSlide\([\s\S]*?\n}/)![0];
   const move = vm.runInNewContext(code + '\nmoveCatalogSlide');

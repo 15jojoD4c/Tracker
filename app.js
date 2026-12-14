@@ -4454,12 +4454,12 @@ function renderAnixartHeroAndCategoryCards() {
   }
 
   const regDate = new Date(prof.createdAt || Date.now());
-  const sinceStr = regDate.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+  const sinceStr = regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }).replace(/^\d+\s+/, '');
   if ($('hybHeroTimeNum')) {
     $('hybHeroTimeNum').textContent = formatWatchTimeRu(totalWatchMins);
   }
   if ($('hybHeroTimeSub')) {
-    $('hybHeroTimeSub').textContent = `общее время просмотра (фильмы, сериалы и аниме) с ${sinceStr}${rewatchExtraMins > 0 ? ' · вкл. пересмотры: ' + formatWatchTimeRu(rewatchExtraMins) : ''}`;
+    $('hybHeroTimeSub').textContent = `Общее время просмотра (фильмы, сериалы и аниме) с ${sinceStr}${rewatchExtraMins > 0 ? ' · вкл. пересмотры: ' + formatWatchTimeRu(rewatchExtraMins) : ''}`;
   }
 
   const frStats = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeFranchiseStats === 'function')
@@ -4470,17 +4470,18 @@ function renderAnixartHeroAndCategoryCards() {
   if (qcBox) {
     qcBox.replaceChildren();
     const addQc = (val, lbl, onClickFn = null, tipText = '') => {
-      const d = el('div', 'hyb-qc-item' + (onClickFn ? ' clickable' : ''));
+      const d = el(onClickFn ? 'button' : 'div', 'hyb-qc-item' + (onClickFn ? ' clickable' : ''));
       d.append(el('b', null, String(val)), el('span', null, lbl));
       if (onClickFn) {
+        d.type = 'button';
         d.title = tipText || 'Нажми, чтобы открыть';
         d.onclick = onClickFn;
       }
       qcBox.append(d);
     };
     addQc(totalEpisodes.toLocaleString('ru-RU'), `${pluralRu(totalEpisodes, 'серия', 'серии', 'серий')} просмотрено`);
-    if (totalChapters > 0) addQc(totalChapters.toLocaleString('ru-RU'), `${pluralRu(totalChapters, 'глава', 'главы', 'глав')} прочитано (манга и ранобэ)`);
-    if (totalVolumes > 0) addQc(totalVolumes.toLocaleString('ru-RU'), `${pluralRu(totalVolumes, 'том', 'тома', 'томов')} прочитано`);
+    addQc(totalChapters.toLocaleString('ru-RU'), `${pluralRu(totalChapters, 'глава', 'главы', 'глав')} прочитано (манга и ранобэ)`);
+    addQc(totalVolumes.toLocaleString('ru-RU'), `${pluralRu(totalVolumes, 'том', 'тома', 'томов')} прочитано`);
     addQc(frStats.totalFranchises.toLocaleString('ru-RU'), pluralRu(frStats.totalFranchises, 'уникальная франшиза', 'уникальные франшизы', 'уникальных франшиз'), () => {
       applyMainTabView('collection');
       if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
@@ -4565,7 +4566,8 @@ function renderAnixartHeroAndCategoryCards() {
       cardsRow.dataset.collageSig = collageSig;
       cardsRow.replaceChildren();
       computedDefs.forEach(({ def, count, posterItems }) => {
-        const card = el('div', 'hyb-lcard' + (curSt === def.st ? ' active' : ''));
+        const card = el('button', 'hyb-lcard' + (curSt === def.st ? ' active' : ''));
+        card.type = 'button';
         card.dataset.st = def.st;
         const collage = el('div', 'hyb-lcard-collage');
         for (let idx = 0; idx < 3; idx++) {
@@ -4609,7 +4611,7 @@ function updateProfileMetaAndPrivacyUI() {
   const regDate = new Date(prof.createdAt || Date.now());
   if ($('profSince')) {
     const daysOnSite = Math.max(1, Math.floor((Date.now() - regDate.getTime()) / 86400000));
-    $('profSince').textContent = `📅 Веду коллекцию с ${regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })} (${daysOnSite} ${pluralRu(daysOnSite, 'день', 'дня', 'дней')})`;
+    $('profSince').textContent = `Веду коллекцию с ${regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })} (${daysOnSite} ${pluralRu(daysOnSite, 'день', 'дня', 'дней')})`;
     $('profSince').onclick = () => {
       const exact = regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }) + ' в ' + regDate.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
       dlgOpen(() => { $('dlgTitle').textContent = '📅 Дата создания коллекции'; $('dlgText').textContent = `Профиль создан: ${exact}`; $('dlgBody').replaceChildren(); }, 'ОК', false, () => true);
@@ -4632,7 +4634,8 @@ function renderAnixartProfileExtras() {
     TYPE_DEFS.forEach(([catKey, titleLbl, isRead]) => {
       const allOfType = vis.filter(i => catKey === 'Кино и сериалы' ? KINO.includes(i.category) : i.category === catKey);
       const doneOfType = allOfType.filter(isCompletedItem);
-      const card = el('div', 'anix-type-card');
+      const card = el('button', 'anix-type-card');
+      card.type = 'button';
       const top = el('b');
       top.append(document.createTextNode(titleLbl), el('span', 'chip', String(allOfType.length)));
       let subTxt = '';

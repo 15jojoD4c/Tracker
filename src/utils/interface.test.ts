@@ -92,3 +92,18 @@ test('На странице тайтла остаётся полное врем�
   assert.equal(format({...item,eps:2}),'24 мин · 48 мин всего');
   assert.equal(item.watchedEps,15);
 });
+
+test('Стрелки профиля листают каждую ленту с учётом текущей ширины', () => {
+  const code = read('app_catalog.js').match(/function addProfileStripControls\([\s\S]*?\n}/)![0];
+  const add = vm.runInNewContext(code + '\naddProfileStripControls', {
+    el: () => ({ setAttribute() {} })
+  });
+  const arrows: {onclick:()=>void}[] = [];
+  const steps:number[] = [];
+  const track = { clientWidth:360, scrollBy:({left}:{left:number}) => steps.push(left) };
+  add({append:(button:typeof arrows[number])=>arrows.push(button)},track);
+  arrows[1].onclick();
+  track.clientWidth=1000;
+  arrows[0].onclick();
+  assert.deepEqual(steps,[306,-850]);
+});

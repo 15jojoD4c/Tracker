@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{width:128px;height:6px;accent-color:var(--ach,#7c89e8)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261317" as="script">
-<link rel="preload" href="./app_core.js?v=20261317" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261317" as="script">
-<link rel="preload" href="./app_collection.js?v=20261317" as="script">
-<link rel="preload" href="./app_modals.js?v=20261317" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261317" as="script">
-<link rel="preload" href="./app.js?v=20261317" as="script">
-<link rel="stylesheet" href="./style.css?v=20261317">
-<link rel="stylesheet" href="./mobile.css?v=20261317" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261318" as="script">
+<link rel="preload" href="./app_core.js?v=20261318" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261318" as="script">
+<link rel="preload" href="./app_collection.js?v=20261318" as="script">
+<link rel="preload" href="./app_modals.js?v=20261318" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261318" as="script">
+<link rel="preload" href="./app.js?v=20261318" as="script">
+<link rel="stylesheet" href="./style.css?v=20261318">
+<link rel="stylesheet" href="./mobile.css?v=20261318" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -291,16 +291,13 @@ body:not(.auth-checking) #bootScreen{display:none}
           </div>
         </div>
 
-        <!-- Двухколоночный корпус профиля (Слева аватар и ранг — Справа время просмотра, счётчики и 5 карточек списков) -->
-        <div class="hyb-main-body">
-          <!-- Левая колонка -->
-          <div class="hyb-left-col">
-            <div class="hyb-avatar-row">
-              <div class="av-wrap">
-                <img id="avatar" referrerpolicy="no-referrer" alt="">
-              </div>
+        <div class="profile-identity">
+          <div class="hyb-avatar-row">
+            <div class="av-wrap">
+              <img id="avatar" referrerpolicy="no-referrer" alt="">
             </div>
-
+          </div>
+          <div class="profile-bio">
             <div class="hyb-name-line">
               <b id="profName">Моя коллекция</b>
             </div>
@@ -311,45 +308,34 @@ body:not(.auth-checking) #bootScreen{display:none}
             </div>
 
             <div class="pbio" id="profBio" style="display:none"></div>
-
-
+            <button type="button" id="profileSync" hidden></button>
           </div>
-
-          <!-- Правая колонка -->
-          <div class="hyb-right-col">
-            <div class="hyb-top-bar">
-              <div>
-                <div class="hyb-hero-time-num" id="hybHeroTimeNum">0 часов</div>
-                <div class="hyb-hero-time-sub" id="hybHeroTimeSub">за просмотром завершённых тайтлов</div>
-                <div class="hyb-quick-counters" id="hybQuickCounters"></div>
+          <div class="hyb-clean-actions">
+            <button class="btn" id="profEditBtn" type="button">Настройки</button>
+            <button class="btn btn-s" id="profDataModalBtn" type="button">Данные</button>
+            <div class="hyb-more-wrap" id="hybMoreWrap">
+              <button class="btn btn-s" id="hybMoreBtn" type="button" title="Дополнительные инструменты">Ещё ▾</button>
+              <div class="hyb-more-pop" id="hybMorePop">
+                <button id="downloadPngCardBtn" type="button">Скачать PNG-визитку</button>
+                <button id="statsBtn" type="button">Полная статистика</button>
+                <button id="profCheckSequelsBtn" type="button">Проверить сиквелы</button>
               </div>
-
-              <!-- Кнопки профиля: Настройки, Данные, Ещё -->
-              <div class="hyb-clean-actions">
-                <button class="btn" id="profEditBtn" type="button">Настройки</button>
-                <button class="btn btn-s" id="profDataModalBtn" type="button">Данные</button>
-                <div class="hyb-more-wrap" id="hybMoreWrap">
-                  <button class="btn btn-s" id="hybMoreBtn" type="button" title="Дополнительные инструменты">Ещё ▾</button>
-                  <div class="hyb-more-pop" id="hybMorePop">
-                    <button id="downloadPngCardBtn" type="button">🪪 Скачать PNG-визитку</button>
-                    <button id="statsBtn" type="button">Полная статистика</button>
-                    <button id="profCheckSequelsBtn" type="button">🔔 Проверить сиквелы</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Списки с полосой прогресса и 5 карточками с мини-коллажем из постеров (Скриншот 4) -->
-            <div>
-              <div class="hyb-lists-sec-hdr">
-                <span>Списки коллекции (нажми на карточку, чтобы открыть список)</span>
-                <span class="meta" style="margin:0" id="hybTotalListCount">0 тайтлов</span>
-              </div>
-              <div class="anix-bar" id="hybProgressBar"></div>
-              <div class="hyb-list-cards-row" id="hybListCardsRow"></div>
             </div>
           </div>
         </div>
+
+        <section class="profile-summary" aria-label="Статистика коллекции">
+          <div class="hyb-hero-time-num" id="hybHeroTimeNum">0 часов</div>
+          <div class="hyb-hero-time-sub" id="hybHeroTimeSub">за просмотром завершённых тайтлов</div>
+          <div class="hyb-quick-counters" id="hybQuickCounters"></div>
+        </section>
+
+        <div class="hyb-lists-sec-hdr">
+          <h2>Списки коллекции</h2>
+          <span class="meta" id="hybTotalListCount">0 тайтлов</span>
+        </div>
+        <div class="anix-bar" id="hybProgressBar"></div>
+        <div class="hyb-list-cards-row" id="hybListCardsRow"></div>
       </div>
 
       <!-- Блоки по образцу Anixart: Статистика по типам и Любимые полки -->
@@ -470,7 +456,7 @@ body:not(.auth-checking) #bootScreen{display:none}
                 <button class="btn btn-d" id="deleteListBtn" type="button" style="display:none;font-size:12.5px;padding:8px 10px">🗑 Удалить подборку</button>
               </div>
               <button class="btn btn-s col-more-reset-btn" id="colMoreResetBtn" type="button" style="display:none;width:100%;font-size:12.5px;padding:8px 10px">✕ Сбросить фильтры</button>
-              <button class="btn btn-s" id="checkSequelsBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">🔔 Проверить сиквелы</button>
+              <button class="btn btn-s" id="checkSequelsBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">Проверить сиквелы</button>
               <button class="btn btn-s" id="rndBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">🎲 Случайный тайтл из списка</button>
             </div>
           </div>
@@ -1067,7 +1053,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261317";
+const APP_VER = "20261318";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

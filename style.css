@@ -3702,6 +3702,9 @@ header .sync .sync-ic { font-family:system-ui,sans-serif }
 .site-footer .site-footer-link { color:var(--link) }
 #mainTabs svg,#botnav svg { flex:none;pointer-events:none }
 @media(min-width:769px) {
+  /* Скрытая по горизонтали область body не должна перехватывать прокрутку закреплённого меню. */
+  @supports (overflow:clip) { body { overflow-x:clip } }
+  html { scroll-padding-top:80px }
   .app-container,header .hdr-inner { width:95%;max-width:1284px;padding-inline:0 }
   header .hdr-inner { min-height:72px }
   header .brand { width:34px;height:34px }
@@ -3879,6 +3882,7 @@ body[data-pview=collection] .collection-heading {
 #profBio { background:none;border:none;padding:0;color:var(--tx);font-size:14px }
 #profileSync { display:none;border:0;background:none;color:var(--mu);font:inherit;font-size:13px;text-align:left;padding:0 }
 #hybMorePop { top:calc(100% + 6px);background:var(--card);padding:6px;min-width:224px }
+#hybMorePop::before { display:none }
 #hybMorePop button { color:var(--tx);padding:12px }
 #hybMorePop button:hover { background:var(--tint) }
 .profile-summary { background:var(--card);border:1px solid var(--bd);border-radius:15px;padding:22px }
@@ -3925,3 +3929,43 @@ body[data-pview=collection] .collection-heading {
   #hybQuickCounters .hyb-qc-item:nth-child(n+4) { grid-column:span 3 }
   #hybQuickCounters .hyb-qc-item:is(:nth-child(4),:nth-child(6)) { border-left:0 }
 }
+
+/* Вход, настройки и общие окна */
+#authScreen { box-shadow:none;border-radius:18px }
+#authScreen .auth-logo { border-radius:50%;color:var(--on) }
+#authScreen h1 { font:bold 32px/1.12 var(--display)!important;letter-spacing:-.04em }
+#authScreen .auth-box { background:var(--bg) }
+#authScreen .auth-box > div:first-child { color:var(--tx)!important }
+#cgHeroTrack .star,#cgHeroTrack .star * { color:#ffe49e!important }
+html[data-theme] .modal .mc { background:var(--card);color:var(--tx);border-color:var(--bd);box-shadow:0 16px 54px rgba(0,0,0,.24) }
+.modal .mc h2 { font:bold 24px/1.15 var(--display);letter-spacing:-.025em;color:var(--tx);overflow-wrap:anywhere }
+.modal .mc .fs { color:var(--tx);font-size:15px;letter-spacing:normal;text-transform:none;padding-top:16px;margin:6px 0 0;line-height:1.35 }
+.modal .mc .fld-hint:not(.warn),#dataModal :is(.meta,.data-btn-meta) { color:var(--mu);font-size:13px;line-height:1.5 }
+html[data-theme] .modal .mc .btn-s:not(.on,:hover,:disabled,.active) { background:var(--inp);color:var(--tx);border-color:var(--bd) }
+:is(#dataModal,#themeModal,#profModal) .mc > * { flex-shrink:0;min-width:0 }
+:is(#dataModal,#themeModal,#profModal) .mc .btn { min-height:42px;white-space:normal;line-height:1.35;border-radius:10px }
+:is(#themeModal,#dataModal) .mc > .row:first-child { flex-wrap:nowrap }
+:is(#themeModal,#dataModal) .mc > .row:first-child .btn { padding:0;width:40px;flex:none }
+#pfAuthInfoBanner { background:var(--tint)!important;color:var(--tx) }
+#themeModal #accSw { display:flex;gap:12px;flex-wrap:wrap;padding:6px 4px!important }
+#themeModal #accSw button { width:38px;height:38px;border:0 }
+#themeModal #accSw button[aria-pressed=true] { outline:2px solid currentColor;outline-offset:3px;color:var(--tx) }
+#themeModal #accSw button[aria-pressed=true]::after { content:'✓';font-size:21px;color:white;text-shadow:0 1px 3px #000 }
+#themeModal #accSw button:focus-visible { outline:3px dashed var(--tx) }
+#themeModal #accTh button { border-radius:10px;color:var(--tx);flex:0 1 auto;padding:10px 13px;min-height:42px;min-width:0;font-size:14px;font-weight:600;line-height:1.2 }
+#themeModal #accTh button.on { color:var(--link);background:var(--tint);border-color:var(--ac) }
+#themeModal #accTh button.on::before { content:'✓ ';margin-right:4px }
+#dataModal .mc { gap:10px }
+#dataModal #universalImportBtn { font-size:15px!important }
+#dataModal #quickSnapshotBtn,#dataModal .mc #manualCloudSyncBtn.btn { background:var(--tint)!important;color:var(--link);border:1px solid var(--bd) }
+#dataModal :is(#quickSnapshotBtn,#manualCloudSyncBtn):hover { border-color:var(--ac) }
+#dataModal .data-backup-btns-row { align-items:stretch }
+#dataModal .data-backup-btns-row .btn { flex:1 1 144px!important;padding:9px 7px }
+#dataModal .data-auto-backup-opt { color:var(--tx);line-height:1.4 }
+#dataModal #cloudDiagSpoiler { background:none;border:none;padding:6px 0 }
+#dataModal #cloudDiagSpoiler summary { color:var(--mu) }
+html[data-theme] :is(.j-main-badge,.char-pop-badge,.tp-step-num,.tp-fr-tab.on),
+body.selmode .card.sel .pc::after { color:var(--on) }
+html[data-theme=white] .tp-rel-card.in-col .meta { color:var(--link)!important }
+.tp-fr-tabs:empty { display:none!important }
+.tp-media-panel .pb .row { overflow-wrap:anywhere }

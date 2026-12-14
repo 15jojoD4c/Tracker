@@ -107,3 +107,42 @@ test('Стрелки профиля листают каждую ленту с у
   arrows[0].onclick();
   assert.deepEqual(steps,[306,-850]);
 });
+
+test('Сброс оформления требует подтверждения и сохраняет остальные настройки и черновики', async () => {
+  const code = read('app.js').match(/\$\('accReset'\).onclick = async \(\) => \{[\s\S]*?\n};/)![0];
+  const button = {} as {onclick:()=>Promise<void>};
+  const previous = {name:'Тест',theme:'white',acc:3,cardView:'list',customColor:'#fff123',cardSize:240,
+    customLists:['На выходные'],cover:'cover',cardStyle:'sharp'};
+  const prof = {...previous};
+  let confirm = false;
+  const calls:string[] = [];
+  vm.runInNewContext(code, {
+    $:()=>button,prof,uiConfirm:async()=>confirm,toast:()=>{},
+    profPaint:()=>calls.push('paint'),profSaveLocal:()=>calls.push('save'),uiSync:()=>calls.push('sync'),
+    localStorage:{removeItem:()=>calls.push('remove')}
+  });
+  await button.onclick();
+  assert.deepEqual(prof,previous);
+  assert.deepEqual(calls,[]);
+  confirm=true;
+  await button.onclick();
+  assert.deepEqual(prof,{...previous,theme:'',acc:0,cardView:'grid',customColor:'',cardSize:190});
+  assert.deepEqual(calls,['paint','save','sync']);
+});
+
+test('Каждый акцент восстанавливается после обычного чтения настроек профиля', async () => {
+  const {createRequire} = await import('node:module');
+  const engine = createRequire(import.meta.url)('../../kiroku_engine.js');
+  const source = read('app_modals.js');
+  const colors = vm.runInNewContext(source.match(/const ACC = .*?;/)![0]+' ACC');
+  const prof = {acc:0,customColor:''};
+  const code = source.match(/function setAcc\([\s\S]*?\n}/)![0];
+  const choose = vm.runInNewContext(code+'\nsetAcc',{
+    ACC:colors,prof,localStorage:{setItem(){}},profSaveLocal(){},applyAccent(){},uiSync(){}
+  });
+  for (const k of [...colors.keys(),0]) {
+    choose(k);
+    const restored = engine.extractNormalizedProfileSettings({...prof});
+    assert.equal(restored.customColor || colors[restored.acc][0], colors[k][0]);
+  }
+});

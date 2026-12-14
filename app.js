@@ -637,8 +637,11 @@ if ($('autoWeeklyDownloadChk')) {
 
 $('accReset').onclick = async () => {
   if (!(await uiConfirm('Сбросить оформление (цвет, тема, размер карточек, вид)? Коллекция не пострадает.', 'Сбросить'))) return;
-  try { ['acc', 'cw', 'profHide', 'view', 'cgHid', 'draft', 'theme', 'cgTagStateV2'].forEach(k => localStorage.removeItem(k)); } catch (e) {}
-  location.reload();
+  Object.assign(prof, { acc: 0, customColor: '', theme: '', cardSize: 190, cardView: 'grid' });
+  profPaint();
+  profSaveLocal();
+  uiSync();
+  toast('Оформление сброшено');
 };
 
 // Пакетное сохранение и удаление в Firestore с локальным страховочным сохранением ДО облака и очередью dirty/pendingDeletes

@@ -5,7 +5,7 @@
 <meta name="darkreader-lock">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('theme')||''}catch(e){}</script>
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0a0b12">
+<meta name="theme-color" content="#0e1213">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
@@ -24,33 +24,33 @@
 <link rel="icon" href="./favicon.ico" sizes="any">
 <!-- ВАЖНО: при обновлении версии кэша (?v=...) синхронно меняй и const APP_VER внизу index.html -->
 <style>
-html,body{background:var(--bg,#0f1115);color:var(--tx,#f1f3f9);margin:0}
-html[data-theme=white]{--bg:#f4f5f8;--tx:#14161f}
+html,body{background:var(--bg,#0e1213);color:var(--tx,#f1f3f9);margin:0}
+html[data-theme=white]{--bg:#f6f5f0;--tx:#192e2a}
 html[data-theme=black]{--bg:#000}
 html[data-theme=neon]{--bg:#090812}
 html[data-theme=mocha]{--bg:#14110f}
 body.auth-checking > :not(#bootScreen){display:none!important}
 body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;padding:24px;text-align:center;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
-#bootScreen strong{font-size:24px;letter-spacing:-.03em}
-#bootScreen .auth-logo{background:var(--ac,#5c6ac4);color:white;border-radius:14px;width:52px;line-height:52px;font-size:21px}
-#bootMessage{max-width:23em;min-height:3em;margin:0}
-#bootScreen progress{width:128px;height:6px;accent-color:var(--ach,#7c89e8)}
+#bootScreen strong{font:bold 34px/1.1 Georgia,serif;letter-spacing:-.04em}
+#bootScreen .auth-logo{display:grid;place-items:center;background:var(--ac,#51d893);color:var(--on,#092517);border-radius:50%;width:56px;height:56px}
+#bootMessage{max-width:23em;min-height:3em;margin:0;color:var(--mu,inherit)}
+#bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261318" as="script">
-<link rel="preload" href="./app_core.js?v=20261318" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261318" as="script">
-<link rel="preload" href="./app_collection.js?v=20261318" as="script">
-<link rel="preload" href="./app_modals.js?v=20261318" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261318" as="script">
-<link rel="preload" href="./app.js?v=20261318" as="script">
-<link rel="stylesheet" href="./style.css?v=20261318">
-<link rel="stylesheet" href="./mobile.css?v=20261318" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261319" as="script">
+<link rel="preload" href="./app_core.js?v=20261319" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261319" as="script">
+<link rel="preload" href="./app_collection.js?v=20261319" as="script">
+<link rel="preload" href="./app_modals.js?v=20261319" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261319" as="script">
+<link rel="preload" href="./app.js?v=20261319" as="script">
+<link rel="stylesheet" href="./style.css?v=20261319">
+<link rel="stylesheet" href="./mobile.css?v=20261319" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
-  <div class="auth-logo" aria-hidden="true">▶</div>
+  <div class="auth-logo" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 16 16" fill="currentColor"><path d="M3 1L15 8 3 15Z"/></svg></div>
   <strong>Kirokucho</strong>
   <progress aria-label="Загрузка"></progress>
   <p id="bootMessage" role="status">Открываем приложение…</p>
@@ -93,18 +93,18 @@ body:not(.auth-checking) #bootScreen{display:none}
 
 
 <div id="authScreen">
-  <div class="auth-logo">▶</div>
+  <div class="auth-logo" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 16 16" fill="currentColor"><path d="M3 1L15 8 3 15Z"/></svg></div>
   <h1 style="margin:0;font-size:26px">Kirokucho</h1>
   <p style="color:var(--mu);max-width:400px;margin:0;line-height:1.5;font-size:14px">Твоя коллекция фильмов, сериалов, аниме, манги и ранобэ с облачной синхронизацией на всех устройствах.</p>
 
   <button class="btn btn-g" id="loginBtn" type="button" title="Войти через аккаунт Google">
-    <span>🔵 Войти через Google</span>
+    <span>Войти через Google</span>
   </button>
 
   <div class="auth-divider">или по электронной почте</div>
 
   <div class="auth-box">
-    <div style="font-size:13px;font-weight:700;color:var(--ach)">📧 Вход и регистрация по Почте и Паролю</div>
+    <div style="font-size:13px;font-weight:700;color:var(--ach)">Вход и регистрация по почте и паролю</div>
     <input id="emailAuthInput" type="email" placeholder="Твой Email (например, name@gmail.com)" autocomplete="email">
     <input id="passAuthInput" type="password" placeholder="Пароль (минимум 6 символов)" autocomplete="current-password">
     <div class="row" style="gap:8px;margin-top:2px">
@@ -730,7 +730,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 
 <!-- Модальное окно: Настройки профиля и приватности -->
 <div id="profModal" class="modal"><div class="mc" style="max-width:560px">
-  <h2 style="margin:0">⚙ Настройки профиля</h2>
+  <h2 style="margin:0">Настройки профиля</h2>
   <div class="meta" id="pfAuthInfoBanner" style="margin:0;padding:8px 12px;background:rgba(92,106,196,.12);border-radius:10px;border:1px solid var(--bd)"></div>
   <div id="pfAuthProvidersSection" style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
     <div class="fs" style="margin-top:2px">Способы входа в этот аккаунт</div>
@@ -845,20 +845,20 @@ body:not(.auth-checking) #bootScreen{display:none}
 </div>
 
 <div id="dataModal" class="modal"><div class="mc" style="max-width:540px">
-  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Данные и импорт</h2><button class="btn btn-s" id="closeDataModalBtn" type="button">✕</button></div>
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Данные и импорт</h2><button class="btn btn-s" id="closeDataModalBtn" aria-label="Закрыть" type="button">✕</button></div>
 
   <div class="fs" style="margin-top:4px">Импорт закладок и списков</div>
   <div style="background:var(--inp);border:1px solid var(--bd);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px">
-    <button class="btn" id="universalImportBtn" type="button" style="width:100%;padding:11px 16px;font-size:14px">📂 Загрузить файл (Anixart, CSV / Таблица, JSON, XML, Кинопоиск)</button>
+    <button class="btn" id="universalImportBtn" type="button" style="width:100%;padding:11px 16px;font-size:14px">Загрузить файл</button>
     <div class="meta" style="margin:0;line-height:1.45">Поддерживаются таблицы закладок из <b>Anixart</b> (.csv, .tsv, .txt, .json), резервные копии <b>.json</b>, списки <b>Shikimori / MyAnimeList</b> (.xml, .json) и выгрузки <b>Кинопоиска</b>. Перед добавлением откроется предпросмотр с выбором категории.</div>
-    <button class="btn btn-s" id="shikiImportBtn" type="button" style="width:100%">🌐 Импорт по никнейму (AniList / Shikimori)</button>
+    <button class="btn btn-s" id="shikiImportBtn" type="button" style="width:100%">Импорт по никнейму (AniList / Shikimori)</button>
   </div>
 
   <div class="fs">Резервная копия и порядок в коллекции</div>
   <div id="dataBackupReminderBanner" class="data-backup-reminder" style="display:none" role="status"></div>
   <div class="row data-backup-btns-row" style="gap:8px">
     <button class="btn btn-s" id="exportDataBtn" type="button" style="flex:1">⬇ Скачать бэкап (.json)</button>
-    <button class="btn" id="quickSnapshotBtn" type="button" title="Мгновенно скачать свежий .json снимок коллекции без лишних подтверждений">📸 Быстрый снимок</button>
+    <button class="btn" id="quickSnapshotBtn" type="button" title="Мгновенно скачать свежий .json снимок коллекции без лишних подтверждений">Быстрый снимок</button>
   </div>
   <div id="dataLastBackupMeta" class="data-btn-meta">Последний бэкап: ещё не скачивался</div>
   <div id="dataLastAutoBackupMeta" class="data-btn-meta">Еженедельный авто-снимок (.json в браузере): ещё не создавался</div>
@@ -867,9 +867,9 @@ body:not(.auth-checking) #bootScreen{display:none}
     <input type="checkbox" id="autoWeeklyDownloadChk">
     <span>Автоматически скачивать файл .json раз в 7 дней</span>
   </label>
-  <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">🛟 Восстановить из локального кэша / страховочной копии</button>
-  <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">🧹 Навести порядок (дубликаты и обложки)</button>
-  <button class="btn btn-s" id="autoBindManualItemsBtn" type="button" style="width:100%">🔎 Найти и привязать автоматически («Добавлено вручную»)</button>
+  <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">Восстановить из локального кэша / страховочной копии</button>
+  <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">Навести порядок (дубликаты и обложки)</button>
+  <button class="btn btn-s" id="autoBindManualItemsBtn" type="button" style="width:100%">Найти и привязать автоматически («Добавлено вручную»)</button>
 
   <div class="fs">Облако</div>
   <button class="btn btn-s" id="manualCloudSyncBtn" type="button" style="width:100%">⇄ Сверить с облаком</button>
@@ -889,10 +889,10 @@ body:not(.auth-checking) #bootScreen{display:none}
 
 <!-- Модальное окно: Оформление, темы и цвета (сохранены id accSw, accTh, accReset) -->
 <div id="themeModal" class="modal"><div class="mc" style="max-width:480px">
-  <div class="row" style="justify-content:space-between"><h2 style="margin:0">🎨 Оформление сайта</h2><button class="btn btn-s" id="closeThemeModalBtn" type="button">✕</button></div>
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Оформление сайта</h2><button class="btn btn-s" id="closeThemeModalBtn" aria-label="Закрыть" type="button">✕</button></div>
   <div class="fs">Цвет акцента</div>
   <div class="sw" id="accSw" title="Цвет оформления" style="padding:4px 0"></div>
-  <div class="fld-hint" style="margin-top:-6px">Меняет цвет кнопок и выделений. Выбор готового цвета сбрасывает свой оттенок из настроек профиля.</div>
+  <div class="fld-hint" style="margin-top:-6px">Цвет кнопок и выделений. Заменит свой оттенок из настроек профиля.</div>
   <div class="fs">Тема оформления</div>
   <div class="th" id="accTh" style="display:flex;flex-wrap:wrap;gap:6px"></div>
   <div class="fld-hint" id="accThHint" style="margin-top:-6px">Тёмная тема с мягкой глубиной и полупрозрачными панелями. Сохраняется в аккаунте.</div>
@@ -1053,7 +1053,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261318";
+const APP_VER = "20261319";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

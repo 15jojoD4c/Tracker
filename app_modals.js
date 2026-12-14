@@ -1138,7 +1138,7 @@ const spl = v => (v || '').split(',').map(x => x.trim()).filter(Boolean);
 
 
 // ---- Темы и цвета оформления
-const THEMES = [['', '🌌 Стекло'], ['black', '⬛ Чёрная'], ['white', '⬜ Белая'], ['neon', '🌸 Неон'], ['mocha', '☕ Мокко']];
+const THEMES = [['', 'Стекло'], ['black', 'Чёрная'], ['white', 'Белая'], ['neon', 'Неон'], ['mocha', 'Мокко']];
 const ACC = [['#51d893', '#64dda2'], ['#e0245e', '#ff86ad'], ['#0d7d73', '#5eead4'], ['#c2410c', '#fbbf24'], ['#0369a1', '#7dd3fc'], ['#8b5cf6', '#c084fc']];
 const accIdx = () => { try { return +localStorage.getItem('acc') || 0; } catch (e) { return 0; } };
 const hexL = h => { const n = parseInt(h.slice(1), 16); const c = [n >> 16, (n >> 8) & 255, n & 255].map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
@@ -1173,7 +1173,10 @@ function setTheme(t, quiet) {
     const themeColors = { white: '#f6f5f0', black: '#000000', neon: '#090812', mocha: '#14110f', '': '#0e1213' };
     metaTheme.setAttribute('content', themeColors[t] || '#0f1115');
   }
-  [...$('accTh').children].forEach(b => b.classList.toggle('on', b.dataset.t === t));
+  for (const b of $('accTh').children) {
+    b.classList.toggle('on', b.dataset.t === t);
+    b.setAttribute('aria-pressed', String(b.dataset.t === t));
+  }
   if ($('accThHint') && window.KirokuEngine?.getThemeDescriptionHint) {
     $('accThHint').textContent = window.KirokuEngine.getThemeDescriptionHint(t);
   }
@@ -1183,15 +1186,34 @@ THEMES.forEach(([t, n]) => { const b = el('button', null, n); b.type = 'button';
 try { setTheme(localStorage.getItem('theme') || '', true); } catch (e) {}
 
 function applyAccent() {
-  const r = document.documentElement.style, c = prof.customColor;
+  const r = document.documentElement.style, c = String(prof.customColor || '');
   const index = accIdx();
-  [...$('accSw').children].forEach((button, k) => button.setAttribute('aria-pressed', String(!c && k === index)));
+  [...$('accSw').children].forEach((button, k) => {
+    const selected = c ? c.toLowerCase() === ACC[k][0] : k === index;
+    button.setAttribute('aria-pressed', String(selected));
+  });
   if (!c && index === 0) { ['--ac', '--ach', '--on'].forEach(v => r.removeProperty(v)); return; }
   const [a, h] = c ? [c, mixW(c, 0.3)] : (ACC[accIdx()] || ACC[0]);
   r.setProperty('--ac', a); r.setProperty('--ach', h); r.setProperty('--on', hexL(a) > 0.4 ? '#111' : '#fff');
 }
-function setAcc(k) { prof.customColor = ''; prof.acc = k; try { localStorage.setItem('acc', k); } catch (e) {} profSaveLocal(); applyAccent(); uiSync(); }
-ACC.forEach(([a], k) => { const b = el('button'); b.type = 'button'; b.style.background = a; b.title = 'Цвет оформления'; b.onclick = e => { e.stopPropagation(); setAcc(k); }; $('accSw').append(b); });
+function setAcc(k) {
+  // Старые профили знают индексы 0–4. Дополнительный оттенок хранится как свой цвет.
+  prof.customColor = k > 4 ? ACC[k][0] : '';
+  prof.acc = k > 4 ? 0 : k;
+  try { localStorage.setItem('acc', String(prof.acc)); } catch (e) {}
+  profSaveLocal();
+  applyAccent();
+  uiSync();
+}
+ACC.forEach(([a], k) => {
+  const b = el('button');
+  b.type = 'button';
+  b.style.background = a;
+  b.title = ['Зелёный', 'Розовый', 'Бирюзовый', 'Оранжевый', 'Синий', 'Фиолетовый'][k];
+  b.setAttribute('aria-label', b.title);
+  b.onclick = e => { e.stopPropagation(); setAcc(k); };
+  $('accSw').append(b);
+});
 applyAccent();
 
 const GRAD = ['linear-gradient(135deg,#6d28d9,#be185d)', 'linear-gradient(135deg,#ff5d8f,#f59e0b)', 'linear-gradient(135deg,#0f766e,#2dd4bf)', 'linear-gradient(135deg,#111827,#4b5563)', 'linear-gradient(135deg,#7c2d12,#f59e0b)', 'linear-gradient(135deg,#1e3a8a,#a78bfa)'];

@@ -2438,3 +2438,18 @@ html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-count { min-width:0;overf
 #profStrips .mini,#profStrips .mini img { width:82px }
 #profStrips .mini img { height:122px }
 #profStrips .profile-characters img { height:82px }
+
+/* Компактные диалоги. В длинных окнах сохраняется вертикальная прокрутка. */
+#authScreen { margin:16px auto;padding:20px 14px;max-width:calc(100% - 24px) }
+#themeModal,#dataModal { align-items:center!important;padding:8px!important }
+:is(#themeModal,#dataModal) .mc {
+  border-radius:18px!important;max-width:540px!important;max-height:94dvh!important;
+  padding:16px 14px calc(16px + env(safe-area-inset-bottom))!important
+}
+#themeModal .mc { max-width:480px!important }
+:is(#themeModal,#dataModal) .mc::before { display:none }
+:is(#themeModal,#dataModal,#profModal) .mc h2 { font-size:21px }
+#themeModal #accSw { gap:10px }
+#themeModal #accSw button { width:clamp(34px,9vw,38px);height:clamp(34px,9vw,38px) }
+#themeModal .mb .btn { font-size:13px;padding:8px 10px }
+#dataModal .mc .btn { font-size:13px;padding:10px }

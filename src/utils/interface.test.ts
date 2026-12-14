@@ -143,19 +143,26 @@ test('Клик и Enter открывают тайтл, а кнопка стат�
   assert.deepEqual(calls, ['page', 'page', 'stop', 'menu']);
 });
 
-test('Стрелки каталога перелистывают по ширине экрана с переходом через край', () => {
+test('Стрелки рекомендаций учитывают зазор и неполную карточку на краю', () => {
   const code = read('app_catalog.js').match(/function moveCatalogSlide\([\s\S]*?\n}/)![0];
   const move = vm.runInNewContext(code + '\nmoveCatalogSlide');
   for (const width of [336,366,744,1024]) {
-    const track = { clientWidth:width, children:[1,2,3], scrollLeft:0,
+    const track = { clientWidth:width, scrollWidth:1190, scrollLeft:0,
+      children:Array.from({length:5}, (_,i) => ({offsetLeft:20+i*240})),
       scrollTo({left}: {left:number}) { this.scrollLeft=left; } };
+    const end = track.scrollWidth - width;
     move(track,-1);
-    assert.equal(track.scrollLeft,2*width);
+    assert.equal(track.scrollLeft,end);
+    move(track,-1);
+    assert.equal(track.scrollLeft,Math.floor(end/240)*240);
+    move(track,1);
+    assert.equal(track.scrollLeft,end);
     move(track,1);
     assert.equal(track.scrollLeft,0);
     move(track,1);
-    assert.equal(track.scrollLeft,width);
+    assert.equal(track.scrollLeft,Math.min(end,240));
   }
+  move({clientWidth:1024,scrollWidth:1024,children:[{},{}]},1);
   assert.equal(html.split('id="cgMode"')[1].split('</select>')[0].match(/<option /g)?.length,12);
 });
 
@@ -261,4 +268,41 @@ test('Возврат в коллекцию восстанавливает фил
   assert.equal(fields.searchInput.value, 'История');
   assert.equal(fields.statusFilter.value, 'Отложено');
   assert.equal(ctx.currentRenderLimit, 96);
+});
+
+test('Три размера доступны в каталоге и коллекции, скрыты в профиле и тайтле', () => {
+  const nodes = {gridSizes:{hidden:true}, sectionName:{textContent:''}};
+  const code = read('app.js').match(/function updateSectionHeader\([\s\S]*?\n}/)![0];
+  const update = vm.runInNewContext(code + '\nupdateSectionHeader', { $:(id:keyof typeof nodes)=>nodes[id] });
+  for (const [mode,name] of Object.entries({catalog:'Каталог',profile:'Профиль',collection:'Коллекция',title:'Тайтл'})) {
+    update(mode);
+    assert.equal(nodes.sectionName.textContent,name);
+    assert.equal(nodes.gridSizes.hidden,['profile','title'].includes(mode));
+  }
+  assert.deepEqual([...html.matchAll(/<button type="button" data-size="(\d+)"/g)].map(m=>m[1]),['150','190','240']);
+});
+
+test('Шторка закрывается только при свайпе вниз с начала списка', () => {
+  const code = read('app_catalog.js').match(/function bindSheetDismiss\([\s\S]*?\n}/)![0];
+  const bind = vm.runInNewContext(code+'\nbindSheetDismiss',{window:{innerWidth:390}});
+  const handlers:Record<string,Function>={};
+  let closed=0;
+  const sheet={addEventListener:(type:string,fn:Function)=>{handlers[type]=fn;}};
+  bind(sheet,()=>closed++);
+  function drag(x:number,y:number,scrollTop=0,field=false,cancel=false) {
+    handlers.touchstart({target:{scrollTop,parentElement:sheet,closest:()=>field},touches:[{clientX:0,clientY:0}]});
+    const touches=[{clientX:x,clientY:y}];
+    handlers.touchmove({touches});
+    if (cancel) handlers.touchcancel();
+    handlers.touchend({changedTouches:touches});
+  }
+  drag(0,120,10);
+  drag(0,120,0,true);
+  drag(110,90);
+  drag(0,-120);
+  drag(0,20);
+  drag(0,120,0,false,true);
+  assert.equal(closed,0);
+  drag(8,110);
+  assert.equal(closed,1);
 });

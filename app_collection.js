@@ -2078,34 +2078,13 @@ if ($('colMoreResetBtn')) {
   };
 }
 $('xfBtn').onclick = () => { xf = null; render(); };
-const closeHdrMobSizeMenu = () => {
-  const wrap = $('hdrMobSizeWrap');
-  const btn = $('hdrMobSizeBtn');
-  if (wrap) wrap.classList.remove('open');
-  if (btn) btn.setAttribute('aria-expanded', 'false');
-};
 const setSize = (v, showHint = false, persistToCloud = false) => {
   const numV = typeof KirokuEngine !== 'undefined' ? KirokuEngine.normalizeGridSize(v) : (Number(v) || 190);
   const sizeKey = numV <= 150 ? 'sm' : numV >= 240 ? 'lg' : 'md';
   document.documentElement.style.setProperty('--cw', numV + 'px');
   document.documentElement.dataset.gridSize = sizeKey;
-  if ($('sizeSel') && $('sizeSel').value !== String(numV)) $('sizeSel').value = String(numV);
-  const meta = typeof KirokuEngine !== 'undefined'
-    ? KirokuEngine.getGridSizeMobileMeta(numV)
-    : {
-        shortLabel: sizeKey === 'sm' ? '⊞ Мелкие ▾' : sizeKey === 'lg' ? '⊞ Крупные ▾' : '⊞ Средние ▾',
-        fullLabel: sizeKey === 'sm' ? 'Мелкие (3 в ряд)' : sizeKey === 'lg' ? 'Крупные (1 в ряд)' : 'Средние (2 в ряд)'
-      };
-  const hdrBtn = $('hdrMobSizeBtn');
-  if (hdrBtn) {
-    hdrBtn.textContent = meta.shortLabel;
-    hdrBtn.title = 'Размер карточек: ' + meta.fullLabel;
-    hdrBtn.setAttribute('aria-label', 'Размер карточек: ' + meta.fullLabel);
-  }
-  document.querySelectorAll('#hdrMobSizePop button[data-size]').forEach(opt => {
-    const active = Number(opt.dataset.size) === numV;
-    opt.classList.toggle('on', active);
-    opt.setAttribute('aria-checked', active ? 'true' : 'false');
+  document.querySelectorAll('#gridSizes button').forEach(opt => {
+    opt.setAttribute('aria-pressed', String(Number(opt.dataset.size) === numV));
   });
   try { localStorage.setItem('cw', String(numV)); } catch (e) {}
   if (persistToCloud) {
@@ -2113,31 +2092,13 @@ const setSize = (v, showHint = false, persistToCloud = false) => {
     profSaveLocal();
     uiSync();
   }
-  if (showHint) toast('Карточки: ' + meta.fullLabel);
-};
-$('sizeSel').value = localStorage.getItem('cw') || '190';
-setSize($('sizeSel').value || '190', false, false);
-$('sizeSel').onchange = e => setSize(e.target.value, false, true);
-if ($('hdrMobSizeBtn')) {
-  $('hdrMobSizeBtn').onclick = e => {
-    e.stopPropagation();
-    const wrap = $('hdrMobSizeWrap');
-    if (!wrap) return;
-    const willOpen = !wrap.classList.contains('open');
-    wrap.classList.toggle('open', willOpen);
-    $('hdrMobSizeBtn').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-  };
-}
-document.querySelectorAll('#hdrMobSizePop button[data-size]').forEach(opt => {
-  opt.onclick = e => {
-    e.stopPropagation();
-    setSize(opt.dataset.size || 190, true, true);
-    closeHdrMobSizeMenu();
-  };
-});
-document.addEventListener('click', e => {
-  const wrap = $('hdrMobSizeWrap');
-  if (wrap && wrap.classList.contains('open') && !wrap.contains(e.target)) {
-    closeHdrMobSizeMenu();
+  if (showHint) {
+    const meta = typeof KirokuEngine !== 'undefined' && KirokuEngine.getGridSizeMobileMeta(numV);
+    const label = meta ? (window.innerWidth <= 768 ? meta.fullLabel : meta.label) : numV + ' px';
+    toast('Карточки: ' + label);
   }
+};
+setSize(localStorage.getItem('cw') || 190);
+document.querySelectorAll('#gridSizes button').forEach(opt => {
+  opt.onclick = () => setSize(opt.dataset.size, true, true);
 });

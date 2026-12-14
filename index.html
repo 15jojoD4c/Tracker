@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261324" as="script">
-<link rel="preload" href="./app_core.js?v=20261324" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261324" as="script">
-<link rel="preload" href="./app_collection.js?v=20261324" as="script">
-<link rel="preload" href="./app_modals.js?v=20261324" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261324" as="script">
-<link rel="preload" href="./app.js?v=20261324" as="script">
-<link rel="stylesheet" href="./style.css?v=20261324">
-<link rel="stylesheet" href="./mobile.css?v=20261324" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261325" as="script">
+<link rel="preload" href="./app_core.js?v=20261325" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261325" as="script">
+<link rel="preload" href="./app_collection.js?v=20261325" as="script">
+<link rel="preload" href="./app_modals.js?v=20261325" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261325" as="script">
+<link rel="preload" href="./app.js?v=20261325" as="script">
+<link rel="stylesheet" href="./style.css?v=20261325">
+<link rel="stylesheet" href="./mobile.css?v=20261325" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -125,14 +125,11 @@ body:not(.auth-checking) #bootScreen{display:none}
         <input type="file" id="universalImportFile" accept=".csv,.tsv,.txt,.json,.xml,.html,.htm,.xls" style="display:none" onchange="handleUniversalFileImport(event)">
         <input type="file" id="importFile" accept=".json" onchange="importData(event)">
         <input type="file" id="malXmlFile" accept=".xml,.json" onchange="importMalXml(event)">
-        <select id="sizeSel" title="Размер карточек" aria-label="Размер карточек"><option value="150">Мелкие карточки</option><option value="190">Средние карточки</option><option value="240">Крупные карточки</option></select>
-        <div class="hdr-mob-size-wrap" id="hdrMobSizeWrap">
-          <button class="btn btn-s hdr-mob-size-btn" id="hdrMobSizeBtn" type="button" title="Размер карточек на экране" aria-label="Размер карточек" aria-haspopup="true" aria-expanded="false">⊞ Средние ▾</button>
-          <div class="hdr-mob-size-pop" id="hdrMobSizePop" role="menu" aria-label="Выбор размера карточек">
-            <button type="button" data-size="150" role="menuitemradio" aria-checked="false"><span>Мелкие карточки</span><small>3 в ряд</small></button>
-            <button type="button" data-size="190" role="menuitemradio" aria-checked="true"><span>Средние карточки</span><small>2 в ряд</small></button>
-            <button type="button" data-size="240" role="menuitemradio" aria-checked="false"><span>Крупные карточки</span><small>1 в ряд</small></button>
-          </div>
+        <span id="sectionName"></span>
+        <div id="gridSizes" role="group" aria-label="Размер карточек" hidden>
+          <button type="button" data-size="150" title="Мелкие карточки" aria-label="Мелкие карточки"><i></i><i></i><i></i><i></i><i></i><i></i></button>
+          <button type="button" data-size="190" title="Средние карточки" aria-label="Средние карточки"><i></i><i></i><i></i><i></i></button>
+          <button type="button" data-size="240" title="Крупные карточки" aria-label="Крупные карточки"><i></i><i></i></button>
         </div>
         <button class="btn" id="openModalBtn" type="button" aria-label="Добавить тайтл"><span class="add-btn-plus">+</span><span class="add-btn-lbl"> Добавить</span></button>
         <div class="acc">
@@ -570,9 +567,9 @@ body:not(.auth-checking) #bootScreen{display:none}
     </div>
   </div>
   <div class="fs">Постер и год</div>
-  <div class="row"><img id="posterPreview" alt="" referrerpolicy="no-referrer"><div style="flex:1;display:flex;flex-direction:column;gap:8px">
+  <div class="row"><img id="posterPreview" alt="" referrerpolicy="no-referrer"><div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:8px">
     <input id="inputPoster" placeholder="Ссылка на постер (URL)">
-    <div class="row"><input type="file" id="inputPosterFile" accept="image/*" style="flex:1"><button class="btn btn-s" id="clearPoster" type="button">Убрать</button></div>
+    <div class="row"><input type="file" id="inputPosterFile" aria-label="Загрузить постер" accept="image/*" style="flex:1;min-width:0"><button class="btn btn-s" id="clearPoster" type="button">Убрать</button></div>
   </div></div>
   <input type="number" id="inputYear" placeholder="Год выхода (напр. 2024)" min="1900" max="2100">
 
@@ -998,7 +995,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261324";
+const APP_VER = "20261325";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

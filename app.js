@@ -6636,6 +6636,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   $('catalogView').style.display = 'none';
   $('profileView').style.display = 'none';
   page.style.display = 'block';
+  updateSectionHeader('title');
   if (typeof triggerViewEnterAnim === 'function') triggerViewEnterAnim(page);
   if (!fromHistory && !(restoreUi && Number(restoreUi.scrollY) > 0)) {
     window.scrollTo({ top: 0, behavior: opts && opts.instantScroll ? 'auto' : 'smooth' });
@@ -9798,6 +9799,11 @@ function setSideStatusesOpen(open) {
   $('collectionTab').setAttribute('aria-expanded', String(open));
 }
 
+function updateSectionHeader(mode) {
+  $('sectionName').textContent = { catalog: 'Каталог', collection: 'Коллекция', profile: 'Профиль', title: 'Тайтл' }[mode];
+  $('gridSizes').hidden = mode !== 'catalog' && mode !== 'collection';
+}
+
 function applyMainTabView(v, fromHistory = false, opts = {}) {
   const mode = (v === 'collection' || v === 'profile') ? v : 'catalog';
   const prevTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || '';
@@ -9837,6 +9843,7 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
   const favCharsBox = $('favCharsViewBox');
   const isCol = mode === 'collection';
   document.body.dataset.pview = mode;
+  updateSectionHeader(mode);
   setSideStatusesOpen(isCol);
   if (shellEl) shellEl.style.display = isCol ? 'none' : '';
   if (extrasEl) extrasEl.style.display = isCol ? 'none' : '';
@@ -10487,11 +10494,11 @@ window.addEventListener('popstate', e => {
     let cur = target;
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (cur.nodeType === 1) {
-        if (cur.classList && (cur.classList.contains('jutsu-track') || cur.classList.contains('cg-hero-track') || cur.classList.contains('hyb-list-cards-row') || cur.classList.contains('hyb-status-tabs') || cur.classList.contains('tp-mob-tabs'))) {
+        if (cur.classList && (cur.classList.contains('jutsu-track') || cur.classList.contains('cg-hero-track') || cur.classList.contains('hyb-status-tabs') || cur.classList.contains('tp-mob-tabs'))) {
           return cur;
         }
         const st = getComputedStyle(cur);
-        if ((st.overflowX === 'auto' || st.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth + 8) {
+        if ((st.overflowX === 'auto' || st.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth) {
           return cur;
         }
       }
@@ -10508,12 +10515,11 @@ window.addEventListener('popstate', e => {
     if (document.documentElement.classList.contains('modal-open')) return false;
     if (document.body.classList.contains('selmode')) return false;
     if ($('posterLightboxModal')?.classList.contains('open')) return false;
-    if ($('qaFloatMenu')?.classList.contains('open')) return false;
-    if ($('hdrMobSizeWrap')?.classList.contains('open')) return false;
+    if ($('qaFloatMenu')?.classList.contains('open') || $('accMenu')?.classList.contains('open')) return false;
     if ($('cgModeSheetBackdrop')?.style.display === 'flex') return false;
     if (document.querySelector('#cgFilters.fopen, .cat-dd-wrap.open, .toolbar-more-pop.open, .pick-menu-pop.open, .hyb-more-pop.open')) return false;
     if (!target || !target.closest) return false;
-    if (target.closest('input, textarea, select, [contenteditable], #selbar, .cg-hero-wrap, .jutsu-track, .hyb-list-cards-row')) return false;
+    if (target.closest('input, textarea, select, [contenteditable], #selbar, #gridSizes, .cg-hero-wrap, .jutsu-track')) return false;
     if (findHorizontalScroller(target)) return false;
     return true;
   };

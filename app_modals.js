@@ -1224,7 +1224,7 @@ function profPaint() {
   applyAccent();
 
   if (settings.hasCardSize && typeof setSize === 'function') {
-    const curCw = Number(localStorage.getItem('cw') || $('sizeSel')?.value || 190);
+    const curCw = Number(localStorage.getItem('cw') || 190);
     if (curCw !== settings.cardSize || document.documentElement.style.getPropertyValue('--cw') !== settings.cardSize + 'px') {
       setSize(settings.cardSize, false, false);
     }

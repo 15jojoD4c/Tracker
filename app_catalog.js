@@ -5763,7 +5763,7 @@ function renderCatalogHeroSlider(itemsList) {
     preview.type = 'button';
     body.append(badges, tEl, sub, tgs, preview);
     card.append(bg, pImg, body);
-    card.onclick = () => showPreview(r, false);
+    card.onclick = () => openFullTitlePage(r);
     track.append(card);
   });
 }
@@ -5828,9 +5828,11 @@ function cgCard(r, idx = 0) {
   card.addEventListener('mouseenter', () => { ensureCardRuDescription(card); });
   card.onclick = () => {
     if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
-    showPreview(r, false);
+    openFullTitlePage(r);
   };
-  card.onkeydown = e => { if (e.key === 'Enter') showPreview(r, false); };
+  card.onkeydown = e => {
+    if (e.target === card && e.key === 'Enter') card.click();
+  };
   card.style.setProperty('--card-i', String(cgGrid.children.length));
   cgGrid.append(card);
   ruCardSession?.watch(card);

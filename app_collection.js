@@ -1456,17 +1456,12 @@ function renderFranchiseModalContent(group, mode = 'collection') {
       if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
       if (mode === 'collection') {
         openDetail(livePart.id);
-      } else if (colMatch) {
-        openDetail(colMatch.id);
-      } else if ((livePart.tmdb || livePart.aniId || livePart.mal) && typeof showPreview === 'function') {
-        showPreview(livePart, false);
-      } else if (typeof openFullTitlePage === 'function') {
-        hideModalElement('franchiseModal', false);
-        openFullTitlePage(livePart);
+      } else {
+        openFullTitlePage(colMatch || livePart);
       }
     };
     row.onkeydown = e => {
-      if (e.key === 'Enter') row.click();
+      if (e.target === row && e.key === 'Enter') row.click();
     };
     return row;
   };

@@ -2787,3 +2787,22 @@ html[data-theme] #botnav button.on { color:var(--link)!important;background:var(
   header .brand { width:23px;height:23px }
   header #hdrMobSizeBtn { padding-inline:4px!important }
 }
+
+.collection-heading h2 { font-size:21px }
+.collection-heading #colStatsBtn { width:39px!important;height:39px!important }
+body[data-pview=collection] .hyb-subtabs-bar { padding:0!important }
+#hybStatusTabs button { flex:1 0 auto!important;min-height:34px!important;padding:4px 7px!important }
+#colToolbar { padding:0!important;gap:6px!important }
+#colToolbar :is(#viewBtn,#selBtn,#colMoreWrap,#colMoreBtn,#colFranchiseBtn) { min-height:36px!important;font-size:12px!important }
+#selectionStats { margin:4px 0 }
+#itemsGrid:not(.list) .card-ep-row { margin-top:auto!important }
+html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-stepper { gap:2px }
+html[data-grid-size=sm] #itemsGrid:not(.list) :is(.card-ep-plus-btn,.card-ep-minus-btn,.card-ep-finish-btn) {
+  min-width:27px;padding:0 4px;font-size:11.5px;
+}
+html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-count { min-width:0;overflow-wrap:anywhere;white-space:normal }
+@media(min-width:380px) {
+  #colToolbar { grid-template-columns: 1.15fr 1fr 1fr 1.55fr!important }
+  #colToolbar :is(#viewBtn,#selBtn,#colMoreWrap,#colFranchiseBtn) { grid-column:auto!important }
+  #colToolbar :is(#viewBtn,#selBtn,#colMoreBtn,#colFranchiseBtn) { padding-inline:2px!important;font-size:11px!important }
+}

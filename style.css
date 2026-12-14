@@ -3740,3 +3740,35 @@ header .sync .sync-ic { font-family:system-ui,sans-serif }
   #sideCreate { justify-content:center;border:1px solid var(--bd);margin-top:7px }
   .site-footer { justify-content:flex-start }
 }
+
+/* Коллекция: сводка доступна по требованию, сетка не влияет на вид списком. */
+.collection-heading { display:none }
+body[data-pview=collection] .collection-heading {
+  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;
+}
+.collection-heading h2 { font:700 26px/1.2 var(--display);letter-spacing:-.03em;margin:0 }
+#collectionTotal { font-size:.8em;font-weight:400;color:var(--mu) }
+#myListsBlock,.hyb-subtabs-bar { background:transparent;border:none;padding:0 }
+#myListsBlock { border-block:1px solid var(--bd);border-radius:0;padding:10px 0 }
+#myListsBlock .my-lists-hdr { margin:0 }
+#myListsBlock:not(.is-collapsed) .my-lists-grid { margin-top:10px }
+#hybStatusTabs { flex-wrap:wrap;gap:6px }
+#hybStatusTabs button { background:var(--card);border:1px solid var(--bd);font-size:12px;padding:8px 11px;color:var(--tx) }
+#hybStatusTabs button.on { color:var(--link);background:var(--tint)!important;border-color:transparent }
+#colToolbar { background:none;border:none;padding:0;gap:8px }
+#colToolbar :is(input,.tb),#colMoreBtn,#colStatsBtn { min-height:41px }
+#selectionStats { font-size:13px;color:var(--mu);margin:10px 0 }
+#selectionStats summary { cursor:pointer;padding:5px 0;width:fit-content }
+#selectionStats summary:hover { color:var(--link) }
+#itemsGrid:not(.list) { align-items:stretch;gap:21px 14px }
+#itemsGrid:not(.list) > .card { display:flex;flex-direction:column;min-width:0 }
+#itemsGrid:not(.list) .pc { flex:none;border-radius:10px }
+#itemsGrid:not(.list) .ci { flex:1;display:flex;flex-direction:column;min-width:0 }
+#itemsGrid:not(.list) .title { color:var(--tx);font-size:14px;overflow-wrap:anywhere }
+#itemsGrid:not(.list) .card-ep-row { margin-top:auto;padding-top:9px }
+#itemsGrid:not(.list) .card-ep-stepper { border:0;background:none;padding:0 }
+#itemsGrid:not(.list) :is(.card-ep-plus-btn,.card-ep-minus-btn,.card-ep-finish-btn) {
+  border-radius:9px;height:36px;font-size:13px;min-width:34px;
+}
+#itemsGrid:not(.list) .card-ep-plus-btn { background:var(--tint);color:var(--link) }
+#itemsGrid:not(.list) .card-ep-minus-btn { background:var(--inp);color:var(--tx) }

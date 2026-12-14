@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{width:128px;height:6px;accent-color:var(--ach,#7c89e8)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261314" as="script">
-<link rel="preload" href="./app_core.js?v=20261314" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261314" as="script">
-<link rel="preload" href="./app_collection.js?v=20261314" as="script">
-<link rel="preload" href="./app_modals.js?v=20261314" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261314" as="script">
-<link rel="preload" href="./app.js?v=20261314" as="script">
-<link rel="stylesheet" href="./style.css?v=20261314">
-<link rel="stylesheet" href="./mobile.css?v=20261314" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261315" as="script">
+<link rel="preload" href="./app_core.js?v=20261315" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261315" as="script">
+<link rel="preload" href="./app_collection.js?v=20261315" as="script">
+<link rel="preload" href="./app_modals.js?v=20261315" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261315" as="script">
+<link rel="preload" href="./app.js?v=20261315" as="script">
+<link rel="stylesheet" href="./style.css?v=20261315">
+<link rel="stylesheet" href="./mobile.css?v=20261315" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -354,6 +354,13 @@ body:not(.auth-checking) #bootScreen{display:none}
         <div id="profStrips" style="grid-column:1/-1"></div>
       </div>
 
+      <div class="collection-heading">
+        <h2>Моя коллекция <span id="collectionTotal"></span></h2>
+        <div class="row col-stats-wrap" style="gap:6px">
+          <button class="btn btn-s" id="colStatsBtn" type="button" style="font-size:12.5px;padding:7px 12px" title="Полная статистика" aria-label="Полная статистика"><span class="col-stats-ic" aria-hidden="true">📊</span><span class="col-stats-lbl"> Полная статистика</span></button>
+        </div>
+      </div>
+
       <!-- Отдельный блок «Мои подборки» (личные папки) -->
       <div class="my-lists-sec" id="myListsBlock">
         <div class="row my-lists-hdr" style="justify-content:space-between;gap:8px">
@@ -382,9 +389,7 @@ body:not(.auth-checking) #bootScreen{display:none}
           <button class="hyb-st-tab" data-st="Любимое" type="button">Любимое (0)</button>
           <button class="hyb-st-tab" data-st="__review__" id="reviewTabBtn" type="button" style="display:none">Разобрать (0)</button>
         </div>
-        <div class="row col-stats-wrap" style="gap:6px">
-          <button class="btn btn-s" id="colStatsBtn" type="button" style="font-size:12.5px;padding:7px 12px" title="Полная статистика" aria-label="Полная статистика"><span class="col-stats-ic" aria-hidden="true">📊</span><span class="col-stats-lbl"> Полная статистика</span></button>
-        </div>
+
       </div>
 
       <!-- Полоса прогресса фонового связывания с каталогом -->
@@ -412,7 +417,7 @@ body:not(.auth-checking) #bootScreen{display:none}
       <div id="profColWrap">
         <div class="row" id="colToolbar">
           <div class="col-search-wrap">
-            <input type="text" id="searchInput" placeholder="Поиск в этом списке по названию...">
+            <input type="text" id="searchInput" placeholder="Поиск в коллекции">
             <button type="button" id="colSearchClear" aria-label="Очистить поиск" title="Очистить поиск">✕</button>
           </div>
           <select id="statusFilter" style="display:none">
@@ -428,7 +433,7 @@ body:not(.auth-checking) #bootScreen{display:none}
           <button class="btn btn-s" id="viewBtn" type="button" title="Переключить вид: Сетка ↔ Список">Вид: Сетка</button>
           <button class="btn btn-s" id="selBtn" type="button">Выбрать</button>
           <div class="toolbar-more-wrap" id="colMoreWrap">
-            <button class="btn btn-s" id="colMoreBtn" type="button">Дополнительно ▾</button>
+            <button class="btn btn-s" id="colMoreBtn" type="button">Ещё ▾</button>
             <div class="toolbar-more-pop" id="colMorePop">
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Сортировка списка</label>
                 <select id="sortSelect" style="width:100%">
@@ -465,7 +470,7 @@ body:not(.auth-checking) #bootScreen{display:none}
               <button class="btn btn-s" id="rndBtn" type="button" style="width:100%;font-size:12.5px;padding:8px 10px">🎲 Случайный тайтл из списка</button>
             </div>
           </div>
-          <button class="btn btn-s tb" id="colFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">📚 По франшизам</button>
+          <button class="btn btn-s tb" id="colFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">По франшизам</button>
         </div>
 
         <div class="filters" id="catFilters">
@@ -513,7 +518,10 @@ body:not(.auth-checking) #bootScreen{display:none}
           <div id="chips" class="chips"></div>
           <span id="countInfo" style="margin-left:auto;font-size:12px;color:var(--mu)"></span>
         </div>
-        <div id="statusSummaryBanner" class="status-summary-banner" style="display:none"></div>
+        <details id="selectionStats">
+          <summary>Статистика выборки</summary>
+          <div id="statusSummaryBanner" class="status-summary-banner" style="display:none"></div>
+        </details>
         <div class="grid" id="itemsGrid"></div>
         <div style="text-align:center;margin:18px 0"><button class="btn btn-s" id="colLoadMoreBtn" type="button" style="display:none">Показать ещё</button></div>
       </div>
@@ -1055,7 +1063,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261314";
+const APP_VER = "20261315";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

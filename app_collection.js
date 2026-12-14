@@ -415,6 +415,7 @@ function syncHybridStatusTabsUI() {
         };
       })();
 
+  $('collectionTotal').textContent = String(vis.length);
   const counts = computed.counts;
   const reviewCount = computed.reviewCount;
 
@@ -1594,7 +1595,7 @@ function render(appendMore = false, keepDepth = false) {
   const _moreFilterCount = (ongOnly || finOnly ? 1 : 0) + (progFilter !== 'all' ? 1 : 0) + ($('tagFilter')?.value && $('tagFilter').value !== 'Все' ? 1 : 0) + ($('listFilter')?.value && $('listFilter').value !== 'Все' ? 1 : 0);
   if ($('colMoreBtn')) {
     $('colMoreBtn').classList.toggle('has-filter', _moreFilterCount > 0);
-    $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Дополнительно (${_moreFilterCount}) ▾` : 'Дополнительно ▾';
+    $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Ещё (${_moreFilterCount}) ▾` : 'Ещё ▾';
   }
   if ($('colMoreResetBtn')) {
     $('colMoreResetBtn').style.display = _moreFilterCount > 0 ? '' : 'none';

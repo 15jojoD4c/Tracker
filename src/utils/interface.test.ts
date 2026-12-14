@@ -39,3 +39,25 @@ test('Боковое меню обновляет шесть счётчиков �
     assert.deepEqual(clicks.splice(0), ['collection', '#hybStatusTabs [data-st="' + st + '"]']);
   }
 });
+
+test('Сводка коллекции доступна и открывается для привязки ручных записей', () => {
+  const code = read('app.js').match(/function renderStatusAndCategoryBanner\([\s\S]*?\n}/)![0];
+  const details = {hidden:false, open:false};
+  const state = {manual:false, items:[] as object[]};
+  const node = () => ({style:{}, append(){}, replaceChildren(){}});
+  const render = vm.runInNewContext(code + '\nrenderStatusAndCategoryBanner', {
+    $: (id:string) => id === 'selectionStats' ? details : id === 'statusSummaryBanner' ? node()
+      : {value:id === 'listFilter' && state.manual ? 'manual' : 'Все', selectedOptions:[]},
+    getVisibleItems:()=>state.items, SYSTEM_MANUAL_LIST_KEY:'manual', window:{},
+    el:node, document:{createTextNode:node}, lastList:[]
+  });
+  render();
+  assert.equal(details.hidden,true);
+  state.items.push({});
+  render();
+  assert.equal(details.hidden,false);
+  assert.equal(details.open,false);
+  state.manual=true;
+  render();
+  assert.equal(details.open,true);
+});

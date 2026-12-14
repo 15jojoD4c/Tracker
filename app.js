@@ -4353,9 +4353,13 @@ function renderReviewItemsTab() {
 // Безопасная отрисовка баннера выборки (без XSS через название подборки!)
 function renderStatusAndCategoryBanner(knownFranchises) {
   const banner = $('statusSummaryBanner'); if (!banner) return;
+  const details = $('selectionStats');
   const vis = getVisibleItems();
   const st = $('statusFilter').value, lf = $('listFilter').value;
+  details.hidden = !vis.length;
   if (!vis.length) { banner.style.display = 'none'; return; }
+  // Действие автоматической привязки должно оставаться на виду.
+  if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) details.open = true;
   banner.style.display = 'flex'; banner.replaceChildren();
   const left = el('div'), right = el('div', 'status-summary-metrics');
   const stDisp = st === 'Все' ? '' : getStatusLabelForCategory(st, cat);

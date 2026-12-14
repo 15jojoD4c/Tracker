@@ -363,24 +363,29 @@ function matchesSelectedCategory(i) {
 }
 
 // Панель повторно использует кнопки и счётчики текущего фильтра коллекции.
-function updateSideStatuses(counts, activeStatus) {
+function updateSideStatuses(counts, activeStatus, reviewCount = 0) {
   const panel = $('sideStatuses');
   if (!panel.children.length) {
-    for (const status of ['Смотрю/Читаю', 'Просмотрено/Прочитано', 'В планах', 'Отложено', 'Любимое', 'Брошено']) {
-      const shortcut = el('button', 'side-link', status === 'Просмотрено/Прочитано' ? 'Завершено' : status.replace('/', ' / '));
+    for (const status of ['Все', 'Смотрю/Читаю', 'Просмотрено/Прочитано', 'В планах', 'Отложено', 'Любимое', 'Брошено', '__review__']) {
+      const label = status === '__review__' ? 'Разобрать' : status === 'Просмотрено/Прочитано' ? 'Завершено' : status.replace('/', ' / ');
+      const shortcut = el('button', 'side-link', label);
       shortcut.type = 'button';
       shortcut.dataset.status = status;
       shortcut.append(el('span'));
       shortcut.onclick = () => {
-        applyMainTabView('collection');
+        if ($('titlePageView').style.display === 'block') applyMainTabView('collection');
         document.querySelector('#hybStatusTabs [data-st="' + status + '"]').click();
+        window.scrollTo({ top: 0 });
       };
       panel.append(shortcut);
     }
   }
   for (const button of panel.children) {
     const status = button.dataset.status;
-    button.lastElementChild.textContent = String(counts[status] || 0);
+    const isReview = status === '__review__';
+    button.hidden = isReview && !reviewCount;
+    button.lastElementChild.textContent = String(isReview ? reviewCount : counts[status] || 0);
+    button.setAttribute('aria-pressed', String(status === activeStatus));
     button.classList.toggle('selected', status === activeStatus);
   }
 }
@@ -443,7 +448,7 @@ function syncHybridStatusTabsUI() {
   const revOpen = $('reviewItemsBox')?.style.display !== 'none';
   const favCharsOpen = $('favCharsViewBox')?.style.display !== 'none';
   const specialOpen = revOpen || favCharsOpen;
-  updateSideStatuses(counts, specialOpen ? '' : curSt);
+  updateSideStatuses(counts, revOpen ? '__review__' : favCharsOpen ? 'Любимое' : curSt, reviewCount);
   const inFavSection = !revOpen && (curSt === 'Любимое' || favCharsOpen);
   const favCharsCount = Array.isArray(prof.favChars) ? prof.favChars.length : 0;
   const favTitlesCount = counts['Любимое'] || 0;
@@ -1853,6 +1858,7 @@ document.querySelectorAll('#hybStatusTabs .hyb-st-tab').forEach(btn => {
         renderReviewItemsTab();
       }
       $('profColWrap').style.display = 'none';
+      syncHybridStatusTabsUI();
       return;
     }
     if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
@@ -1952,6 +1958,8 @@ document.querySelectorAll('#videoKindFilters .kb').forEach(b => b.onclick = () =
 });
 
 $('viewBtn').onclick = () => {
+  $('colMorePop').classList.remove('open');
+  $('colMoreBtn').focus();
   view = view === 'grid' ? 'list' : 'grid';
   try { localStorage.setItem('view', view); } catch (e) {}
   prof.cardView = view;

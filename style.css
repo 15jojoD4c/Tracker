@@ -108,7 +108,7 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 .pc .pc-badges-right{position:absolute;top:8px;right:8px;z-index:3;display:flex;flex-direction:column;gap:4px;align-items:flex-end;pointer-events:none;max-width:48%}
 .pc .status{position:absolute;top:auto;bottom:8px;left:8px;right:auto;z-index:3;max-width:calc(100% - 50px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.45)}
 .fav-heart-badge{background:#be123c;color:#fff;width:24px;height:24px;border-radius:var(--rad-sm);display:grid;place-items:center;font-size:12px}
-.mine{position:absolute;top:8px;left:8px;right:auto;bottom:auto;z-index:3;background:rgba(15,17,21,.9);border:1px solid var(--bd);padding:2px 7px;border-radius:var(--rad-sm);font-size:11.5px;font-weight:700;transition:opacity .2s;max-width:calc(100% - 86px);box-shadow:0 2px 6px rgba(0,0,0,.45)}
+.mine{color:#fff;position:absolute;top:8px;left:8px;right:auto;bottom:auto;z-index:3;background:rgba(15,17,21,.9);border:1px solid var(--bd);padding:2px 7px;border-radius:var(--rad-sm);font-size:11.5px;font-weight:700;transition:opacity .2s;max-width:calc(100% - 86px);box-shadow:0 2px 6px rgba(0,0,0,.45)}
 .card:hover .mine{opacity:0}
 .title{font-size:13.5px;font-weight:600;margin:8px 0 4px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:#f1f3f9}
 .cm{display:flex;justify-content:space-between;gap:6px;font-size:12px;color:var(--mu)}
@@ -3705,19 +3705,28 @@ header .sync .sync-ic { font-family:system-ui,sans-serif }
   /* Скрытая по горизонтали область body не должна перехватывать прокрутку закреплённого меню. */
   @supports (overflow:clip) { body { overflow-x:clip } }
   html { scroll-padding-top:80px }
-  .app-container,header .hdr-inner { width:95%;max-width:1284px;padding-inline:0 }
+  .app-container,header .hdr-inner { width:100%;max-width:none;padding-inline:clamp(14px,1vw,28px) }
+  body[data-pview=profile] #profileView,#titlePageView { max-width:1720px }
+  #cgGrid { column-gap:12px }
+  #myListsBlock,.hyb-subtabs-bar,#colMorePop .mobile-folder-tools { display:none }
+  #colToolbar #catFilters { margin:0 }
+  #collectionResults #chips { min-width:0;max-width:100% }
+  #collectionResults .chip { max-width:100%;overflow-wrap:anywhere }
+  #colToolbar > .btn,#catFilters .cat-dd-btn { min-height:41px }
+  #colMorePop { width:320px;max-height:68dvh;overflow-y:auto }
+  #colMorePop::before { display:none }
   header .hdr-inner { min-height:72px }
   header .brand { width:34px;height:34px }
   header .logo { font-size:26px }
   header :is(#sizeSel,#openModalBtn) { min-height:42px }
-  .app-container { display:grid;grid-template-columns:clamp(174px,16vw,208px) minmax(0,1fr);gap:clamp(16px,2.2vw,30px) }
+  .app-container { display:grid;grid-template-columns:clamp(210px,17vw,232px) minmax(0,1fr);gap:clamp(14px,1vw,24px) }
   .workspace { padding-top:24px }
   .nav-bar-wrap {
     display:block;position:sticky;top:76px;align-self:start;max-height:calc(100dvh - 76px);
     overflow-y:auto;scrollbar-width:thin;padding:20px 12px 20px 0;
     border:0;border-right:1px solid var(--bd);
   }
-  html[data-theme] #mainTabs { display:grid;border:none!important;background:none!important;border-radius:0;padding:0;gap:4px }
+  html[data-theme] #mainTabs { display:grid;grid-template-columns:minmax(0,1fr);border:none!important;background:none!important;border-radius:0;padding:0;gap:4px }
   .nav-bar-wrap button {
     display:flex;align-items:center;gap:9px;padding:9px;width:100%;min-height:39px;
     background:transparent;border:0;border-radius:10px;font:inherit;font-size:13px;
@@ -3727,14 +3736,41 @@ header .sync .sync-ic { font-family:system-ui,sans-serif }
   .nav-bar-wrap button:hover { background:var(--inp);color:var(--tx) }
   #mainTabs .tab.on,.nav-bar-wrap .selected { color:var(--link);background:var(--tint)!important }
   .side-section { margin-top:16px;border-top:1px solid var(--bd);padding-top:12px }
-  .side-section h3 { margin:6px 9px 10px;font:700 11px system-ui;letter-spacing:.1em;text-transform:uppercase;color:var(--mu) }
-  .side-link span { margin-left:auto;font-size:12px }
-  #sideStatuses button::before { content:"";width:8px;height:8px;flex:none;border-radius:50%;background:#32d79a }
-  #sideStatuses button:nth-child(2)::before { background:#53baf8 }
-  #sideStatuses button:nth-child(3)::before { background:#b491ff }
-  #sideStatuses button:nth-child(4)::before { background:#f2ae45 }
-  #sideStatuses button:nth-child(5)::before { background:#ff78ac }
-  #sideStatuses button:nth-child(6)::before { background:#f66969 }
+  .nav-bar-wrap [hidden] { display:none }
+  #collectionTab::after,#sideLists > summary::after { content:'▸';margin-left:auto }
+  #collectionTab[aria-expanded=true]::after,#sideLists[open] > summary::after { content:'▾' }
+  #sideStatuses { padding-left:8px }
+  #sideStatuses button { min-height:36px }
+  #sideStatuses button::before,.side-folder .side-link::before {
+    content:'';width:7px;height:7px;border-radius:50%;background:var(--folder-color,var(--mu));flex:none
+  }
+  #sideStatuses [data-status="Смотрю/Читаю"]::before { background:#32d79a }
+  #sideStatuses [data-status="Просмотрено/Прочитано"]::before { background:#53baf8 }
+  #sideStatuses [data-status="В планах"]::before { background:#b491ff }
+  #sideStatuses [data-status="Отложено"]::before { background:#f2ae45 }
+  #sideStatuses [data-status="Любимое"]::before { background:#ff78ac }
+  #sideStatuses [data-status="Брошено"]::before { background:#f66969 }
+  #sideLists summary { display:flex;align-items:center;cursor:pointer;list-style:none }
+  #sideLists summary::-webkit-details-marker { display:none }
+  #sideLists > summary { gap:8px;padding:8px 9px;color:var(--tx);font-size:14px;font-weight:600 }
+  #sideLists > summary span,#sideFolderEmpty { color:var(--mu);font-size:12px }
+  #sideFolderSearch { width:100%;min-width:0;font-size:13px;margin:6px 0 }
+  #sideFolders { max-height:min(266px,29dvh);overflow-y:auto;scrollbar-width:thin }
+  .side-folder { position:relative }
+  .side-folder .side-link { min-height:38px;gap:6px;padding:6px 33px 6px 7px }
+  .side-name { min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
+  .side-count,#sideStatuses span {
+    flex:none;white-space:nowrap;min-width:3ch;text-align:right;font-size:12px;
+    margin-left:auto;font-variant-numeric:tabular-nums
+  }
+  .folder-actions summary {
+    position:absolute;right:1px;top:3px;justify-content:center;width:30px;height:32px;
+    font-size:18px;border-radius:8px;color:var(--mu)
+  }
+  .folder-actions summary:is(:hover,:focus-visible),.folder-actions[open] summary { background:var(--inp);color:var(--tx) }
+  .folder-actions[open] { background:var(--card);border-radius:8px;padding:4px }
+  .folder-actions button { min-height:34px;color:var(--tx) }
+  .folder-actions small { display:block;padding:4px 8px;color:var(--mu) }
   #sideCreate { justify-content:center;border:1px solid var(--bd);margin-top:7px }
   .site-footer { justify-content:flex-start }
 }
@@ -3755,10 +3791,14 @@ body[data-pview=collection] .collection-heading {
 #hybStatusTabs button.on { color:var(--link);background:var(--tint)!important;border-color:transparent }
 #colToolbar { background:none;border:none;padding:0;gap:8px }
 #colToolbar :is(input,.tb),#colMoreBtn,#colStatsBtn { min-height:41px }
+.col-view-actions { display:grid;grid-template-columns:2fr 3fr;gap:6px }
+.col-view-actions .btn { padding:8px 4px;min-height:40px }
+#colMorePop > * { flex-shrink:0;min-width:0 }
+#manualBindAction .btn { white-space:normal;max-width:100% }
 #selectionStats { font-size:13px;color:var(--mu);margin:10px 0 }
 #selectionStats summary { cursor:pointer;padding:5px 0;width:fit-content }
 #selectionStats summary:hover { color:var(--link) }
-#itemsGrid:not(.list) { align-items:stretch;gap:21px 14px }
+#itemsGrid:not(.list) { align-items:stretch;gap:21px 12px }
 #itemsGrid:not(.list) > .card { display:flex;flex-direction:column;min-width:0 }
 #itemsGrid:not(.list) .pc { flex:none;border-radius:10px }
 #itemsGrid:not(.list) .ci { flex:1;display:flex;flex-direction:column;min-width:0 }

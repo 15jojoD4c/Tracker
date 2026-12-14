@@ -14,9 +14,10 @@ test('Версия всех стилей и скриптов совпадает 
   for (const match of versions) assert.equal(match[1], version);
 });
 
-test('Боковое меню обновляет шесть счётчиков и открывает соответствующие фильтры', () => {
+test('Боковое меню открывает все фильтры, включая «Все» и условную вкладку «Разобрать»', () => {
   const make = () => ({
     dataset: {} as Record<string,string>, children: [] as any[], lastElementChild: null as any,
+    setAttribute() {},
     append(child: any) { this.children.push(child); this.lastElementChild = child; },
     classList: { toggle(_key: string, value: boolean) { this.selected = value; }, selected: false }
   });
@@ -24,29 +25,75 @@ test('Боковое меню обновляет шесть счётчиков �
   const clicks: string[] = [];
   const source = read('app_collection.js').match(/function updateSideStatuses\([\s\S]*?\n}/)![0];
   const update = vm.runInNewContext(source + '\nupdateSideStatuses', {
-    $: () => panel, el: make, applyMainTabView: (mode: string) => clicks.push(mode),
+    $: (id:string) => id === 'sideStatuses' ? panel : {style:{display:'block'}},
+    window:{scrollTo(){}}, el: make, applyMainTabView: (mode: string) => clicks.push(mode),
     document: {querySelector: (q: string) => ({click: () => clicks.push(q)})}
   });
   update({}, '');
-  update({'В планах': 254}, 'В планах');
-  assert.equal(panel.children.length, 6);
+  assert.equal(panel.children.length, 8);
+  assert.equal(panel.children.filter(b=>!b.hidden).length, 7);
+  const review = panel.children.find(b=>b.dataset.status === '__review__');
+  assert.equal(review.hidden, true);
+  update({'В планах': 254, 'Все': 797}, 'В планах', 2);
+  assert.equal(review.hidden, false);
+  assert.equal(panel.children.length, 8);
   for (const b of panel.children) {
     const st = b.dataset.status;
     assert.ok(html.includes('data-st="' + st + '"'));
-    assert.equal(b.lastElementChild.textContent, st === 'В планах' ? '254' : '0');
+    const counts:Record<string,string> = {'Все':'797','В планах':'254','__review__':'2'};
+    assert.equal(b.lastElementChild.textContent, counts[st] || '0');
     assert.equal(b.classList.selected, st === 'В планах');
     b.onclick();
     assert.deepEqual(clicks.splice(0), ['collection', '#hybStatusTabs [data-st="' + st + '"]']);
   }
 });
 
-test('Сводка коллекции доступна и открывается для привязки ручных записей', () => {
+test('Состояние группы списков совпадает с видимостью и подсказкой для экранного диктора', () => {
+  const panel = {hidden:true};
+  const tab = {setAttribute(name:string, value:string) { assert.equal(name,'aria-expanded'); expanded=value; }};
+  let expanded = '';
+  const source = read('app.js').match(/function setSideStatusesOpen\([\s\S]*?\n}/)![0];
+  const setOpen = vm.runInNewContext(source + '\nsetSideStatusesOpen', {
+    $: (id:string) => id === 'sideStatuses' ? panel : tab
+  });
+  for (const open of [true,false,true]) {
+    setOpen(open);
+    assert.equal(expanded,String(open));
+    assert.equal(panel.hidden,!open);
+  }
+});
+
+test('Поиск среди 53 подборок учитывает порог, регистр, пропуски и пустой результат', () => {
+  const search = {hidden:false,value:'  КиНо  '};
+  const empty = {hidden:true};
+  const children = Array.from({length:53},(_,i)=>({dataset:{name:i===52?'импорт из кинопоиска':'список '+i},hidden:false}));
+  const nodes:Record<string,object> = {sideFolders:{children},sideFolderSearch:search,sideFolderEmpty:empty,sideFolderCount:{}};
+  const source = read('app_modals.js').match(/function filterSideFolders\([\s\S]*?\n}/)![0];
+  const filter = vm.runInNewContext(source + '\nfilterSideFolders', {$:(id:string)=>nodes[id]});
+  filter();
+  assert.deepEqual(children.filter(x=>!x.hidden),[children[52]]);
+  assert.ok(empty.hidden);
+  search.value = 'нет такой';
+  children.length = 9;
+  filter();
+  assert.equal(search.hidden,false);
+  assert.equal(empty.hidden,false);
+  children.length = 8;
+  filter();
+  assert.ok(search.hidden && empty.hidden);
+  assert.equal(search.value,'');
+  assert.ok(children.every(x=>!x.hidden));
+});
+
+test('Привязка ручных записей доступна при свёрнутой статистике выборки', () => {
   const code = read('app.js').match(/function renderStatusAndCategoryBanner\([\s\S]*?\n}/)![0];
   const details = {hidden:false, open:false};
   const state = {manual:false, items:[] as object[]};
   const node = () => ({style:{}, append(){}, replaceChildren(){}});
+  const action = {children:[] as object[], replaceChildren(){this.children=[];}, append(b:object){this.children.push(b);}};
   const render = vm.runInNewContext(code + '\nrenderStatusAndCategoryBanner', {
     $: (id:string) => id === 'selectionStats' ? details : id === 'statusSummaryBanner' ? node()
+      : id === 'manualBindAction' ? action
       : {value:id === 'listFilter' && state.manual ? 'manual' : 'Все', selectedOptions:[]},
     getVisibleItems:()=>state.items, SYSTEM_MANUAL_LIST_KEY:'manual', window:{},
     el:node, document:{createTextNode:node}, lastList:[]
@@ -59,6 +106,12 @@ test('Сводка коллекции доступна и открывается
   assert.equal(details.open,false);
   state.manual=true;
   render();
+  assert.equal(details.open,false);
+  assert.equal(action.children.length,1);
+  details.open=true;
+  state.manual=false;
+  render();
+  assert.equal(action.children.length,0);
   assert.equal(details.open,true);
 });
 

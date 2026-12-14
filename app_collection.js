@@ -882,7 +882,7 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
     inp.select();
   };
 
-  const plusBtn = el('button', 'ep-step-btn', '+');
+  const plusBtn = el('button', 'ep-step-btn', containerEl.classList.contains('tp-ep-tracker-wrap') ? '+1' : '+');
   plusBtn.type = 'button';
   plusBtn.disabled = locked || (total > 0 && curVal >= total);
   plusBtn.title = locked ? 'Смените статус для редактирования' : `Прибавить +1 ${unit}`;
@@ -892,6 +892,13 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
   };
 
   ctrl.append(minusBtn, valBtn, plusBtn);
+  if (total && containerEl.classList.contains('tp-ep-tracker-wrap')) {
+    const progress = el('progress');
+    progress.max = total;
+    progress.value = Math.min(curVal, total);
+    progress.setAttribute('aria-label', isRead ? 'Прочитано' : 'Просмотрено');
+    titleWrap.append(progress);
+  }
   containerEl.append(titleWrap, ctrl);
 }
 

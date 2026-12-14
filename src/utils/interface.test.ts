@@ -77,3 +77,18 @@ test('Стрелки каталога перелистывают по ширин
   }
   assert.equal(html.split('id="cgMode"')[1].split('</select>')[0].match(/<option /g)?.length,12);
 });
+
+test('На странице тайтла остаётся полное время без пометки о просмотренном', async () => {
+  const {createRequire} = await import('node:module');
+  const engine = createRequire(import.meta.url)('../../kiroku_engine.js');
+  const code = read('app.js').match(/const formatFullPageDuration = [\s\S]*?\n  };/)![0];
+  const format = vm.runInNewContext(code + '\nformatFullPageDuration', {
+    KirokuEngine:engine, metaFetchFinished:true, latestMediaMeta:null, num:(x:number)=>Number(x)||0
+  });
+  const item = {category:'Аниме',eps:170,dur:24,watchedEps:15,status:'Смотрю/Читаю'};
+  assert.equal(format(item),'24 мин · 68 ч всего');
+  assert.match(engine.formatOngoingDurationSummary(item).durationLabel,/просмотрено/);
+  assert.doesNotMatch(format({...item,ongoing:true}),/просмотрено/);
+  assert.equal(format({...item,eps:2}),'24 мин · 48 мин всего');
+  assert.equal(item.watchedEps,15);
+});

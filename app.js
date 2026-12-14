@@ -6821,17 +6821,20 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       return 'Уточняется…';
     }
     if (typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary) {
-      return KirokuEngine.formatOngoingDurationSummary(target, meta).durationLabel;
+      const summary = KirokuEngine.formatOngoingDurationSummary(target, meta, false);
+      if (!summary.isOngoing && !isMovTgt && summary.plannedCount > 1 && (metaDur || curDur)) {
+        const minutes = summary.plannedMinutes;
+        const total = [Math.floor(minutes / 60) + ' ч', minutes % 60 + ' мин']
+          .filter((_, i) => i ? minutes % 60 : minutes >= 60).join(' ');
+        return `${summary.perUnitMin} мин · ${total} всего`;
+      }
+      return summary.durationLabel;
     }
     if (curDur <= 0 && metaDur <= 0) return 'Не указано';
     const effDur = metaDur > 0 ? metaDur : curDur;
     const base = isMovTgt
       ? (effDur >= 60 ? `${effDur} мин (${formatWatchTimeRu(effDur)})` : `${effDur} мин`)
       : `${effDur} мин. (${formatWatchTimeRu(getItemMinutes(target))} всего)`;
-    const watched = Math.max(0, Math.floor(num(target.watchedEps)));
-    if (watched > 0 && effDur > 0 && target.status && target.status !== 'Просмотрено/Прочитано' && !isMovTgt) {
-      return `${base} · просмотрено ${formatWatchTimeRu(watched * effDur)}`;
-    }
     return base;
   };
   const formatFullPageEpisodes = (target, meta = latestMediaMeta) => {
@@ -6860,6 +6863,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const valEl = durationSpecBox.querySelector('b');
     if (valEl) valEl.textContent = formatFullPageDuration(target, latestMediaMeta);
   };
+  const headlineMeta = el('div', 'tp-headline-meta');
   const extRatingSpecBox = addSpec('Рейтинг сообщества', '—', 'extRating');
   const myRatingSpecBox = addSpec('Моя оценка', '—', 'myRating');
   const syncFullPageRatingSpecs = (target, meta = null) => {
@@ -6882,6 +6886,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         extLabel = `★ ${mScore} (${mSrc})`;
       }
     }
+    headlineMeta.textContent = [extLabel, t.year, t.eps && !isReadCategory(t.category) ? t.eps + ' эп.' : ''].filter(Boolean).join(' · ');
     if (extRatingSpecBox) {
       if (extLabel) {
         extRatingSpecBox.style.display = '';
@@ -6897,7 +6902,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         const bEl = myRatingSpecBox.querySelector('b');
         if (bEl) bEl.textContent = rInfo.myRatingLabel;
       } else {
-        myRatingSpecBox.style.display = 'none';
+        myRatingSpecBox.querySelector('b').textContent = '—';
       }
     }
   };
@@ -6977,6 +6982,20 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       fullPageListsBox.append(chip);
     });
   };
+  const notes = el('section', 'tp-notes');
+  const paintNotes = item => {
+    notes.replaceChildren();
+    if (!item) return;
+    const heading = el('div', 'row');
+    heading.append(el('h3', null, 'Мои заметки'));
+    if (!window._readOnlyMode) {
+      const edit = el('button', 'btn btn-s', item.myNote ? 'Изменить' : '＋ Добавить');
+      edit.type = 'button';
+      edit.onclick = () => openAdd(item, { returnTarget: 'fullPage' });
+      heading.append(edit);
+    }
+    notes.append(heading, el('p', null, item.myNote || 'Заметок пока нет'));
+  };
   let curMatch = items.find(x => (activeItem.id && String(x.id) === String(activeItem.id)) || same(x, activeItem));
   {
     const fmtFullPageStatusBtn = obj => {
@@ -6984,6 +7003,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       const lbl = getStatusLabelForCategory(obj.status, obj.category || activeItem.category);
       return `✓ ${lbl || obj.status}${obj.fav ? ' ❤' : ''} ▾`;
     };
+    paintNotes(curMatch);
     renderFullPageListChips(curMatch);
     syncFullPageProgress(curMatch);
     const stB = el('button', 'btn qa-trigger', fmtFullPageStatusBtn(curMatch));
@@ -7000,6 +7020,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
           const lblSpan = addedSpecBox.querySelector('span');
           if (lblSpan) lblSpan.textContent = `Добавлено в «${nextLbl}»`;
         }
+        paintNotes(updated);
         renderFullPageListChips(updated);
         syncFullPageProgress(updated);
         syncFullPageRatingSpecs(updated || activeItem, latestMediaMeta);
@@ -7059,8 +7080,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   simBtnFp.onclick = () => { openOrToggleSimilarFp(false); };
   actRow.append(simBtnFp);
 
-  heroInfo.append(badgesRow, titleH1, subNames, specsGrid, tpProgressBox, tagsBox, fullPageListsBox, actRow, fullPageSimBox);
-  hero.append(heroArtBg, posterImg, heroInfo);
+  heroInfo.append(badgesRow, titleH1, subNames, headlineMeta);
+  fullPageSimBox.classList.add('tp-similar');
+  hero.append(heroArtBg, posterImg, heroInfo, actRow, tpProgressBox, fullPageSimBox);
 
   const pageRenderTok = (window._fullPageRenderTok = (window._fullPageRenderTok || 0) + 1);
   const dKeyFp = 'd_' + getRuCacheKey(activeItem);
@@ -7076,7 +7098,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const isManualFp = isManualItemEditable(activeItem);
 
   const descSec = el('div', 'tp-desc-sec tp-tab-panel tp-about-panel');
-  const descHdr = el('h3', null, '📖 Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
+  const descHdr = el('h3', null, 'Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
   const descBody = el('div', 'tp-desc-body');
   descBody.style.cssText = 'background:rgba(0,0,0,.25);padding:14px;border-radius:12px;line-height:1.6;white-space:pre-wrap';
   if (initialDesc) {
@@ -7112,7 +7134,13 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     descToggleBtn.textContent = descUserExpanded ? 'Свернуть ▴' : 'Показать полностью ▾';
   };
   syncDescCollapsible(initialDesc || '');
-  descSec.append(descHdr, descBody, descToggleBtn);
+  const overview = el('div', 'tp-overview');
+  const story = el('div', 'tp-story');
+  const facts = el('section', 'tp-facts');
+  story.append(descHdr, descBody, descToggleBtn, tagsBox, fullPageListsBox, notes);
+  facts.append(el('h3', null, 'О произведении'), specsGrid);
+  overview.append(story, facts);
+  descSec.append(overview);
 
   const mediaPanel = el('div', 'tp-tab-panel tp-media-panel');
   const mediaRowSec = el('div', 'dash'); mediaRowSec.style.marginTop = '18px';
@@ -7158,32 +7186,51 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   const mobTabsBar = el('div', 'tp-mob-tabs');
   mobTabsBar.setAttribute('role', 'tablist');
-  mobTabsBar.style.display = 'none';
+  mobTabsBar.setAttribute('aria-label', 'Разделы тайтла');
   const mobTabDefs = [
     ['about', 'О тайтле'],
     ['chars', 'Персонажи'],
     ['franchise', 'Франшиза'],
     ['media', 'Медиа']
   ];
+  const panels = { about: descSec, chars: charsPanel, franchise: franchisePanel, media: mediaPanel };
   const mobTabBtns = {};
-  mobTabDefs.forEach(([key, label]) => {
-    const isSelTab = key === initialMobTab;
-    const b = el('button', 'tp-mob-tab' + (isSelTab ? ' on' : ''), label);
+  const activateTab = key => {
+    wrap.dataset.mobTab = key;
+    for (const [id, tab] of Object.entries(mobTabBtns)) {
+      const selected = id === key;
+      tab.classList.toggle('on', selected);
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      panels[id].hidden = !selected;
+    }
+  };
+  mobTabDefs.forEach(([key, label], index) => {
+    const b = el('button', 'tp-mob-tab', label);
     b.type = 'button';
     b.dataset.tab = key;
+    b.id = 'title-tab-' + key;
     b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', isSelTab ? 'true' : 'false');
-    b.onclick = () => {
-      wrap.dataset.mobTab = key;
-      Object.entries(mobTabBtns).forEach(([k, btnEl]) => {
-        const active = k === key;
-        btnEl.classList.toggle('on', active);
-        btnEl.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
+    const panel = panels[key];
+    panel.id = 'title-panel-' + key;
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', b.id);
+    b.setAttribute('aria-controls', panel.id);
+    b.onclick = () => activateTab(key);
+    b.onkeydown = e => {
+      const step = { ArrowRight:1, ArrowLeft:-1, ArrowDown:2, ArrowUp:-2 }[e.key];
+      if (!step && e.key !== 'Home' && e.key !== 'End') return;
+      e.preventDefault();
+      const last = mobTabDefs.length - 1;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? last : (index + step + last + 1) % (last + 1);
+      const target = mobTabDefs[next][0];
+      activateTab(target);
+      mobTabBtns[target].focus();
     };
     mobTabBtns[key] = b;
     mobTabsBar.append(b);
   });
+  activateTab(initialMobTab);
 
   wrap.append(hero, mobTabsBar, descSec, mediaPanel, charsPanel, franchisePanel);
   page.append(backWrap, wrap);
@@ -7567,7 +7614,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const searchYt = el('a', 'btn btn-s', '🎬 Найти трейлер на YouTube ↗');
     searchYt.href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent((activeItem.titleEn || activeItem.title) + ytSuffix);
     searchYt.target = '_blank'; searchYt.rel = 'noopener';
-    actRow.append(searchYt);
+    mediaPanel.prepend(searchYt);
   }
 
   // Загрузка Опенингов и Эндингов через открытый API AnimeThemes (Б3) с прокси-фоллбэком

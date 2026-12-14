@@ -637,8 +637,11 @@ if ($('autoWeeklyDownloadChk')) {
 
 $('accReset').onclick = async () => {
   if (!(await uiConfirm('Сбросить оформление (цвет, тема, размер карточек, вид)? Коллекция не пострадает.', 'Сбросить'))) return;
-  try { ['acc', 'cw', 'profHide', 'view', 'cgHid', 'draft', 'theme', 'cgTagStateV2'].forEach(k => localStorage.removeItem(k)); } catch (e) {}
-  location.reload();
+  Object.assign(prof, { acc: 0, customColor: '', theme: '', cardSize: 190, cardView: 'grid' });
+  profPaint();
+  profSaveLocal();
+  uiSync();
+  toast('Оформление сброшено');
 };
 
 // Пакетное сохранение и удаление в Firestore с локальным страховочным сохранением ДО облака и очередью dirty/pendingDeletes
@@ -4353,9 +4356,13 @@ function renderReviewItemsTab() {
 // Безопасная отрисовка баннера выборки (без XSS через название подборки!)
 function renderStatusAndCategoryBanner(knownFranchises) {
   const banner = $('statusSummaryBanner'); if (!banner) return;
+  const details = $('selectionStats');
   const vis = getVisibleItems();
   const st = $('statusFilter').value, lf = $('listFilter').value;
+  details.hidden = !vis.length;
   if (!vis.length) { banner.style.display = 'none'; return; }
+  // Действие автоматической привязки должно оставаться на виду.
+  if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) details.open = true;
   banner.style.display = 'flex'; banner.replaceChildren();
   const left = el('div'), right = el('div', 'status-summary-metrics');
   const stDisp = st === 'Все' ? '' : getStatusLabelForCategory(st, cat);
@@ -4450,12 +4457,12 @@ function renderAnixartHeroAndCategoryCards() {
   }
 
   const regDate = new Date(prof.createdAt || Date.now());
-  const sinceStr = regDate.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+  const sinceStr = regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }).replace(/^\d+\s+/, '');
   if ($('hybHeroTimeNum')) {
     $('hybHeroTimeNum').textContent = formatWatchTimeRu(totalWatchMins);
   }
   if ($('hybHeroTimeSub')) {
-    $('hybHeroTimeSub').textContent = `общее время просмотра (фильмы, сериалы и аниме) с ${sinceStr}${rewatchExtraMins > 0 ? ' · вкл. пересмотры: ' + formatWatchTimeRu(rewatchExtraMins) : ''}`;
+    $('hybHeroTimeSub').textContent = `Общее время просмотра (фильмы, сериалы и аниме) с ${sinceStr}${rewatchExtraMins > 0 ? ' · вкл. пересмотры: ' + formatWatchTimeRu(rewatchExtraMins) : ''}`;
   }
 
   const frStats = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeFranchiseStats === 'function')
@@ -4466,17 +4473,18 @@ function renderAnixartHeroAndCategoryCards() {
   if (qcBox) {
     qcBox.replaceChildren();
     const addQc = (val, lbl, onClickFn = null, tipText = '') => {
-      const d = el('div', 'hyb-qc-item' + (onClickFn ? ' clickable' : ''));
+      const d = el(onClickFn ? 'button' : 'div', 'hyb-qc-item' + (onClickFn ? ' clickable' : ''));
       d.append(el('b', null, String(val)), el('span', null, lbl));
       if (onClickFn) {
+        d.type = 'button';
         d.title = tipText || 'Нажми, чтобы открыть';
         d.onclick = onClickFn;
       }
       qcBox.append(d);
     };
     addQc(totalEpisodes.toLocaleString('ru-RU'), `${pluralRu(totalEpisodes, 'серия', 'серии', 'серий')} просмотрено`);
-    if (totalChapters > 0) addQc(totalChapters.toLocaleString('ru-RU'), `${pluralRu(totalChapters, 'глава', 'главы', 'глав')} прочитано (манга и ранобэ)`);
-    if (totalVolumes > 0) addQc(totalVolumes.toLocaleString('ru-RU'), `${pluralRu(totalVolumes, 'том', 'тома', 'томов')} прочитано`);
+    addQc(totalChapters.toLocaleString('ru-RU'), `${pluralRu(totalChapters, 'глава', 'главы', 'глав')} прочитано (манга и ранобэ)`);
+    addQc(totalVolumes.toLocaleString('ru-RU'), `${pluralRu(totalVolumes, 'том', 'тома', 'томов')} прочитано`);
     addQc(frStats.totalFranchises.toLocaleString('ru-RU'), pluralRu(frStats.totalFranchises, 'уникальная франшиза', 'уникальные франшизы', 'уникальных франшиз'), () => {
       applyMainTabView('collection');
       if ($('reviewItemsBox')) $('reviewItemsBox').style.display = 'none';
@@ -4561,7 +4569,8 @@ function renderAnixartHeroAndCategoryCards() {
       cardsRow.dataset.collageSig = collageSig;
       cardsRow.replaceChildren();
       computedDefs.forEach(({ def, count, posterItems }) => {
-        const card = el('div', 'hyb-lcard' + (curSt === def.st ? ' active' : ''));
+        const card = el('button', 'hyb-lcard' + (curSt === def.st ? ' active' : ''));
+        card.type = 'button';
         card.dataset.st = def.st;
         const collage = el('div', 'hyb-lcard-collage');
         for (let idx = 0; idx < 3; idx++) {
@@ -4605,7 +4614,7 @@ function updateProfileMetaAndPrivacyUI() {
   const regDate = new Date(prof.createdAt || Date.now());
   if ($('profSince')) {
     const daysOnSite = Math.max(1, Math.floor((Date.now() - regDate.getTime()) / 86400000));
-    $('profSince').textContent = `📅 Веду коллекцию с ${regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })} (${daysOnSite} ${pluralRu(daysOnSite, 'день', 'дня', 'дней')})`;
+    $('profSince').textContent = `Веду коллекцию с ${regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })} (${daysOnSite} ${pluralRu(daysOnSite, 'день', 'дня', 'дней')})`;
     $('profSince').onclick = () => {
       const exact = regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }) + ' в ' + regDate.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
       dlgOpen(() => { $('dlgTitle').textContent = '📅 Дата создания коллекции'; $('dlgText').textContent = `Профиль создан: ${exact}`; $('dlgBody').replaceChildren(); }, 'ОК', false, () => true);
@@ -4628,7 +4637,8 @@ function renderAnixartProfileExtras() {
     TYPE_DEFS.forEach(([catKey, titleLbl, isRead]) => {
       const allOfType = vis.filter(i => catKey === 'Кино и сериалы' ? KINO.includes(i.category) : i.category === catKey);
       const doneOfType = allOfType.filter(isCompletedItem);
-      const card = el('div', 'anix-type-card');
+      const card = el('button', 'anix-type-card');
+      card.type = 'button';
       const top = el('b');
       top.append(document.createTextNode(titleLbl), el('span', 'chip', String(allOfType.length)));
       let subTxt = '';
@@ -6817,17 +6827,20 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       return 'Уточняется…';
     }
     if (typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary) {
-      return KirokuEngine.formatOngoingDurationSummary(target, meta).durationLabel;
+      const summary = KirokuEngine.formatOngoingDurationSummary(target, meta, false);
+      if (!summary.isOngoing && !isMovTgt && summary.plannedCount > 1 && (metaDur || curDur)) {
+        const minutes = summary.plannedMinutes;
+        const total = [Math.floor(minutes / 60) + ' ч', minutes % 60 + ' мин']
+          .filter((_, i) => i ? minutes % 60 : minutes >= 60).join(' ');
+        return `${summary.perUnitMin} мин · ${total} всего`;
+      }
+      return summary.durationLabel;
     }
     if (curDur <= 0 && metaDur <= 0) return 'Не указано';
     const effDur = metaDur > 0 ? metaDur : curDur;
     const base = isMovTgt
       ? (effDur >= 60 ? `${effDur} мин (${formatWatchTimeRu(effDur)})` : `${effDur} мин`)
       : `${effDur} мин. (${formatWatchTimeRu(getItemMinutes(target))} всего)`;
-    const watched = Math.max(0, Math.floor(num(target.watchedEps)));
-    if (watched > 0 && effDur > 0 && target.status && target.status !== 'Просмотрено/Прочитано' && !isMovTgt) {
-      return `${base} · просмотрено ${formatWatchTimeRu(watched * effDur)}`;
-    }
     return base;
   };
   const formatFullPageEpisodes = (target, meta = latestMediaMeta) => {
@@ -6856,6 +6869,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const valEl = durationSpecBox.querySelector('b');
     if (valEl) valEl.textContent = formatFullPageDuration(target, latestMediaMeta);
   };
+  const headlineMeta = el('div', 'tp-headline-meta');
   const extRatingSpecBox = addSpec('Рейтинг сообщества', '—', 'extRating');
   const myRatingSpecBox = addSpec('Моя оценка', '—', 'myRating');
   const syncFullPageRatingSpecs = (target, meta = null) => {
@@ -6878,6 +6892,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         extLabel = `★ ${mScore} (${mSrc})`;
       }
     }
+    headlineMeta.textContent = [extLabel, t.year, t.eps && !isReadCategory(t.category) ? t.eps + ' эп.' : ''].filter(Boolean).join(' · ');
     if (extRatingSpecBox) {
       if (extLabel) {
         extRatingSpecBox.style.display = '';
@@ -6893,7 +6908,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         const bEl = myRatingSpecBox.querySelector('b');
         if (bEl) bEl.textContent = rInfo.myRatingLabel;
       } else {
-        myRatingSpecBox.style.display = 'none';
+        myRatingSpecBox.querySelector('b').textContent = '—';
       }
     }
   };
@@ -6973,6 +6988,20 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       fullPageListsBox.append(chip);
     });
   };
+  const notes = el('section', 'tp-notes');
+  const paintNotes = item => {
+    notes.replaceChildren();
+    if (!item) return;
+    const heading = el('div', 'row');
+    heading.append(el('h3', null, 'Мои заметки'));
+    if (!window._readOnlyMode) {
+      const edit = el('button', 'btn btn-s', item.myNote ? 'Изменить' : '＋ Добавить');
+      edit.type = 'button';
+      edit.onclick = () => openAdd(item, { returnTarget: 'fullPage' });
+      heading.append(edit);
+    }
+    notes.append(heading, el('p', null, item.myNote || 'Заметок пока нет'));
+  };
   let curMatch = items.find(x => (activeItem.id && String(x.id) === String(activeItem.id)) || same(x, activeItem));
   {
     const fmtFullPageStatusBtn = obj => {
@@ -6980,6 +7009,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       const lbl = getStatusLabelForCategory(obj.status, obj.category || activeItem.category);
       return `✓ ${lbl || obj.status}${obj.fav ? ' ❤' : ''} ▾`;
     };
+    paintNotes(curMatch);
     renderFullPageListChips(curMatch);
     syncFullPageProgress(curMatch);
     const stB = el('button', 'btn qa-trigger', fmtFullPageStatusBtn(curMatch));
@@ -6996,6 +7026,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
           const lblSpan = addedSpecBox.querySelector('span');
           if (lblSpan) lblSpan.textContent = `Добавлено в «${nextLbl}»`;
         }
+        paintNotes(updated);
         renderFullPageListChips(updated);
         syncFullPageProgress(updated);
         syncFullPageRatingSpecs(updated || activeItem, latestMediaMeta);
@@ -7055,8 +7086,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   simBtnFp.onclick = () => { openOrToggleSimilarFp(false); };
   actRow.append(simBtnFp);
 
-  heroInfo.append(badgesRow, titleH1, subNames, specsGrid, tpProgressBox, tagsBox, fullPageListsBox, actRow, fullPageSimBox);
-  hero.append(heroArtBg, posterImg, heroInfo);
+  heroInfo.append(badgesRow, titleH1, subNames, headlineMeta);
+  fullPageSimBox.classList.add('tp-similar');
+  hero.append(heroArtBg, posterImg, heroInfo, actRow, tpProgressBox, fullPageSimBox);
 
   const pageRenderTok = (window._fullPageRenderTok = (window._fullPageRenderTok || 0) + 1);
   const dKeyFp = 'd_' + getRuCacheKey(activeItem);
@@ -7072,7 +7104,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const isManualFp = isManualItemEditable(activeItem);
 
   const descSec = el('div', 'tp-desc-sec tp-tab-panel tp-about-panel');
-  const descHdr = el('h3', null, '📖 Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
+  const descHdr = el('h3', null, 'Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
   const descBody = el('div', 'tp-desc-body');
   descBody.style.cssText = 'background:rgba(0,0,0,.25);padding:14px;border-radius:12px;line-height:1.6;white-space:pre-wrap';
   if (initialDesc) {
@@ -7108,7 +7140,13 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     descToggleBtn.textContent = descUserExpanded ? 'Свернуть ▴' : 'Показать полностью ▾';
   };
   syncDescCollapsible(initialDesc || '');
-  descSec.append(descHdr, descBody, descToggleBtn);
+  const overview = el('div', 'tp-overview');
+  const story = el('div', 'tp-story');
+  const facts = el('section', 'tp-facts');
+  story.append(descHdr, descBody, descToggleBtn, tagsBox, fullPageListsBox, notes);
+  facts.append(el('h3', null, 'О произведении'), specsGrid);
+  overview.append(story, facts);
+  descSec.append(overview);
 
   const mediaPanel = el('div', 'tp-tab-panel tp-media-panel');
   const mediaRowSec = el('div', 'dash'); mediaRowSec.style.marginTop = '18px';
@@ -7154,32 +7192,51 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   const mobTabsBar = el('div', 'tp-mob-tabs');
   mobTabsBar.setAttribute('role', 'tablist');
-  mobTabsBar.style.display = 'none';
+  mobTabsBar.setAttribute('aria-label', 'Разделы тайтла');
   const mobTabDefs = [
     ['about', 'О тайтле'],
     ['chars', 'Персонажи'],
     ['franchise', 'Франшиза'],
     ['media', 'Медиа']
   ];
+  const panels = { about: descSec, chars: charsPanel, franchise: franchisePanel, media: mediaPanel };
   const mobTabBtns = {};
-  mobTabDefs.forEach(([key, label]) => {
-    const isSelTab = key === initialMobTab;
-    const b = el('button', 'tp-mob-tab' + (isSelTab ? ' on' : ''), label);
+  const activateTab = key => {
+    wrap.dataset.mobTab = key;
+    for (const [id, tab] of Object.entries(mobTabBtns)) {
+      const selected = id === key;
+      tab.classList.toggle('on', selected);
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      panels[id].hidden = !selected;
+    }
+  };
+  mobTabDefs.forEach(([key, label], index) => {
+    const b = el('button', 'tp-mob-tab', label);
     b.type = 'button';
     b.dataset.tab = key;
+    b.id = 'title-tab-' + key;
     b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', isSelTab ? 'true' : 'false');
-    b.onclick = () => {
-      wrap.dataset.mobTab = key;
-      Object.entries(mobTabBtns).forEach(([k, btnEl]) => {
-        const active = k === key;
-        btnEl.classList.toggle('on', active);
-        btnEl.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
+    const panel = panels[key];
+    panel.id = 'title-panel-' + key;
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', b.id);
+    b.setAttribute('aria-controls', panel.id);
+    b.onclick = () => activateTab(key);
+    b.onkeydown = e => {
+      const step = { ArrowRight:1, ArrowLeft:-1, ArrowDown:2, ArrowUp:-2 }[e.key];
+      if (!step && e.key !== 'Home' && e.key !== 'End') return;
+      e.preventDefault();
+      const last = mobTabDefs.length - 1;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? last : (index + step + last + 1) % (last + 1);
+      const target = mobTabDefs[next][0];
+      activateTab(target);
+      mobTabBtns[target].focus();
     };
     mobTabBtns[key] = b;
     mobTabsBar.append(b);
   });
+  activateTab(initialMobTab);
 
   wrap.append(hero, mobTabsBar, descSec, mediaPanel, charsPanel, franchisePanel);
   page.append(backWrap, wrap);
@@ -7563,7 +7620,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const searchYt = el('a', 'btn btn-s', '🎬 Найти трейлер на YouTube ↗');
     searchYt.href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent((activeItem.titleEn || activeItem.title) + ytSuffix);
     searchYt.target = '_blank'; searchYt.rel = 'noopener';
-    actRow.append(searchYt);
+    mediaPanel.prepend(searchYt);
   }
 
   // Загрузка Опенингов и Эндингов через открытый API AnimeThemes (Б3) с прокси-фоллбэком
@@ -7959,6 +8016,7 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
   }
   cgGrid.replaceChildren(...Array.from({ length: 8 }, () => (typeof window.createCatalogCardSkeleton === 'function' ? window.createCatalogCardSkeleton() : el('div', 'sk'))));
   $('cgMore').style.display = 'none';
+  $('catalogHeading').textContent = 'Работы автора или студии';
   if ($('cgHeroWrap')) $('cgHeroWrap').style.display = 'none';
   window.scrollTo({ top: 0, behavior: 'smooth' });
   toast(`Ищу все работы: ${nameStr}…`);
@@ -9815,6 +9873,10 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
 document.querySelectorAll('#mainTabs .tab').forEach(b => {
   b.onclick = () => applyMainTabView(b.dataset.v, false, { resetToHome: true });
 });
+
+$('sideTheme').onclick = () => $('accThemeModalBtn').click();
+$('sideAbout').onclick = () => $('aboutSiteBtn').click();
+$('sideCreate').onclick = () => $('createListTopBtn').click();
 
 let tabDone = false;
 function homeTab() {

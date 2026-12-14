@@ -2403,7 +2403,7 @@
     return remHours > 0 ? `${days} дн ${remHours} ч` : `${days} дн`;
   }
 
-  function formatOngoingDurationSummary(item, mediaMeta = null) {
+  function formatOngoingDurationSummary(item, mediaMeta = null, includeWatched = true) {
     const it = item || {};
     const meta = /** @type {any} */ (mediaMeta || {});
     const cat = String(it.category || '');
@@ -2418,7 +2418,7 @@
       relStr === 'in production'
     );
     const watched = Math.max(0, Math.floor(Number(it.watchedEps) || 0));
-    const showWatchedProgress = watched > 0 && it.status && it.status !== 'Просмотрено/Прочитано' && cat !== 'Фильм' && fmt !== 'MOVIE';
+    const showWatchedProgress = includeWatched && watched > 0 && it.status && it.status !== 'Просмотрено/Прочитано' && cat !== 'Фильм' && fmt !== 'MOVIE';
 
     if (isRead) {
       const airedCh = Math.max(0, Math.floor(Number(meta.releasedChapters || meta.chaptersAired || it.airedEps) || 0));

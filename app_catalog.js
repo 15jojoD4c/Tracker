@@ -2460,6 +2460,32 @@ const openFullStatsModal = () => {
 if ($('statsBtn')) $('statsBtn').onclick = openFullStatsModal;
 if ($('colStatsBtn')) $('colStatsBtn').onclick = openFullStatsModal;
 
+// В мобильной шапке только значок. Текст в профиле повторяет его текущее состояние.
+if ($('profileSync') && $('syncState')) {
+  const button = $('profileSync');
+  const source = $('syncState');
+  const mirrorStatus = () => {
+    const label = source.getAttribute('aria-label');
+    button.hidden = !label;
+    button.textContent = [source.querySelector('.sync-ic')?.textContent, label].join(' ');
+    button.title = source.title;
+    button.disabled = source.dataset.syncAction === 'noop';
+  };
+  new MutationObserver(mirrorStatus).observe(source, {childList:true});
+  mirrorStatus();
+  button.onclick = () => source.click();
+}
+
+function addProfileStripControls(header, strip) {
+  for (const step of [-1, 1]) {
+    const arrow = el('button', 'profile-arrow', step < 0 ? '‹' : '›');
+    arrow.type = 'button';
+    arrow.setAttribute('aria-label', step < 0 ? 'Прокрутить назад' : 'Прокрутить вперёд');
+    arrow.onclick = () => strip.scrollBy({ left: Math.round(strip.clientWidth * 0.85) * step });
+    header.append(arrow);
+  }
+}
+
 function profStrips() {
   const vis = getVisibleItems();
   const box = $('profStrips'); if (!box) return;
@@ -2471,11 +2497,15 @@ function profStrips() {
 
   if (favList.length) {
     const card = el('div', 'anix-sec-card');
-    card.style.marginBottom = '10px';
-    card.append(el('h4', 'sec', `❤ Любимые произведения (${favList.length})`));
+    const hdr = el('div', 'prof-strip-hdr');
+    hdr.append(el('h4', 'sec', `Любимые произведения (${favList.length})`));
     const w = el('div', 'strip');
+    addProfileStripControls(hdr, w);
+    card.append(hdr);
     favList.forEach(i => {
-      const m = el('div', 'mini'), im = el('img');
+      const m = el('button', 'mini'), im = el('img');
+      m.type = 'button';
+      im.alt = '';
       im.loading = 'lazy'; applyPosterImg(im, i.poster, i);
       m.append(im, el('span', null, i.title));
       m.onclick = () => openDetail(i.id);
@@ -2489,7 +2519,7 @@ function profStrips() {
   if (favChars.length) {
     const card = el('div', 'anix-sec-card');
     const hdr = el('div', 'prof-strip-hdr');
-    hdr.append(el('h4', 'sec', `🌟 Мои любимые герои (${favChars.length})`));
+    hdr.append(el('h4', 'sec', `Мои любимые герои (${favChars.length})`));
     const allBtn = el('button', 'btn btn-s prof-strip-all-btn', 'Все →');
     allBtn.type = 'button';
     allBtn.onclick = () => {
@@ -2497,9 +2527,12 @@ function profStrips() {
     };
     hdr.append(allBtn);
     card.append(hdr);
-    const w = el('div', 'strip');
+    const w = el('div', 'strip profile-characters');
+    addProfileStripControls(hdr, w);
     favChars.forEach(fc => {
-      const m = el('div', 'mini'), im = el('img');
+      const m = el('button', 'mini'), im = el('img');
+      m.type = 'button';
+      im.alt = '';
       im.loading = 'lazy'; applyPosterImg(im, fc.img, null);
       m.append(im, el('span', null, fc.name));
       m.onclick = () => openCharacterPopup(fc);
@@ -5726,6 +5759,7 @@ function renderCatalogHeroSlider(itemsList) {
     titleEl.textContent = `Рекомендуем сегодня · ${cg.g === "Кино и сериалы" ? "Фильмы и сериалы" : cg.g}`;
   }
   track.replaceChildren();
+  track.scrollLeft = 0;
   picks.forEach(r => {
     const card = el('div', 'cg-hero-card');
     card._r = r;
@@ -5752,15 +5786,24 @@ function renderCatalogHeroSlider(itemsList) {
     const sub = el('div', 'cg-hero-meta', metaLine);
     const tgs = el('div', 'cg-hero-tags', (r.tags || []).slice(0, 3).join(', '));
     const tEl = el('div', 'cg-hero-title', r.title);
-    body.append(badges, tEl, sub, tgs);
+    const preview = el('button', 'hero-open', 'О тайтле →');
+    preview.type = 'button';
+    body.append(badges, tEl, sub, tgs, preview);
     card.append(bg, pImg, body);
     card.onclick = () => showPreview(r, false);
     track.append(card);
   });
 }
 
-if ($('cgHeroPrevBtn')) $('cgHeroPrevBtn').onclick = () => $('cgHeroTrack')?.scrollBy({ left: -360, behavior: 'smooth' });
-if ($('cgHeroNextBtn')) $('cgHeroNextBtn').onclick = () => $('cgHeroTrack')?.scrollBy({ left: 360, behavior: 'smooth' });
+function moveCatalogSlide(track, direction) {
+  if (!track?.clientWidth || !track.children.length) return;
+  const index = Math.round(track.scrollLeft / track.clientWidth);
+  const total = track.children.length;
+  const next = (index + direction + total) % total;
+  track.scrollTo({ left: next * track.clientWidth, behavior: 'smooth' });
+}
+$('cgHeroPrevBtn').onclick = () => moveCatalogSlide($('cgHeroTrack'), -1);
+$('cgHeroNextBtn').onclick = () => moveCatalogSlide($('cgHeroTrack'), 1);
 
 // Карточка каталога с плашками «ОНГОИНГ» / «АНОНС» и полной строкой метаданных под постером (Часть 1)
 function cgCard(r, idx = 0) {
@@ -6029,6 +6072,7 @@ async function expandCatalogSeenFranchisesIfNeeded(token, signal = null) {
 }
 
 async function cgLoad(reset) {
+  $('catalogHeading').textContent = cg.q ? 'Результаты поиска' : $('cgMode').selectedOptions[0]?.textContent || 'Каталог';
   if (reset) resetRuCards();
   window._cgInCreatorView = false;
   window._cgCurrentCreator = null;

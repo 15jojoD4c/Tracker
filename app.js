@@ -4357,12 +4357,12 @@ function renderReviewItemsTab() {
 function renderStatusAndCategoryBanner(knownFranchises) {
   const banner = $('statusSummaryBanner'); if (!banner) return;
   const details = $('selectionStats');
+  const manualAction = $('manualBindAction');
+  manualAction.replaceChildren();
   const vis = getVisibleItems();
   const st = $('statusFilter').value, lf = $('listFilter').value;
   details.hidden = !vis.length;
   if (!vis.length) { banner.style.display = 'none'; return; }
-  // Действие автоматической привязки должно оставаться на виду.
-  if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) details.open = true;
   banner.style.display = 'flex'; banner.replaceChildren();
   const left = el('div'), right = el('div', 'status-summary-metrics');
   const stDisp = st === 'Все' ? '' : getStatusLabelForCategory(st, cat);
@@ -4390,7 +4390,7 @@ function renderStatusAndCategoryBanner(knownFranchises) {
     autoBindBtn.type = 'button';
     autoBindBtn.id = 'manualBannerAutoBindBtn';
     autoBindBtn.onclick = () => runAutoBindForManualCollection();
-    right.append(autoBindBtn);
+    manualAction.append(autoBindBtn);
   }
   banner.append(left, right);
 }
@@ -9745,6 +9745,11 @@ function triggerViewEnterAnim(targetEl) {
 }
 
 // ---------- Переключение 3 главных вкладок: 🌐 Каталог / 📚 Моя коллекция / 👤 Профиль ----------
+function setSideStatusesOpen(open) {
+  $('sideStatuses').hidden = !open;
+  $('collectionTab').setAttribute('aria-expanded', String(open));
+}
+
 function applyMainTabView(v, fromHistory = false, opts = {}) {
   const mode = (v === 'collection' || v === 'profile') ? v : 'catalog';
   const prevTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || '';
@@ -9784,6 +9789,7 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
   const favCharsBox = $('favCharsViewBox');
   const isCol = mode === 'collection';
   document.body.dataset.pview = mode;
+  setSideStatusesOpen(isCol);
   if (shellEl) shellEl.style.display = isCol ? 'none' : '';
   if (extrasEl) extrasEl.style.display = isCol ? 'none' : '';
   if (listsBlock) listsBlock.style.display = isCol ? '' : 'none';
@@ -9871,7 +9877,14 @@ function applyMainTabView(v, fromHistory = false, opts = {}) {
 }
 
 document.querySelectorAll('#mainTabs .tab').forEach(b => {
-  b.onclick = () => applyMainTabView(b.dataset.v, false, { resetToHome: true });
+  b.onclick = () => {
+    if (b.id === 'collectionTab' && document.body.dataset.pview === 'collection'
+        && $('titlePageView').style.display === 'none' && window.innerWidth > 768) {
+      setSideStatusesOpen($('sideStatuses').hidden);
+      return;
+    }
+    applyMainTabView(b.dataset.v, false, { resetToHome: true });
+  };
 });
 
 $('sideTheme').onclick = () => $('accThemeModalBtn').click();

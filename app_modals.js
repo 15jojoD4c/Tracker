@@ -152,6 +152,7 @@ document.addEventListener('mousedown', e => {
 document.addEventListener('click', e => {
   const t = e.target;
   if (!t || typeof t.closest !== 'function') return;
+  if (!t.closest('.folder-actions')) document.querySelector('.folder-actions[open]')?.removeAttribute('open');
   if (!t.closest('#hybMoreWrap')) $('hybMorePop')?.classList.remove('open');
   if (!t.closest('#colMoreWrap')) $('colMorePop')?.classList.remove('open');
   if (!t.closest('#cgPickMenuWrap')) $('cgPickMenuPop')?.classList.remove('open');
@@ -181,6 +182,7 @@ document.addEventListener('click', e => {
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    document.querySelector('.folder-actions[open]')?.removeAttribute('open');
     $('accMenu')?.classList.remove('open');
     $('hybMorePop')?.classList.remove('open');
     $('colMorePop')?.classList.remove('open');
@@ -2055,6 +2057,68 @@ async function listEdit(name) {
 }
 
 // Отрисовка отдельного блока «📁 Мои подборки» (Этап 3 п.1 + защищённая системная папка «Добавлено вручную»)
+function filterSideFolders() {
+  const panel = $('sideFolders');
+  const search = $('sideFolderSearch');
+  const total = panel.children.length;
+  $('sideFolderCount').textContent = String(total);
+  search.hidden = total <= 8;
+  if (search.hidden) search.value = '';
+  const query = search.value.trim().toLowerCase();
+  let matches = 0;
+  for (const row of panel.children) {
+    row.hidden = !row.dataset.name.includes(query);
+    if (!row.hidden) matches++;
+  }
+  $('sideFolderEmpty').hidden = matches > 0;
+}
+$('sideFolderSearch').oninput = () => {
+  filterSideFolders();
+  $('sideFolders').scrollTop = 0;
+};
+
+function makeSideFolder(label, count, pill, color, system = false) {
+  const row = el('div', 'side-folder');
+  row.dataset.name = label.toLowerCase();
+  const selected = pill.classList.contains('active');
+  const shortcut = el('button', 'side-link');
+  shortcut.type = 'button';
+  shortcut.title = [label, pill.title].filter(Boolean).join(' — ');
+  shortcut.style.setProperty('--folder-color', color);
+  shortcut.append(el('span', 'side-name', label), el('span', 'side-count', String(count)));
+  shortcut.classList.toggle('selected', selected);
+  shortcut.setAttribute('aria-pressed', String(selected));
+  shortcut.onclick = () => {
+    if ($('titlePageView').style.display === 'block') applyMainTabView('collection');
+    pill.click();
+    window.scrollTo({ top: 0 });
+  };
+
+  const menu = el('details', 'folder-actions');
+  menu.setAttribute('name', 'sideFolderActions');
+  const trigger = el('summary', null, '⋯');
+  trigger.title = 'Действия с подборкой «' + label + '»';
+  trigger.setAttribute('aria-label', trigger.title);
+  menu.append(trigger);
+  // Используем те же действия, что и на телефоне, включая подтверждение удаления.
+  for (const action of pill.querySelectorAll('.fp-act')) {
+    const button = el('button', null, action.classList.contains('del') ? 'Удалить подборку' : 'Изменить подборку');
+    button.type = 'button';
+    button.title = action.title;
+    button.onclick = () => {
+      menu.open = false;
+      action.click();
+    };
+    menu.append(button);
+  }
+  if (system) menu.append(el('small', null, '🔒 Системная подборка. Удалить нельзя.'));
+  menu.ontoggle = () => {
+    if (menu.open) row.scrollIntoView({ block: 'nearest' });
+  };
+  row.append(shortcut, menu);
+  return row;
+}
+
 function renderMyListsFolderBlock() {
   const block = $('myListsBlock'), gridEl = $('myListsFoldersGrid'), metaEl = $('myListsCountMeta'), resetB = $('resetListFilterBtn'), createTopB = $('createListTopBtn');
   if (!block || !gridEl) return;
@@ -2112,18 +2176,8 @@ function renderMyListsFolderBlock() {
 
   gridEl.replaceChildren();
   const sideFolders = $('sideFolders');
-  sideFolders.replaceChildren();
-  function addShortcut(label, count, pill) {
-    const shortcut = el('button', 'side-link', label);
-    shortcut.type = 'button';
-    shortcut.append(el('span', null, String(count)));
-    shortcut.classList.toggle('selected', pill.classList.contains('active'));
-    shortcut.onclick = () => {
-      applyMainTabView('collection');
-      pill.click();
-    };
-    sideFolders.append(shortcut);
-  }
+  const previousScroll = sideFolders.scrollTop;
+  const shortcuts = document.createDocumentFragment();
 
   // 1) Всегда первой — защищённая системная подборка для ручных тайтлов (без кнопки удаления, но с переименованием)
   const sysPill = el('div', 'folder-pill folder-pill-sys' + (curFilter === SYSTEM_MANUAL_LIST_KEY ? ' active' : ''));
@@ -2154,7 +2208,7 @@ function renderMyListsFolderBlock() {
   sysEdB.onclick = e => { e.stopPropagation(); listEdit(SYSTEM_MANUAL_LIST_KEY); };
   sysPill.append(sysEdB);
   gridEl.append(sysPill);
-  addShortcut(sysName, sysCnt, sysPill);
+  shortcuts.append(makeSideFolder(sysName, sysCnt, sysPill, sysHex, true));
 
   // 2) Пользовательские подборки (в сохранённом пользователем порядке, с редактированием и удалением)
   const listMetaByLower = new Map();
@@ -2195,8 +2249,11 @@ function renderMyListsFolderBlock() {
     delB.onclick = e => { e.stopPropagation(); deleteCollectionFolder(dispName); };
     pill.append(edB, delB);
     gridEl.append(pill);
-    addShortcut(dispName, cnt, pill);
+    shortcuts.append(makeSideFolder(dispName, cnt, pill, colHex));
   });
+  sideFolders.replaceChildren(shortcuts);
+  filterSideFolders();
+  sideFolders.scrollTop = previousScroll;
 }
 
 // ---- Подписи полей формы (без поля inputRecBy и inputMyNote)

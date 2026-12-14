@@ -199,3 +199,13 @@ test('Каждый акцент восстанавливается после о
     assert.equal(restored.customColor || colors[restored.acc][0], colors[k][0]);
   }
 });
+
+test('Без общего футера доступны оба входа в «О сайте», контакты, GitHub и «Наверх»', () => {
+  assert.doesNotMatch(html, /site-footer|footerAboutBtn|footerGithubLink/);
+  for (const id of ['sideAbout', 'aboutSiteBtn', 'scrollTopBtn']) {
+    assert.match(html, new RegExp('<button[^>]+id="' + id + '"'));
+  }
+  const about = html.slice(html.indexOf('id="aboutSiteModal"'), html.indexOf('id="doneAboutSiteBtn"'));
+  assert.match(about, /href="https:\/\/github.com\/Ueste\/Kirokucho"/);
+  assert.match(about, /href="https:\/\/t.me\/Ueste"/);
+});

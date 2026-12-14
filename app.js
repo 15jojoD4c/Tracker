@@ -979,7 +979,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     const massReplaceBlockSlot = el('div');
     const snapshotSlot = el('div');
     const catRow = el('div', 'row');
-    catRow.style.cssText = 'justify-content:space-between;background:var(--inp);padding:8px 10px;border-radius:10px;border:1px solid var(--bd);font-size:13px';
+    catRow.style.cssText = 'justify-content:space-between;background:var(--inp);padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--bd);font-size:13px';
     const catLbl = el('span', null, 'Категория записей:');
     const catSel = el('select');
     catSel.style.cssText = 'padding:5px 10px;font-size:13px';
@@ -1005,7 +1005,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     catRow.append(catLbl, catSel);
 
     const listWrap = el('div');
-    listWrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
+    listWrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding:6px;background:rgba(0,0,0,.25);border-radius:var(--radius-sm);border:1px solid var(--bd);font-size:12.5px';
 
     let syncModeBtnsFn = null;
     const paintImportPreviewState = () => {
@@ -2677,7 +2677,7 @@ async function findAndMergeDuplicatesModal() {
     if (offerEl) body.append(offerEl);
 
     const wrap = el('div');
-    wrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:10px;border:1px solid var(--bd);font-size:12.5px';
+    wrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:var(--radius-sm);border:1px solid var(--bd);font-size:12.5px';
     groups.forEach(grp => {
       const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
       const best = sorted[0];
@@ -3890,7 +3890,7 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
   const { onPicked, onSkip, skipLabel = 'Не искать больше', showCategorySelect = true } = opts;
   const box = el('div');
   box.className = 'match-picker-card';
-  box.style.cssText = 'padding:10px;border-radius:12px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
+  box.style.cssText = 'padding:10px;border-radius:var(--radius-md);background:rgba(255,255,255,.04);border:1px solid var(--bd)';
 
   const topRow = el('div', 'row');
   topRow.style.cssText = 'justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap';
@@ -3976,7 +3976,7 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
       const im = el('img');
       im.src = safePosterUrl(cand.poster);
       im.alt = cand.title || '';
-      im.style.borderRadius = '6px';
+      im.style.borderRadius = 'var(--radius-md)';
       posterBtn.append(im);
       posterBtn.onclick = () => openCandPreview(cand);
 
@@ -4332,7 +4332,7 @@ function renderReviewItemsTab() {
     const row = el('div', 'u-res-row'); row.style.border = '1px solid var(--bd)';
     const cb = el('input'); cb.type = 'checkbox'; cb.checked = reviewSelSet.has(it.id); cb.style.width = '18px'; cb.style.height = '18px';
     cb.onchange = () => { if (cb.checked) reviewSelSet.add(it.id); else reviewSelSet.delete(it.id); renderReviewItemsTab(); };
-    const im = el('img'); im.src = safePosterUrl(it.poster); im.style.borderRadius = '8px';
+    const im = el('img'); im.src = safePosterUrl(it.poster); im.style.borderRadius = 'var(--radius-md)';
     const inf = el('div'); inf.style.flex = '1';
     const linkedTxt = hasExternalCatalogId(it) ? '✓ ID привязан' : '⚠ Без ID каталога';
     const origNote = it.titleOrig && it.titleOrig !== it.title ? ` · ${it.titleOrig}` : '';
@@ -4585,7 +4585,7 @@ function renderAnixartHeroAndCategoryCards() {
           }
         }
         const lbl = el('div', 'hyb-lcard-lbl');
-        const dot = el('span'); dot.style.cssText = `width:8px;height:8px;border-radius:50%;background:${def.dot};display:inline-block`;
+        const dot = el('span'); dot.style.cssText = `width:8px;height:8px;border-radius:var(--radius-circle);background:${def.dot};display:inline-block`;
         lbl.append(dot, document.createTextNode(def.title));
         const cnt = el('div', 'hyb-lcard-cnt', formatCardCountText(def, count));
         card.append(collage, lbl, cnt);
@@ -7108,7 +7108,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const descSec = el('div', 'tp-desc-sec tp-tab-panel tp-about-panel');
   const descHdr = el('h3', null, 'Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
   const descBody = el('div', 'tp-desc-body');
-  descBody.style.cssText = 'background:rgba(0,0,0,.25);padding:14px;border-radius:12px;line-height:1.6;white-space:pre-wrap';
+  descBody.style.cssText = 'background:rgba(0,0,0,.25);padding:14px;border-radius:var(--radius-md);line-height:1.6;white-space:pre-wrap';
   if (initialDesc) {
     descBody.textContent = initialDesc;
   } else if (isManualFp) {
@@ -7609,7 +7609,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     playBtn.onclick = () => {
       const ifr = el('iframe');
       ifr.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId) + '?autoplay=1';
-      ifr.style.cssText = 'width:100%;aspect-ratio:16/9;border:0;border-radius:12px;background:#000';
+      ifr.style.cssText = 'width:100%;aspect-ratio:16/9;border:0;border-radius:var(--radius-md);background:#000';
       ifr.allow = 'autoplay; fullscreen; picture-in-picture';
       ifr.allowFullscreen = true;
       facade.replaceWith(ifr);
@@ -7657,7 +7657,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
           const artist = (th.song?.artists || []).map(a => a.name).join(', ');
           const vid = th.animethemeentries?.[0]?.videos?.[0];
           const audioUrl = vid?.audio?.link || vid?.link || '';
-          const row = el('div', 'row'); row.style.cssText = 'justify-content:space-between;padding:7px 10px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
+          const row = el('div', 'row'); row.style.cssText = 'justify-content:space-between;padding:7px 10px;border-radius:var(--radius-sm);background:rgba(255,255,255,.04);border:1px solid var(--bd)';
           const inf = el('div');
           inf.append(el('b', null, `${slug} — ${songTitle}`), el('div', 'meta', artist || 'Оригинальный саундтрек'));
           row.append(inf);
@@ -7669,7 +7669,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
                 const aud = el('audio'); aud.controls = true; aud.autoplay = true; aud.src = audioUrl; aud.style.width = '100%';
                 playerBox.append(aud);
               } else {
-                const vd = el('video'); vd.controls = true; vd.autoplay = true; vd.src = audioUrl; vd.style.cssText = 'width:100%;max-height:200px;border-radius:10px';
+                const vd = el('video'); vd.controls = true; vd.autoplay = true; vd.src = audioUrl; vd.style.cssText = 'width:100%;max-height:200px;border-radius:var(--radius-sm)';
                 playerBox.append(vd);
               }
             };
@@ -8707,7 +8707,7 @@ async function downloadProfilePngBusinessCard() {
       const prevImg = el('img');
       prevImg.src = dataUrl;
       prevImg.alt = 'PNG-визитка профиля';
-      prevImg.style.cssText = 'width:100%;height:auto;border-radius:12px;border:1px solid var(--bd);box-shadow:0 8px 28px rgba(0,0,0,.55);cursor:zoom-in';
+      prevImg.style.cssText = 'width:100%;height:auto;border-radius:var(--radius-md);border:1px solid var(--bd);box-shadow:0 8px 28px rgba(0,0,0,.55);cursor:zoom-in';
       prevImg.onclick = () => openPosterLightbox(dataUrl, `PNG-визитка: ${nick}`);
       body.append(prevImg);
     }, '⬇ Скачать PNG', false, () => true);

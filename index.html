@@ -33,20 +33,20 @@ body.auth-checking > :not(#bootScreen){display:none!important}
 body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;padding:24px;text-align:center;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
 #bootScreen strong{font:bold 34px/1.1 Georgia,serif;letter-spacing:-.04em}
-#bootScreen .auth-logo{display:grid;place-items:center;background:var(--ac,#51d893);color:var(--on,#092517);border-radius:50%;width:56px;height:56px}
+#bootScreen .auth-logo{display:grid;place-items:center;background:var(--ac,#51d893);color:var(--on,#092517);border-radius:var(--radius-circle,50%);width:56px;height:56px}
 #bootMessage{max-width:23em;min-height:3em;margin:0;color:var(--mu,inherit)}
 #bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261321" as="script">
-<link rel="preload" href="./app_core.js?v=20261321" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261321" as="script">
-<link rel="preload" href="./app_collection.js?v=20261321" as="script">
-<link rel="preload" href="./app_modals.js?v=20261321" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261321" as="script">
-<link rel="preload" href="./app.js?v=20261321" as="script">
-<link rel="stylesheet" href="./style.css?v=20261321">
-<link rel="stylesheet" href="./mobile.css?v=20261321" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261322" as="script">
+<link rel="preload" href="./app_core.js?v=20261322" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261322" as="script">
+<link rel="preload" href="./app_collection.js?v=20261322" as="script">
+<link rel="preload" href="./app_modals.js?v=20261322" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261322" as="script">
+<link rel="preload" href="./app.js?v=20261322" as="script">
+<link rel="stylesheet" href="./style.css?v=20261322">
+<link rel="stylesheet" href="./mobile.css?v=20261322" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -231,7 +231,7 @@ body:not(.auth-checking) #bootScreen{display:none}
               <button class="tb" id="cgHide" type="button">Скрыть добавленные</button>
 
               <select id="cgMin" title="Минимальная внешняя оценка"><option value="0">Любой рейтинг</option><option value="6">★ 6+</option><option value="7">★ 7+</option><option value="8">★ 8+</option></select>
-              <div class="row cg-year-pair" style="gap:4px;background:var(--inp);padding:2px 8px;border-radius:var(--rad-sm);border:1px solid var(--bd)">
+              <div class="row cg-year-pair" style="gap:4px;background:var(--inp);padding:2px 8px;border-radius:var(--radius-sm);border:1px solid var(--bd)">
                 <input type="number" id="cgYear" placeholder="Год от" aria-label="Год от" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
                 <span class="meta" style="margin:0">—</span>
                 <input type="number" id="cgYear2" placeholder="Год до" aria-label="Год до" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
@@ -668,7 +668,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 
 <!-- Модальное окно: Предпросмотр из каталога / случайный тайтл -->
 <div class="modal" id="rndModal"><div class="mc" style="align-items:center;text-align:center;max-width:480px">
-  <img id="rndPoster" alt="" referrerpolicy="no-referrer" style="width:190px;aspect-ratio:2/3;object-fit:cover;border-radius:12px;background:#222633">
+  <img id="rndPoster" alt="" referrerpolicy="no-referrer" style="width:190px;aspect-ratio:2/3;object-fit:cover;border-radius:var(--radius-md);background:#222633">
   <h3 id="rndTitle" style="margin:0"></h3>
   <div class="meta" id="rndNames" style="margin:0"></div>
   <div class="meta" id="rndMeta" style="margin:0;color:#ffb74d"></div>
@@ -725,7 +725,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 <!-- Модальное окно: Настройки профиля и приватности -->
 <div id="profModal" class="modal"><div class="mc" style="max-width:560px">
   <h2 style="margin:0">Настройки профиля</h2>
-  <div class="meta" id="pfAuthInfoBanner" style="margin:0;padding:8px 12px;background:rgba(92,106,196,.12);border-radius:10px;border:1px solid var(--bd)"></div>
+  <div class="meta" id="pfAuthInfoBanner" style="margin:0;padding:8px 12px;background:rgba(92,106,196,.12);border-radius:var(--radius-sm);border:1px solid var(--bd)"></div>
   <div id="pfAuthProvidersSection" style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
     <div class="fs" style="margin-top:2px">Способы входа в этот аккаунт</div>
     <div id="pfAuthProvidersBox" style="display:flex;flex-direction:column;gap:8px"></div>
@@ -805,7 +805,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   </div>
 
   <div class="fs" style="color:#fda4af">⚠ Управление аккаунтом</div>
-  <div class="row" style="justify-content:space-between;background:rgba(225,29,72,.08);border:1px solid rgba(244,63,94,.28);padding:10px 12px;border-radius:12px">
+  <div class="row" style="justify-content:space-between;background:rgba(225,29,72,.08);border:1px solid rgba(244,63,94,.28);padding:10px 12px;border-radius:var(--radius-md)">
     <span class="meta" style="margin:0;flex:1;color:#fecdd3">Полное удаление всех твоих тайтлов, профиля, комментариев и учётной записи</span>
     <button class="btn btn-d" id="deleteMyAccountBtn" type="button" style="padding:7px 12px;font-size:12.5px">🗑 Удалить аккаунт</button>
   </div>
@@ -842,7 +842,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Данные и импорт</h2><button class="btn btn-s" id="closeDataModalBtn" aria-label="Закрыть" type="button">✕</button></div>
 
   <div class="fs" style="margin-top:4px">Импорт закладок и списков</div>
-  <div style="background:var(--inp);border:1px solid var(--bd);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px">
+  <div style="background:var(--inp);border:1px solid var(--bd);border-radius:var(--radius-md);padding:14px;display:flex;flex-direction:column;gap:10px">
     <button class="btn" id="universalImportBtn" type="button" style="width:100%;padding:11px 16px;font-size:14px">Загрузить файл</button>
     <div class="meta" style="margin:0;line-height:1.45">Поддерживаются таблицы закладок из <b>Anixart</b> (.csv, .tsv, .txt, .json), резервные копии <b>.json</b>, списки <b>Shikimori / MyAnimeList</b> (.xml, .json) и выгрузки <b>Кинопоиска</b>. Перед добавлением откроется предпросмотр с выбором категории.</div>
     <button class="btn btn-s" id="shikiImportBtn" type="button" style="width:100%">Импорт по никнейму (AniList / Shikimori)</button>
@@ -1047,7 +1047,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261321";
+const APP_VER = "20261322";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

@@ -2185,7 +2185,7 @@ function renderMyListsFolderBlock() {
   const sysMeta = activeProf.manualFolderMeta || (activeProf.listMeta || {})[SYSTEM_MANUAL_LIST_KEY] || {};
   const sysDot = el('span');
   const sysHex = (sysMeta.cn && LCOL[sysMeta.cn]) ? LCOL[sysMeta.cn] : '#38bdf8';
-  sysDot.style.cssText = `width:8px;height:8px;border-radius:50%;background:${sysHex};display:inline-block`;
+  sysDot.style.cssText = `width:8px;height:8px;border-radius:var(--radius-circle);background:${sysHex};display:inline-block`;
   const sysLbl = el('span', null, `🔒 ${sysName} (${sysCnt})`);
   sysPill.title = sysMeta.desc || 'Системная подборка: сюда автоматически попадают тайтлы, добавленные вручную (нельзя удалить, можно переименовать)';
   sysPill.append(sysDot, sysLbl);
@@ -2221,7 +2221,7 @@ function renderMyListsFolderBlock() {
     const lm = (activeProf.listMeta || {})[dispName] || listMetaByLower.get(lowKey) || {};
     const dot = el('span');
     const colHex = (lm.cn && LCOL[lm.cn]) ? LCOL[lm.cn] : '#a855f7';
-    dot.style.cssText = `width:8px;height:8px;border-radius:50%;background:${colHex};display:inline-block`;
+    dot.style.cssText = `width:8px;height:8px;border-radius:var(--radius-circle);background:${colHex};display:inline-block`;
     const lbl = el('span', null, `📁 ${dispName} (${cnt})`);
     if (lm.desc) pill.title = lm.desc;
     pill.append(dot, lbl);
@@ -3514,7 +3514,7 @@ function showLogoutPreFlightDialog(plan, pendingCounts) {
 
     const statusBox = el('div', 'meta');
     statusBox.id = 'logoutSyncStatus';
-    statusBox.style.cssText = 'display:none;font-size:12.5px;line-height:1.45;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid var(--bd)';
+    statusBox.style.cssText = 'display:none;font-size:12.5px;line-height:1.45;padding:8px 10px;border-radius:var(--radius-sm);background:rgba(255,255,255,.04);border:1px solid var(--bd)';
 
     const extraRow = el('div', 'row');
     extraRow.style.cssText = 'gap:8px;flex-wrap:wrap';

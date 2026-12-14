@@ -3997,17 +3997,13 @@ function enrichCatalogCardInPlace(target, src) {
   if (!src._fromShikiFallback) target._fromShikiFallback = false;
 }
 
-const _isStrongCatalogDedupKey = k => (
-  k.startsWith('mal_') || k.startsWith('ani_') || k.startsWith('md_') || k.startsWith('tmdb_') || k.startsWith('imdb_')
-);
-
 function findCatalogDedupHit(r, keyMap, fallbackList) {
   const keys = getCatalogItemDedupKeys(r);
   for (const k of keys) {
     if (!keyMap.has(k)) continue;
     const candidate = keyMap.get(k);
     if (!candidate) continue;
-    if (_isStrongCatalogDedupKey(k) || same(candidate, r)) {
+    if (same(candidate, r)) {
       return { existing: candidate, keys };
     }
   }
@@ -5229,18 +5225,13 @@ const SHORT_ST_ICON = {
 
 // Быстрый и строгий индекс по внешним ID и основным названиям (без коротких alt-синонимов, чтобы чужие тайтлы не помечались как добавленные)
 function buildCollectionLookupIndex(pool = items) {
-  const byId = new Map(), byTmdb = new Map(), byImdb = new Map(), byAniId = new Map(), byMal = new Map(), byShikiId = new Map(), byMdId = new Map(), byNormTitle = new Map(), byCjk = new Map();
+  const external = createExternalMatchIndex();
+  const byId = new Map(), byNormTitle = new Map(), byCjk = new Map();
   const cjkFn = (typeof KirokuEngine !== 'undefined' && KirokuEngine.extractCjkCore) ? KirokuEngine.extractCjkCore : (() => '');
   (pool || []).forEach(it => {
     if (!it) return;
     if (it.id != null) byId.set(String(it.id), it);
-    if (it.tmdb) byTmdb.set(String(it.tmdb), it);
-    if (it.imdbId) byImdb.set(String(it.imdbId), it);
-    if (Number(it.aniId) > 0) byAniId.set(Number(it.aniId), it);
-    const malKey = Number(it.mal) || Number(it.shikiId) || 0;
-    if (malKey > 0) byMal.set(malKey, it);
-    if (Number(it.shikiId) > 0) byShikiId.set(Number(it.shikiId), it);
-    if (it.mdId) byMdId.set(String(it.mdId), it);
+    external.add(it);
     const meta = getCachedItemNormMeta(it);
     const allNames = [...new Set([...(meta.primary || []), ...(meta.all || [])])].filter(x => x && x.length >= 2);
     allNames.forEach(nt => {
@@ -5255,7 +5246,7 @@ function buildCollectionLookupIndex(pool = items) {
       arr.push(it);
     }
   });
-  return { byId, byTmdb, byImdb, byAniId, byMal, byShikiId, byMdId, byNormTitle, byCjk };
+  return { byId, external, byNormTitle, byCjk };
 }
 
 function findInCollectionWithIndex(r, idx) {
@@ -5263,26 +5254,8 @@ function findInCollectionWithIndex(r, idx) {
   if (r.id != null) {
     if (idx.byId && idx.byId.has(String(r.id))) return idx.byId.get(String(r.id));
   }
-  const catIdOk = (a, b) => (typeof sameCatForId === 'function' ? sameCatForId(a, b) : sameCat(a, b));
-  if (r.tmdb && idx.byTmdb.has(String(r.tmdb))) return idx.byTmdb.get(String(r.tmdb));
-  if (r.imdbId && idx.byImdb.has(String(r.imdbId))) return idx.byImdb.get(String(r.imdbId));
-  if (Number(r.aniId) > 0 && idx.byAniId.has(Number(r.aniId))) {
-    const hit = idx.byAniId.get(Number(r.aniId));
-    if (catIdOk(hit.category, r.category)) return hit;
-  }
-  const rMalKey = Number(r.mal) || Number(r.shikiId) || 0;
-  if (rMalKey > 0 && idx.byMal.has(rMalKey)) {
-    const hit = idx.byMal.get(rMalKey);
-    if (catIdOk(hit.category, r.category)) return hit;
-  }
-  if (Number(r.shikiId) > 0 && idx.byShikiId && idx.byShikiId.has(Number(r.shikiId))) {
-    const hit = idx.byShikiId.get(Number(r.shikiId));
-    if (catIdOk(hit.category, r.category)) return hit;
-  }
-  if (r.mdId && idx.byMdId && idx.byMdId.has(String(r.mdId))) {
-    const hit = idx.byMdId.get(String(r.mdId));
-    if (catIdOk(hit.category, r.category)) return hit;
-  }
+  const hit = idx.external.find(r);
+  if (hit) return hit;
   const metaR = getCachedItemNormMeta(r);
   const namesR = [...new Set([...(metaR.primary || []), ...(metaR.all || [])])].filter(x => x && x.length >= 2);
   const checked = new Set();
@@ -5321,7 +5294,7 @@ async function quickAdd(r, targetStatus = 'В планах') {
     : ( targetStatus === 'Просмотрено' || targetStatus === 'Прочитано' ? 'Просмотрено/Прочитано' : ( targetStatus === 'Смотрю' || targetStatus === 'Читаю' ? 'Смотрю/Читаю' : (STATS.includes(targetStatus) ? targetStatus : 'В планах') ) );
   const isDoneSt = (resolvedSt === 'Просмотрено/Прочитано' || resolvedSt === 'Пересматриваю');
 
-  const existing = items.find(i => same(i, r));
+  const existing = findInCollectionWithIndex(r, getCatalogLookupIndex(true));
   if (existing) {
     const prevSt = existing.status;
     const prevFav = !!existing.fav;

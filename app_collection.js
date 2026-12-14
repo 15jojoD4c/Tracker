@@ -97,6 +97,7 @@ const areItemsFormatAndEpsCompatible = (a, b) => {
 // Единая функция поиска повторов для ВСЕХ мест
 const same = (a, b) => {
   if (!a || !b) return false;
+  if (KirokuEngine.catalogIdentityConflict(a, b)) return false;
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.haveSharedExternalCatalogId === 'function') {
     if (KirokuEngine.haveSharedExternalCatalogId(a, b)) return true;
   }
@@ -177,31 +178,48 @@ const same = (a, b) => {
   return true;
 };
 
+// Храним всех кандидатов для каждого ID, чтобы одна коллизия не скрывала
+// другую сохранённую запись. Чтение и смена статуса используют один критерий.
+function createExternalMatchIndex() {
+  const buckets = new Map();
+  function keys(item) {
+    const { ns, tmdb, imdb, ani, mals, md } = KirokuEngine.extractItemExternalIdSet(item);
+    const out = [];
+    if (tmdb) out.push('tmdb:' + tmdb);
+    if (imdb) out.push('imdb:' + imdb);
+    if (ani) out.push(ns + ':ani:' + ani);
+    for (const mal of mals) out.push(ns + ':mal:' + mal);
+    if (md) out.push(ns + ':md:' + md);
+    return out;
+  }
+  return {
+    add(item) {
+      for (const key of keys(item)) {
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(item);
+      }
+    },
+    find(item) {
+      for (const key of keys(item)) {
+        const match = buckets.get(key)?.find(candidate => same(candidate, item));
+        if (match) return match;
+      }
+      return null;
+    }
+  };
+}
+
 function createFastDuplicateIndex(pool = []) {
-  const byTmdb = new Map(), byImdb = new Map(), byAni = new Map(), byMal = new Map(), byMd = new Map(), byTitle = new Map(), byCjk = new Map();
+  const external = createExternalMatchIndex();
+  const byTitle = new Map(), byCjk = new Map();
   const getCjkKey = it => {
     if (typeof KirokuEngine === 'undefined' || typeof KirokuEngine.extractCjkCore !== 'function') return '';
     const k = KirokuEngine.extractCjkCore(it.titleOrig || it.orig || it.origTitle || it.title || '');
     return k && k.length >= 2 ? k : '';
   };
-  const getIdSet = it => (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractItemExternalIdSet === 'function')
-    ? KirokuEngine.extractItemExternalIdSet(it)
-    : {
-        ns: ['Манга', 'Ранобэ'].includes(it.category) ? 'reading' : 'watch',
-        tmdb: it.tmdb ? String(it.tmdb).toLowerCase() : '',
-        imdb: it.imdbId ? String(it.imdbId).toLowerCase() : '',
-        ani: Number(it.aniId) || 0,
-        mals: new Set([Number(it.mal) || 0, Number(it.shikiId) || 0].filter(n => n > 0)),
-        md: it.mdId ? String(it.mdId) : ''
-      };
   const add = it => {
     if (!it) return;
-    const ids = getIdSet(it);
-    if (ids.tmdb) byTmdb.set(ids.tmdb, it);
-    if (ids.imdb) byImdb.set(ids.imdb, it);
-    if (ids.ani > 0) byAni.set(`${ids.ns}:${ids.ani}`, it);
-    ids.mals.forEach(m => byMal.set(`${ids.ns}:${m}`, it));
-    if (ids.md) byMd.set(`${ids.ns}:${ids.md}`, it);
+    external.add(it);
     const meta = getCachedItemNormMeta(it);
     const allNames = [...new Set([...(meta.primary || []), ...(meta.all || [])])];
     for (const nt of allNames) {
@@ -221,15 +239,8 @@ function createFastDuplicateIndex(pool = []) {
     add,
     find(cand) {
       if (!cand) return null;
-      const ids = getIdSet(cand);
-      if (ids.tmdb && byTmdb.has(ids.tmdb)) return byTmdb.get(ids.tmdb);
-      if (ids.imdb && byImdb.has(ids.imdb)) return byImdb.get(ids.imdb);
-      if (ids.ani > 0 && byAni.has(`${ids.ns}:${ids.ani}`)) return byAni.get(`${ids.ns}:${ids.ani}`);
-      for (const m of ids.mals) {
-        const k = `${ids.ns}:${m}`;
-        if (byMal.has(k)) return byMal.get(k);
-      }
-      if (ids.md && byMd.has(`${ids.ns}:${ids.md}`)) return byMd.get(`${ids.ns}:${ids.md}`);
+      const hit = external.find(cand);
+      if (hit) return hit;
       const checked = new Set();
       const metaCand = getCachedItemNormMeta(cand);
       const candNames = [...new Set([...(metaCand.primary || []), ...(metaCand.all || [])])];

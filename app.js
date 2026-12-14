@@ -7963,6 +7963,7 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
   }
   cgGrid.replaceChildren(...Array.from({ length: 8 }, () => (typeof window.createCatalogCardSkeleton === 'function' ? window.createCatalogCardSkeleton() : el('div', 'sk'))));
   $('cgMore').style.display = 'none';
+  $('catalogHeading').textContent = 'Работы автора или студии';
   if ($('cgHeroWrap')) $('cgHeroWrap').style.display = 'none';
   window.scrollTo({ top: 0, behavior: 'smooth' });
   toast(`Ищу все работы: ${nameStr}…`);

@@ -61,3 +61,19 @@ test('Сводка коллекции доступна и открывается
   render();
   assert.equal(details.open,true);
 });
+
+test('Стрелки каталога перелистывают по ширине экрана с переходом через край', () => {
+  const code = read('app_catalog.js').match(/function moveCatalogSlide\([\s\S]*?\n}/)![0];
+  const move = vm.runInNewContext(code + '\nmoveCatalogSlide');
+  for (const width of [336,366,744,1024]) {
+    const track = { clientWidth:width, children:[1,2,3], scrollLeft:0,
+      scrollTo({left}: {left:number}) { this.scrollLeft=left; } };
+    move(track,-1);
+    assert.equal(track.scrollLeft,2*width);
+    move(track,1);
+    assert.equal(track.scrollLeft,0);
+    move(track,1);
+    assert.equal(track.scrollLeft,width);
+  }
+  assert.equal(html.split('id="cgMode"')[1].split('</select>')[0].match(/<option /g)?.length,12);
+});

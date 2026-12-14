@@ -3772,3 +3772,40 @@ body[data-pview=collection] .collection-heading {
 }
 #itemsGrid:not(.list) .card-ep-plus-btn { background:var(--tint);color:var(--link) }
 #itemsGrid:not(.list) .card-ep-minus-btn { background:var(--inp);color:var(--tx) }
+
+/* Одна рекомендация на видимую ширину. Резервный постер использует applyPosterImg. */
+#cgFilters { padding:0;background:none;border:0;margin-bottom:18px }
+.cg-top-controls > :is(select,.tb),.cg-top-controls :is(#cgSearch,#cgPickMenuBtn,.cat-dd-btn) { min-height:42px }
+#cgHeroWrap { position:relative;isolation:isolate;padding:0;border:0;border-radius:16px;overflow:hidden }
+#cgHeroTrack { padding:0;gap:0 }
+#cgHeroWrap .cg-hero-hdr { position:absolute;inset:0;pointer-events:none;z-index:3;margin:0 }
+#cgHeroWrap .cg-hero-hdr .row { position:absolute;right:22px;bottom:20px;pointer-events:auto }
+#cgHeroWrap .jutsu-arrow { width:38px;height:38px;background:#0a1013ce;color:white;border:1px solid #ffffff50 }
+#cgHeroWrap #cgHeroTitle { position:absolute;left:30px;top:24px;color:#d9f9e8;font:700 11px system-ui;letter-spacing:.08em;text-transform:uppercase;max-width:72% }
+#cgHeroTrack .cg-hero-card {
+  flex:0 0 100%;min-width:0;min-height:278px;padding:52px 30px 24px;
+  grid-template-columns:minmax(0,1fr) 150px;border:0;border-radius:0;scroll-snap-stop:always;
+}
+#cgHeroTrack .cg-hero-card-bg { opacity:1;filter:none }
+#cgHeroTrack .cg-hero-card::after {
+  background:linear-gradient(90deg,color-mix(in srgb,var(--ac) 12%,#05110c),rgba(4,17,14,.8) 39%,rgba(4,17,14,.16) 85%);
+}
+#cgHeroTrack .cg-hero-poster { grid-column:2;grid-row:1;width:116px;align-self:start;justify-self:center;max-height:172px;box-shadow:0 6px 26px #0006 }
+#cgHeroTrack .cg-hero-info { grid-column:1;grid-row:1;gap:7px;align-items:flex-start;justify-content:center }
+#cgHeroTrack .cg-hero-title { font:700 clamp(28px,3vw,44px)/1.07 var(--display);letter-spacing:-.03em;overflow-wrap:anywhere;max-width:100% }
+#cgHeroTrack :is(.cg-hero-tags,.cg-hero-meta) { max-width:100%;font-size:14px;color:#ecf0ee }
+#cgHeroTrack .star { color:#ffe49e }
+.hero-open { margin-top:8px;cursor:pointer;background:white;color:#14251e;border:0;border-radius:10px;font:600 14px system-ui;padding:11px 17px }
+.catalog-heading { display:flex;gap:10px;justify-content:space-between;align-items:center;margin:20px 0 14px }
+.catalog-heading h2 { font:700 26px/1.16 var(--display);letter-spacing:-.03em;margin:0;overflow-wrap:anywhere }
+#cgFranchiseBtn { flex:none;min-height:39px }
+#cgGrid .title { color:var(--tx);font-size:14px }
+#cgGrid .pc { border-radius:10px }
+@media(min-width:769px) and (max-width:1120px) {
+  #cgFilters .cg-search-row { flex-basis:100% }
+}
+@media(min-width:1121px) {
+  #cgFilters #cgMode { width:clamp(150px,13vw,186px) }
+  #cgFilters .cg-search-row { min-width:155px }
+  #cgFilters .cg-top-controls { gap:6px }
+}

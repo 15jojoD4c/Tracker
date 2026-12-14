@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{width:128px;height:6px;accent-color:var(--ach,#7c89e8)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261315" as="script">
-<link rel="preload" href="./app_core.js?v=20261315" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261315" as="script">
-<link rel="preload" href="./app_collection.js?v=20261315" as="script">
-<link rel="preload" href="./app_modals.js?v=20261315" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261315" as="script">
-<link rel="preload" href="./app.js?v=20261315" as="script">
-<link rel="stylesheet" href="./style.css?v=20261315">
-<link rel="stylesheet" href="./mobile.css?v=20261315" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261316" as="script">
+<link rel="preload" href="./app_core.js?v=20261316" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261316" as="script">
+<link rel="preload" href="./app_collection.js?v=20261316" as="script">
+<link rel="preload" href="./app_modals.js?v=20261316" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261316" as="script">
+<link rel="preload" href="./app.js?v=20261316" as="script">
+<link rel="stylesheet" href="./style.css?v=20261316">
+<link rel="stylesheet" href="./mobile.css?v=20261316" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -179,20 +179,10 @@ body:not(.auth-checking) #bootScreen{display:none}
       <div class="cg-feed-meta-bar">
         <span id="cgSourceCaption" class="cg-source-badge">AniList · Сейчас актуально</span>
       </div>
-      <div id="cgHeroWrap" class="cg-hero-wrap" style="display:none">
-        <div class="cg-hero-hdr">
-          <h3 id="cgHeroTitle">Рекомендуем сегодня</h3>
-          <div class="row" style="gap:6px">
-            <button class="jutsu-arrow" id="cgHeroPrevBtn" type="button" title="Назад">←</button>
-            <button class="jutsu-arrow" id="cgHeroNextBtn" type="button" title="Вперёд">→</button>
-          </div>
-        </div>
-        <div id="cgHeroTrack" class="cg-hero-track"></div>
-      </div>
       <div id="cgFilters">
         <div class="cg-top-controls">
           <div class="cg-search-row">
-            <input id="cgSearch" placeholder="Поиск по названию, персонажу, автору, студии или ID...">
+            <input id="cgSearch" placeholder="Название, персонаж, автор, студия или ID">
             <button id="cgClear" title="Очистить поиск" type="button">✕</button>
           </div>
           <div id="cgSubKindBar" class="cg-subkind-bar" aria-label="Категория"></div>
@@ -240,7 +230,7 @@ body:not(.auth-checking) #bootScreen{display:none}
               <button class="tb" id="cgOngBtn" type="button">Онгоинг</button>
               <button class="tb" id="cgFinBtn" type="button">Завершено</button>
               <button class="tb" id="cgHide" type="button">Скрыть добавленные</button>
-              <button class="tb" id="cgFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">📚 По франшизам</button>
+
               <select id="cgMin" title="Минимальная внешняя оценка"><option value="0">Любой рейтинг</option><option value="6">★ 6+</option><option value="7">★ 7+</option><option value="8">★ 8+</option></select>
               <div class="row cg-year-pair" style="gap:4px;background:var(--inp);padding:2px 8px;border-radius:var(--rad-sm);border:1px solid var(--bd)">
                 <input type="number" id="cgYear" placeholder="Год от" aria-label="Год от" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
@@ -258,6 +248,20 @@ body:not(.auth-checking) #bootScreen{display:none}
             <button class="btn" id="cgMobApplyBtn" type="button" style="flex:1">Применить и скрыть</button>
           </div>
         </div>
+      </div>
+      <div id="cgHeroWrap" class="cg-hero-wrap" style="display:none">
+        <div class="cg-hero-hdr">
+          <h3 id="cgHeroTitle">Рекомендуем сегодня</h3>
+          <div class="row" style="gap:6px">
+            <button class="jutsu-arrow" id="cgHeroPrevBtn" type="button" title="Назад">←</button>
+            <button class="jutsu-arrow" id="cgHeroNextBtn" type="button" title="Вперёд">→</button>
+          </div>
+        </div>
+        <div id="cgHeroTrack" class="cg-hero-track"></div>
+      </div>
+      <div class="catalog-heading">
+        <h2 id="catalogHeading">Сейчас актуально</h2>
+        <button class="tb" id="cgFranchiseBtn" type="button" aria-pressed="false" title="Объединять сезоны, фильмы и OVA одной серии в общую карточку">По франшизам</button>
       </div>
       <!-- Видимые чипы активных фильтров каталога (показываются даже если панель фильтров свёрнута на телефоне — Часть 1 п.5) -->
       <div id="cgActiveChipsBar" class="cg-active-chips" style="display:none"></div>
@@ -1063,7 +1067,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261315";
+const APP_VER = "20261316";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

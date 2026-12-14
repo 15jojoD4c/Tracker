@@ -2806,3 +2806,17 @@ html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-count { min-width:0;overf
   #colToolbar :is(#viewBtn,#selBtn,#colMoreWrap,#colFranchiseBtn) { grid-column:auto!important }
   #colToolbar :is(#viewBtn,#selBtn,#colMoreBtn,#colFranchiseBtn) { padding-inline:2px!important;font-size:11px!important }
 }
+
+#cgFilters:not(.fopen) { padding:0!important;background:none!important;border:0!important;margin-bottom:14px!important }
+#cgHeroTrack .cg-hero-card { grid-template-columns:minmax(0,1fr) 80px;padding:42px 13px 15px;gap:9px;min-height:214px }
+#cgHeroWrap #cgHeroTitle { left:14px;top:12px;max-width:94%;font-size:10px;letter-spacing:.04em }
+#cgHeroTrack .cg-hero-title { font-size:clamp(21px,5.8vw,30px) }
+#cgHeroTrack .cg-hero-poster { width:76px;max-height:114px }
+#cgHeroTrack .cg-hero-info { gap:5px }
+#cgHeroTrack :is(.cg-hero-tags,.cg-hero-meta) { font-size:12px }
+#cgHeroWrap .cg-hero-hdr .row { right:13px;bottom:14px }
+#cgHeroWrap .jutsu-arrow { width:34px;height:34px }
+.hero-open { padding:9px 13px;font-size:13px }
+.catalog-heading { margin:12px 0 }
+.catalog-heading h2 { font-size:20px }
+.catalog-heading #cgFranchiseBtn { font-size:12px;padding:6px 8px }

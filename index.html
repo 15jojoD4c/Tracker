@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{width:128px;height:6px;accent-color:var(--ach,#7c89e8)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261313" as="script">
-<link rel="preload" href="./app_core.js?v=20261313" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261313" as="script">
-<link rel="preload" href="./app_collection.js?v=20261313" as="script">
-<link rel="preload" href="./app_modals.js?v=20261313" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261313" as="script">
-<link rel="preload" href="./app.js?v=20261313" as="script">
-<link rel="stylesheet" href="./style.css?v=20261313">
-<link rel="stylesheet" href="./mobile.css?v=20261313" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261314" as="script">
+<link rel="preload" href="./app_core.js?v=20261314" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261314" as="script">
+<link rel="preload" href="./app_collection.js?v=20261314" as="script">
+<link rel="preload" href="./app_modals.js?v=20261314" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261314" as="script">
+<link rel="preload" href="./app.js?v=20261314" as="script">
+<link rel="stylesheet" href="./style.css?v=20261314">
+<link rel="stylesheet" href="./mobile.css?v=20261314" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -120,7 +120,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 <div id="appScreen">
   <header>
     <div class="hdr-inner">
-      <div class="row"><span class="brand" aria-hidden="true">▶</span><span class="logo">Kirokucho</span><button class="hdr-info-btn" id="aboutSiteBtn" type="button" title="О сайте и обратная связь" aria-label="О сайте и обратная связь"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></button><span id="syncState" class="sync">☁ Синхронизировано</span><span id="accountBadge" class="sync" style="display:none"></span></div>
+      <div class="row"><span class="brand" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 1L15 8 3 15Z"/></svg></span><span class="logo">Kirokucho</span><button class="hdr-info-btn" id="aboutSiteBtn" type="button" title="О сайте и обратная связь" aria-label="О сайте и обратная связь"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></button><span id="syncState" class="sync">☁ Синхронизировано</span><span id="accountBadge" class="sync" style="display:none"></span></div>
       <div class="row hdr-actions">
         <input type="file" id="universalImportFile" accept=".csv,.tsv,.txt,.json,.xml,.html,.htm,.xls" style="display:none" onchange="handleUniversalFileImport(event)">
         <input type="file" id="importFile" accept=".json" onchange="importData(event)">
@@ -151,16 +151,29 @@ body:not(.auth-checking) #bootScreen{display:none}
   </header>
 
   <div class="app-container">
+    <nav class="nav-bar-wrap" aria-label="Разделы сайта">
+      <div class="tabs" id="mainTabs">
+        <button class="tab on" data-v="catalog" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>Каталог</button>
+        <button class="tab" data-v="collection" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16 M9 4v16 M14 5l5 14 M3 20h18"/></svg>Моя коллекция</button>
+        <button class="tab" data-v="profile" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0"/></svg>Профиль</button>
+      </div>
+      <div class="side-section">
+        <h3>Мои списки</h3>
+        <div id="sideStatuses"></div>
+      </div>
+      <div class="side-section">
+        <h3>Подборки</h3>
+        <div id="sideFolders"></div>
+        <button id="sideCreate" type="button">＋ Подборка</button>
+      </div>
+      <div class="side-section">
+        <button id="sideTheme" type="button">◐　Оформление</button>
+        <button id="sideAbout" type="button">ⓘ　О сайте</button>
+      </div>
+    </nav>
+    <main class="workspace">
     <div id="cloudStatusBanner" class="cloud-status-banner" style="display:none" role="status" aria-live="polite"></div>
     <div id="backupReminderBanner" class="backup-reminder-banner" style="display:none" role="status" aria-live="polite"></div>
-    <div class="nav-bar-wrap">
-      <div class="tabs" id="mainTabs">
-        <button class="tab on" data-v="catalog" type="button">Каталог</button>
-        <button class="tab" data-v="collection" type="button">Моя коллекция</button>
-        <button class="tab" data-v="profile" type="button">Профиль</button>
-      </div>
-    </div>
-
     <!-- Вкладка 1: КАТАЛОГ -->
     <div id="catalogView">
       <div class="cg-feed-meta-bar">
@@ -516,6 +529,7 @@ body:not(.auth-checking) #bootScreen{display:none}
       <span class="site-footer-dot" aria-hidden="true">·</span>
       <a class="site-footer-link" id="footerGithubLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">Исходный код на GitHub ↗</a>
     </footer>
+    </main>
   </div>
 </div>
 
@@ -810,9 +824,9 @@ body:not(.auth-checking) #bootScreen{display:none}
 <div id="toasts"></div>
 <button id="scrollTopBtn" class="scroll-top-btn" type="button" title="Наверх" aria-label="Прокрутить наверх">↑</button>
 <nav id="botnav">
-  <button data-go="catalog" class="on" type="button"><span>Каталог</span></button>
-  <button data-go="collection" type="button"><span>Моя коллекция</span></button>
-  <button data-go="profile" type="button"><span>Профиль</span></button>
+  <button data-go="catalog" class="on" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Каталог</span></button>
+  <button data-go="collection" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16 M9 4v16 M14 5l5 14 M3 20h18"/></svg><span>Моя коллекция</span></button>
+  <button data-go="profile" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0"/></svg><span>Профиль</span></button>
 </nav>
 <div id="selbar">
   <span id="selN" style="font-weight:800;color:var(--ach)">Выбрано: 0</span>
@@ -1041,7 +1055,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261313";
+const APP_VER = "20261314";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

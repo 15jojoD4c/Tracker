@@ -9816,6 +9816,10 @@ document.querySelectorAll('#mainTabs .tab').forEach(b => {
   b.onclick = () => applyMainTabView(b.dataset.v, false, { resetToHome: true });
 });
 
+$('sideTheme').onclick = () => $('accThemeModalBtn').click();
+$('sideAbout').onclick = () => $('aboutSiteBtn').click();
+$('sideCreate').onclick = () => $('createListTopBtn').click();
+
 let tabDone = false;
 function homeTab() {
   if (tabDone) return; tabDone = true;

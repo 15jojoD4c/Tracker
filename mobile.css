@@ -2770,3 +2770,20 @@ html[data-grid-size="sm"] .fr-count-badge {
 .tp-fr-subhdr {
   font-size: 13px;
 }
+
+/* Компактная шапка и нижняя навигация */
+header .hdr-inner { min-height:58px }
+header .hdr-inner > .row { gap:3px }
+header #hdrMobSizeBtn,header #openModalBtn { height:38px!important;min-height:38px!important }
+header #hdrMobSizeBtn { padding-inline:6px!important }
+header #openModalBtn { width:36px!important }
+html[data-theme] #botnav { background:var(--card)!important;border-color:var(--bd) }
+#botnav button { min-height:52px;gap:4px }
+html[data-theme] #botnav button.on { color:var(--link)!important;background:var(--tint)!important }
+.app-container { padding:16px 12px calc(88px + env(safe-area-inset-bottom))!important }
+@media(max-width:370px) {
+  header .hdr-inner { padding-inline:6px!important;gap:2px!important }
+  header .logo { font-size:15px!important }
+  header .brand { width:23px;height:23px }
+  header #hdrMobSizeBtn { padding-inline:4px!important }
+}

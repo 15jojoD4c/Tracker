@@ -3677,3 +3677,66 @@ html[data-theme=white] .fr-modal-subhdr {
 
 
 
+
+/* Навигация и общие цвета. Индивидуальный цвет задаётся в applyAccent. */
+:root {
+  --bg:#0e1213; --card:#171d1e; --inp:#1d2526; --bd:#30393a;
+  --tx:#f3f5f4; --mu:#a9b5b5; --ac:#51d893; --ach:#64dda2; --on:#092517;
+  --display:Georgia,serif;
+  --glass-menu-bg:var(--card); --glass-menu-bd:var(--bd);
+  --glass-btn-bg:var(--inp); --glass-btn-hover:color-mix(in srgb,var(--tx) 8%,var(--inp));
+}
+html[data-theme=white] {
+  --bg:#f6f5f0; --card:#fffefa; --inp:#efefea; --bd:#d7ddd7;
+  --tx:#192e2a; --mu:#50625c; --ac:#08754c; --ach:#08734a; --on:white;
+}
+html:is([data-theme=neon],[data-theme=mocha]) { --on:white }
+html[data-theme] body {
+  --tint:color-mix(in srgb,var(--ac) 14%,var(--bg));
+  --link:color-mix(in srgb,var(--ach) 78%,var(--tx));
+  color:var(--tx);
+}
+html[data-theme=white] body { --link:color-mix(in srgb,var(--ac) 62%,var(--tx)) }
+body :is(button,input,select,textarea):focus-visible { outline:2px solid var(--link); outline-offset:2px }
+html[data-theme] header { background:var(--card); border-color:var(--bd); margin-bottom:0 }
+header .brand { display:grid;place-items:center;border-radius:50%;background:var(--ac);color:var(--on);font-family:Arial,sans-serif }
+header .logo,.site-footer-brand { font-family:var(--display);letter-spacing:-.04em }
+header #openModalBtn { color:var(--on);background:var(--ac)!important }
+header .sync .sync-ic { font-family:system-ui,sans-serif }
+.workspace { min-width:0 }
+.site-footer .site-footer-link { color:var(--link) }
+#mainTabs svg,#botnav svg { flex:none;pointer-events:none }
+@media(min-width:769px) {
+  .app-container,header .hdr-inner { width:95%;max-width:1284px;padding-inline:0 }
+  header .hdr-inner { min-height:72px }
+  header .brand { width:34px;height:34px }
+  header .logo { font-size:26px }
+  header :is(#sizeSel,#openModalBtn) { min-height:42px }
+  .app-container { display:grid;grid-template-columns:clamp(174px,16vw,208px) minmax(0,1fr);gap:clamp(16px,2.2vw,30px) }
+  .workspace { padding-top:24px }
+  .nav-bar-wrap {
+    display:block;position:sticky;top:76px;align-self:start;max-height:calc(100dvh - 76px);
+    overflow-y:auto;scrollbar-width:thin;padding:20px 12px 20px 0;
+    border:0;border-right:1px solid var(--bd);
+  }
+  html[data-theme] #mainTabs { display:grid;border:none!important;background:none!important;border-radius:0;padding:0;gap:4px }
+  .nav-bar-wrap button {
+    display:flex;align-items:center;gap:9px;padding:9px;width:100%;min-height:39px;
+    background:transparent;border:0;border-radius:10px;font:inherit;font-size:13px;
+    text-align:left;overflow-wrap:anywhere;cursor:pointer;color:var(--mu);
+  }
+  #mainTabs .tab { font-size:14px;font-weight:600;min-height:46px }
+  .nav-bar-wrap button:hover { background:var(--inp);color:var(--tx) }
+  #mainTabs .tab.on,.nav-bar-wrap .selected { color:var(--link);background:var(--tint)!important }
+  .side-section { margin-top:16px;border-top:1px solid var(--bd);padding-top:12px }
+  .side-section h3 { margin:6px 9px 10px;font:700 11px system-ui;letter-spacing:.1em;text-transform:uppercase;color:var(--mu) }
+  .side-link span { margin-left:auto;font-size:12px }
+  #sideStatuses button::before { content:"";width:8px;height:8px;flex:none;border-radius:50%;background:#32d79a }
+  #sideStatuses button:nth-child(2)::before { background:#53baf8 }
+  #sideStatuses button:nth-child(3)::before { background:#b491ff }
+  #sideStatuses button:nth-child(4)::before { background:#f2ae45 }
+  #sideStatuses button:nth-child(5)::before { background:#ff78ac }
+  #sideStatuses button:nth-child(6)::before { background:#f66969 }
+  #sideCreate { justify-content:center;border:1px solid var(--bd);margin-top:7px }
+  .site-footer { justify-content:flex-start }
+}

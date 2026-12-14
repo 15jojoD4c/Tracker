@@ -357,36 +357,9 @@ header {
   flex-shrink: 0;
 }
 
-header #sizeSel {
-  display: none !important;
-}
-
-.hdr-mob-size-wrap {
-  display: inline-flex !important;
-  position: relative;
-  flex-shrink: 0;
-}
-
-.hdr-mob-size-btn {
-  display: inline-flex !important;
-  align-items: center;
-  justify-content: center;
-  min-height: 30px !important;
-  height: 30px !important;
-  padding: 0 8px !important;
-  font-size: 11.5px !important;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.hdr-mob-size-pop {
-  right: 0;
-  top: calc(100% + 6px);
-  background: #171a23 !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
+#gridSizes button { width:28px;height:32px;padding:8px 6px }
+#sectionName { font-size:12px;padding-left:9px }
+body:not([data-pview=profile]) #sectionName { display:none }
 
 .av {
   width: 30px !important;
@@ -2209,8 +2182,7 @@ html[data-grid-size="sm"] .fr-count-badge {
 /* Компактная шапка и нижняя навигация */
 header .hdr-inner { min-height:58px }
 header .hdr-inner > .row { gap:3px }
-header #hdrMobSizeBtn,header #openModalBtn { height:38px!important;min-height:38px!important }
-header #hdrMobSizeBtn { padding-inline:6px!important }
+header #openModalBtn { height:38px!important;min-height:38px!important }
 header #openModalBtn { width:36px!important }
 html[data-theme] #botnav { background:var(--card)!important;border-color:var(--bd) }
 #botnav button { min-height:52px;gap:4px }
@@ -2220,7 +2192,6 @@ html[data-theme] #botnav button.on { color:var(--link)!important;background:var(
   header .hdr-inner { padding-inline:6px!important;gap:2px!important }
   header .logo { font-size:15px!important }
   header .brand { width:23px;height:23px }
-  header #hdrMobSizeBtn { padding-inline:4px!important }
 }
 
 .collection-heading h2 { font-size:21px }
@@ -2235,15 +2206,10 @@ html[data-grid-size=sm] #itemsGrid:not(.list) :is(.card-ep-plus-btn,.card-ep-min
 }
 html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-count { min-width:0;overflow-wrap:anywhere;white-space:normal }
 #cgFilters:not(.fopen) { padding:0!important;background:none!important;border:0!important;margin-bottom:14px!important }
-#cgHeroTrack .cg-hero-card { grid-template-columns:minmax(0,1fr) 80px;padding:42px 13px 15px;gap:9px;min-height:214px }
-#cgHeroWrap #cgHeroTitle { left:14px;top:12px;max-width:94%;font-size:10px;letter-spacing:.04em }
-#cgHeroTrack .cg-hero-title { font-size:clamp(21px,5.8vw,30px) }
-#cgHeroTrack .cg-hero-poster { width:76px;max-height:114px }
-#cgHeroTrack .cg-hero-info { gap:5px }
-#cgHeroTrack :is(.cg-hero-tags,.cg-hero-meta) { font-size:12px }
-#cgHeroWrap .cg-hero-hdr .row { right:13px;bottom:14px }
-#cgHeroWrap .jutsu-arrow { width:34px;height:34px }
-.hero-open { padding:9px 13px;font-size:13px }
+#cgHeroTrack .cg-hero-card { flex-basis:min(72%,300px);min-height:90px;grid-template-columns:50px minmax(0,1fr) }
+#cgHeroTitle { font-size:10px;letter-spacing:.04em }
+#cgHeroTrack .cg-hero-title { font-size:14px }
+#cgHeroTrack .cg-hero-poster { width:50px;height:72px }
 .catalog-heading { margin:12px 0 }
 .catalog-heading h2 { font-size:20px }
 .catalog-heading #cgFranchiseBtn { font-size:12px;padding:6px 8px }
@@ -2255,15 +2221,27 @@ html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-count { min-width:0;overf
 #profileSync:not([hidden]) { display:block }
 .hyb-clean-actions .btn { min-height:42px;font-size:14px }
 #hybMorePop { top:auto }
-.profile-summary { padding:15px }
+.profile-summary { background:none;border:0;padding:0 }
 #hybHeroTimeNum { font-size:28px!important }
-#hybQuickCounters { margin-top:14px;padding-top:12px }
-#hybQuickCounters b { font-size:18px }
-#hybQuickCounters .hyb-qc-item { padding:0 3px }
-#hybQuickCounters span { font-size:12px }
+#hybHeroTimeSub { margin-top:5px }
+#hybQuickCounters {
+  grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;
+  margin-top:14px;padding:0;border:0
+}
+#hybQuickCounters .hyb-qc-item:nth-child(n) {
+  grid-column:auto;align-items:flex-start;text-align:left;padding:10px 12px;
+  background:var(--card);border:1px solid var(--bd);border-radius:var(--radius-md)
+}
+#hybQuickCounters .hyb-qc-item:last-child:nth-child(odd) { grid-column:1/-1;flex-direction:row;align-items:center;gap:8px }
+#hybQuickCounters b { font-size:22px;line-height:1.1;margin:0 }
+#hybQuickCounters span { font-size:12px;line-height:1.3;margin-top:3px }
 .hyb-lists-sec-hdr { flex-wrap:wrap }
 .hyb-lists-sec-hdr h2,#profStrips h4.sec { font-size:20px }
-#hybListCardsRow { grid-template-columns:repeat(2,minmax(0,1fr));row-gap:18px }
+#hybListCardsRow { grid-template-columns:repeat(2,minmax(0,1fr));row-gap:10px }
+@media(max-width:380px) {
+  #hybListCardsRow { column-gap:8px }
+  #hybListCardsRow .hyb-lcard { grid-template-columns:36px minmax(0,1fr);padding:6px;column-gap:5px }
+}
 #anixTypeStatsGrid .anix-type-card { padding:12px;gap:8px }
 #profStrips .mini,#profStrips .mini img { width:82px }
 #profStrips .mini img { height:122px }

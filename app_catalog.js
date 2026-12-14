@@ -3198,6 +3198,47 @@ function aniOptions() {
   ].filter(([, list]) => list.length > 0);
 }
 
+// Нижние меню вне .modal и шторки фильтров имеют свои способы закрытия.
+function bindSheetDismiss(sheet, close) {
+  let start = null;
+  let dragging = false;
+  sheet.addEventListener('touchstart', e => {
+    start = null;
+    dragging = false;
+    if (window.innerWidth > 768 || e.touches.length !== 1 || e.target.closest('input, textarea, select, [contenteditable]')) return;
+    for (let node = e.target; node; node = node.parentElement) {
+      if (node.scrollTop > 0) return;
+      if (node === sheet) break;
+    }
+    start = e.touches[0];
+  }, { passive: true });
+  sheet.addEventListener('touchmove', e => {
+    if (!start) return;
+    if (e.touches.length !== 1) { start = null; return; }
+    const dy = e.touches[0].clientY - start.clientY;
+    const dx = Math.abs(e.touches[0].clientX - start.clientX);
+    if (Math.max(dx, Math.abs(dy)) < 8) return;
+    if (dy < dx * 1.4 || dy < 0) { start = null; return; }
+    dragging = true;
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+  sheet.addEventListener('touchend', e => {
+    if (start && dragging && e.changedTouches[0].clientY - start.clientY >= 72) close();
+    start = null;
+  }, { passive: true });
+  sheet.addEventListener('touchcancel', () => { start = null; }, { passive: true });
+}
+bindSheetDismiss($('cgModeSheet'), closeCgModeSheet);
+bindSheetDismiss($('qaFloatMenu'), closeQuickAddStatusMenu);
+function bindMenuDismiss(menu) {
+  const owner = menu.closest('.cat-dd-wrap') || menu;
+  bindSheetDismiss(menu, () => {
+    delete owner.dataset.pinned;
+    owner.classList.remove('open', 'hover-hold');
+  });
+}
+document.querySelectorAll('.cat-dd-menu, .pick-menu-pop, .toolbar-more-pop, .hyb-more-pop').forEach(bindMenuDismiss);
+
 // Выпадающие кнопки выбора категории и подкатегории в каталоге (с открытием при наведении и клике)
 function renderCatalogSubKindBar() {
   const bar = $('cgSubKindBar');
@@ -3246,6 +3287,7 @@ function renderCatalogSubKindBar() {
   });
 
   wrap.append(btn, menu);
+  bindMenuDismiss(menu);
   bar.append(wrap);
 
   // Дополнительный выпадающий фильтр подкатегорий (Вид аниме / Вид фильмов и сериалов / Вид манги) с открытием при наведении
@@ -3319,6 +3361,7 @@ function renderCatalogSubKindBar() {
       subMenu.append(optBtn);
     });
     subWrap.append(subBtn, subMenu);
+    bindMenuDismiss(subMenu);
     bar.append(subWrap);
   }
 }
@@ -5749,7 +5792,6 @@ function renderCatalogHeroSlider(itemsList) {
     const badges = el('div', 'cg-hero-badges');
     if (r.ongoing) badges.append(el('span', 'ong', 'ОНГОИНГ'));
     else if (r.upcoming) badges.append(el('span', 'anon-badge', 'АНОНС'));
-    else badges.append(el('span', 'chip', 'В тренде'));
     if (r.ext) badges.append(el('span', 'star', '★ ' + r.ext));
 
     const fmtStr = displayFormatLabel(r);
@@ -5757,11 +5799,9 @@ function renderCatalogHeroSlider(itemsList) {
       ? KirokuEngine.formatMiniCardMetaLine(r, fmtStr)
       : [r.year, fmtStr, (r.eps && r.category !== 'Фильм' && String(r.format || '').toUpperCase() !== 'MOVIE') ? (r.eps + (r.category === 'Манга' || r.category === 'Ранобэ' ? ' гл.' : ' эп.')) : ''].filter(Boolean).join(' • ');
     const sub = el('div', 'cg-hero-meta', metaLine);
-    const tgs = el('div', 'cg-hero-tags', (r.tags || []).slice(0, 3).join(', '));
-    const tEl = el('div', 'cg-hero-title', r.title);
-    const preview = el('button', 'hero-open', 'О тайтле →');
-    preview.type = 'button';
-    body.append(badges, tEl, sub, tgs, preview);
+    const tEl = el('button', 'cg-hero-title', r.title);
+    tEl.type = 'button';
+    body.append(tEl, sub, badges);
     card.append(bg, pImg, body);
     card.onclick = () => openFullTitlePage(r);
     track.append(card);
@@ -5770,10 +5810,16 @@ function renderCatalogHeroSlider(itemsList) {
 
 function moveCatalogSlide(track, direction) {
   if (!track?.clientWidth || !track.children.length) return;
-  const index = Math.round(track.scrollLeft / track.clientWidth);
-  const total = track.children.length;
-  const next = (index + direction + total) % total;
-  track.scrollTo({ left: next * track.clientWidth, behavior: 'smooth' });
+  const end = track.scrollWidth - track.clientWidth;
+  if (end <= 0 || track.children.length < 2) return;
+  // Координаты карточек учитывают зазоры и округление дробной ширины.
+  const start = track.children[0].offsetLeft;
+  const stops = Array.from(track.children, card => Math.min(end, card.offsetLeft - start));
+  const x = track.scrollLeft;
+  const next = direction > 0
+    ? stops.find(left => left > x + 1) ?? 0
+    : stops.reverse().find(left => left < x - 1) ?? end;
+  track.scrollTo({ left: next, behavior: 'smooth' });
 }
 $('cgHeroPrevBtn').onclick = () => moveCatalogSlide($('cgHeroTrack'), -1);
 $('cgHeroNextBtn').onclick = () => moveCatalogSlide($('cgHeroTrack'), 1);

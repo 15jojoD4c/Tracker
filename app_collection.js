@@ -2083,13 +2083,11 @@ const setSize = (v, showHint = false, persistToCloud = false) => {
   const sizeKey = numV <= 150 ? 'sm' : numV >= 240 ? 'lg' : 'md';
   document.documentElement.style.setProperty('--cw', numV + 'px');
   document.documentElement.dataset.gridSize = sizeKey;
-  document.querySelectorAll('#gridSizes button').forEach(opt => {
-    opt.setAttribute('aria-pressed', String(Number(opt.dataset.size) === numV));
-  });
+  $('gridSizes').value = String(numV);
   try { localStorage.setItem('cw', String(numV)); } catch (e) {}
   if (persistToCloud) {
     prof.cardSize = numV;
-    profSaveLocal();
+    profSaveLocal(true);
     uiSync();
   }
   if (showHint) {
@@ -2099,6 +2097,4 @@ const setSize = (v, showHint = false, persistToCloud = false) => {
   }
 };
 setSize(localStorage.getItem('cw') || 190);
-document.querySelectorAll('#gridSizes button').forEach(opt => {
-  opt.onclick = () => setSize(opt.dataset.size, true, true);
-});
+$('gridSizes').onchange = e => setSize(e.target.value, true, true);

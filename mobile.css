@@ -357,7 +357,7 @@ header {
   flex-shrink: 0;
 }
 
-#gridSizes button { width:28px;height:32px;padding:8px 6px }
+#gridSizes { height:38px;padding:0 4px;font-size:13px }
 #sectionName { font-size:12px;padding-left:9px }
 body:not([data-pview=profile]) #sectionName { display:none }
 
@@ -2133,25 +2133,6 @@ html[data-grid-size="sm"] .fr-count-badge {
 }
 .tmdb-diag-stat {
   white-space: normal;
-}
-
-/* B14: Адаптация настроек повторов и квоты на мобильных экранах */
-.pf-cloud-box {
-  padding: 10px;
-  gap: 8px;
-}
-.pf-cloud-box .row2 {
-  flex-direction: column;
-  gap: 8px;
-}
-.pf-cloud-footer {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-}
-.pf-cloud-footer .btn {
-  width: 100%;
-  min-height: 36px;
 }
 
 /* Разделение аниме и манги во франшизах на мобильном экране */

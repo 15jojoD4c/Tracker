@@ -2289,16 +2289,8 @@ html[data-theme=white] .pf-toggle-box:hover {
 /* Переключатель размера карточек */
 header .hdr-actions { flex:1;justify-content:flex-end;flex-wrap:nowrap }
 #sectionName { margin-right:auto;border-left:1px solid var(--bd);padding-left:16px;font:600 15px system-ui;color:var(--mu) }
-#gridSizes:not([hidden]) { display:flex;background:var(--inp);border-radius:var(--radius-md);gap:2px;padding:3px;border:1px solid var(--bd) }
-#gridSizes button {
-  display:grid;grid-template-columns:repeat(2,1fr);gap:2px;width:34px;height:32px;padding:8px;
-  color:var(--mu);background:none;border:0;border-radius:var(--radius-sm);cursor:pointer
-}
-#gridSizes [data-size="150"] { grid-template-columns:repeat(3,1fr) }
-#gridSizes [data-size="240"] { grid-template-columns:1fr }
-#gridSizes i { background:currentColor;border-radius:1px }
-#gridSizes button:hover { color:var(--tx) }
-#gridSizes button[aria-pressed=true] { color:var(--on);background:var(--ac) }
+#gridSizes { height:40px;cursor:pointer;color:var(--tx) }
+#gridSizes option { background:var(--card);color:var(--tx) }
 .data-btn-meta {
   font-size: 12px;
   line-height: 1.38;
@@ -3403,44 +3395,6 @@ html[data-theme=white] .tmdb-diag-tag.is-unofficial {
 html[data-theme=white] .tmdb-diag-stat.is-ok { color: #047857; }
 html[data-theme=white] .tmdb-diag-stat.is-warn { color: #b45309; }
 html[data-theme=white] .tmdb-diag-stat.is-err { color: #be123c; }
-
-/* B14: Блок настроек автоповторов и квоты облака */
-.pf-cloud-box {
-  background: var(--inp);
-  border: 1px solid var(--bd);
-  border-radius: var(--radius-md);
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.pf-cloud-box input:disabled,
-.pf-cloud-box select:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.pf-cloud-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 6px;
-  border-top: 1px solid var(--bd);
-}
-.pf-cloud-footer #pfCloudQuotaPreview {
-  margin: 0;
-  flex: 1;
-  min-width: 0;
-  line-height: 1.4;
-}
-.pf-cloud-footer .btn {
-  flex-shrink: 0;
-  padding: 6px 11px;
-  font-size: 12px;
-}
-html[data-theme=white] .pf-cloud-box {
-  background: #f8fafc;
-}
 
 /* Разделение аниме и манги во франшизах (вкладки и отдельные блоки) */
 .tp-fr-tabs {

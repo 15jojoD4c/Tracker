@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261326" as="script">
-<link rel="preload" href="./app_core.js?v=20261326" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261326" as="script">
-<link rel="preload" href="./app_collection.js?v=20261326" as="script">
-<link rel="preload" href="./app_modals.js?v=20261326" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261326" as="script">
-<link rel="preload" href="./app.js?v=20261326" as="script">
-<link rel="stylesheet" href="./style.css?v=20261326">
-<link rel="stylesheet" href="./mobile.css?v=20261326" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261327" as="script">
+<link rel="preload" href="./app_core.js?v=20261327" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261327" as="script">
+<link rel="preload" href="./app_collection.js?v=20261327" as="script">
+<link rel="preload" href="./app_modals.js?v=20261327" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261327" as="script">
+<link rel="preload" href="./app.js?v=20261327" as="script">
+<link rel="stylesheet" href="./style.css?v=20261327">
+<link rel="stylesheet" href="./mobile.css?v=20261327" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -702,20 +702,6 @@ body:not(.auth-checking) #bootScreen{display:none}
       <span class="fld-hint" id="pfBgAllHint">Если включить, выбранная выше обложка или градиент станут мягко затемнённым фоном на всех страницах.</span>
     </span>
   </label>
-  <div class="fs">Стиль и оформление</div>
-  <div class="row2">
-    <div class="fld">
-      <label for="pfCardStyle">Вид карточек</label>
-      <select id="pfCardStyle" aria-describedby="pfCardStyleHint"><option value="">Стандартный</option><option value="sharp">Строгие углы</option><option value="minimal">Минимализм (без подписей)</option></select>
-      <div class="fld-hint" id="pfCardStyleHint">Скруглённые карточки со всеми тегами, жанрами и твоими заметками.</div>
-    </div>
-    <div class="fld">
-      <label for="pfCustomColor">Свой цвет акцента</label>
-      <div class="row" style="flex-wrap:nowrap"><input type="color" id="pfCustomColor" value="#8b5cf6" aria-describedby="pfCustomColorHint" style="height:40px;padding:4px;cursor:pointer;flex:1"><button class="btn btn-s" id="pfColReset" type="button">Сбросить</button></div>
-      <div class="fld-hint" id="pfCustomColorHint">Перекрашивает кнопки и активные вкладки поверх палитры из «Оформления». «Сбросить» вернёт стандартный цвет.</div>
-    </div>
-  </div>
-
   <div class="fs" style="color:#fda4af">⚠ Управление аккаунтом</div>
   <div class="row" style="justify-content:space-between;background:rgba(225,29,72,.08);border:1px solid rgba(244,63,94,.28);padding:10px 12px;border-radius:var(--radius-md)">
     <span class="meta" style="margin:0;flex:1;color:#fecdd3">Полное удаление всех твоих тайтлов, профиля, комментариев и учётной записи</span>
@@ -797,10 +783,22 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Оформление сайта</h2><button class="btn btn-s" id="closeThemeModalBtn" aria-label="Закрыть" type="button">✕</button></div>
   <div class="fs">Цвет акцента</div>
   <div class="sw" id="accSw" title="Цвет оформления" style="padding:4px 0"></div>
-  <div class="fld-hint" style="margin-top:-6px">Цвет кнопок и выделений. Заменит свой оттенок из настроек профиля.</div>
+  <div class="fld">
+    <label for="pfCustomColor">Свой цвет акцента</label>
+    <div class="row" style="flex-wrap:nowrap">
+      <input type="color" id="pfCustomColor" value="#51d893" aria-describedby="pfCustomColorHint" style="height:42px;padding:4px;cursor:pointer;flex:1">
+      <button class="btn btn-s" id="pfColReset" type="button">Вернуть цвет палитры</button>
+    </div>
+    <div class="fld-hint" id="pfCustomColorHint">Цвет кнопок и выделений. Можно выбрать готовый оттенок выше или задать свой.</div>
+  </div>
   <div class="fs">Тема оформления</div>
   <div class="th" id="accTh" style="display:flex;flex-wrap:wrap;gap:6px"></div>
   <div class="fld-hint" id="accThHint" style="margin-top:-6px">Тёмная тема с мягкой глубиной и полупрозрачными панелями. Сохраняется в аккаунте.</div>
+  <div class="fld">
+    <label for="pfCardStyle">Вид карточек</label>
+    <select id="pfCardStyle" aria-describedby="pfCardStyleHint"><option value="">Стандартный</option><option value="sharp">Строгие углы</option><option value="minimal">Минимализм (без подписей)</option></select>
+    <div class="fld-hint" id="pfCardStyleHint">Скруглённые карточки со всеми тегами, жанрами и твоими заметками.</div>
+  </div>
   <div class="mb" style="justify-content:space-between;margin-top:12px">
     <button class="btn btn-s" id="accReset" type="button">↺ Сбросить оформление</button>
     <button class="btn" id="doneThemeModalBtn" type="button">Готово</button>
@@ -958,7 +956,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261326";
+const APP_VER = "20261327";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

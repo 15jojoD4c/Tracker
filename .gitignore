@@ -5,3 +5,5 @@ dist/
 .env.local
 Бэкап/
 bun.lock
+/firebase-debug.log
+/firestore-debug.log

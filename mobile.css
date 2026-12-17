@@ -402,6 +402,7 @@ body:not([data-pview=profile]) #sectionName { display:none }
   display: none !important;
 }
 
+#botnav[hidden] { display:none !important }
 #botnav {
   display: grid !important;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1809,6 +1810,12 @@ html[data-theme=white] .modal .mc::before {
   bottom: calc(66px + env(safe-area-inset-bottom)) !important;
   max-width: calc(100vw - 20px) !important;
 }
+
+.account-removal #toasts {
+  top: calc(48px + env(safe-area-inset-top));
+  bottom: auto !important;
+}
+.account-removal #dlgModal input { font-size: 16px; }
 
 /* Плавающая кнопка «Наверх ↑» над нижней навигацией */
 .scroll-top-btn {

@@ -4490,6 +4490,7 @@
 
   function buildTmdbPosterMirrorUrls(rawUrl, preferredHost = '') {
     const s = String(rawUrl || '').trim();
+    if (!isPublicCatalogPoster(s)) return [];
     const imgPath = extractTmdbImagePath(s);
     if (!imgPath) return [];
     const canonical = 'https://image.tmdb.org' + imgPath;
@@ -5675,6 +5676,9 @@
       'schemaMigratedV4_' + effUid,
       'lastBackup_' + effUid,
       'lastBackupCount_' + effUid,
+      'draft_' + effUid,
+      'rndSeen_' + effUid,
+      'hiddenNowWatchingId_' + effUid,
       'verifiedBackup_' + effUid,
       'weeklyAutoBackupMeta_' + effUid,
       'weeklyAutoDownloadOpt_' + effUid,
@@ -5693,8 +5697,8 @@
       'weeklyAutoBackups_' + effUid
     ];
     if (effUid === 'local_user') {
-      localStorageKeys.push('localItems', 'localItems_meta', 'offlineItemsCache');
-      idbKeys.push('localItems', 'localItems_meta');
+      localStorageKeys.push('localItems', 'localItems_meta', 'offlineItemsCache', 'prof');
+      idbKeys.push('localItems', 'localItems_meta', 'prof');
     }
     return { localStorageKeys, idbKeys };
   }
@@ -10155,11 +10159,26 @@
     };
   }
 
+  // На зеркала можно передавать только открытые картинки каталогов.
+  // Например, ссылка Firebase с токеном даёт доступ к личному файлу.
+  function isPublicCatalogPoster(rawUrl) {
+    const raw = String(rawUrl || '').trim();
+    if (!/^(https?:)?\/\//i.test(raw)) return false;
+    try {
+      const url = new URL(raw, 'https://image.tmdb.org/');
+      if (url.username || url.password || url.port || url.hash || (url.search && !/^\?[0-9]+$/.test(url.search))) return false;
+      const host = url.hostname;
+      if (host === 'image.tmdb.org' || TMDB_IMAGE_MIRROR_HOSTS.includes(host)) return url.pathname.startsWith('/t/p/');
+      return /^(?:(?:desu\.)?shikimori\.(?:one|io|me|org)|uploads\.mangadex\.org|cdn\.myanimelist\.net|s[0-9]*\.anilist\.co|media\.kitsu\.(?:io|app)|static\.tvmaze\.com|[a-z0-9-]+\.mzstatic\.com)$/.test(host);
+    } catch (e) { return false; }
+  }
+
   function buildProxyFallbackPosterUrl(rawUrl, opts = {}) {
     const s = String(rawUrl || '').trim();
     if (!s || s.startsWith('data:image/')) return s;
     const url = s.startsWith('//') ? ('https:' + s) : s;
     if (!/^https?:\/\//i.test(url)) return '';
+    if (!isPublicCatalogPoster(url)) return url;
     const wsrvBlocked = Boolean(opts.wsrvBlocked);
     const preferredTmdbHost = String(opts.preferredTmdbHost || '').trim().toLowerCase();
 
@@ -10727,9 +10746,9 @@
       keepBrowserCopyHint = 'Перед объединением снимок также сохранится в страховочный кэш браузера.';
     } else if (opKey === 'account_delete') {
       filePrefix = 'Kirokucho_PreAccountDelete';
-      title = 'Страховочный снимок перед удалением аккаунта (.json)';
-      reason = 'После удаления профиля данные в облаке и браузере сотрутся навсегда.';
-      keepBrowserCopyHint = 'После удаления локальный кэш тоже очистится — скачай файл сейчас, если коллекция нужна.';
+      title = 'Копия перед удалением';
+      reason = 'Скачай JSON сейчас и проверь файл в загрузках.';
+      keepBrowserCopyHint = 'В копию попадут данные, доступные в этом браузере.';
     }
 
     const available = opKey === 'account_delete'
@@ -11071,87 +11090,119 @@
     }
   }
 
-  function collectWipeTargetDocIds(opts) {
-    const {
-      uid = '',
-      chunkCount = 0,
-      chunkPrefix = '',
-      queriedDocIds = [],
-      localItems = []
-    } = opts || {};
-    const targetUid = String(uid || '').trim();
-    if (!targetUid) return [];
-    const docIds = new Set(['prof_' + targetUid, 'prof_rucache_' + targetUid]);
-    const maxChunks = Math.max(Number(chunkCount) || 0, 6);
-    const activePrefix = chunkPrefix ? normalizeChunkPrefixForUid(targetUid, chunkPrefix) : '';
-    for (let i = 0; i < maxChunks; i++) {
-      docIds.add(`prof_col_${targetUid}_${i}`);
-      if (activePrefix) docIds.add(`${activePrefix}${i}`);
-    }
-    for (const qId of (Array.isArray(queriedDocIds) ? queriedDocIds : [])) {
-      if (qId) docIds.add(String(qId));
-    }
-    for (const it of (Array.isArray(localItems) ? localItems : [])) {
-      if (!it) continue;
-      if (it._docId) docIds.add(String(it._docId));
-      if (it.id !== undefined && it.id !== null) docIds.add(`${targetUid}_${it.id}`);
-    }
-    return [...docIds].filter(Boolean);
+  function wipeError(code, message) {
+    return Object.assign(new Error(message), { code });
   }
 
-  async function executeStrictCloudWipe(opts) {
-    const {
-      uid = '',
-      chunkCount = 0,
-      chunkPrefix = '',
-      localItems = [],
-      queryOwnServerDocs,
-      deleteDocIdsInBatches
-    } = opts || {};
-    if (!uid) throw new Error('Не указан uid для очистки облака');
-    if (typeof queryOwnServerDocs !== 'function' || typeof deleteDocIdsInBatches !== 'function') {
-      throw new Error('executeStrictCloudWipe requires queryOwnServerDocs and deleteDocIdsInBatches');
-    }
+  // Кандидаты для чтения старого формата. Одного имени недостаточно для удаления.
+  function isLegacyOwnerDocId(uid, id) {
+    if (!uid || typeof id !== 'string') return false;
+    const prefix = 'prof_col_' + uid + '_';
+    return id === 'prof_' + uid || id === 'prof_rucache_' + uid ||
+      (id.startsWith(prefix) && /^(r[0-9]+_)?[0-9]+$/.test(id.slice(prefix.length))) ||
+      (id.startsWith(uid + '_') && /^[0-9]+$/.test(id.slice(uid.length + 1)));
+  }
 
+  function collectLegacyWipeCandidates(uid, profile, localItems) {
+    const ids = new Set(['prof_' + uid, 'prof_rucache_' + uid]);
+    if (profile) {
+      const count = Number(profile.colChunkCount || 0);
+      if (!Number.isInteger(count) || count < 0 || count > 500) throw wipeError('incomplete-wipe', 'Неизвестный формат коллекции.');
+      for (let i = 0; i < count; i++) {
+        const id = (profile.colChunkPrefix || 'prof_col_' + uid + '_') + i;
+        if (!isLegacyOwnerDocId(uid, id)) throw wipeError('incomplete-wipe', 'Нельзя проверить владельца части коллекции.');
+        ids.add(id);
+        ids.add('prof_col_' + uid + '_' + i);
+      }
+    }
+    for (const it of localItems || []) {
+      if (isLegacyOwnerDocId(uid, it?._docId)) ids.add(it._docId);
+    }
+    return [...ids];
+  }
+
+  function collectWipeTargetDocIds({ uid, queriedDocIds }) {
+    if (!uid || !Array.isArray(queriedDocIds) ||
+        queriedDocIds.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_.:\-]{1,200}$/.test(id) ||
+          (id.startsWith('prof_') && !isLegacyOwnerDocId(uid, id)))) {
+      throw wipeError('incomplete-wipe', 'Нельзя проверить список документов.');
+    }
+    // Профиль содержит ссылки на старые части. Оставляем его до последнего пакета.
+    const ids = new Set(queriedDocIds);
+    const profileId = 'prof_' + uid;
+    if (ids.delete(profileId)) ids.add(profileId);
+    return [...ids];
+  }
+
+  async function executeStrictCloudWipe({ uid, queryOwnServerDocs, deleteDocIdsInBatches, beforeDelete }) {
+    if (!uid || typeof queryOwnServerDocs !== 'function' || typeof deleteDocIdsInBatches !== 'function') {
+      throw wipeError('unavailable', 'Не удалось подготовить проверку облака.');
+    }
     const readVerified = async () => {
       const res = await queryOwnServerDocs();
-      if (!res || res.fromCache) {
-        const cacheErr = /** @type {Error & { code?: string }} */ (new Error('Не удалось получить актуальный ответ сервера Firestore для проверки документов.'));
-        cacheErr.code = 'unavailable';
-        throw cacheErr;
+      if (res?.fromCache !== false || res.hasPendingWrites || !Array.isArray(res.docIds)) {
+        throw wipeError('unavailable', 'Нет подтверждённого ответа сервера.');
       }
-      return Array.isArray(res.docIds) ? [...new Set(res.docIds.filter(Boolean).map(String))] : [];
+      return collectWipeTargetDocIds({ uid, queriedDocIds: res.docIds });
     };
-
-    const initialServerIds = await readVerified();
-    const allIds = collectWipeTargetDocIds({
-      uid,
-      chunkCount,
-      chunkPrefix,
-      queriedDocIds: initialServerIds,
-      localItems
-    });
-    if (allIds.length) {
-      await deleteDocIdsInBatches(allIds);
-    }
-
-    let remainingIds = await readVerified();
-    if (remainingIds.length) {
-      await deleteDocIdsInBatches(remainingIds);
-      remainingIds = await readVerified();
-      if (remainingIds.length) {
-        const leftoverErr = /** @type {Error & { code?: string }} */ (new Error(`В облаке остались неудалённые документы (${remainingIds.length} шт.). Удаление аккаунта прервано.`));
-        leftoverErr.code = 'incomplete-wipe';
-        throw leftoverErr;
+    let ids = await readVerified();
+    if (beforeDelete) await beforeDelete();
+    let deletedCount = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      if (ids.length) {
+        await deleteDocIdsInBatches(ids);
+        deletedCount += ids.length;
       }
+      ids = await readVerified();
+      if (!ids.length) return { deletedCount, verifiedEmpty: true };
     }
-
-    return {
-      deletedCount: allIds.length,
-      verifiedEmpty: true
-    };
+    throw wipeError('incomplete-wipe', 'Не удалось подтвердить очистку всех документов.');
   }
 
+  // На каждой странице проверяем весь ответ. Сбой на последней странице
+  // не должен превращаться в разрешение стереть первую.
+  async function readAllStoragePaths(uid, bucket, fetchPage) {
+    if (!uid || !bucket) throw wipeError('storage-unavailable', 'Хранилище не настроено.');
+    const paths = new Set();
+    const seen = new Set();
+    let token = '';
+    do {
+      seen.add(token);
+      const data = await fetchPage(token);
+      if (!data || typeof data !== 'object' || Array.isArray(data) || data.error ||
+          (data.items !== undefined && !Array.isArray(data.items)) ||
+          (data.prefixes !== undefined && (!Array.isArray(data.prefixes) || data.prefixes.length)) ||
+          (data.nextPageToken !== undefined && typeof data.nextPageToken !== 'string')) {
+        throw wipeError('storage-unavailable', 'Не удалось прочитать список файлов.');
+      }
+      for (const entry of data.items || []) {
+        const name = entry?.name;
+        if (typeof name !== 'string' || !name.startsWith('users/' + uid + '/') ||
+            (entry.bucket && entry.bucket !== bucket) || name.split('/').some(s => !s || s === '.' || s === '..')) {
+          throw wipeError('storage-unavailable', 'Не удалось проверить владельца файла.');
+        }
+        paths.add(name);
+      }
+      token = data.nextPageToken || '';
+      if (token && seen.has(token)) throw wipeError('storage-unavailable', 'Неполный список файлов.');
+    } while (token);
+    return [...paths];
+  }
+
+  async function clearStorageAndVerify({ list, remove }) {
+    const paths = await list();
+    let deleted = 0;
+    // Если один запрос не прошёл, дожидаемся уже начатых, новых не запускаем.
+    for (let i = 0; i < paths.length; i += 6) {
+      const group = await Promise.allSettled(paths.slice(i, i + 6).map(path => remove(path)));
+      deleted += group.filter(r => r.status === 'fulfilled' && r.value === true).length;
+      if (deleted !== i + group.length) {
+        throw wipeError('storage-incomplete', 'Не удалось удалить все изображения.');
+      }
+    }
+    if ((await list()).length) throw wipeError('storage-incomplete', 'В хранилище ещё есть файлы.');
+    return deleted;
+  }
 
   function pickHigherPriorityMergedStatus(statusA, statusB) {
     const rank = st => {
@@ -12389,6 +12440,7 @@
     resolveFavCharacterSourceTarget,
     resolveFranchiseScopeInfo,
     createHostCircuitBreaker,
+    isPublicCatalogPoster,
     buildProxyFallbackPosterUrl,
     pruneRuCacheEntries,
     compactLocalStorageQuotaGuard,
@@ -12408,8 +12460,12 @@
     planPostWriteDeleteDocIds,
     filterPendingDeletesAgainstActiveItems,
     executeReplaceAllWriteBeforeDelete,
+    isLegacyOwnerDocId,
+    collectLegacyWipeCandidates,
     collectWipeTargetDocIds,
     executeStrictCloudWipe,
+    readAllStoragePaths,
+    clearStorageAndVerify,
     pickHigherPriorityMergedStatus,
     stripEditionSuffixesForSearch,
     extractNumberedMovieQueryInfo,

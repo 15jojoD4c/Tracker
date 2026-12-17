@@ -1455,16 +1455,105 @@ function pfDraw() {
   [...$('pfGrad').children].forEach((b, k) => b.classList.toggle('on', pf.coverColor === k + 1 && !pf.cover));
   pfSyncHints();
 }
+
+// ---------- ОБРАБОТЧИКИ АВТОРИЗАЦИИ ----------
+$('localModeBtn').onclick = () => startLocalMode('Включён локальный режим');
+
+function canUseAccountService() {
+  if (navigator.onLine && !window.__FIREBASE_OFFLINE_FALLBACK) return true;
+  toast('Служба входа недоступна. Проверь соединение и повтори попытку или открой локальный режим.', true);
+  return false;
+}
+
+$('loginBtn').onclick = async () => {
+  if (!canUseAccountService()) return;
+  try { localStorage.removeItem('useLocalMode'); } catch (e) {}
+  if (location.protocol === 'file:') {
+    return toast('На file:// вход через Google блокируется браузером. Используй вход по Почте и Паролю или открой сайт по HTTPS.', true);
+  }
+  const freshProvider = new GoogleAuthProvider();
+  freshProvider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    await signInWithPopup(auth, freshProvider);
+  } catch (e) {
+    if (['auth/popup-blocked', 'auth/operation-not-supported-in-this-environment'].includes(e.code)) {
+      return signInWithRedirect(auth, freshProvider);
+    }
+    if (e.code === 'auth/unauthorized-domain') {
+      return startLocalMode('Домен не добавлен в список разрешённых в Firebase Console (' + location.hostname + '). Включён локальный режим.');
+    }
+    if (!['auth/popup-closed-by-user', 'auth/cancelled-popup-request'].includes(e.code)) {
+      toast('Ошибка входа Google: ' + e.message, true);
+    }
+  }
+};
+
+async function handleEmailPasswordAuth(isRegister) {
+  if (!canUseAccountService()) return;
+  const email = ($('emailAuthInput')?.value || '').trim();
+  const pass = String($('passAuthInput')?.value ?? '');
+  if (!email || !email.includes('@')) return toast('Введи корректный адрес электронной почты', true);
+  if (!pass || pass.length < 6) return toast('Пароль должен содержать минимум 6 символов', true);
+  try { localStorage.removeItem('useLocalMode'); } catch (e) {}
+  try {
+    if (isRegister) {
+      const cred = await createUserWithEmailAndPassword(auth, email, pass);
+      if (cred.user && !cred.user.emailVerified) {
+        try {
+          await sendEmailVerification(cred.user);
+          toast('Аккаунт создан. Проверь письмо для подтверждения адреса.');
+        } catch (e) { toast('Аккаунт создан, но письмо отправить не удалось. Повтори отправку при следующем входе.', true); }
+      } else {
+        toast('Аккаунт успешно создан! Добро пожаловать.');
+      }
+    } else {
+      const cred = await signInWithEmailAndPassword(auth, email, pass);
+      if (cred.user && !cred.user.emailVerified) {
+        toast('Вход выполнен. Почта ещё не подтверждена.', false, {
+          label: 'Отправить письмо',
+          fn: () => sendEmailVerification(cred.user).then(() => toast('Письмо для подтверждения отправлено на ' + email)).catch(err => toast('Ошибка: ' + err.message, true))
+        });
+      } else {
+        toast('Вход выполнен!');
+      }
+    }
+  } catch (e) {
+    const code = e.code || '';
+    if (code === 'auth/email-already-in-use') toast('Эта почта уже зарегистрирована! Если ты раньше входил через Google, войди через Google и привяжи пароль в «Настройках профиля», либо нажми «Забыли пароль? Сбросить на почту».', true);
+    else if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') toast('Неверная почта или пароль. Если ты раньше входил через Google с этой почтой — войди через Google и задай пароль в «Настройках профиля» (или нажми «Забыли пароль?»).', true);
+    else if (code === 'auth/weak-password') toast('Слишком простой пароль — укажи минимум 6 символов.', true);
+    else toast('Ошибка авторизации: ' + e.message, true);
+  }
+}
+
+$('emailLoginBtn').onclick = () => handleEmailPasswordAuth(false);
+$('emailRegBtn').onclick = () => handleEmailPasswordAuth(true);
+$('passAuthInput').onkeydown = e => { if (e.key === 'Enter') handleEmailPasswordAuth(false); };
+
+$('emailResetBtn').onclick = async () => {
+  if (!canUseAccountService()) return;
+  const email = ($('emailAuthInput')?.value || '').trim();
+  if (!email || !email.includes('@')) return toast('Сначала введи свою почту в поле Email выше.', true);
+  try {
+    await sendPasswordResetEmail(auth, email);
+    toast('Если этот адрес зарегистрирован, на него придёт письмо для сброса пароля.');
+  } catch (e) {
+    toast('Не удалось запросить сброс пароля. Проверь адрес и соединение.', true);
+  }
+};
+
 function renderAuthProvidersInProfileModal() {
   const box = $('pfAuthProvidersBox');
   const sec = $('pfAuthProvidersSection');
   if (!box || !sec) return;
   box.replaceChildren();
   const curUser = auth.currentUser;
-  if (!user || user.isLocal || !curUser) {
+  if (!user || user.isLocal || !curUser || user.uid !== curUser.uid) {
     sec.style.display = 'none';
     return;
   }
+  const ownsSession = captureCloudOwner(curUser.uid);
+  const current = () => auth.currentUser === curUser && ownsSession();
   sec.style.display = 'flex';
   const providers = (curUser.providerData || []).map(p => p.providerId);
   const hasGoogle = providers.includes('google.com');
@@ -1486,7 +1575,9 @@ function renderAuthProvidersInProfileModal() {
       try {
         const freshProvider = new GoogleAuthProvider();
         freshProvider.setCustomParameters({ prompt: 'select_account' });
-        await linkWithPopup(auth.currentUser, freshProvider);
+        if (!current() || !canUseAccountService()) return;
+        await linkWithPopup(curUser, freshProvider);
+        if (!current()) return;
         toast('Вход через Google успешно привязан к твоему аккаунту!');
         renderAuthProvidersInProfileModal();
       } catch (e) {
@@ -1541,16 +1632,21 @@ function renderAuthProvidersInProfileModal() {
     savePassBtn.disabled = true;
     try {
       if (hasPassword) {
-        await updatePassword(auth.currentUser, newPass);
-        toast('Пароль успешно обновлён! Теперь можно входить и через Google, и по почте с паролем.');
+        if (!current() || !canUseAccountService()) return;
+        await updatePassword(curUser, newPass);
+        if (!current()) return;
+        toast('Пароль обновлён.');
       } else {
         const cred = EmailAuthProvider.credential(targetEmail, newPass);
-        await linkWithCredential(auth.currentUser, cred);
+        if (!current() || !canUseAccountService()) return;
+        await linkWithCredential(curUser, cred);
+        if (!current()) return;
         toast('Вход по почте и паролю привязан! Теперь оба способа ведут в этот аккаунт.');
       }
       passInp.value = '';
       renderAuthProvidersInProfileModal();
     } catch (e) {
+      if (!current()) return;
       if (e.code === 'auth/requires-recent-login') {
         toast('Для безопасности перезайди в аккаунт и сразу задай пароль.', true);
       } else if (e.code === 'auth/provider-already-linked') {
@@ -1638,7 +1734,9 @@ function renderAuthProvidersInProfileModal() {
               try {
                 const prov = new GoogleAuthProvider();
                 prov.setCustomParameters({ prompt: 'select_account', login_hint: emailStr });
-                await reauthenticateWithPopup(auth.currentUser, prov);
+                if (!current() || !canUseAccountService()) return;
+                await reauthenticateWithPopup(curUser, prov);
+                if (!current()) return;
                 googleDone = true;
                 gReBtn.textContent = '✓ Подтверждено через Google';
                 gReBtn.disabled = true;
@@ -1656,7 +1754,7 @@ function renderAuthProvidersInProfileModal() {
           pass: String(passInputEl?.value ?? ''),
           googleDone
         }));
-        if (!confirmed) return;
+        if (!confirmed || !current()) return;
         if (confirmed.googleDone) {
           reauthed = true;
         } else {
@@ -1666,13 +1764,17 @@ function renderAuthProvidersInProfileModal() {
             return toast('Введи текущий пароль для подтверждения', true);
           }
           const cred = EmailAuthProvider.credential(emailStr, confirmed.pass);
-          await reauthenticateWithCredential(auth.currentUser, cred);
+          if (!current() || !canUseAccountService()) return;
+          await reauthenticateWithCredential(curUser, cred);
+          if (!current()) return;
           reauthed = true;
         }
       } else if (hasGoogle) {
         const prov = new GoogleAuthProvider();
         prov.setCustomParameters({ prompt: 'select_account', login_hint: emailStr || undefined });
-        await reauthenticateWithPopup(auth.currentUser, prov);
+        if (!current() || !canUseAccountService()) return;
+        await reauthenticateWithPopup(curUser, prov);
+        if (!current()) return;
         reauthed = true;
       }
 
@@ -1683,7 +1785,9 @@ function renderAuthProvidersInProfileModal() {
       if (typeof verifyBeforeUpdateEmail !== 'function') {
         throw new Error('Функция подтверждения почты недоступна в офлайн-режиме');
       }
-      await verifyBeforeUpdateEmail(auth.currentUser, nextEmail);
+      if (!current() || !canUseAccountService()) return;
+      await verifyBeforeUpdateEmail(curUser, nextEmail);
+      if (!current()) return;
       newEmailInp.value = '';
       eHint.className = 'auth-email-change-hint ok';
       eHint.textContent = `✓ Письмо со ссылкой подтверждения отправлено на ${nextEmail}. Перейди по ссылке из письма (проверь также папку «Спам»), после чего перезайди или обнови страницу — новой почтой станет ${nextEmail}, а старая перестанет работать.`;
@@ -1719,6 +1823,11 @@ function renderAuthProvidersInProfileModal() {
 
 function pfOpen() {
   pf = {...prof};
+  $('deleteMyAccountBtn').textContent = user?.isLocal ? 'Удалить локальный профиль' : 'Удалить аккаунт';
+  const hint = document.querySelector('.removal-hint');
+  if (hint) hint.textContent = user?.isLocal
+    ? 'Удаление локальной коллекции и её копий в этом браузере.'
+    : 'Удаление коллекции, профиля и учётной записи. Перед этим можно скачать копию.';
   if ($('pfAuthInfoBanner')) {
     const mailTxt = user && user.email ? `Аккаунт: ${user.email} (единая коллекция для всех привязанных способов входа)` : 'Локальный режим (без облачной синхронизации)';
     $('pfAuthInfoBanner').textContent = `🔐 ${mailTxt}`;
@@ -2470,24 +2579,40 @@ function openAdd(item) {
 
 // ИСПРАВЛЕНИЕ ОШИБКИ №4: Черновик теперь сохраняет и восстанавливает ссылку на постер (posterValue)!
 const DF = Object.keys(LBL).concat('inputExtSrc');
-const draftClear = () => { try { localStorage.removeItem('draft'); } catch (e) {} };
+function draftClear() {
+  if (!user || !isCurrentStorageSession()) return;
+  try { localStorage.removeItem(getUidStorageKey('draft')); } catch (e) {}
+}
 function draftSave() {
-  if ($('editId').value) return;
+  if (!user || !loaded || !isCurrentStorageSession() || $('editId').value) return;
   const d = {};
   DF.forEach(k => { if ($(k)) { const v = $(k).value; if (v && v.length < 3000) d[k] = v; } });
   if (posterValue && !posterValue.startsWith('data:') && posterValue.length < 4000) d._posterValue = posterValue;
   if (!d.inputTitle) return;
-  try { localStorage.setItem('draft', JSON.stringify(d)); } catch (e) {}
+  try { localStorage.setItem(getUidStorageKey('draft'), JSON.stringify(d)); } catch (e) {}
 }
 function draftRestore() {
+  if (!user || !isCurrentStorageSession()) return;
   let d = null;
-  try { d = JSON.parse(localStorage.getItem('draft') || 'null'); } catch (e) {}
+  try {
+    const key = getUidStorageKey('draft');
+    d = JSON.parse(localStorage.getItem(key) || 'null');
+    if (!d) {
+      // Не показываем общий черновик, если определить его владельца невозможно.
+      const legacy = JSON.parse(localStorage.getItem('draft') || 'null');
+      if (legacy?.userId === user.uid && legacy.inputTitle) {
+        d = legacy;
+        localStorage.setItem(key, JSON.stringify(d));
+        localStorage.removeItem('draft');
+      }
+    }
+  } catch (e) {}
   if (!d || !d.inputTitle) return;
   DF.forEach(k => { if (k !== 'inputExtSrcSelect' && d[k] != null && $(k)) $(k).value = d[k]; });
   syncExtSrcSelectFromValue($('inputExtSrc')?.value || '');
   if (d._posterValue) setPoster(d._posterValue);
   starPaint(); catFields(); pvDraw();
-  toast('Восстановил несохранённый черновик (включая постер)', false, {label: 'Очистить', fn: () => { draftClear(); openAdd(null); }});
+  toast(d._posterValue ? 'Черновик и ссылка на постер восстановлены' : 'Черновик восстановлен', false, {label: 'Очистить', fn: () => { draftClear(); openAdd(null); }});
 }
 $('addModal').addEventListener('input', draftSave);
 $('addModal').addEventListener('change', draftSave);
@@ -2785,6 +2910,52 @@ function renderCollapsibleAltTitlesUI(titleEl, panelEl, item, mediaMeta = null, 
   return entries;
 }
 
+let _logoutFlowInFlight = false;
+$('logoutBtn').onclick = async () => {
+  if (_logoutFlowInFlight) return;
+  _logoutFlowInFlight = true;
+  try {
+    const targetUid = (user && user.uid) ? String(user.uid) : '';
+    const isLocalUser = Boolean(!user || user.isLocal);
+    const pendingCounts = (!isLocalUser && typeof getUnsyncedPendingCounts === 'function')
+      ? getUnsyncedPendingCounts({ fresh: true })
+      : { dirtyItems: 0, pendingDeletes: 0, dirtyProf: false, dirtyChunks: false, total: 0 };
+    const hasPendingTimers = Boolean(
+      _localItemsDirty
+      || _saveLocalItemsTimer
+      || uiT
+      || _chunkSyncTimer
+      || _colRevBumpTimer
+    );
+    const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateLogoutPreFlightPlan === 'function')
+      ? KirokuEngine.evaluateLogoutPreFlightPlan({
+          hasUser: Boolean(user),
+          isLocalUser,
+          pendingTotal: pendingCounts.total,
+          dirtyItems: pendingCounts.dirtyItems,
+          pendingDeletes: pendingCounts.pendingDeletes,
+          dirtyProf: pendingCounts.dirtyProf,
+          dirtyChunks: pendingCounts.dirtyChunks,
+          hasPendingTimers,
+          isOnline: navigator.onLine,
+          isCloudBlocked: Boolean(typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()),
+          itemCount: items.length
+        })
+      : { mode: pendingCounts.total > 0 ? 'cloud_pending' : (isLocalUser ? 'local_confirm' : 'cloud_clean'), needsPrompt: Boolean(user) };
+
+    if (!plan.needsPrompt || plan.mode === 'none') {
+      await performAccountLogoutCleanup({ wipeLocal: false, targetUid });
+      return;
+    }
+
+    const choice = await showLogoutPreFlightDialog(plan, pendingCounts);
+    if (!choice || user?.uid !== targetUid) return;
+    await performAccountLogoutCleanup({ wipeLocal: Boolean(choice.wipeLocal), targetUid });
+  } finally {
+    _logoutFlowInFlight = false;
+  }
+};
+
 function showLogoutPreFlightDialog(plan, pendingCounts) {
   return new Promise(resolve => {
     if (dlgDone) dlgDone(null);
@@ -2818,8 +2989,8 @@ function showLogoutPreFlightDialog(plan, pendingCounts) {
     wipeChk.id = 'logoutWipeLocalChk';
     wipeChk.style.cssText = 'margin:2px 0 0;flex-shrink:0;width:16px;height:16px';
     const wipeText = el('span', null, plan.mode === 'local_confirm'
-      ? 'Стереть локальную коллекцию и настройки на этом устройстве'
-      : 'Стереть локальный кэш этого аккаунта на данном устройстве (для общего ПК/телефона)');
+      ? 'Стереть коллекцию, профиль, черновик и снимки в этом браузере. Другие вкладки с этой коллекцией закроют её.'
+      : 'Стереть копии этого профиля, черновик и снимки в браузере. Коллекция в облаке останется.');
     wipeText.style.cssText = 'flex:1;min-width:0';
     wipeWrap.append(wipeChk, wipeText);
 
@@ -2839,7 +3010,7 @@ function showLogoutPreFlightDialog(plan, pendingCounts) {
           window.exportData();
           statusBox.style.display = 'block';
           statusBox.style.color = 'var(--ok, #4ade80)';
-          statusBox.textContent = '✓ Резервная копия (.json) скачана.';
+          statusBox.textContent = 'Проверь, что файл JSON появился в загрузках, прежде чем стирать данные.';
         } catch (e) {}
       };
       extraRow.append(backupBtn);
@@ -2930,9 +3101,13 @@ function showLogoutPreFlightDialog(plan, pendingCounts) {
       okBtn.onclick = () => done({ wipeLocal: wipeChk.checked });
     } else {
       titleEl.textContent = 'Выход из аккаунта';
-      textEl.textContent = 'Все изменения синхронизированы с облаком.\nЕсли ты на общем устройстве, отметь очистку локального кэша ниже.';
+      const offline = !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK;
+      textEl.textContent = (offline
+        ? 'Сейчас нет связи с облаком. Перед очисткой скачай JSON. Для завершения выхода открой сайт при доступной сети.'
+        : 'В очереди на этом устройстве нет неотправленных изменений.') +
+        '\nНа общем устройстве отметь очистку данных в браузере.';
       const syncBtnLook = () => {
-        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть кэш' : 'Выйти';
+        okBtn.textContent = wipeChk.checked ? 'Выйти и стереть копии' : 'Выйти';
         okBtn.className = wipeChk.checked ? 'btn btn-d' : 'btn';
       };
       wipeChk.onchange = syncBtnLook;

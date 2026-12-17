@@ -724,3 +724,125 @@ test('Изменения соседней вкладки до открытия �
     assert.equal(s.items[0].id, film.id);
   }
 });
+
+test('При недоступном Firebase вход и сброс пароля не имитируют успешный ответ', async () => {
+  const ui = read('app_modals.js');
+  const handlers = ui.slice(ui.indexOf('function canUseAccountService()'), ui.indexOf('function renderAuthProvidersInProfileModal()'));
+  for (const online of [true, false]) {
+    const fields: Record<string, any> = { emailAuthInput: { value: 'demo@example.invalid' }, passAuthInput: { value: 'password' } };
+    const get = (id: string) => fields[id] ||= {};
+    const messages: string[] = [];
+    let requests = 0;
+    const call = () => { requests++; };
+    vm.runInNewContext(handlers, {
+      $: get, navigator: { onLine: online }, window: { __FIREBASE_OFFLINE_FALLBACK: online },
+      toast: (message: string) => messages.push(message), auth: {}, sendPasswordResetEmail: call,
+      createUserWithEmailAndPassword: call, signInWithEmailAndPassword: call, signInWithPopup: call
+    });
+    for (const button of ['loginBtn', 'emailLoginBtn', 'emailRegBtn', 'emailResetBtn']) await get(button).onclick();
+    assert.equal(requests, 0);
+    assert.equal(messages.length, 4);
+    assert.ok(messages.every(msg => msg.includes('недоступна')));
+  }
+});
+
+test('До входа скрыты и коллекция, и нижнее меню. После выхода оба снова скрыты', () => {
+  const fields: Record<string, any> = {};
+  const get = (id: string) => fields[id] ||= { style: {} };
+  const code = read('app_cloud.js').match(/function showSessionScreen\([\s\S]*?\n}/)![0];
+  const show = vm.runInNewContext(code + '\nshowSessionScreen', { $: get });
+  assert.match(html, /<nav[^>]+id="botnav"[^>]+hidden/);
+  for (const active of [false, true, false]) {
+    show(active);
+    assert.equal(fields.botnav.hidden, !active);
+    assert.equal(fields.appScreen.style.display, active ? 'block' : 'none');
+    assert.equal(fields.authScreen.style.display, active ? 'none' : 'flex');
+  }
+});
+
+test('Другая вкладка не может возобновить синхронизацию во время удаления даже из открытого подтверждения', async () => {
+  const source = read('app.js');
+  const actions = source.slice(source.indexOf('async function withAccountRemovalLock('),
+    source.indexOf('async function confirmAccountIdentity('));
+  const fields: Record<string, any> = {};
+  const get = (id: string) => fields[id] ||= {};
+  let busy = true, stage = 'files', resumed = 0, visible = false;
+  let release!: () => void;
+  const locks = {
+    async request(name: string, opts: any, callback: (lock: object | null) => any) {
+      assert.equal(name, 'deleteAccount_owner');
+      if (opts.ifAvailable) return callback(busy ? null : {});
+      assert.equal(opts.mode, 'shared');
+      if (busy) await new Promise<void>(resolve => { release = resolve; });
+      return callback({});
+    }
+  };
+  const recover = vm.runInNewContext(actions + '\nshowRemovalRecovery', {
+    $: get, user: { uid: 'owner' }, items: [{}], _cloudSessionToken: 1, removalBusy: false,
+    isAccountDeletionInProgress: () => true, navigator: { locks }, toast() {},
+    getAccountDeletionStage: () => stage,
+    setAccountDeletionStage: (_uid: string, value: string) => { stage = value; },
+    resumeCloudSyncAfterAbortedAccountDeletion: () => { resumed++; },
+    showRemovalNotice: (_title: string, _summary: string, show = false) => { visible = show; },
+    removalNotice: { close() { visible = false; } },
+    uiConfirm: async () => { busy = true; return true; }
+  });
+  const waiting = recover('owner');
+  assert.equal(visible, false);
+  busy = false;
+  release();
+  await waiting;
+  assert.equal(visible, true);
+  const firstRelease = release;
+  const confirmation = get('removalKeep').onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(visible, false);
+  assert.equal(stage, 'files');
+  assert.equal(resumed, 0);
+  assert.notEqual(release, firstRelease);
+  busy = false;
+  release();
+  await confirmation;
+  assert.equal(visible, true);
+});
+
+test('Черновик и открытый тайтл не переходят в другой профиль или за пределы очистки', () => {
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key)
+  };
+  const input = { value: 'Моя книга' };
+  const s = vm.createContext({
+    user: { uid: 'a' }, loaded: true, sessionStorage: storage, localStorage: storage,
+    getUidStorageKey: (name: string) => name + '_' + s.user.uid,
+    KirokuEngine: { serializeTitlePageSnapshot: JSON.stringify, parseTitlePageSnapshot: JSON.parse },
+    DF: ['inputTitle'], $: (id: string) => id === 'inputTitle' ? input : { value: '' },
+    posterValue: '', syncExtSrcSelectFromValue() {}, starPaint() {}, catFields() {}, pvDraw() {}, toast() {}
+  });
+  const core = read('app_core.js'), ui = read('app.js'), modals = read('app_modals.js');
+  vm.runInContext(core.slice(core.indexOf('let browserSession ='), core.indexOf('const idbVault =')), s);
+  vm.runInContext(ui.slice(ui.indexOf('const OPEN_TITLE_SESSION_KEY'), ui.indexOf('async function openFullTitlePage(')), s);
+  vm.runInContext(modals.slice(modals.indexOf('function draftClear()'), modals.indexOf("$('addModal').addEventListener('input', draftSave)")), s);
+  s.beginStorageSession('a');
+  s.draftSave();
+  s.saveOpenTitlePageSession({ title: input.value });
+  data.set('draft', JSON.stringify({ inputTitle: 'Старый общий черновик' }));
+  s.user = { uid: 'b' };
+  s.beginStorageSession('b');
+  input.value = '';
+  s.draftRestore();
+  assert.equal(input.value, '');
+  assert.equal(s.readOpenTitlePageSession(), null);
+  s.user = { uid: 'a' };
+  s.beginStorageSession('a');
+  s.draftRestore();
+  assert.equal(input.value, 'Моя книга');
+  assert.equal(s.readOpenTitlePageSession().title, 'Моя книга');
+  data.delete('draft_a');
+  data.set('cacheEpoch_a', 'cleared');
+  s.draftSave();
+  assert.equal(data.has('draft_a'), false);
+  assert.equal(s.readOpenTitlePageSession(), null);
+});

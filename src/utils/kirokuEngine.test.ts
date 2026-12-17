@@ -1243,20 +1243,98 @@ test('executeReplaceAllWriteBeforeDelete runs cleanup strictly after successful 
   assert.equal(reportedErr && (reportedErr as Error).message, 'cleanup_timeout');
 });
 
-test('collectWipeTargetDocIds gathers profile, rucache, chunks beyond 6, queried docs, and local item docIds', () => {
+test('Удаление затрагивает только подтверждённые сервером документы, профиль удаляется последним', () => {
+  const localItems = [{ id: 200, _docId: 'legacy_200' }, { id: 8, _docId: 'u42_8' }];
   const ids = KirokuEngine.collectWipeTargetDocIds({
-    uid: 'u42',
-    chunkCount: 9,
-    queriedDocIds: ['u42_100', 'prof_col_u42_11', 'prof_u42'],
-    localItems: [{ id: 200, _docId: 'legacy_200' }]
+    uid: 'u42', chunkCount: 9, localItems,
+    queriedDocIds: ['prof_u42', 'u42_100', 'prof_col_u42_11', 'u42_100']
   });
-  assert.equal(ids.includes('prof_u42'), true);
-  assert.equal(ids.includes('prof_rucache_u42'), true);
-  assert.equal(ids.includes('prof_col_u42_8'), true);
-  assert.equal(ids.includes('prof_col_u42_11'), true);
-  assert.equal(ids.includes('u42_100'), true);
-  assert.equal(ids.includes('legacy_200'), true);
-  assert.equal(ids.includes('u42_200'), true);
+  assert.deepEqual([...ids], ['u42_100', 'prof_col_u42_11', 'prof_u42']);
+  const candidates = KirokuEngine.collectLegacyWipeCandidates('u42', { colChunkCount: 9 }, localItems);
+  assert.ok(candidates.includes('prof_rucache_u42'));
+  assert.ok(candidates.includes('prof_col_u42_8'));
+  assert.ok(candidates.includes('u42_8'));
+  assert.equal(candidates.includes('legacy_200'), false);
+  assert.equal(candidates.includes('u42_200'), false);
+  for (const id of ['other_123', 'u42_', 'u42_99_extra', 'prof_col_u42x_1', 'prof_col_u42_other_2']) {
+    assert.equal(KirokuEngine.isLegacyOwnerDocId('u42', id), false);
+  }
+  assert.throws(() => KirokuEngine.collectLegacyWipeCandidates('u42', { colChunkCount: 501 }, []));
+  assert.throws(() => KirokuEngine.collectLegacyWipeCandidates('u42', { colChunkCount: 1, colChunkPrefix: 'prof_col_other_' }, []));
+});
+
+test('До подтверждения списка документов и доступа к файлам удаление не начинается', async () => {
+  for (const answer of [null, {}, { docIds: [] }, { fromCache: false, docIds: null },
+    { fromCache: false, hasPendingWrites: true, docIds: ['u42_1'] },
+    { fromCache: false, docIds: ['prof_other'] }, { fromCache: false, docIds: ['u42/123'] }]) {
+    const calls: string[] = [];
+    await assert.rejects(() => KirokuEngine.executeStrictCloudWipe({
+      uid: 'u42', queryOwnServerDocs: async () => answer,
+      beforeDelete: async () => calls.push('list'),
+      deleteDocIdsInBatches: async () => calls.push('delete')
+    }));
+    assert.deepEqual(calls, []);
+  }
+  let deleted = false;
+  await assert.rejects(() => KirokuEngine.executeStrictCloudWipe({
+    uid: 'u42', queryOwnServerDocs: async () => ({ fromCache: false, docIds: ['u42_1'] }),
+    beforeDelete: async () => { throw new Error('storage-denied'); },
+    deleteDocIdsInBatches: async () => { deleted = true; }
+  }), /storage-denied/);
+  assert.equal(deleted, false);
+});
+
+test('Хранилище проверяет каждую страницу, в том числе после десятой', async () => {
+  const name = 'users/u42/posters/image.png';
+  const pages = await KirokuEngine.readAllStoragePaths('u42', 'bucket', async (token: string) => {
+    const n = Number(token);
+    return { items: [{ name }, { name: name + n }], nextPageToken: n < 11 ? String(n + 1) : '' };
+  });
+  assert.equal(pages.length, 13);
+  assert.equal(pages.at(-1), name + '11');
+  for (const bad of [null, { error: {} }, { items: null }, { items: [{ name, bucket: 'other' }] },
+    { items: [{ name: 'users/u421/image.png' }] }, { items: [{ name: 'users/u42/../image' }] },
+    { prefixes: ['users/u42/posters/'] }, { nextPageToken: 'next' }, { nextPageToken: 0 }]) {
+    await assert.rejects(() => KirokuEngine.readAllStoragePaths('u42', 'bucket', async (token: string) =>
+      token ? bad : { items: [{ name }], nextPageToken: 'next' }));
+  }
+  await assert.rejects(() => KirokuEngine.readAllStoragePaths('u42', 'bucket', async (token: string) => {
+    if (token) throw new Error('lost-page');
+    return { items: [{ name }], nextPageToken: 'next' };
+  }), /lost-page/);
+});
+
+test('Удаление файлов останавливается после ошибки и всегда требует проверку остатка', async () => {
+  for (const fail of ['reject', 'false', 'remaining', 'success']) {
+    let calls = 0, reads = 0;
+    const run = () => KirokuEngine.clearStorageAndVerify({
+      list: async () => ++reads === 1 ? Array.from({ length: 10 }, (_, n) => n) : (fail === 'remaining' ? [10] : []),
+      remove: async (n: number) => {
+        calls++;
+        if (n === 2 && fail === 'reject') throw new Error('network');
+        return !(n === 3 && fail === 'false');
+      }
+    });
+    if (fail === 'success') assert.equal(await run(), 10);
+    else await assert.rejects(run, (error: { code?: string }) => error.code === 'storage-incomplete');
+    assert.equal(calls, ['reject', 'false'].includes(fail) ? 6 : 10);
+    assert.equal(reads, calls === 6 ? 1 : 2);
+  }
+});
+
+test('Внешним зеркалам передаются только открытые обложки каталогов', () => {
+  for (const url of [
+    'https://firebasestorage.googleapis.com/v0/b/demo/o/users%2Fu42%2Fimg?alt=media&token=private',
+    'https://private.example/poster.jpg', 'https://cdn.myanimelist.net/image?signature=private',
+    'https://image.tmdb.org/t/p/w500/test.jpg?token=private', 'https://example.net/image.tmdb.org/t/p/test.jpg',
+    'https://user:pass@shikimori.one/test.png', 'https://shikimori.one.example.org/test.png'
+  ]) {
+    assert.equal(KirokuEngine.isPublicCatalogPoster(url), false);
+    assert.equal(KirokuEngine.buildProxyFallbackPosterUrl(url), url);
+    assert.equal(KirokuEngine.buildTmdbPosterMirrorUrls(url).length, 0);
+  }
+  assert.ok(KirokuEngine.isPublicCatalogPoster('https://shikimori.one/system/animes/1.jpg?12345'));
+  assert.ok(KirokuEngine.buildTmdbPosterMirrorUrls('https://image.tmdb.org/t/p/w500/open.jpg').length > 1);
 });
 
 test('executeStrictCloudWipe aborts on server query failure or cached snapshot without deleting', async () => {
@@ -1505,7 +1583,9 @@ test('firestore.rules enforces strict owner isolation for prof_*, prof_col_*, ti
   assert.ok(/isReservedGlobalPrefix\(docId\)[\s\S]*wall_\|rec_\|rep_\|ban_\|bans_\|fr_\|dm_/.test(rulesText));
   assert.ok(rulesText.includes("data.kind == 'title'"));
   assert.ok(rulesText.includes("data.kind == 'profile'"));
-  assert.ok(/allow delete:[\s\S]*request\.auth\.uid/.test(rulesText));
+  assert.ok(/allow delete:[\s\S]*resource != null && ownsExistingDoc\(docId\)/.test(rulesText));
+  assert.ok(/function ownsExistingDoc[\s\S]*existing\(\)\.userId == request\.auth\.uid/.test(rulesText));
+  assert.equal(rulesText.includes('.startsWith('), false);
 });
 
 test('firebaseConfig is defined once in index.html and referenced without duplication across core modules', () => {
@@ -1749,6 +1829,10 @@ test('collectUserLocalCacheKeysToPurge includes uid-scoped keys, lastCloudSync, 
   assert.equal(cloudKeys.localStorageKeys.includes('lastCloudSync_u_123'), true);
   assert.equal(cloudKeys.localStorageKeys.includes('cloudSyncMeta_u_123'), true);
   assert.equal(cloudKeys.localStorageKeys.includes('localItems'), false);
+  for (const key of ['draft', 'rndSeen', 'hiddenNowWatchingId']) {
+    assert.ok(cloudKeys.localStorageKeys.includes(key + '_u_123'));
+    assert.equal(cloudKeys.localStorageKeys.includes(key + '_other'), false);
+  }
   assert.equal(cloudKeys.idbKeys.includes('lastImportMeta_u_123'), true);
 
   const localKeys = KirokuEngine.collectUserLocalCacheKeysToPurge('local_user');
@@ -2366,8 +2450,12 @@ test('collectSupersededChunkDocIds, collectWipeTargetDocIds, and mergeProfileDoc
     queriedDocIds: [],
     localItems: []
   });
-  assert.equal(wipeIds.includes('prof_col_u7_r5000_0'), true);
-  assert.equal(wipeIds.includes('prof_col_u7_0'), true);
+  assert.deepEqual([...wipeIds], []);
+  const candidates = KirokuEngine.collectLegacyWipeCandidates('u7', {
+    colChunkCount: 2, colChunkPrefix: 'prof_col_u7_r5000_'
+  }, []);
+  assert.ok(candidates.includes('prof_col_u7_r5000_0'));
+  assert.ok(candidates.includes('prof_col_u7_0'));
 
   const merged = KirokuEngine.mergeProfileDocsForSync(
     { name: 'LocalDirty', colChunkPrefix: 'prof_col_u7_r4000_' },

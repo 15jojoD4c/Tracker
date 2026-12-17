@@ -316,6 +316,7 @@ function currentBackupParams() {
 function preparePreOperationJsonSnapshot(operationKey = 'generic') {
   const nowMs = Date.now();
   const desc = KirokuEngine.buildPreOpSnapshotDescriptor({ ...currentBackupParams(), operationKey, nowMs });
+  if (operationKey === 'account_delete' && hasLocalProfileData(prof)) desc.available = true;
   return { ...desc, uid: getBackupScopeUid(), session: _cloudSessionToken, tabVersion: otherTabDataVersion, downloadStarted: false };
 }
 
@@ -4209,7 +4210,7 @@ function renderAnixartHeroAndCategoryCards() {
   if (nwBox) {
     const watchingItem = vis.filter(i => i.status === 'Смотрю/Читаю').sort((a, b) => (b.updatedAt || b.id) - (a.updatedAt || a.id))[0];
     let storedHiddenId = '';
-    try { storedHiddenId = localStorage.getItem('hiddenNowWatchingId') || ''; } catch (e) {}
+    try { storedHiddenId = localStorage.getItem(getUidStorageKey('hiddenNowWatchingId')) || ''; } catch (e) {}
     const hiddenNwId = String(prof.hiddenNowWatchingId || storedHiddenId || '');
     if (watchingItem && String(watchingItem.id) !== hiddenNwId) {
       const isReading = watchingItem.category === 'Манга' || watchingItem.category === 'Ранобэ';
@@ -4236,7 +4237,7 @@ function renderAnixartHeroAndCategoryCards() {
           e.stopPropagation();
           const curId = String(watchingItem.id);
           prof.hiddenNowWatchingId = curId;
-          try { localStorage.setItem('hiddenNowWatchingId', curId); } catch (err) {}
+          try { localStorage.setItem(getUidStorageKey('hiddenNowWatchingId'), curId); } catch (err) {}
           profCloud();
           nwBox.style.display = 'none';
         };
@@ -6395,14 +6396,17 @@ function saveOpenTitlePageSession(itemObj) {
     const raw = (typeof KirokuEngine !== 'undefined' && KirokuEngine.serializeTitlePageSnapshot)
       ? KirokuEngine.serializeTitlePageSnapshot(itemObj)
       : '';
-    if (raw) sessionStorage.setItem(OPEN_TITLE_SESSION_KEY, raw);
+    if (raw && user && isCurrentStorageSession()) {
+      sessionStorage.setItem(OPEN_TITLE_SESSION_KEY, JSON.stringify({ uid: user.uid, epoch: readCacheEpoch(user.uid), raw }));
+    }
   } catch (e) {}
 }
 
 function readOpenTitlePageSession() {
   try {
-    const raw = sessionStorage.getItem(OPEN_TITLE_SESSION_KEY);
-    if (!raw) return null;
+    const saved = JSON.parse(sessionStorage.getItem(OPEN_TITLE_SESSION_KEY) || 'null');
+    if (!user || saved?.uid !== user.uid || saved.epoch !== readCacheEpoch(user.uid) || !saved.raw) return null;
+    const raw = saved.raw;
     return (typeof KirokuEngine !== 'undefined' && KirokuEngine.parseTitlePageSnapshot)
       ? KirokuEngine.parseTitlePageSnapshot(raw)
       : null;
@@ -8052,123 +8056,247 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
 }
 
 // ---------- Управление аккаунтом и диагностика облака (режим одного пользователя) ----------
-async function wipeAllUserDataFromFirestore(targetUid) {
-  if (!targetUid || !auth.currentUser) {
-    throw new Error('Пользователь не авторизован для удаления облачных данных');
-  }
-  if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK) {
-    const offlineErr = new Error('Нет подключения к сети: невозможно гарантированно удалить все облачные данные.');
-    offlineErr.code = 'unavailable';
-    throw offlineErr;
-  }
+let navigationSession = Math.random().toString(36).slice(2);
 
-  const qOwn = query(collection(db, 'items'), where('userId', '==', targetUid));
+function clearPrivateViews() {
+  clearTimeout(_saveLocalItemsTimer);
+  clearTimeout(_profLocalTimer);
+  clearTimeout(_weeklyBackupTimer);
+  clearTimeout(uiT);
+  _saveLocalItemsTimer = _profLocalTimer = _weeklyBackupTimer = uiT = 0;
+  _localItemsDirty = _pendingLocalSaveSafetyShrink = false;
+  _lastLocalSavedProfJson = '';
+  closeAll(true);
+  closePosterLightbox();
+  $('accountRemovalNotice')?.close();
+  clearOpenTitlePageSession();
+  _fullPageHistoryItems.clear();
+  _historyUiStateMap.clear();
+  navigationSession = Math.random().toString(36).slice(2);
+  try { history.replaceState(null, ''); } catch (e) {}
+  tabDone = false;
+  window._fullPageRenderTok = (window._fullPageRenderTok || 0) + 1;
+  _charPopupReqTok++;
+  afTok++;
+  resetPrivateCatalogState();
+  CharacterSeiyuuManager.cache.clear();
+  lastList = [];
+  xf = null;
+  posterValue = '';
+  pf = null;
+  pfTarget = '';
+  $('titlePageView').style.display = 'none';
+  $('accMenu')?.classList.remove('open');
+  $('hybMorePop')?.classList.remove('open');
+  $('hybNowWatching').style.display = 'none';
+  $('hybNowWatching').onclick = null;
+  if ($('hybNwCloseBtn')) $('hybNwCloseBtn').onclick = null;
+  $('hybBanner').style.backgroundImage = 'none';
+  document.documentElement.style.removeProperty('--bgimg');
+  for (const id of ['titlePageView', 'itemsGrid', 'statsBody', 'profStrips',
+      'franchiseModalTitle', 'franchiseModalSummary', 'franchiseModalTabs', 'franchiseModalList',
+      'profName', 'profSince', 'profNameBdayLine', 'profBio', 'hybNwTitle', 'hybNwSub', 'hybListCardsRow',
+      'pfAuthInfoBanner', 'pfAuthProvidersBox', 'chips', 'dlgBody', 'dlgTitle', 'dlgText', 'snapshotSelect',
+      'snapshotCaption', 'posterLightboxTitle', 'toasts']) $(id)?.replaceChildren();
+  for (const id of ['avatar', 'hdrAvatar', 'hybNwPoster', 'pfAv', 'posterLightboxImg']) $(id)?.removeAttribute('src');
+  $('posterLightboxOrigLink')?.removeAttribute('href');
+  document.querySelectorAll('#addModal input, #addModal textarea, #profModal input, #profModal textarea, ' +
+    '#authScreen input, #searchInput, #cgSearch').forEach(field => {
+    if (!['checkbox', 'radio', 'range', 'color', 'button'].includes(field.type)) field.value = '';
+  });
+}
+
+// Вкладка с уже стёртой копией не должна записать её при закрытии или пробуждении.
+function expireClearedSession() {
+  if (!user || isCurrentStorageSession()) return;
+  detachCurrentSession();
+  toast('Копия этого профиля была удалена в другой вкладке. Открой профиль заново.');
+}
+window.addEventListener('storage', e => {
+  if (!user) return;
+  if (e.key === 'pendingFirebaseLogout' && e.newValue === user.uid && !user.isLocal) {
+    detachCurrentSession();
+    return;
+  }
+  if (!e.key || e.key === 'cacheEpoch_' + user.uid) expireClearedSession();
+  if (!user || e.key !== 'accountDeletion_' + user.uid) return;
+  if (isAccountDeletionInProgress()) {
+    if (dlgDone) dlgDone(null);
+    if (removalBusy) return;
+    if (getAccountDeletionStage(user.uid)) return showRemovalRecovery(user.uid);
+    removalNotice.close();
+    resumeCloudSyncAfterAbortedAccountDeletion(user.uid);
+  } else if (e.newValue) {
+    detachCurrentSession();
+    toast('В другой вкладке началось удаление профиля. Синхронизация остановлена.');
+  }
+});
+window.addEventListener('pageshow', expireClearedSession);
+document.addEventListener('visibilitychange', expireClearedSession);
+
+function getAccountDeletionStage(uid) {
+  try {
+    const stage = localStorage.getItem('accountDeletion_' + uid);
+    return ['documents', 'files', 'account'].includes(stage) ? stage : '';
+  } catch (e) { return ''; }
+}
+
+function setAccountDeletionStage(uid, stage) {
+  const key = 'accountDeletion_' + uid;
+  if (stage) localStorage.setItem(key, stage);
+  else localStorage.removeItem(key);
+  if (localStorage.getItem(key) !== (stage || null)) throw new Error('Не удалось сохранить этап удаления.');
+}
+
+// Перед удалением каждого пакета проверяем сеанс и фактического владельца.
+// Серверный запрос по userId не видит старые документы без этого поля.
+function createAccountDocumentReader(uid, assertSession) {
+  const profileId = 'prof_' + uid;
+  const legacyIds = new Set(KirokuEngine.collectLegacyWipeCandidates(uid, prof, items));
+  const requireServer = snap => {
+    if (snap?.metadata?.fromCache !== false || snap.metadata.hasPendingWrites) {
+      throw new Error('Нет подтверждения от сервера.');
+    }
+  };
+  const requireOwner = snap => {
+    requireServer(snap);
+    const data = snap.data();
+    if (!data || (Object.hasOwn(data, 'userId') ? data.userId !== uid : !KirokuEngine.isLegacyOwnerDocId(uid, snap.id))) {
+      throw new Error('Не удалось проверить владельца документа.');
+    }
+  };
+  const readOne = async id => {
+    assertSession();
+    const snap = await withCloudTimeout(getDocFromServer(doc(db, 'items', id)));
+    requireServer(snap);
+    if (!snap.exists()) return null;
+    requireOwner(snap);
+    return snap.data();
+  };
   const queryOwnServerDocs = async () => {
-    try {
-      const snap = (typeof getDocsFromServer === 'function')
-        ? await withCloudTimeout(getDocsFromServer(qOwn), CLOUD_OP_TIMEOUT_MS)
-        : await withCloudTimeout(getDocs(qOwn), CLOUD_OP_TIMEOUT_MS);
-      return {
-        fromCache: Boolean(snap?.metadata?.fromCache),
-        docIds: (snap?.docs || []).map(d => d.id)
-      };
-    } catch (sdkErr) {
-      if (typeof readDocsViaRestQuery === 'function' && (isColdUnavailableErr(sdkErr) || String(sdkErr?.code || '').toLowerCase().includes('deadline-exceeded'))) {
-        const restSnap = await readDocsViaRestQuery(targetUid, CLOUD_REST_TIMEOUT_MS);
-        if (restSnap && Array.isArray(restSnap.docs) && !restSnap.metadata?.fromCache) {
-          return {
-            fromCache: false,
-            docIds: restSnap.docs.map(d => d.id)
-          };
-        }
+    assertSession();
+    const own = query(collection(db, 'items'), where('userId', '==', uid));
+    const snap = await withCloudTimeout(getDocsFromServer(own));
+    requireServer(snap);
+    const ids = new Set();
+    for (const record of snap.docs) {
+      requireOwner(record);
+      ids.add(record.id);
+    }
+    const serverProfile = await readOne(profileId);
+    if (serverProfile) {
+      ids.add(profileId);
+      for (const id of KirokuEngine.collectLegacyWipeCandidates(uid, serverProfile, [])) legacyIds.add(id);
+    }
+    const missing = [...legacyIds].filter(id => id !== profileId && !ids.has(id));
+    for (let i = 0; i < missing.length; i += 8) {
+      await Promise.all(missing.slice(i, i + 8).map(async id => {
+        if (await readOne(id)) ids.add(id);
+      }));
+    }
+    assertSession();
+    return { fromCache: false, docIds: [...ids] };
+  };
+  const deleteDocIdsInBatches = async ids => {
+    // В отличие от отложенной записи транзакция не попадёт в офлайн-очередь.
+    for (let i = 0; i < ids.length;) {
+      const group = [];
+      while (i < ids.length && group.length < 50) {
+        const id = ids[i];
+        if (id.startsWith('prof_') && group.length >= 6) break;
+        group.push(id);
+        i++;
       }
-      throw sdkErr;
+      assertSession();
+      await runTransaction(db, async tx => {
+        assertSession();
+        const refs = group.map(id => doc(db, 'items', id));
+        const docs = await Promise.all(refs.map(ref => tx.get(ref)));
+        assertSession();
+        docs.forEach((snap, j) => {
+          requireServer(snap);
+          if (!snap.exists()) return;
+          requireOwner(snap);
+          tx.delete(refs[j]);
+        });
+      }, { maxAttempts: 1 });
     }
   };
+  return { queryOwnServerDocs, deleteDocIdsInBatches };
+}
 
-  const deleteDocIdsInBatches = async docIds => {
-    const list = [...new Set((docIds || []).filter(Boolean).map(String))];
-    for (let i = 0; i < list.length; i += 350) {
-      const b = writeBatch(db);
-      list.slice(i, i + 350).forEach(id => b.delete(doc(db, 'items', id)));
-      await track(b.commit());
-    }
+// Удаление из разных служб нельзя объединить в одну транзакцию.
+// Повторная попытка всегда начинает с чтения того, что осталось на сервере.
+async function eraseVerifiedCloudAccount(account, report) {
+  const uid = account.uid;
+  const session = _cloudSessionToken;
+  let expectedStage = getAccountDeletionStage(uid);
+  const assertSession = () => {
+    if (session !== _cloudSessionToken || !isAccountDeletionInProgress() || !navigator.onLine ||
+        getAccountDeletionStage(uid) !== expectedStage ||
+        window.__FIREBASE_OFFLINE_FALLBACK || !user || user.isLocal || user.uid !== uid ||
+        auth.currentUser !== account) throw new Error('Сеанс изменился или нет сети.');
   };
-
-  if (typeof window.deleteAllUserFirebaseStorageObjects === 'function') {
-    try { await window.deleteAllUserFirebaseStorageObjects(targetUid, items, prof); } catch (e) {}
-  }
-
-  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.executeStrictCloudWipe === 'function') {
-    const res = await KirokuEngine.executeStrictCloudWipe({
-      uid: targetUid,
-      chunkCount: Number(prof?.colChunkCount) || 0,
-      chunkPrefix: prof?.colChunkPrefix || '',
-      localItems: items,
-      queryOwnServerDocs,
-      deleteDocIdsInBatches
-    });
-    return res.deletedCount;
-  }
-
-  const initialRes = await queryOwnServerDocs();
-  if (initialRes.fromCache) {
-    const cacheErr = new Error('Не удалось получить актуальный список документов с сервера.');
-    cacheErr.code = 'unavailable';
-    throw cacheErr;
-  }
-  const docIds = new Set(['prof_' + targetUid, 'prof_rucache_' + targetUid]);
-  const maxChunks = Math.max(Number(prof?.colChunkCount) || 0, 6);
-  const activeChunkPref = prof?.colChunkPrefix ? String(prof.colChunkPrefix) : '';
-  for (let i = 0; i < maxChunks; i++) {
-    docIds.add(`prof_col_${targetUid}_${i}`);
-    if (activeChunkPref && activeChunkPref.startsWith(`prof_col_${targetUid}_`)) docIds.add(`${activeChunkPref}${i}`);
-  }
-  initialRes.docIds.forEach(id => docIds.add(id));
-  const allIds = [...docIds];
-  await deleteDocIdsInBatches(allIds);
-
-  const verifyRes = await queryOwnServerDocs();
-  if (verifyRes.fromCache) {
-    const cacheErr = new Error('Не удалось перепроверить удаление документов на сервере.');
-    cacheErr.code = 'unavailable';
-    throw cacheErr;
-  }
-  if (verifyRes.docIds.length) {
-    await deleteDocIdsInBatches(verifyRes.docIds);
-    const verifyRes2 = await queryOwnServerDocs();
-    if (verifyRes2.fromCache || verifyRes2.docIds.length) {
-      const leftoverErr = new Error(`В облаке остались неудалённые документы (${verifyRes2.docIds.length} шт.). Удаление прервано.`);
-      leftoverErr.code = 'incomplete-wipe';
-      throw leftoverErr;
+  assertSession();
+  const reader = createAccountDocumentReader(uid, assertSession);
+  const mark = stage => {
+    assertSession();
+    setAccountDeletionStage(uid, stage);
+    expectedStage = stage;
+    report(stage);
+  };
+  report('checking');
+  await KirokuEngine.executeStrictCloudWipe({
+    uid,
+    queryOwnServerDocs: reader.queryOwnServerDocs,
+    beforeDelete: () => listOwnedFirebaseStoragePathsViaRest(uid),
+    deleteDocIdsInBatches: async ids => {
+      mark('documents');
+      await reader.deleteDocIdsInBatches(ids);
     }
+  });
+  mark('files');
+  await deleteAllUserFirebaseStorageObjects(uid);
+  assertSession();
+  if ((await reader.queryOwnServerDocs()).docIds.length) {
+    mark('documents');
+    throw new Error('В облаке появились новые документы.');
   }
-  return allIds.length;
+  mark('account');
+  await deleteUser(account);
 }
 
 async function purgeUserLocalCaches(uid) {
-  if (!uid) return;
-  const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectUserLocalCacheKeysToPurge === 'function')
-    ? KirokuEngine.collectUserLocalCacheKeysToPurge(uid)
-    : {
-        localStorageKeys: [
-          'items_' + uid, 'items_' + uid + '_meta', 'prof_' + uid, 'profDirty_' + uid,
-          'colChunksDirty_' + uid, 'explicitEmptyDelete_' + uid, 'pendingCloudDeletes_' + uid,
-          'cloudSyncMeta_' + uid, 'cloudQuotaUntil_' + uid, 'lastCloudSync_' + uid, 'safetyBackup_' + uid,
-          'lastImportMeta_' + uid, 'linkAttemptsMap_' + uid, 'uncertainMatchesCache_' + uid,
-          'catalogLinkPending_' + uid, 'cloudHadSynced_' + uid, 'localMigrateDeclined_' + uid,
-          'localMigrateDone_' + uid, 'schemaMigratedV3_' + uid, 'schemaMigratedV4_' + uid,
-          ...(uid === 'local_user' ? ['localItems', 'localItems_meta', 'offlineItemsCache'] : [])
-        ],
-        idbKeys: [
-          'items_' + uid, 'items_' + uid + '_meta', 'prof_' + uid, 'explicitEmptyDelete_' + uid,
-          'pendingCloudDeletes_' + uid, 'cloudSyncMeta_' + uid, 'safetyBackup_' + uid,
-          'lastImportMeta_' + uid, 'uncertainMatchesCache_' + uid,
-          ...(uid === 'local_user' ? ['localItems', 'localItems_meta'] : [])
-        ]
-      };
-  plan.localStorageKeys.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
-  await Promise.allSettled(plan.idbKeys.map(k => idbVault.del(k)));
+  if (!uid) return false;
+  const plan = KirokuEngine.collectUserLocalCacheKeysToPurge(uid);
+  let cleared = true;
+  try {
+    const draft = JSON.parse(localStorage.getItem('draft') || 'null');
+    if (draft && (!draft.userId || draft.userId === uid)) plan.localStorageKeys.push('draft');
+  } catch (e) { plan.localStorageKeys.push('draft'); }
+  try {
+    if (localStorage.getItem('lastCloudUid') === uid) {
+      plan.localStorageKeys.push('lastCloudUid', 'lastCloudName', 'lastCloudEmail');
+    }
+    if (uid === 'local_user') plan.localStorageKeys.push('useLocalMode');
+  } catch (e) { cleared = false; }
+  // При переполнении браузера сначала освобождаем место и повторяем сигнал.
+  const keyEpoch = 'cacheEpoch_' + uid;
+  const epoch = Date.now() + '_' + Math.random();
+  try { localStorage.setItem(keyEpoch, epoch); } catch (e) {}
+  for (const key of plan.localStorageKeys) {
+    try { localStorage.removeItem(key); } catch (e) { cleared = false; }
+  }
+  try {
+    if (localStorage.getItem(keyEpoch) !== epoch) localStorage.setItem(keyEpoch, epoch);
+    if (localStorage.getItem(keyEpoch) !== epoch) cleared = false;
+  } catch (e) { cleared = false; }
+  try {
+    if (!await idbVault.del(plan.idbKeys)) cleared = false;
+    const checks = await Promise.all(plan.idbKeys.map(key => idbVault.get(key)));
+    return cleared && checks.every(x => x === undefined) &&
+      plan.localStorageKeys.every(key => localStorage.getItem(key) === null);
+  } catch (e) { return false; }
 }
 window.purgeUserLocalCaches = purgeUserLocalCaches;
 
@@ -8830,139 +8958,251 @@ document.addEventListener('click', e => {
 });
 
 
-// ---------- Удаление профиля строго по реальной реавторизации (Google / пароль) + снимок JSON ----------
-if ($('deleteMyAccountBtn')) {
-  $('deleteMyAccountBtn').onclick = async () => {
-    if (!user) return;
-    const preDeleteSnapshot = preparePreOperationJsonSnapshot('account_delete');
-    const step1Confirmed = await dlgOpen(() => {
-      $('dlgTitle').textContent = user.isLocal ? '⚠ Удалить локальные данные и профиль?' : '⚠ Удалить профиль и коллекцию?';
-      $('dlgText').textContent = user.isLocal
-        ? `Безвозвратно удалятся все твои локальные тайтлы (${items.length} шт.) и настройки профиля из памяти этого браузера.`
-        : `Безвозвратно удалятся все твои тайтлы (${items.length} шт.) и настройки профиля из облака и этого браузера (на следующем шаге потребуется подтверждение личности).`;
-      const body = $('dlgBody');
-      body.replaceChildren();
-      const offerEl = createPreOpSnapshotOfferElement(preDeleteSnapshot);
-      if (offerEl) body.append(offerEl);
-    }, user.isLocal ? 'Удалить всё навсегда' : 'Продолжить удаление', true, () => true);
-    if (!step1Confirmed) return;
+// После частичного удаления обычная синхронизация может вернуть уже удалённые
+// записи. Возобновляем её только по явному выбору владельца.
+const removalNotice = $('accountRemovalNotice');
+let removalBusy = false;
+removalNotice.oncancel = event => event.preventDefault();
+removalNotice.addEventListener('keydown', event => {
+  if (event.key === 'Escape') event.stopPropagation();
+});
 
-    if (user.isLocal) {
-      await purgeUserLocalCaches('local_user');
-      try { localStorage.removeItem('localItems'); localStorage.removeItem('prof'); } catch (e) {}
-      await idbVault.del('localItems');
-      await idbVault.del('prof');
-      items = [];
-      resetProfObjectToDefault();
-      closeAll();
-      refresh();
-      toast('Локальные данные полностью удалены.');
+function showRemovalNotice(title, summary, recovery = false) {
+  $('removalTitle').textContent = title;
+  $('removalSummary').textContent = summary;
+  $('removalActions').hidden = !recovery;
+  if (!removalNotice.open) {
+    removalNotice.showModal();
+    $('removalTitle').focus();
+  }
+}
+
+function showRemovalProgress(stage) {
+  const messages = {
+    checking: 'Проверяю доступ к документам и файлам в облаке.',
+    documents: 'Удаляю документы коллекции и профиля.',
+    files: 'Проверяю и удаляю загруженные изображения.',
+    account: 'Завершаю удаление учётной записи.'
+  };
+  showRemovalNotice('Удаление аккаунта', messages[stage] + ' Не закрывай эту вкладку.');
+}
+
+// Решение «Оставить аккаунт» и выход не должны прервать удаление в другой
+// вкладке. Проверяем блокировку повторно после подтверждения пользователем.
+async function withAccountRemovalLock(uid, operation, onBusy) {
+  if (!navigator.locks?.request) return operation();
+  return navigator.locks.request('deleteAccount_' + uid, { ifAvailable: true },
+    lock => lock ? operation() : onBusy());
+}
+
+async function showRemovalRecovery(uid, reason = '') {
+  const stage = getAccountDeletionStage(uid);
+  const session = _cloudSessionToken;
+  const current = () => user?.uid === uid && !user.isLocal && session === _cloudSessionToken &&
+    isAccountDeletionInProgress() && getAccountDeletionStage(uid) === stage;
+  if (!stage || !current()) return;
+  if (navigator.locks?.request) {
+    showRemovalNotice('Проверяю состояние удаления', 'Если удаление идёт в другой вкладке, дождись его завершения.');
+    try {
+      await navigator.locks.request('deleteAccount_' + uid, { mode: 'shared' }, () => {});
+    } catch (e) {
+      if (current()) showRemovalNotice('Синхронизация приостановлена', 'Не удалось проверить другие вкладки. Закрой их и обнови страницу.');
       return;
     }
-
-    const userEmail = (auth.currentUser?.email || user.email || '').trim();
-    const providers = (auth.currentUser?.providerData || []).map(p => p.providerId);
-    const hasGoogle = providers.includes('google.com');
-    const hasPassword = providers.includes('password');
-
-    let emailInputEl = null, passInputEl = null, googleReauthed = false;
-    const confirmed = await dlgOpen(() => {
-      $('dlgTitle').textContent = '⚠ Удаление аккаунта (требуется реавторизация)';
-      $('dlgText').textContent = `Для защиты твоей коллекции (${items.length} тайтлов) подтверди личность через Google или текущий пароль от аккаунта ${userEmail}:`;
-      const body = $('dlgBody');
-      body.replaceChildren();
-
-      const offerEl = createPreOpSnapshotOfferElement(preDeleteSnapshot);
-      if (offerEl) body.append(offerEl);
-
-      if (hasGoogle) {
-        const googleReauthBtn = el('button', 'btn btn-s', '🔐 Подтвердить вход через Google');
-        googleReauthBtn.type = 'button';
-        googleReauthBtn.style.cssText = 'width:100%;font-size:13px;padding:9px 12px';
-        googleReauthBtn.onclick = async () => {
-          try {
-            const freshProvider = new GoogleAuthProvider();
-            freshProvider.setCustomParameters({ prompt: 'select_account', login_hint: userEmail });
-            await reauthenticateWithPopup(auth.currentUser, freshProvider);
-            googleReauthed = true;
-            googleReauthBtn.textContent = '✓ Личность подтверждена через Google';
-            googleReauthBtn.disabled = true;
-            toast('Реавторизация через Google выполнена!');
-          } catch (e) {
-            if (e.code !== 'auth/popup-closed-by-user') toast('Не удалось подтвердить через Google: ' + (e.message || e.code), true);
-          }
-        };
-        body.append(googleReauthBtn);
-      }
-
-      emailInputEl = el('input');
-      emailInputEl.type = 'email';
-      emailInputEl.placeholder = `Введи свою почту (${userEmail}) для подтверждения`;
-      body.append(emailInputEl);
-
-      if (hasPassword) {
-        passInputEl = el('input');
-        passInputEl.type = 'password';
-        passInputEl.placeholder = 'Введи текущий пароль от аккаунта (обязательно)';
-        body.append(passInputEl);
-      }
-    }, 'Удалить профиль навсегда', true, () => ({
-      typedEmail: (emailInputEl?.value || '').trim(),
-      typedPass: String(passInputEl?.value ?? '')
-    }));
-
-    if (!confirmed) return;
-    if (!userEmail || confirmed.typedEmail.toLowerCase() !== userEmail.toLowerCase()) {
-      return toast(`Отменено: нужно точно ввести адрес своей почты (${userEmail})`, true);
-    }
-
-    let deletionSuspended = false;
-    let accountDeleted = false;
-    const uid = user.uid;
+    if (!current() || removalBusy) return;
+  }
+  const runIfIdle = action => withAccountRemovalLock(uid, () => {
+    if (current() && !removalBusy) return action();
+  }, () => showRemovalRecovery(uid));
+  const summary = {
+    documents: 'Часть записей уже могла удалиться. Очистка документов не подтверждена.',
+    files: 'При последней проверке документы были удалены. Очистка изображений не подтверждена.',
+    account: 'Документы и изображения были удалены. Удаление самой учётной записи не подтверждено.'
+  }[stage];
+  const canDownload = items.length > 0 || hasLocalProfileData(prof);
+  showRemovalNotice('Удаление не завершено', [reason, summary,
+    'Синхронизация приостановлена. Можно повторить удаление после входа или оставить аккаунт.',
+    canDownload ? 'Копия JSON содержит данные из этого браузера. Ссылки на удалённые файлы перестанут работать.' : ''
+  ].filter(Boolean).join('\n\n'), true);
+  $('removalDownload').hidden = !canDownload;
+  $('removalDownload').onclick = () => {
+    if (!current()) return;
+    const snapshot = preparePreOperationJsonSnapshot('account_delete');
+    $('removalSummary').textContent = summary + '\n\n' + (downloadPreOpJsonSnapshot(snapshot)
+      ? 'Загрузка начата. Проверь файл в загрузках. Синхронизация по-прежнему приостановлена.'
+      : 'Не удалось скачать копию. Проверь настройки загрузки в браузере.');
+  };
+  $('removalRetry').onclick = () => {
+    if (!current() || removalBusy) return;
+    removalNotice.close();
+    $('deleteMyAccountBtn').click();
+  };
+  $('removalLogout').onclick = async () => {
+    if (!current() || removalBusy) return;
+    await runIfIdle(() => performAccountLogoutCleanup({ wipeLocal: false, targetUid: uid }));
+  };
+  $('removalKeep').onclick = async () => {
+    if (!current() || removalBusy) return;
+    removalNotice.close();
+    const keep = await uiConfirm('Синхронизация возобновится. Записи из браузера могут вернуться в облако, а данные из облака — в браузер. Уже удалённые файлы восстановить нельзя. Продолжить?', 'Оставить аккаунт');
+    if (!current()) return;
+    if (!keep) return showRemovalRecovery(uid);
     try {
-      let reauthenticated = googleReauthed;
-      if (!reauthenticated && hasPassword) {
-        if (!confirmed.typedPass) {
-          return toast('Введи текущий пароль от аккаунта для подтверждения удаления.', true);
-        }
-        const cred = EmailAuthProvider.credential(userEmail, confirmed.typedPass);
-        await reauthenticateWithCredential(auth.currentUser, cred);
-        reauthenticated = true;
-      }
-      if (!reauthenticated) {
-        return toast('Сначала подтверди вход через кнопку Google или введи текущий пароль.', true);
-      }
-
-      toast('Очищаю все данные профиля и коллекции в облаке…');
-      deletionSuspended = true;
-      if (typeof suspendCloudSyncForAccountDeletion === 'function') {
-        await suspendCloudSyncForAccountDeletion();
-      }
-      if (typeof setExplicitEmptyDeletePending === 'function') {
-        setExplicitEmptyDeletePending(uid, true);
-      }
-      await wipeAllUserDataFromFirestore(uid);
-      await deleteUser(auth.currentUser);
-      accountDeleted = true;
-      await purgeUserLocalCaches(uid);
-      closeAll();
-      toast('Твой аккаунт и все данные полностью удалены.');
+      await runIfIdle(() => {
+        setAccountDeletionStage(uid, '');
+        resumeCloudSyncAfterAbortedAccountDeletion(uid);
+        toast('Аккаунт сохранён. Проверь коллекцию после синхронизации.');
+      });
     } catch (e) {
-      toast('Ошибка реавторизации или удаления аккаунта: ' + (e.code || e.message), true);
-    } finally {
-      if (!accountDeleted && typeof setExplicitEmptyDeletePending === 'function') {
-        setExplicitEmptyDeletePending(uid, false);
-      }
-      if (deletionSuspended) {
-        if (!accountDeleted && typeof resumeCloudSyncAfterAbortedAccountDeletion === 'function') {
-          resumeCloudSyncAfterAbortedAccountDeletion(uid);
-        } else if (typeof endAccountDeletionSuspension === 'function') {
-          endAccountDeletionSuspension();
-        }
-      }
+      if (current()) showRemovalRecovery(uid, 'Браузер не смог сохранить выбор. Проверь доступ к хранилищу сайта.');
     }
   };
 }
+
+// Повторный вход подтверждает именно тот аккаунт, для которого было открыто окно.
+async function confirmAccountIdentity(account, matches) {
+  const email = (account.email || '').trim();
+  const providers = (account.providerData || []).map(p => p.providerId);
+  const google = providers.includes('google.com');
+  const password = providers.includes('password');
+  if (!email || (!google && !password)) return false;
+  const mail = el('input');
+  mail.type = 'email';
+  mail.autocomplete = 'username';
+  mail.placeholder = 'Введи адрес почты для подтверждения';
+  mail.setAttribute('aria-label', mail.placeholder);
+  const pass = el('input');
+  pass.type = 'password';
+  pass.autocomplete = 'current-password';
+  pass.placeholder = google ? 'Текущий пароль, если не используешь Google' : 'Текущий пароль';
+  pass.setAttribute('aria-label', pass.placeholder);
+  const body = $('dlgBody');
+  let googleOk = false;
+  try {
+    const confirmed = await dlgOpen(() => {
+      $('dlgTitle').textContent = 'Подтверди удаление аккаунта';
+      $('dlgText').textContent = 'Введи адрес ' + email + ' и подтверди вход ' +
+        (google && password ? 'через Google или паролем.' : google ? 'через Google.' : 'паролем.');
+      body.replaceChildren(mail);
+      if (password) body.append(pass);
+      if (google) {
+        const button = el('button', 'btn btn-s', 'Подтвердить вход через Google');
+        button.type = 'button';
+        button.onclick = async () => {
+          if (!matches() || !body.contains(button)) return;
+          button.disabled = true;
+          $('dlgOk').disabled = true;
+          try {
+            const provider = new GoogleAuthProvider();
+            provider.setCustomParameters({ prompt: 'select_account', login_hint: email });
+            await reauthenticateWithPopup(account, provider);
+            if (!matches() || !body.contains(button)) return;
+            googleOk = true;
+            button.textContent = 'Вход через Google подтверждён';
+            pass.value = '';
+            pass.hidden = true;
+          } catch (e) {
+            if (matches() && body.contains(button)) {
+              button.disabled = false;
+              toast('Не удалось подтвердить вход через Google. Проверь выбранный аккаунт.', true);
+            }
+          } finally {
+            if (body.contains(button)) $('dlgOk').disabled = false;
+          }
+        };
+        body.append(button);
+      }
+    }, 'Удалить аккаунт навсегда', true, () => ({ password: pass.value }));
+    if (!confirmed || !matches()) return null;
+    if (mail.value.trim().toLowerCase() !== email.toLowerCase()) return false;
+    if (googleOk) return true;
+    if (!password || !confirmed.password) return false;
+    const credential = EmailAuthProvider.credential(email, confirmed.password);
+    confirmed.password = '';
+    await reauthenticateWithCredential(account, credential);
+    return matches();
+  } finally {
+    mail.value = pass.value = '';
+    if (body.contains(mail)) body.replaceChildren();
+  }
+}
+
+$('deleteMyAccountBtn').onclick = async () => {
+  if (!user || removalBusy) return;
+  if (!loaded) return toast('Дождись загрузки профиля и коллекции.', true);
+  const uid = user.uid;
+  const local = Boolean(user.isLocal);
+  const account = auth.currentUser;
+  const session = _cloudSessionToken;
+  const initialStage = getAccountDeletionStage(uid);
+  const sameUser = () => user?.uid === uid && Boolean(user.isLocal) === local &&
+    (local || (account?.uid === uid && auth.currentUser === account)) && isCurrentStorageSession();
+  const matches = () => session === _cloudSessionToken && sameUser() && getAccountDeletionStage(uid) === initialStage;
+  let suspended = false;
+  let deleted = false;
+  let failure = '';
+  removalBusy = true;
+  document.body.classList.add('account-removal');
+  try {
+    if (!matches() || (!local && (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK))) {
+      failure = 'Для удаления нужен действующий вход в аккаунт и доступ к сети.';
+      return;
+    }
+    const snapshot = preparePreOperationJsonSnapshot('account_delete');
+    const confirmed = await dlgOpen(() => {
+      $('dlgTitle').textContent = local ? 'Удалить локальный профиль?' : 'Удалить аккаунт и коллекцию?';
+      $('dlgText').textContent = (local
+        ? 'Из этого браузера исчезнут локальный профиль, его коллекция и все хранящиеся здесь копии.'
+        : 'Будут удалены учётная запись, профиль, коллекция, загруженные изображения и копии этого профиля в браузере. Закрой сайт на других устройствах. Внешние изображения сохраняются в JSON только как ссылки.') +
+        '\nЗаписей в этом браузере — ' + items.length + '. Отменить удаление нельзя.';
+      const offer = createPreOpSnapshotOfferElement(snapshot);
+      $('dlgBody').replaceChildren(...(offer ? [offer] : []));
+    }, local ? 'Удалить навсегда' : 'Продолжить удаление', true, () => true);
+    if (!confirmed || !matches()) return;
+    if (local) {
+      await performAccountLogoutCleanup({ wipeLocal: true, targetUid: uid });
+      return;
+    }
+    const verified = await confirmAccountIdentity(account, matches);
+    if (verified === null || !matches()) return;
+    if (!verified) {
+      failure = 'Проверь адрес почты и подтверди вход в этот аккаунт.';
+      return;
+    }
+    const remove = async () => {
+      if (!matches()) return;
+      showRemovalProgress('checking');
+      suspended = true;
+      await suspendCloudSyncForAccountDeletion();
+      if (!sameUser() || _cloudSessionToken !== session + 1 || getAccountDeletionStage(uid) !== initialStage) return;
+      await eraseVerifiedCloudAccount(account, showRemovalProgress);
+      deleted = true;
+      if (user?.uid === uid) detachCurrentSession();
+      const cleared = await purgeUserLocalCaches(uid);
+      setAccountDeletionStage(uid, '');
+      toast(cleared ? 'Аккаунт удалён. Локальные копии этого профиля очищены.' :
+        'Аккаунт удалён, но очистка браузера не подтверждена. Проверь хранилище сайта.', !cleared);
+    };
+    await withAccountRemovalLock(uid, remove, () => {
+      failure = 'Удаление уже выполняется в другой вкладке.';
+    });
+  } catch (e) {
+    if (deleted) failure = 'Аккаунт удалён. Не удалось завершить очистку браузера. Проверь хранилище сайта.';
+    else if (local) failure = 'Очистку браузера подтвердить не удалось. Проверь хранилище сайта.';
+    else if (!suspended) failure = 'Вход не подтверждён. Проверь сеть, почту и способ входа.';
+    else if (getAccountDeletionStage(uid)) failure = 'Проверь соединение и повтори попытку.';
+    else failure = 'Удаление не началось. Проверь сеть и доступ к облаку, файлам и хранилищу браузера.';
+  } finally {
+    removalBusy = false;
+    document.body.classList.remove('account-removal');
+    if (suspended && (sameUser() || !user)) removalNotice.close();
+    if (!deleted && !local && user?.uid === uid && isAccountDeletionInProgress()) {
+      if (getAccountDeletionStage(uid)) showRemovalRecovery(uid, failure);
+      else if (suspended || initialStage) resumeCloudSyncAfterAbortedAccountDeletion(uid);
+    }
+    if (failure && !removalNotice.open && (!user || user.uid === uid)) toast(failure, true);
+  }
+};
 
 // Кнопка «🩺 Проверка облака» (runCloudDiagnostics) в окне «Данные»
 function renderTmdbMirrorDiagnosticsPanel(apiSummary, imgSummary) {
@@ -9426,6 +9666,7 @@ function pushAppHistoryState(stateObj, replace = false) {
   if (_suppressHistoryPush) return;
   try {
     const next = (stateObj && typeof stateObj === 'object') ? { ...stateObj } : {};
+    next.session = navigationSession;
     if (!next.histId) {
       next.histId = 'h_' + Date.now() + '_' + (_nextHistorySeq++);
     }
@@ -9495,7 +9736,8 @@ function syncCurrentHistoryStateSnapshot() {
     const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
     const isFull = $('titlePageView')?.style.display === 'block';
     const curState = (history.state && typeof history.state === 'object') ? { ...history.state } : { tab: curTab, fullPage: isFull };
-    if (curState.modal) return;
+    if (curState.modal || (curState.session && curState.session !== navigationSession)) return;
+    curState.session = navigationSession;
     if (!curState.histId) {
       curState.histId = 'h_' + Date.now() + '_' + (_nextHistorySeq++);
     }
@@ -9742,7 +9984,7 @@ function homeTab() {
   if (!['catalog', 'collection', 'profile'].includes(t)) t = 'catalog';
   applyMainTabView(t, true, { preserveTitleSession: Boolean(savedTitleSnap) });
   try {
-    history.replaceState({ tab: t, fullPage: false }, '');
+    history.replaceState({ tab: t, fullPage: false, session: navigationSession }, '');
   } catch (e) {}
   if (savedTitleSnap) {
     const liveMatch = items.find(i => (savedTitleSnap.id != null && String(i.id) === String(savedTitleSnap.id)) || same(i, savedTitleSnap));
@@ -10058,7 +10300,7 @@ function buildCurrentExitFlushPlan() {
 }
 
 function flushOnPageExit(reason = 'hidden') {
-  if (typeof isAccountDeletionInProgress === 'function' && isAccountDeletionInProgress()) return;
+  if (!user || !isCurrentStorageSession() || isAccountDeletionInProgress()) return;
   const plan = buildCurrentExitFlushPlan();
   if (plan.markProfDirty && user && !user.isLocal) {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}
@@ -10102,6 +10344,7 @@ function flushOnPageExit(reason = 'hidden') {
       });
       _cloudSaveTimers.clear();
       if (pendingFlush.length && user && !user.isLocal) {
+        const exitSession = _cloudSessionToken;
         const committedTs = new Map(pendingFlush.map(it => [String(it.id), Number(it.updatedAt || 0)]));
         const flushBatches = (typeof KirokuEngine !== 'undefined' && KirokuEngine.splitOperationsIntoBatches)
           ? KirokuEngine.splitOperationsIntoBatches(pendingFlush, 350)
@@ -10109,12 +10352,14 @@ function flushOnPageExit(reason = 'hidden') {
         (async () => {
           try {
             for (const slice of flushBatches) {
+              if (exitSession !== _cloudSessionToken || isCloudWriteBlocked()) return;
               const b = writeBatch(db);
               slice.forEach(it => {
                 const { docId, payload } = prepareTitleForCloud(it, user.uid);
                 b.set(doc(db, 'items', docId), payload);
               });
               await track(b.commit());
+              if (exitSession !== _cloudSessionToken) return;
               slice.forEach(it => {
                 const ts = committedTs.get(String(it.id));
                 const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
@@ -10195,7 +10440,7 @@ window.addEventListener('popstate', e => {
     window._ignoreNextModalPopState = false;
     return;
   }
-  if (!user) return;
+  if (!user || (e.state && e.state.session !== navigationSession)) return;
   _suppressHistoryPush = true;
   try {
     if ($('posterLightboxModal')?.classList.contains('open')) {

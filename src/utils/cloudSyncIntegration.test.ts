@@ -8,6 +8,11 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ENGINE_SRC = fs.readFileSync(path.join(REPO_ROOT, 'kiroku_engine.js'), 'utf8');
 const CLOUD_SRC = fs.readFileSync(path.join(REPO_ROOT, 'app_cloud.js'), 'utf8');
+const APP_SRC = fs.readFileSync(path.join(REPO_ROOT, 'app.js'), 'utf8');
+const accountStart = APP_SRC.indexOf('function getAccountDeletionStage(uid)');
+const accountEnd = APP_SRC.indexOf('window.purgeUserLocalCaches = purgeUserLocalCaches;');
+assert.ok(accountStart >= 0 && accountEnd > accountStart);
+const ACCOUNT_SRC = APP_SRC.slice(accountStart, accountEnd);
 
 function deepClone<T>(val: T): T {
   if (val === null || val === undefined || typeof val !== 'object') return val;
@@ -526,13 +531,14 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
 
   const idbVaultMock = {
     async get(k: string) {
-      return storage.idbMap.has(k) ? deepClone(storage.idbMap.get(k)) : null;
+      return storage.idbMap.has(k) ? deepClone(storage.idbMap.get(k)) : undefined;
     },
     async set(k: string, v: any) {
       storage.idbMap.set(String(k), deepClone(v));
     },
-    async del(k: string) {
-      storage.idbMap.delete(String(k));
+    async del(k: string | string[]) {
+      for (const key of Array.isArray(k) ? k : [k]) storage.idbMap.delete(key);
+      return true;
     },
   };
 
@@ -800,6 +806,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
   const ctx = vm.createContext(sandbox);
   vm.runInContext(ENGINE_SRC, ctx, { filename: 'kiroku_engine.js' });
   vm.runInContext(CLOUD_SRC, ctx, { filename: 'app_cloud.js' });
+  vm.runInContext(ACCOUNT_SRC, ctx, { filename: 'app.js' });
 
   // Expose top-level lexically-scoped functions/helpers from app_cloud.js inside the same VM scope
   const bridge = vm.runInContext(`({
@@ -1715,7 +1722,10 @@ test('Integration (B10): base64 cover, avatar, and item posters offload to Fireb
 
     // 5. Account wipe deletes all owned Storage files cleanly
     assert.ok(server.storageFiles.size >= 3);
-    const wipedStorageCount = await h.sandbox.deleteAllUserFirebaseStorageObjects(uid, h.sandbox.items, h.sandbox.prof);
+    await assert.rejects(() => h.sandbox.deleteAllUserFirebaseStorageObjects(uid));
+    await h.api.suspendCloudSyncForAccountDeletion();
+    h.sandbox.setAccountDeletionStage(uid, 'files');
+    const wipedStorageCount = await h.sandbox.deleteAllUserFirebaseStorageObjects(uid);
     assert.ok(wipedStorageCount >= 3);
     assert.equal(server.storageFiles.size, 0);
   } finally {
@@ -2031,8 +2041,12 @@ for (const fault of [
 test('Смена пользователя очищает только временные метки удаления предыдущей сессии', async () => {
   const h = createCloudTestHarness({ uid: 'old_profile' });
   try {
+    await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
     h.sandbox._recentlyDeletedIds.add('11');
     h.api.addPendingDeletes(['old_profile_11'], 'old_profile');
+    assert.equal(await h.api.performAccountLogoutCleanup({ wipeLocal: true, targetUid: 'different_profile' }), false);
+    assert.equal(h.api.getState().user.uid, 'old_profile');
+    assert.equal(h.sandbox._recentlyDeletedIds.size, 1);
     await h.api.performAccountLogoutCleanup({ wipeLocal: false, targetUid: 'old_profile' });
     assert.equal(h.sandbox._recentlyDeletedIds.size, 0);
     assert.deepEqual([...h.api.getPendingDeletes('old_profile')], ['old_profile_11']);
@@ -2065,3 +2079,244 @@ for (const fault of ['lost-reply', 'different-draft']) {
     } finally { h.dispose(); }
   });
 }
+
+// Настоящий порядок действий из app.js, имитация отказов на каждом шаге.
+async function createRemovalFixture() {
+  const uid = 'delete_test';
+  const h = createCloudTestHarness({ uid });
+  const account = h.sandbox.auth.currentUser;
+  await h.api.activateCloudUserSession(account);
+  await h.api.suspendCloudSyncForAccountDeletion();
+  const ownPath = 'users/' + uid + '/poster.png';
+  const file = { bucket: h.sandbox.firebaseConfig.storageBucket, token: 'demo', contentType: 'image/png', bytes: new Uint8Array([1]) };
+  h.server.storageFiles.set(ownPath, file);
+  h.server.storageFiles.set('users/other/photo.png', file);
+  h.setServerDoc('prof_' + uid, { userId: uid, kind: 'profile', colChunkCount: 1 }, false);
+  h.setServerDoc('prof_col_' + uid + '_0', { kind: 'profile', isColChunk: true }, false);
+  h.setServerDoc(uid + '_23', { kind: 'title', title: 'Без userId' }, false);
+  h.setServerDoc('other_56', { userId: 'other', kind: 'title' }, false);
+  h.sandbox.items = [{ _docId: uid + '_23' }, { _docId: 'other_56' }];
+  const stages: string[] = [];
+  h.sandbox.deleteUser = async (u: any) => { assert.equal(u, account); stages.push('deleted'); };
+  const erase = () => h.sandbox.eraseVerifiedCloudAccount(account, (stage: string) => stages.push(stage));
+  return { h, uid, ownPath, stages, erase };
+}
+
+for (const fault of ['files-denied', 'cache', 'pending', 'account-switch', 'wrong-owner', 'local-quota', 'fallback']) {
+  test('Проверка перед удалением отменяет операцию без потерь — ' + fault, async () => {
+    const { h, uid, ownPath, stages, erase } = await createRemovalFixture();
+    try {
+      if (fault === 'files-denied') h.faults.failStorageStatus = 403;
+      if (fault === 'cache') h.faults.forceFromCacheReads = true;
+      if (fault === 'fallback') h.state.offlineFallback = true;
+      if (fault === 'wrong-owner') h.setServerDoc('prof_col_' + uid + '_0', { userId: 'other' }, false);
+      if (fault === 'local-quota') h.sandbox.localStorage.setItem = () => { throw new Error('quota'); };
+      if (fault === 'pending' || fault === 'account-switch') {
+        const original = h.sandbox.getDocsFromServer;
+        h.sandbox.getDocsFromServer = async (q: any) => {
+          const result = await original(q);
+          if (fault === 'pending') result.metadata.hasPendingWrites = true;
+          else h.sandbox.auth.currentUser = { uid: 'other' };
+          return result;
+        };
+      }
+      await assert.rejects(erase);
+      assert.equal(h.sandbox.getAccountDeletionStage(uid), '');
+      assert.ok(h.getServerDoc('prof_' + uid));
+      assert.ok(h.getServerDoc('prof_col_' + uid + '_0'));
+      assert.ok(h.getServerDoc(uid + '_23'));
+      assert.ok(h.server.storageFiles.has(ownPath));
+      assert.equal(stages.includes('deleted'), false);
+    } finally { h.dispose(); }
+  });
+}
+
+test('Повторная попытка после сбоя базы, хранилища и удаления учётной записи сохраняет другие профили', async () => {
+  const { h, uid, ownPath, stages, erase } = await createRemovalFixture();
+  try {
+    h.faults.failWriteCode = 'permission-denied';
+    await assert.rejects(erase);
+    assert.equal(h.sandbox.getAccountDeletionStage(uid), 'documents');
+    assert.ok(h.server.storageFiles.has(ownPath));
+    h.faults.failWriteCode = '';
+    const fetch = h.sandbox.fetch;
+    h.sandbox.fetch = (url: string, opts: any) => opts.method === 'DELETE' ? { ok: false, status: 403 } : fetch(url, opts);
+    await assert.rejects(erase);
+    assert.equal(h.sandbox.getAccountDeletionStage(uid), 'files');
+    assert.equal(h.server.serverDocs.size, 1);
+    assert.ok(h.server.storageFiles.has(ownPath));
+    h.api.resumeCloudSyncAfterAbortedAccountDeletion(uid);
+    assert.equal(h.api.getState().accountDeletionInProgress, true);
+    assert.equal(h.api.getState().unsubActive, false);
+    h.sandbox.fetch = fetch;
+    const deleteUser = h.sandbox.deleteUser;
+    h.sandbox.deleteUser = async () => { throw new Error('requires-recent-login'); };
+    await assert.rejects(erase, /requires-recent-login/);
+    assert.equal(h.sandbox.getAccountDeletionStage(uid), 'account');
+    assert.equal(h.server.storageFiles.has(ownPath), false);
+    assert.equal(stages.includes('deleted'), false);
+    h.sandbox.deleteUser = deleteUser;
+    await erase();
+    assert.deepEqual(stages.slice(-4), ['checking', 'files', 'account', 'deleted']);
+    assert.deepEqual([...h.server.serverDocs.keys()], ['other_56']);
+    assert.deepEqual([...h.server.storageFiles.keys()], ['users/other/photo.png']);
+  } finally { h.dispose(); }
+});
+
+test('Сброс отметки удаления в другой вкладке останавливает очистку файлов до первого запроса на удаление', async () => {
+  const { h, uid, ownPath, stages, erase } = await createRemovalFixture();
+  try {
+    const fetch = h.sandbox.fetch;
+    h.sandbox.fetch = (url: string, opts: any) => {
+      if (opts.method === 'GET' && h.sandbox.getAccountDeletionStage(uid) === 'files') {
+        h.sandbox.setAccountDeletionStage(uid, '');
+      }
+      return fetch(url, opts);
+    };
+    await assert.rejects(erase);
+    assert.ok(h.server.storageFiles.has(ownPath));
+    assert.equal(stages.includes('deleted'), false);
+    assert.equal(h.sandbox.getAccountDeletionStage(uid), '');
+  } finally { h.dispose(); }
+});
+
+test('Новые документы во время очистки изображений не оставляют пользователя без входа', async () => {
+  const { h, uid, stages, erase } = await createRemovalFixture();
+  try {
+    const fetch = h.sandbox.fetch;
+    h.sandbox.fetch = (url: string, opts: any) => {
+      if (opts.method === 'DELETE') h.setServerDoc(uid + '_75', { userId: uid }, false);
+      return fetch(url, opts);
+    };
+    await assert.rejects(erase, /новые документы/);
+    assert.equal(stages.includes('deleted'), false);
+    assert.equal(h.sandbox.getAccountDeletionStage(uid), 'documents');
+    assert.ok(h.getServerDoc(uid + '_75'));
+  } finally { h.dispose(); }
+});
+
+test('При новом входе после сбоя остаётся локальная копия и ожидается решение владельца', async () => {
+  const uid = 'recover_test';
+  const h = createCloudTestHarness({ uid });
+  try {
+    h.sandbox.setAccountDeletionStage(uid, 'files');
+    h.storage.idbMap.set('items_' + uid, [{ kind: 'title', id: 42, category: 'Аниме', title: 'Сохранено' }]);
+    let prompt = '';
+    h.sandbox.showRemovalRecovery = (id: string) => { prompt = id; };
+    await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+    assert.equal(prompt, uid);
+    assert.equal(h.api.getState().unsubActive, false);
+    assert.equal(h.api.getState().items[0].title, 'Сохранено');
+    assert.equal(h.state.writeLog.length, 0);
+    h.sandbox.setAccountDeletionStage(uid, '');
+    h.api.resumeCloudSyncAfterAbortedAccountDeletion(uid);
+    assert.equal(h.api.getState().accountDeletionInProgress, false);
+    assert.equal(h.api.getState().unsubActive, true);
+  } finally { h.dispose(); }
+});
+
+test('Выход без SDK скрывает старый профиль и завершается до следующего входа', async () => {
+  const uid = 'logout_test';
+  const h = createCloudTestHarness({ uid, offlineFallback: true });
+  try {
+    const account = h.sandbox.auth.currentUser;
+    await h.api.activateCloudUserSession(account);
+    assert.equal(await h.api.performAccountLogoutCleanup({ targetUid: uid }), false);
+    assert.equal(h.api.getState().user, null);
+    assert.equal(h.storage.localStorageMap.has('lastCloudEmail'), false);
+    assert.equal(h.storage.localStorageMap.get('pendingFirebaseLogout'), uid);
+    h.state.offlineFallback = false;
+    h.api.startApp();
+    await h.triggerAuthSignIn(account);
+    assert.equal(h.api.getState().user, null);
+    assert.equal(h.state.signOutCount, 1);
+    assert.equal(h.storage.localStorageMap.has('pendingFirebaseLogout'), false);
+    await h.triggerAuthSignIn(account);
+    assert.equal(h.api.getState().user.uid, uid);
+  } finally { h.dispose(); }
+});
+
+test('Удаление кэша проверяет оба хранилища и сохраняет черновик и копии другого человека', async () => {
+  const h = createCloudTestHarness({ uid: 'local_user' });
+  try {
+    const { localStorageMap: ls, idbMap: idb } = h.storage;
+    for (const k of ['draft_other', 'draft_local_user', 'prof', 'prof_other', 'localItems']) ls.set(k, 'demo');
+    for (const k of ['weeklyAutoBackups_local_user', 'weeklyAutoBackups_other', 'prof', 'prof_other', 'localItems_meta']) idb.set(k, 'demo');
+    ls.set('draft', JSON.stringify({ userId: 'other' }));
+    assert.equal(await h.sandbox.purgeUserLocalCaches('local_user'), true);
+    assert.ok(ls.has('draft') && ls.has('draft_other') && ls.has('prof_other') && ls.has('cacheEpoch_local_user'));
+    assert.ok(!ls.has('prof') && !ls.has('localItems') && !ls.has('draft_local_user'));
+    assert.deepEqual([...idb.keys()], ['weeklyAutoBackups_other', 'prof_other']);
+    h.sandbox.idbVault.del = async () => true;
+    assert.equal(await h.sandbox.purgeUserLocalCaches('other'), false);
+  } finally { h.dispose(); }
+});
+
+test('Смена профиля отменяет отложенную поштучную запись из предыдущего сеанса', async () => {
+  const h = createCloudTestHarness({ uid: 'first' });
+  try {
+    await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+    h.api.setChunkStorageDenied(true);
+    const original = h.sandbox.fix({ id: 18, title: 'Первая коллекция', category: 'Фильм' });
+    h.sandbox.items = [original];
+    const pending = h.api.cloudSave(original);
+    const next = { ...h.sandbox.auth.currentUser, uid: 'second' };
+    h.sandbox.auth.currentUser = next;
+    await h.api.activateCloudUserSession(next);
+    await pending;
+    assert.equal(h.getServerDoc('first_18'), undefined);
+    assert.equal(h.getServerDoc('second_18'), undefined);
+    assert.equal(h.api.getState().items.length, 0);
+  } finally { h.dispose(); }
+});
+
+test('Опоздавший ответ со списком прежнего пользователя не заменяет открытую коллекцию', async () => {
+  const h = createCloudTestHarness({ uid: 'previous' });
+  try {
+    await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+    h.api.setChunkStorageDenied(true);
+    const read = h.sandbox.readDocsResilient;
+    let finish!: (result: any) => void;
+    h.sandbox.readDocsResilient = () => new Promise(resolve => { finish = resolve; });
+    const request = h.api.syncItemsFromCloud('previous', true);
+    assert.ok(finish);
+    h.sandbox.readDocsResilient = read;
+    const account = { ...h.sandbox.auth.currentUser, uid: 'next' };
+    h.sandbox.auth.currentUser = account;
+    await h.api.activateCloudUserSession(account);
+    h.sandbox.items = [{ id: 5, title: 'Текущий профиль', category: 'Фильм' }];
+    finish({
+      metadata: { fromCache: false },
+      docs: [{ id: 'previous_8', data: () => ({ id: 8, kind: 'title', title: 'Прежний профиль', userId: 'previous' }) }]
+    });
+    assert.equal(await request, false);
+    assert.equal(h.api.getState().items.length, 1);
+    assert.equal(h.api.getState().items[0].title, 'Текущий профиль');
+    assert.equal(h.getServerDoc('next_8'), undefined);
+  } finally { h.dispose(); }
+});
+
+test('Возврат удалённой обложки получает действующую ссылку, аватар с теми же байтами не исчезает', async () => {
+  const uid = 'profile_pictures';
+  const h = createCloudTestHarness({ uid });
+  try {
+    await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+    const picture = (value: string) => 'data:image/png;base64,' + Buffer.from(value.repeat(600)).toString('base64');
+    const pathOf = (url: string) => decodeURIComponent(url.split('/o/')[1].split('?')[0]);
+    h.sandbox.prof.cover = h.sandbox.prof.avatar = picture('a');
+    assert.equal(await h.api.profCloud(), true);
+    const { cover, avatar } = h.getServerDoc('prof_' + uid)!;
+    assert.notEqual(cover, avatar);
+    h.sandbox.prof.cover = picture('b');
+    assert.equal(await h.api.profCloud(), true);
+    assert.ok(!h.server.storageFiles.has(pathOf(cover)));
+    assert.ok(h.server.storageFiles.has(pathOf(avatar)));
+    h.sandbox.prof.cover = picture('a');
+    assert.equal(await h.api.profCloud(), true);
+    const restored = h.getServerDoc('prof_' + uid)!.cover;
+    assert.notEqual(restored, cover);
+    const uploaded = h.server.storageFiles.get(pathOf(restored));
+    assert.ok(uploaded && restored.endsWith(uploaded.token));
+    assert.ok(h.server.storageFiles.has(pathOf(avatar)));
+  } finally { h.dispose(); }
+});

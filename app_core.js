@@ -1239,7 +1239,7 @@ let _saveLocalItemsTimer = /** @type {ReturnType<typeof setTimeout> | number} */
 let _localItemsDirty = false;
 let _lastLocalItemsWrite = 0;
 let _pendingLocalSaveSafetyShrink = false;
-const hasPendingLocalItemsSave = () => Boolean(_localItemsDirty || _saveLocalItemsTimer);
+const hasPendingLocalItemsSave = () => Boolean(_localItemsDirty || _saveLocalItemsTimer || window.hasQueuedLocalWrite?.());
 const LOCAL_STORAGE_FULL_POSTERS_MAX_CHARS = 1200000;
 const resolveLocalSaveOptions = optsOrForceEmpty => {
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeLocalSaveOptions === 'function') {
@@ -1253,7 +1253,7 @@ const resolveLocalSaveOptions = optsOrForceEmpty => {
   return { forceEmpty, allowSafetyShrink: forceEmpty };
 };
 /** @param {boolean | { forceEmpty?: boolean, allowSafetyShrink?: boolean }=} optsOrForceEmpty */
-const flushLocalItemsNow = (optsOrForceEmpty = false) => {
+const flushLocalItemsNow = (optsOrForceEmpty = false, closing = false) => {
   const saveOpts = resolveLocalSaveOptions(optsOrForceEmpty);
   const forceEmpty = saveOpts.forceEmpty;
   const allowSafetyShrink = Boolean(saveOpts.allowSafetyShrink || _pendingLocalSaveSafetyShrink);
@@ -1265,13 +1265,18 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
     window.invalidateDirtyItemsCache();
   }
   if (!loaded || !isCurrentStorageSession()) return false;
+  const write = (stamp = 0) => writeLocalCollection(forceEmpty, allowSafetyShrink, stamp);
+  return window.coordinateLocalSave ? window.coordinateLocalSave(write, closing) : write();
+};
+
+function writeLocalCollection(forceEmpty, allowSafetyShrink, previousStamp) {
   const uidKey = getUidStorageKey('items');
   const idbItems = items.map(it => (it && typeof it === 'object') ? { ...it } : it);
   const slimItems = items.map(stripItemBase64ForLocal);
   const safetyKey = getUidStorageKey('safetyBackup');
   const owner = user;
   const local = Boolean(owner?.isLocal);
-  const nowTs = _lastLocalItemsWrite = Math.max(Date.now(), _lastLocalItemsWrite + 1);
+  const nowTs = _lastLocalItemsWrite = Math.max(Date.now(), _lastLocalItemsWrite + 1, previousStamp + 1);
   const metaPayload = { count: slimItems.length, updatedAt: nowTs, paired: true };
 
   if (!forceEmpty && slimItems.length === 0) {
@@ -1293,10 +1298,11 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
   let fullLocalCopy = false;
   const writeLsPayload = (payloadStr, full = false) => {
     localStorage.setItem(uidKey, payloadStr);
-    const meta = JSON.stringify(metaPayload);
-    localStorage.setItem(uidKey + '_meta', meta);
-    fullLocalCopy = full || (slimItems.every((it, i) => it === items[i]) &&
+    const complete = full || (slimItems.every((it, i) => it === items[i]) &&
       (slimItems.length <= 1500 || !slimItems.some(it => it.description?.length > 120)));
+    const meta = JSON.stringify({ ...metaPayload, full: complete });
+    localStorage.setItem(uidKey + '_meta', meta);
+    fullLocalCopy = complete;
     if (local) {
       try {
         localStorage.setItem('localItems', payloadStr);
@@ -1360,7 +1366,7 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
     }
     return false;
   });
-};
+}
 
 /** @param {boolean | { forceEmpty?: boolean, allowSafetyShrink?: boolean }=} optsOrForceEmpty */
 const saveLocalItems = (optsOrForceEmpty = false) => {
@@ -1394,7 +1400,8 @@ const loadLocalItems = (forUid = '') => {
   } catch (e) { return []; }
 };
 
-const loadLocalItemsAsync = async (forUid = '') => {
+/** @param {{updatedAt?: number} | null} [readInfo] */
+const loadLocalItemsAsync = async (forUid = '', readInfo = null) => {
   const eff = forUid || (user && user.uid) || 'local_user';
   const uidKey = 'items_' + eff;
   let lsRawStr = /** @type {string | null} */ (null);
@@ -1438,6 +1445,9 @@ const loadLocalItemsAsync = async (forUid = '') => {
       })
     : { items: Array.isArray(idbItems) && (!Array.isArray(lsItems) || idbItems.length >= lsItems.length) ? idbItems : (lsItems || []) };
 
+  if (readInfo) {
+    readInfo.updatedAt = Number(picked.source === 'ls' ? lsMeta?.updatedAt : idbMeta?.updatedAt) || 0;
+  }
   return (Array.isArray(picked.items) ? picked.items : []).filter(isTitleDoc).map(fix);
 };
 

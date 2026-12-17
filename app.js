@@ -604,6 +604,7 @@ function openDataManagementModal() {
   $('hybMorePop')?.classList.remove('open');
   refreshDataModalTimestamps();
   $('dataModal').style.display = 'flex';
+  $('migrateLocalBtn').hidden = !user || user.isLocal;
   const uid = getBackupScopeUid();
   $('snapshotSelect').replaceChildren();
   $('snapshotHistory').hidden = true;
@@ -611,6 +612,7 @@ function openDataManagementModal() {
 }
 if ($('accDataBtn')) $('accDataBtn').onclick = openDataManagementModal;
 if ($('profDataModalBtn')) $('profDataModalBtn').onclick = openDataManagementModal;
+if ($('migrateLocalBtn')) $('migrateLocalBtn').onclick = () => checkMigrateLocalItemsToCloud(true);
 if ($('closeDataModalBtn')) $('closeDataModalBtn').onclick = () => hideModalElement('dataModal');
 if ($('exportDataBtn')) {
   $('exportDataBtn').onclick = () => {
@@ -655,103 +657,83 @@ $('accReset').onclick = async () => {
 
 // Пакетное сохранение и удаление в Firestore с локальным страховочным сохранением ДО облака и очередью dirty/pendingDeletes
 async function batchSaveItems(listToSave, opts = {}) {
-  if (!listToSave || !listToSave.length) return { synced: true, localSaved: true };
-  const requireCloud = Boolean(opts && opts.requireCloud);
+  if (!listToSave?.length) return { synced: true, localSaved: true };
+  const requireCloud = Boolean(opts.requireCloud);
+  const uid = user?.uid;
+  const local = !uid || user.isLocal;
+  const current = local ? () => user?.uid === uid : captureCloudOwner(uid);
   const now = Date.now();
-  listToSave.forEach(it => {
+  for (const it of listToSave) {
     it.updatedAt = now;
-    it.dirty = true;
+    if (local) delete it.dirty;
+    else it.dirty = true;
     fix(it);
-  });
-  saveLocalItems();
-
-  if (!user || user.isLocal) {
-    listToSave.forEach(it => { delete it.dirty; });
-    saveLocalItems();
-    setSync();
-    return { synced: true, localSaved: true };
   }
-
-  // Write-ahead: сразу фиксируем грязный флаг и синхронно пишем локальный кэш ДО сетевого ожидания
-  if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-    try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
+  if (!local && isChunkStorageEnabled()) {
+    try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
   }
-  const localWrite = flushLocalItemsNow(false);
-
-  if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-    try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-    setSync();
-    if (requireCloud) {
-      const err = new Error('Облако временно недоступно (' + (cloudAccessError || 'offline') + ')');
-      err.code = cloudAccessError || 'unavailable';
-      throw err;
-    }
-    return { synced: false, localSaved: await localWrite };
-  }
-
-  const committedTsMap = new Map();
-  listToSave.forEach(it => {
-    if (it && it.id != null) committedTsMap.set(String(it.id), Number(it.updatedAt || 0));
-  });
-  const clearDirtyIfUnchanged = arr => {
-    arr.forEach(it => {
-      if (!it || !it.dirty) return;
-      const committedTs = committedTsMap.get(String(it.id));
-      const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
-        ? KirokuEngine.shouldClearDirtyAfterCommit(it.updatedAt, committedTs)
-        : Number(it.updatedAt || 0) === Number(committedTs || 0);
-      if (canClear) delete it.dirty;
-    });
-    window.invalidateDirtyItemsCache?.();
+  // Перед сетевым запросом фиксируем очередь, в том числе правки соседней вкладки.
+  const localSaved = Boolean(await flushLocalItemsNow(false));
+  const deferred = () => {
+    if (current()) setSync();
+    if (requireCloud) throw Object.assign(new Error('Облако не подтвердило перенос.'), { code: 'sync-pending' });
+    return { synced: false, localSaved };
   };
-
+  if (!current() || (local && requireCloud)) return deferred();
+  if (local) {
+    setSync();
+    return { synced: true, localSaved };
+  }
+  if (isCloudWriteBlocked()) return deferred();
   try {
-    if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-      // Объединяем listToSave с текущим items (на случай вызова batchSaveItems ДО мутации items ради отката при ошибке)
-      const byIdMap = new Map(items.map(x => [String(x.id), x]));
-      listToSave.forEach(it => { if (it && it.id != null) byIdMap.set(String(it.id), it); });
-      const mergedForChunks = [...byIdMap.values()];
-      const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-      const ok = await chunkWriter(user.uid, mergedForChunks, { throwOnError: requireCloud });
-      if (ok) {
-        clearDirtyIfUnchanged(listToSave);
-        if (typeof flushLocalItemsNow === 'function') flushLocalItemsNow(false);
-        else saveLocalItems();
-        setSync();
-        return { synced: true, localSaved: true };
-      }
-      if (!isChunkStorageEnabled()) {
-        // Fallback на поштучные документы только если правила Firestore отклонили чанки
-      } else {
-        setSync();
-        return { synced: false, localSaved: await localWrite };
-      }
+    if (isChunkStorageEnabled()) {
+      // Все вызывающие операции сначала применяют правки к items. Не подмешиваем
+      // старые объекты после сверки с другой вкладкой или другим устройством.
+      const ok = await runSerializedChunkWrite(uid, items, { throwOnError: requireCloud });
+      if (!current()) return deferred();
+      if (ok) return { synced: true, localSaved };
+      if (isChunkStorageEnabled()) return deferred();
     }
-    for (let i = 0; i < listToSave.length; i += 350) {
-      const chunk = listToSave.slice(i, i + 350);
+    const ids = new Set(listToSave.map(it => String(it.id)));
+    const live = items.filter(it => ids.has(String(it.id)) && it.dirty);
+    if (live.some(it => it._noteVariants?.length)) return deferred();
+    for (let i = 0; i < live.length; i += 350) {
+      if (!current() || isCloudWriteBlocked()) return deferred();
+      const chunk = live.slice(i, i + 350);
+      const committed = chunk.map(it => it.updatedAt);
       const b = writeBatch(db);
       chunk.forEach(it => {
-        const { docId, payload } = prepareTitleForCloud(it, user.uid);
+        const { docId, payload } = prepareTitleForCloud(it, uid);
         b.set(doc(db, 'items', docId), payload);
       });
       await track(b.commit());
-      clearDirtyIfUnchanged(chunk);
+      if (!current()) return deferred();
+      chunk.forEach((it, j) => {
+        if (!it._noteVariants?.length && KirokuEngine.shouldClearDirtyAfterCommit(it.updatedAt, committed[j])) {
+          delete it.dirty;
+          delete it._syncBase;
+        }
+      });
     }
-    if (typeof flushLocalItemsNow === 'function') flushLocalItemsNow(false);
-    else saveLocalItems();
-    if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
+    scheduleColRevBump();
+    flushLocalItemsNow(false);
     setSync();
-    return { synced: true, localSaved: true };
+    if (items.some(it => ids.has(String(it.id)) && it.dirty)) return deferred();
+    return { synced: true, localSaved };
   } catch (err) {
-    if (typeof flushLocalItemsNow === 'function') flushLocalItemsNow(false);
-    else saveLocalItems();
-    if (typeof handleCloudError === 'function') handleCloudError(err, true);
+    if (current() && err?.code !== 'sync-pending') {
+      flushLocalItemsNow(false);
+      handleCloudError(err, true);
+    }
     throw err;
   }
 }
 
 async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено') {
   if (!listToDelete || !listToDelete.length) return;
+  const uid = user?.uid;
+  const session = _cloudSessionToken;
+  const current = () => user?.uid === uid && session === _cloudSessionToken && !isAccountDeletionInProgress();
   const backupCopies = listToDelete.map(x => ({ ...x }));
   const delIdStrs = new Set(listToDelete.map(x => String(x.id)));
   window._recentlyDeletedIds = window._recentlyDeletedIds || new Set();
@@ -759,8 +741,9 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
   // 1. Отменяем любые отложенные сохранения в облако для удаляемых карточек и помечаем их удалёнными
   const docIdsToRemove = new Set();
   backupCopies.forEach(it => {
-    const primaryDocId = getCloudDocId(it);
-    const actualDocId = it._docId ? String(it._docId) : primaryDocId;
+    const primaryDocId = uid + '_' + it.id;
+    const actualDocId = getCloudDocId(it);
+    docIdsToRemove.add(primaryDocId);
     docIdsToRemove.add(actualDocId);
     window._recentlyDeletedIds.add(String(it.id));
     window._recentlyDeletedIds.add(actualDocId);
@@ -789,72 +772,47 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
     refresh();
   }
 
-  // 3. Обновляем чанки коллекции в Firestore (1 запись вместо сотни удалений) или удаляем legacy-документы
+  // Сначала запоминаем намерение удалить. Подтверждение очистки выдаёт
+  // сама операция записи, независимо от оставшихся заметок и изображений.
   if (user && !user.isLocal) {
     const allDelIds = [...docIdsToRemove].filter(Boolean);
-    if (isNowEmpty && typeof setExplicitEmptyDeletePending === 'function') {
-      setExplicitEmptyDeletePending(user.uid, true);
+    addPendingDeletes(allDelIds, uid);
+    if (isChunkStorageEnabled()) {
+      try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
     }
-    // Write-ahead: записываем pendingDeletes и colChunksDirty ДО сетевого запроса, чтобы при мгновенном закрытии вкладки удалённый тайтл не воскрес!
-    if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
-    if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-      try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-    }
-
-      if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-        setSync();
-      } else if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-        try {
-          const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-          const ok = await chunkWriter(user.uid, items, { silent: true, explicitEmptyAllowed: isNowEmpty });
-          if (ok) {
-            if (typeof removePendingDeletes === 'function') removePendingDeletes(allDelIds, user.uid);
-          } else {
-            if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
-            try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-          }
-          setSync();
-        } catch (e) {
-          if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
-          try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e2) {}
-          if (typeof handleCloudError === 'function') handleCloudError(e, true);
+    if (!isCloudWriteBlocked()) {
+      try {
+        if (isChunkStorageEnabled()) {
+          await runSerializedChunkWrite(uid, items, { silent: true, explicitEmptyAllowed: isNowEmpty });
+        } else {
+          await flushPendingCloudChanges();
         }
-      } else {
-        try {
-          for (let i = 0; i < allDelIds.length; i += 350) {
-            const chunk = allDelIds.slice(i, i + 350);
-            const b = writeBatch(db);
-            chunk.forEach(dId => b.delete(doc(db, 'items', dId)));
-            await track(b.commit());
-            if (typeof removePendingDeletes === 'function') removePendingDeletes(chunk, user.uid);
-          }
-          if (typeof scheduleColRevBump === 'function') {
-            scheduleColRevBump({ isExplicitEmptyClear: isNowEmpty });
-          }
-          if (isNowEmpty && typeof setExplicitEmptyDeletePending === 'function') {
-            setExplicitEmptyDeletePending(user.uid, false);
-          }
-          setSync();
-      } catch (e) {
-        if (typeof addPendingDeletes === 'function') addPendingDeletes(allDelIds, user.uid);
-        if (typeof handleCloudError === 'function') handleCloudError(e, true);
+      } catch (err) {
+        if (current()) handleCloudError(err, true);
       }
     }
+    if (!current()) return;
+    setSync();
   }
 
   toast(toastMsg, false, {
     label: '↩ Отменить удаление',
     fn: async () => {
       try {
+        if (!current()) return;
         const undoIds = [];
+        const restored = [];
         backupCopies.forEach(it => {
           const pId = getCloudDocId(it);
           const aId = it._docId ? String(it._docId) : pId;
-          undoIds.push(aId, pId);
+          undoIds.push(aId, pId, uid + '_' + it.id);
           window._recentlyDeletedIds.delete(String(it.id));
           window._recentlyDeletedIds.delete(pId);
           if (it._docId) window._recentlyDeletedIds.delete(String(it._docId));
-          if (!items.some(x => String(x.id) === String(it.id))) items.push(fix(it));
+          if (!items.some(x => String(x.id) === String(it.id))) {
+            items.push(fix(it));
+            restored.push(it);
+          }
         });
         if (user && !user.isLocal) {
           if (typeof removePendingDeletes === 'function') removePendingDeletes(undoIds, user.uid);
@@ -862,9 +820,10 @@ async function batchDeleteItemsWithUndo(listToDelete, toastMsg = 'Удалено
         }
         saveLocalItems();
         refresh();
-        await batchSaveItems(backupCopies);
+        await batchSaveItems(restored);
+        if (!current()) return;
         profCloud(true);
-        toast(`Восстановлено записей: ${backupCopies.length}`);
+        toast(`Восстановлено записей: ${restored.length}`);
       } catch (err) {
         toast('Восстановлено локально (облако недоступно: ' + (err.code || err.message) + ')', true);
       }
@@ -965,14 +924,23 @@ function describeImportUpdate(before, after) {
 let importInProgress = false;
 let otherTabDataVersion = 0;
 let staleLocalSession = -1;
+let staleProfileSession = -1;
+window.onLocalTabReconciled = () => {
+  otherTabDataVersion++;
+  if (staleProfileSession !== _cloudSessionToken) staleLocalSession = -1;
+};
 const staleTabMessage = 'В другой вкладке изменились данные. Сохрани незаписанные правки и обнови страницу.';
 window.addEventListener('storage', event => {
   const uid = getBackupScopeUid();
   if (!event.key || ['items_' + uid, 'items_' + uid + '_meta', 'prof_' + uid].includes(event.key)) {
     otherTabDataVersion++;
-    // Локальная вкладка не получает новые записи из облака. Устареть она может
-    // ещё до выбора файла. Одна лишь смена времени сохранения не меняет список.
-    if (loaded && user?.isLocal && event.key !== 'items_' + uid + '_meta') staleLocalSession = _cloudSessionToken;
+    if (loaded && user?.isLocal) {
+      // Пока свежая копия не получена целиком, не разрешаем заменять её
+      // из устаревшего предпросмотра. Профиль сверяется отдельно.
+      if (event.key !== 'items_' + uid + '_meta') staleLocalSession = _cloudSessionToken;
+      if (!event.key || event.key === 'prof_' + uid) staleProfileSession = _cloudSessionToken;
+      if (event.key === 'items_' + uid + '_meta') window.scheduleLocalTabRefresh?.();
+    }
   }
 });
 
@@ -2340,13 +2308,9 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
         let savedViaChunks = false;
         if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
           const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-          const ok = await chunkWriter(user.uid, nextMergedItems, { throwOnError: false });
-          if (ok) {
-            savedViaChunks = true;
-            if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-              removePendingDeletes(removedDocIds, user.uid);
-            }
-          } else if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
+          const ok = await chunkWriter(user.uid, items, { throwOnError: false });
+          if (ok) savedViaChunks = true;
+          else if (isChunkStorageEnabled()) {
             toUpdate.forEach(w => { w.dirty = true; });
             try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
             flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
@@ -3285,12 +3249,8 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
           if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
             const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
             const ok = await chunkWriter(user.uid, items, { throwOnError: false });
-            if (ok) {
-              savedViaChunks = true;
-              if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-                removePendingDeletes(removedDocIds, user.uid);
-              }
-            } else {
+            if (ok) savedViaChunks = true;
+            else {
               try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
               setSync();
               savedViaChunks = true;
@@ -6789,9 +6749,11 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const heading = el('div', 'row');
     heading.append(el('h3', null, 'Мои заметки'));
     if (!window._readOnlyMode) {
-      const edit = el('button', 'btn btn-s', item.myNote ? 'Изменить' : '＋ Добавить');
+      const edit = el('button', 'btn btn-s', item._noteVariants?.length ? 'Сравнить заметки' : (item.myNote ? 'Изменить' : '＋ Добавить'));
       edit.type = 'button';
-      edit.onclick = () => openAdd(item);
+      edit.onclick = async () => {
+        if (await editCollectionNote(item.id) && notes.isConnected) paintNotes(items.find(it => it.id === item.id));
+      };
       heading.append(edit);
     }
     notes.append(heading, el('p', null, item.myNote || 'Заметок пока нет'));
@@ -8057,6 +8019,98 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
 
 // ---------- Управление аккаунтом и диагностика облака (режим одного пользователя) ----------
 let navigationSession = Math.random().toString(36).slice(2);
+
+function noteVersions(item) {
+  const others = Array.isArray(item?._noteVariants) ? item._noteVariants : [];
+  return [...new Set([String(item?.myNote || ''), ...others.filter(text => typeof text === 'string')])];
+}
+
+async function editCollectionNote(itemId) {
+  if (!loaded || !user || window._readOnlyMode || isAccountDeletionInProgress()) return false;
+  const item = items.find(it => itemId == null ? it._noteVariants?.length : it.id === itemId);
+  if (!item) return false;
+  const uid = user.uid, session = _cloudSessionToken;
+  const current = () => user?.uid === uid && session === _cloudSessionToken && loaded &&
+    isCurrentStorageSession() && !isAccountDeletionInProgress();
+  const versions = noteVersions(item);
+  const review = versions.length > 1;
+  let input;
+  const selected = await dlgOpen(() => {
+    $('dlgTitle').textContent = review ? 'Какую заметку сохранить?' : 'Моя заметка';
+    $('dlgText').textContent = item.title;
+    const body = $('dlgBody');
+    body.replaceChildren();
+    if (!review) {
+      input = el('textarea', 'collection-note-text');
+      input.setAttribute('aria-label', 'Моя заметка');
+      input.rows = 6;
+      input.value = versions[0];
+      body.append(input);
+    } else {
+      const group = el('div', 'note-choices');
+      group.setAttribute('role', 'radiogroup');
+      group.setAttribute('aria-label', 'Варианты заметки');
+      const option = (caption, text) => {
+        const label = el('label', 'note-choice');
+        const radio = el('input');
+        radio.type = 'radio';
+        radio.name = 'noteVersion';
+        // Когда одно устройство очистило заметку, по умолчанию сохраняем
+        // непустой текст. Удаление остаётся отдельным осознанным выбором.
+        if (!input && text !== '') {
+          input = radio;
+          radio.checked = true;
+        }
+        const content = el('span');
+        content.append(el('strong', null, caption));
+        if (text !== null) content.append(el('span', null, text || 'Заметка удалена'));
+        label.append(radio, content);
+        group.append(label);
+        return radio;
+      };
+      const combined = versions.filter(Boolean);
+      if (combined.length > 1) {
+        const all = option(combined.length === 2 ? 'Сохранить оба текста' : 'Сохранить все тексты', null);
+        all.value = 'all';
+      }
+      versions.forEach((text, i) => {
+        option(i ? 'Другой вариант' + (versions.length > 2 ? ' ' + i : '') : 'В этой вкладке', text).value = String(i);
+      });
+      body.append(group);
+    }
+    requestAnimationFrame(() => { if (input?.isConnected && input.offsetWidth) input.focus(); });
+  }, 'Сохранить', false, () => {
+    if (!review) return input.value;
+    const choice = $('dlgBody').querySelector('input:checked')?.value;
+    return choice === 'all' ? versions.filter(Boolean).join('\n\n') : versions[Number(choice)];
+  });
+  if (selected == null || !current()) return false;
+  const live = items.find(it => it.id === item.id);
+  if (!live) {
+    toast('Запись уже удалена на другом устройстве. Заметка не сохранена.', true);
+    return false;
+  }
+  const latest = noteVersions(live);
+  const changed = JSON.stringify(latest) !== JSON.stringify(versions);
+  if (changed && review) {
+    toast('Во время сверки заметка изменилась. Сравни версии ещё раз.', true);
+    return false;
+  }
+  if (!review && selected === versions[0]) return true;
+  live.myNote = selected;
+  // Если во время набора пришёл новый текст, даём сравнить обе правки.
+  const other = changed ? latest.filter(text => text !== selected) : [];
+  if (other.length) live._noteVariants = other;
+  else delete live._noteVariants;
+  cloudSave(live);
+  setSync();
+  refresh({ onlyList: true });
+  const saved = await flushLocalItemsNow();
+  if (!current()) return false;
+  if (!saved) toast('Браузер не подтвердил сохранение заметки. Скачай резервную копию.', true);
+  else if (other.length) toast('Пришла другая версия. Сравни тексты перед отправкой.');
+  return true;
+}
 
 function clearPrivateViews() {
   clearTimeout(_saveLocalItemsTimer);
@@ -9457,11 +9511,12 @@ if ($('manualCloudSyncBtn')) {
         }, 2600);
       } else {
         if (btn) btn.textContent = '⇄ Сверить с облаком';
-        const reason = !navigator.onLine
-          ? 'Нет подключения к сети — локальные правки сохранены на устройстве.'
-          : (cloudAccessError === 'resource-exhausted'
-              ? 'Исчерпан дневной лимит Firebase — попробуй позже, локальные данные в безопасности.'
-              : 'Не удалось полностью сверить с облаком — попробуем автоматически ещё раз.');
+        const pending = getUnsyncedPendingCounts({ fresh: true });
+        let reason = 'Не удалось полностью сверить с облаком. Повторим автоматически.';
+        if (pending.noteConflicts) reason = 'Закрой окно данных и нажми «Сравнить заметки», чтобы выбрать сохранённый текст.';
+        else if (!navigator.onLine) reason = 'Нет подключения к сети. Проверь отправку после подключения.';
+        else if (cloudAccessError === 'resource-exhausted') reason = 'Исчерпан дневной лимит Firebase. Попробуй позже.';
+        else if (pending.pendingImages) reason = 'Изображения ещё не отправлены. Проверь подключение и повтори отправку.';
         setDataSyncStatusBox('warn', `⚠ ${reason} (${timeStr})`);
       }
     }
@@ -10088,7 +10143,7 @@ function refresh(opts = {}) {
     mods.forEach(m => {
       if (!m.style.display || m.style.display === 'none') resetModalSwipeVisual(m);
     });
-    const open = mods.find(m => m.style.display && m.style.display !== 'none');
+    const open = getOpenModalsInStackOrder()[0];
     const locked = Boolean(open);
     document.documentElement.classList.toggle('modal-open', locked);
     document.body.classList.toggle('modal-open', locked);
@@ -10096,7 +10151,8 @@ function refresh(opts = {}) {
     document.body.style.overflow = locked ? 'hidden' : '';
     document.documentElement.style.overscrollBehavior = locked ? 'none' : '';
     document.body.style.overscrollBehavior = locked ? 'none' : '';
-    const hasOwnClose = Boolean(open && open.querySelector('[id$="CloseBtn"], [id^="close"], #cropCancelBtn'));
+    const hasOwnClose = Boolean(open && (open.querySelector('[id$="CloseBtn"], [id^="close"], #cropCancelBtn') ||
+      open.querySelector('#dlgCancel')?.offsetWidth));
     $('modalX').classList.toggle('show', Boolean(open && !hasOwnClose));
     if (open) {
       if (!back) back = document.activeElement;
@@ -10108,11 +10164,17 @@ function refresh(opts = {}) {
         syncCurrentHistoryStateSnapshot();
       }
       pushAppHistoryState({ tab: curTab, fullPage: isFull, titleKey: curTitleKey, modal: open.id }, alreadyModalState);
-      const f = open.querySelector('input:not([type=hidden]),select,textarea,button');
-      if (f) setTimeout(() => f.focus({preventScroll: true}), 30);
+      const f = open.id === 'dlgModal' ? dialogTabStops(open)[0]
+        : open.querySelector('input:not([type=hidden]),select,textarea,button');
+      if (f) setTimeout(() => {
+        if (getOpenModalsInStackOrder()[0] === open && !open.contains(document.activeElement)) {
+          f.focus({ preventScroll: true });
+        }
+      }, 30);
     } else if (back) {
       try { back.focus({preventScroll: true}); } catch (e) {}
       back = null;
+      scheduleLocalTabRefresh();
     }
   };
   mods.forEach(m => new MutationObserver(sync).observe(m, {attributes: true, attributeFilter: ['style']}));
@@ -10307,7 +10369,7 @@ function flushOnPageExit(reason = 'hidden') {
   }
   // 1. Всегда сначала синхронно сохраняем локальные коллекции и профиль (переживает мгновенное закрытие вкладки на ПК и мобильном!)
   if (plan.flushLocalItems && typeof flushLocalItemsNow === 'function') {
-    flushLocalItemsNow(false);
+    flushLocalItemsNow(false, true);
   }
   if (plan.flushLocalProf && typeof profSaveLocal === 'function') {
     profSaveLocal(true);
@@ -10338,7 +10400,7 @@ function flushOnPageExit(reason = 'hidden') {
         const it = items.find(x => getCloudDocId(x) === docId);
         if (it) {
           it.dirty = true;
-          pendingFlush.push(it);
+          if (!it._noteVariants?.length) pendingFlush.push(it);
         }
         entry.resolve();
       });
@@ -10365,7 +10427,7 @@ function flushOnPageExit(reason = 'hidden') {
                 const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
                   ? KirokuEngine.shouldClearDirtyAfterCommit(it.updatedAt, ts)
                   : Number(it.updatedAt || 0) === Number(ts || 0);
-                if (canClear) delete it.dirty;
+                if (canClear && !it._noteVariants?.length) delete it.dirty;
               });
               window.invalidateDirtyItemsCache?.();
             }
@@ -10395,6 +10457,8 @@ function flushOnPageExit(reason = 'hidden') {
 window.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     flushOnPageExit('visibilitychange');
+  } else {
+    scheduleLocalTabRefresh();
   }
 });
 
@@ -10408,7 +10472,7 @@ window.addEventListener('beforeunload', e => {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (err) {}
   }
   if (plan.flushLocalItems && typeof flushLocalItemsNow === 'function') {
-    flushLocalItemsNow(false);
+    flushLocalItemsNow(false, true);
   }
   if (plan.flushLocalProf && typeof profSaveLocal === 'function') {
     profSaveLocal(true);

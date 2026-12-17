@@ -10,7 +10,7 @@ test('Версия всех стилей и скриптов совпадает 
   const version = html.match(/const APP_VER = "(\d+)"/)?.[1];
   assert.ok(version);
   const versions = [...html.matchAll(/\?v=(\d+)/g)];
-  assert.equal(versions.length, 9);
+  assert.equal(versions.length, 10);
   for (const match of versions) assert.equal(match[1], version);
 });
 
@@ -845,4 +845,44 @@ test('Черновик и открытый тайтл не переходят в
   s.draftSave();
   assert.equal(data.has('draft_a'), false);
   assert.equal(s.readOpenTitlePageSession(), null);
+});
+
+test('Открытая форма меняет только отредактированные поля и не возвращает удалённый тайтл', async () => {
+  const {s, get, messages} = await importHarness();
+  const ui = read('app_modals.js');
+  const noop = () => {};
+  let saves = 0;
+  Object.assign(s, {
+    setTimeout: noop, setPoster: noop, posterValue: '', getUserListsForItem: () => [],
+    getMangaSubKind: () => '', syncExtSrcSelectFromValue: noop, setAddFormManualMode: noop,
+    afHint: noop, starPaint: noop, catFields: noop, pvDraw: noop, criteriaActiveInForm: false,
+    parseTags: (text: string) => text.split(',').filter(Boolean),
+    stripSystemManualFromLists: (values: string[]) => values, isManualItemEditable: () => false,
+    isCurrentStorageSession: () => true, isAccountDeletionInProgress: () => false,
+    syncItemProgressOnStatusChange: s.KirokuEngine.applyStatusProgressTransition,
+    num: Number, closeAll: noop, draftClear: noop, cloudSave: () => { saves++; },
+  });
+  get('addSysTagsBtn').classList.remove = noop;
+  vm.runInContext(ui.slice(ui.indexOf('let exTok ='), ui.indexOf('const DF =')) +
+    ui.slice(ui.indexOf('let saving = false'), ui.indexOf('const toList =')), s);
+  const initial = { ...series, rating: '7', fav: false, myNote: 'Текст', lists: [] };
+  s.items = [initial];
+  s.openAdd(initial);
+  s.items[0] = { ...initial, watchedEps: 8, fav: true, myNote: 'С телефона', lists: ['Новое'] };
+  get('inputRating').value = '9';
+  await get('saveItemBtn').onclick();
+  const saved = s.items[0];
+  assert.equal(saved.rating, '9');
+  assert.equal(saved.watchedEps, 8);
+  assert.equal(saved.fav, true);
+  assert.equal(saved.myNote, 'С телефона');
+  assert.deepEqual([...saved.lists], ['Новое']);
+  assert.equal(saved.tmdb, series.tmdb);
+  s.openAdd(saved);
+  s.items = [];
+  get('inputRating').value = '5';
+  await get('saveItemBtn').onclick();
+  assert.equal(s.items.length, 0);
+  assert.equal(saves, 1);
+  assert.match(messages.at(-1) || '', /удалена/);
 });

@@ -8,6 +8,7 @@ export const UNBUNDLED_VERSIONED_ASSETS = [
   'mobile.css',
   'kiroku_engine.js',
   'app_core.js',
+  'app_sync.js',
   'app_cloud.js',
   'app_collection.js',
   'app_modals.js',

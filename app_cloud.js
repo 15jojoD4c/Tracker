@@ -46,7 +46,7 @@ function isCloudQuotaBlocked() {
 }
 
 function isCloudWriteBlocked() {
-  return !user || user.isLocal || Boolean(window.__FIREBASE_OFFLINE_FALLBACK) || !navigator.onLine ||
+  return !user || !loaded || user.isLocal || Boolean(window.__FIREBASE_OFFLINE_FALLBACK) || !navigator.onLine ||
     auth.currentUser?.uid !== user.uid || isCloudQuotaBlocked() || isAccountDeletionInProgress() ||
     window.isCurrentStorageSession?.() === false || Boolean(window.getAccountDeletionStage?.(user.uid));
 }
@@ -64,47 +64,139 @@ function getPendingDeletesKey(forUid) {
   return 'pendingCloudDeletes_' + (forUid || (user && user.uid) || 'local_user');
 }
 
-function getPendingDeletes(forUid) {
+// Память сеанса остаётся источником очереди, если быстрый кэш переполнен.
+// Ревизия записывается вместе с очередью в IndexedDB, включая опустевшую.
+let deletionQueue = null;
+
+function readPendingCopy(key) {
   try {
-    const arr = JSON.parse(localStorage.getItem(getPendingDeletesKey(forUid)) || '[]');
-    return Array.isArray(arr) ? arr.filter(Boolean).map(String) : [];
-  } catch (e) { return []; }
+    const raw = localStorage.getItem(key) || '[]';
+    const meta = JSON.parse(localStorage.getItem(key + '_meta') || '{}');
+    const ids = JSON.parse(raw);
+    if (!Array.isArray(ids)) return null;
+    const paired = meta.count === ids.length;
+    return {
+      ids: ids.filter(Boolean).map(String),
+      revision: paired ? Number(meta.updatedAt || 0) : 0,
+      cleanup: new Set(paired && Array.isArray(meta.cleanup) ? meta.cleanup : [])
+    };
+  } catch (e) { return null; }
+}
+
+function getPendingDeletes(forUid) {
+  const key = getPendingDeletesKey(forUid);
+  const local = readPendingCopy(key);
+  if (!deletionQueue || deletionQueue.key !== key) {
+    deletionQueue = { key, ids: local?.ids || [], revision: local?.revision || 0, lastLocal: local,
+      cleanup: new Set(local?.cleanup) };
+  } else if (local && local.revision > Number(deletionQueue.lastLocal?.revision || 0)) {
+    const previous = new Set(deletionQueue.lastLocal?.ids || []);
+    const incoming = new Set(local.ids);
+    const next = new Set(deletionQueue.ids);
+    for (const id of previous) {
+      if (!incoming.has(id)) {
+        next.delete(id);
+        deletionQueue.cleanup.delete(id);
+      }
+    }
+    for (const id of incoming) {
+      if (!previous.has(id)) next.add(id);
+      if (local.cleanup.has(id)) deletionQueue.cleanup.add(id);
+      else deletionQueue.cleanup.delete(id);
+    }
+    deletionQueue.ids = [...next];
+    deletionQueue.revision = Math.max(deletionQueue.revision, local.revision);
+    deletionQueue.lastLocal = local;
+  }
+  return deletionQueue.ids.slice();
+}
+
+// После удаления из активной коллекции остаётся только уборка старых
+// документов. Она не должна скрывать запись, заново добавленную с телефона.
+function pendingTitleDeletes(uid) {
+  return getPendingDeletes(uid).filter(id => !deletionQueue.cleanup.has(id));
+}
+
+function forgetRecentDeletes(ids, uid) {
+  for (const id of ids) {
+    window._recentlyDeletedIds?.delete(id);
+    if (id.startsWith(uid + '_')) window._recentlyDeletedIds?.delete(id.slice(uid.length + 1));
+  }
 }
 
 function setPendingDeletes(ids, forUid) {
-  const clean = [...new Set((ids || []).filter(Boolean).map(String))];
   const key = getPendingDeletesKey(forUid);
+  if (deletionQueue?.key !== key) getPendingDeletes(forUid);
+  const clean = [...new Set((ids || []).filter(Boolean).map(String))];
+  const queue = deletionQueue;
+  const revision = Math.max(Date.now(), queue.revision + 1);
+  const cleanup = clean.filter(id => queue.cleanup.has(id));
+  queue.cleanup = new Set(cleanup);
+  const meta = { count: clean.length, updatedAt: revision, paired: true, cleanup };
+  queue.ids = clean;
+  queue.revision = revision;
+  let saved = false;
   try {
     if (clean.length) localStorage.setItem(key, JSON.stringify(clean));
     else localStorage.removeItem(key);
+    localStorage.setItem(key + '_meta', JSON.stringify(meta));
+    queue.lastLocal = { ids: clean, revision, cleanup: new Set(cleanup) };
+    saved = true;
   } catch (e) {}
-  idbVault.set(key, clean);
+  idbVault.set(key, clean, meta).then(ok => {
+    if (ok === false && !saved && queue === deletionQueue && queue.revision === revision) {
+      toast('Не удалось сохранить очередь удалений. До закрытия вкладки сверь коллекцию с облаком или скачай копию.', true);
+    }
+  });
   return clean;
 }
 
-function addPendingDeletes(docIds, forUid) {
-  if (!docIds || !docIds.length) return;
-  const cur = getPendingDeletes(forUid);
-  setPendingDeletes([...cur, ...docIds], forUid);
+function addPendingDeletes(docIds, forUid, forCleanup = false) {
+  if (!docIds?.length) return;
+  const previous = getPendingDeletes(forUid);
+  for (const id of docIds) {
+    if (forCleanup) deletionQueue.cleanup.add(String(id));
+    else deletionQueue.cleanup.delete(String(id));
+  }
+  if (forCleanup) forgetRecentDeletes(docIds, forUid);
+  setPendingDeletes([...previous, ...docIds], forUid);
 }
 
 function removePendingDeletes(docIds, forUid) {
-  if (!docIds || !docIds.length) return;
+  if (!docIds?.length) return;
   const rm = new Set(docIds.map(String));
-  setPendingDeletes(getPendingDeletes(forUid).filter(id => !rm.has(String(id))), forUid);
+  const pending = getPendingDeletes(forUid);
+  forgetRecentDeletes(rm, forUid);
+  const next = pending.filter(id => !rm.has(id));
+  if (next.length !== pending.length) setPendingDeletes(next, forUid);
 }
 
 async function hydratePendingDeletesFromIdb(forUid) {
-  const uid = forUid || (user && user.uid) || '';
+  const uid = forUid || user?.uid;
   if (!uid || uid === 'local_user') return [];
-  try {
-    const idbList = await idbVault.get(getPendingDeletesKey(uid));
-    if (Array.isArray(idbList) && idbList.length) {
-      const merged = setPendingDeletes([...getPendingDeletes(uid), ...idbList], uid);
-      return merged;
+  const session = _cloudSessionToken;
+  const key = getPendingDeletesKey(uid);
+  const [copy, emptyPending] = await Promise.all([idbVault.get(key, true), idbVault.get('explicitEmptyDelete_' + uid)]);
+  if (session !== _cloudSessionToken || user?.uid !== uid) return [];
+  if (emptyPending === '1') _explicitEmptyDeleteUids.add(uid);
+  const persisted = Array.isArray(copy) ? copy : copy?.items;
+  const visible = getPendingDeletes(uid);
+  if (!Array.isArray(persisted)) return visible;
+  const rev = Number(copy?.meta?.updatedAt || 0);
+  const memoryRev = deletionQueue.revision;
+  const newest = rev > memoryRev ? persisted : memoryRev > rev ? visible : [...new Set([...visible, ...persisted])];
+  if (rev >= memoryRev && Array.isArray(copy?.meta?.cleanup)) {
+    const confirmed = new Set(copy.meta.cleanup);
+    for (const id of persisted) {
+      if (confirmed.has(id)) deletionQueue.cleanup.add(id);
+      else deletionQueue.cleanup.delete(id);
     }
-  } catch (e) {}
-  return getPendingDeletes(uid);
+  }
+  deletionQueue.revision = Math.max(memoryRev, rev);
+  if (JSON.stringify(visible) !== JSON.stringify(newest) || JSON.stringify(persisted) !== JSON.stringify(newest)) {
+    return setPendingDeletes(newest, uid);
+  }
+  return visible;
 }
 
 function getCloudSyncMetaKey(forUid) {
@@ -143,6 +235,8 @@ function schedulePendingQueueAutoRetry(forUid) {
   if (_pendingAutoRetryTimer && _pendingAutoRetryUid === uid) return;
 
   const pendingCounts = getUnsyncedPendingCounts();
+  if (pendingCounts.noteConflicts && pendingCounts.noteConflicts === pendingCounts.total && !pendingCounts.pendingImages) return;
+  if (pendingCounts.pendingImages && isStorageUploadBlocked() && !pendingCounts.pendingDeletes && !pendingCounts.dirtyProf) return;
   const hasTransientError = Boolean(syncBad || cloudAccessError === 'timeout' || cloudAccessError === 'unavailable');
   const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computePendingAutoRetryPlan === 'function')
     ? KirokuEngine.computePendingAutoRetryPlan({
@@ -255,6 +349,8 @@ const _dirtyCountCache = {
   itemsRef: null,
   itemsLen: -1,
   count: 0,
+  noteConflicts: 0,
+  pendingImages: 0,
   recomputeCalls: 0,
   cacheHits: 0
 };
@@ -301,9 +397,15 @@ function getUnsyncedPendingCounts(opts = {}) {
     dirtyItems = _dirtyCountCache.count;
     _dirtyCountCache.cacheHits++;
   } else {
-    dirtyItems = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.countDirtyItemsPure === 'function')
-      ? KirokuEngine.countDirtyItemsPure(items)
-      : items.reduce((acc, x) => acc + (x && x.dirty ? 1 : 0), 0);
+    dirtyItems = 0;
+    _dirtyCountCache.noteConflicts = 0;
+    _dirtyCountCache.pendingImages = 0;
+    for (const it of items) {
+      if (it?._noteVariants?.length) _dirtyCountCache.noteConflicts++;
+      if (!it?.dirty) continue;
+      dirtyItems++;
+      _dirtyCountCache.pendingImages += KirokuEngine.pendingImageFields(it).length;
+    }
     _dirtyCountCache.valid = true;
     _dirtyCountCache.itemsRef = items;
     _dirtyCountCache.itemsLen = items.length;
@@ -323,6 +425,8 @@ function getUnsyncedPendingCounts(opts = {}) {
   const extraChunkMarker = (dirtyChunks && dirtyItems === 0 && pendingDeletes === 0) ? 1 : 0;
   return {
     dirtyItems,
+    noteConflicts: _dirtyCountCache.noteConflicts,
+    pendingImages: isCloud ? _dirtyCountCache.pendingImages : 0,
     pendingDeletes,
     dirtyProf: effDirtyProf,
     dirtyChunks,
@@ -333,6 +437,11 @@ function getUnsyncedPendingCounts(opts = {}) {
 async function triggerOneClickPendingFlush() {
   if (!user || user.isLocal) return false;
   resetPendingQueueAutoRetry();
+  const before = getUnsyncedPendingCounts({ fresh: true });
+  if (before.noteConflicts && before.noteConflicts === before.total && !before.pendingImages) {
+    return editCollectionNote();
+  }
+  if (before.pendingImages && !isCloudQuotaBlocked()) _storageUploadBlockedUntil = 0;
   const needServerRecovery = !isInitialCloudSyncDone(user.uid)
     || isInitialCloudSyncBlocked(user.uid)
     || cloudAccessError === 'unavailable'
@@ -343,6 +452,8 @@ async function triggerOneClickPendingFlush() {
   if (typeof flushPendingCloudChanges === 'function') {
     const ok = await flushPendingCloudChanges(true);
     if (ok) return true;
+    const left = getUnsyncedPendingCounts({ fresh: true });
+    if (left.noteConflicts || left.pendingImages) return reportManualSyncResult(false);
   }
   if (typeof window.forceCloudSyncNow === 'function') {
     return window.forceCloudSyncNow(true);
@@ -377,6 +488,8 @@ function renderCloudStatusBanner(precomputedPending = null) {
         itemsCount: items.length,
         pendingTotal: pending.total,
         pendingBreakdown,
+        noteConflicts: loaded ? pending.noteConflicts : 0,
+        pendingImages: loaded ? pending.pendingImages : 0,
         dismissedKey: _cloudBannerDismissedKey,
         canFlush,
         canBackup,
@@ -403,8 +516,15 @@ function renderCloudStatusBanner(precomputedPending = null) {
   body.append(el('div', 'cloud-banner-title', bannerState.title), el('div', 'cloud-banner-desc', bannerState.desc));
 
   const actions = el('div', 'cloud-banner-actions');
+  if (bannerState.showNoteReview) {
+    const review = el('button', 'btn', 'Сравнить заметки');
+    review.type = 'button';
+    review.id = 'resolveNoteConflict';
+    review.onclick = () => editCollectionNote();
+    actions.append(review);
+  }
   if (bannerState.showFlush) {
-    const bFlush = el('button', 'btn', '☁ Отправить сейчас');
+    const bFlush = el('button', 'btn', pending.pendingImages ? 'Повторить отправку' : '☁ Отправить сейчас');
     bFlush.type = 'button';
     bFlush.onclick = () => triggerOneClickPendingFlush();
     actions.append(bFlush);
@@ -477,6 +597,12 @@ const setSync = () => {
           action: pending.total > 0 ? 'flush_pending' : 'force_sync'
         };
 
+    if (loaded && pending.noteConflicts && !pending.pendingImages &&
+        (user?.isLocal || (pending.noteConflicts === pending.total && uiState.action === 'flush_pending'))) {
+      uiState.action = 'review_notes';
+      uiState.label = 'Сравнить заметки';
+      uiState.tooltip = 'Выбрать версию заметки или сохранить все тексты';
+    }
     const nextSig = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildSyncIndicatorRenderSignature === 'function')
       ? KirokuEngine.buildSyncIndicatorRenderSignature(uiState)
       : `${uiState.cls}|${uiState.icon}|${uiState.label}|${uiState.mobileBadgeCount}|${uiState.tooltip}|${uiState.action}`;
@@ -503,6 +629,10 @@ const setSync = () => {
       const handleSyncClick = () => {
         const curAction = String(e.dataset.syncAction || '');
         if (curAction === 'noop') return;
+        if (curAction === 'review_notes') {
+          editCollectionNote();
+          return;
+        }
         if (curAction === 'flush_pending') {
           triggerOneClickPendingFlush();
           return;
@@ -907,7 +1037,7 @@ async function legacyCloudSaveSingleItemNowForMigration(uid, it) {
   if (!it || !uid || isAccountDeletionInProgress() || isCloudWriteBlocked()) return false;
   const current = captureCloudOwner(uid);
   const mediaRes = await offloadCollectionBase64MediaToStorage(uid, [it], { liveItems: items });
-  if (!current() || !mediaRes.uploadedCount) return false;
+  if (!current() || !mediaRes.uploadedCount || it._noteVariants?.length) return false;
   const { payload } = prepareTitleForCloud(it, uid);
   await track(setDoc(doc(db, 'items', getCloudDocId(it)), payload));
   flushLocalItemsNow(false);
@@ -1053,7 +1183,7 @@ let _resumeReconcileInFlight = false;
 let _resumeReconcileQueued = null;
 
 async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hiddenDurationMs = 0) {
-  if (isAccountDeletionInProgress()) return;
+  if (!loaded || isAccountDeletionInProgress()) return;
   if (!user || user.isLocal || !effUid || !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || isCloudQuotaBlocked() || !auth.currentUser) return;
   if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
 
@@ -1107,7 +1237,7 @@ async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hidd
         clearCloudErrorState(effUid);
         const pd = pSnap.data();
         const localSyncMeta = getCloudSyncMeta(effUid);
-        const localRev = Number(localSyncMeta.colRev || prof.colRev || 0);
+        const localRev = Number(collectionBasis?.version?.colRev || 0);
         const remoteRev = Number(pd.colRev || 0);
         const remoteClearedRev = Number(pd.colClearedRev || 0);
         const localAckClearedRev = Number(localSyncMeta.ackClearedRev || 0);
@@ -1134,7 +1264,7 @@ async function reconcileAndFlushCloudOnResume(effUid, sessionToken, reason, hidd
       // syncItemsFromCloud сам объединит удалённые правки с локальными dirty/pendingDeletes и отправит результат в облако!
       await syncItemsFromCloud(effUid, true, { profFromServer: true });
     } else if (plan.action === 'reconcile_then_flush') {
-      const ok = await flushPendingCloudChanges(false, { skipServerRevCheck: true });
+      const ok = await flushPendingCloudChanges(false);
       if (!ok && navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(effUid);
     } else if (plan.action === 'pull_if_remote_newer') {
       recordLastCloudSyncTimestamp(effUid);
@@ -1163,7 +1293,10 @@ function triggerInitialCloudSyncResume(reason, hiddenDurationMs = 0) {
     }
     return;
   }
-  if (!user || user.isLocal || !navigator.onLine || !auth.currentUser) return;
+  // pageshow и online могут прийти, пока IndexedDB ещё читает очередь
+  // и локальную копию. После их загрузки activateCloudUserSession сам
+  // проверит соединение и запустит первую сверку.
+  if (!loaded || !user || user.isLocal || !navigator.onLine || !auth.currentUser) return;
   const effUid = user.uid;
   const sessionToken = _cloudSessionToken;
   if (_activeCloudSessionUid !== effUid) return;
@@ -1224,6 +1357,8 @@ const getCloudDocId = item => {
 
 // Очищаем служебные поля и undefined перед сохранением документа в Firestore
 const prepareTitleForCloud = (it, uid) => {
+  // У старого формата нет общей транзакции для проверки версии заметки.
+  if (it._noteVariants?.length) throw new Error('Сначала выбери версию заметки.');
   fix(it);
   const docId = getCloudDocId(it);
   const cleanCopy = { ...it };
@@ -1231,6 +1366,8 @@ const prepareTitleForCloud = (it, uid) => {
   delete cleanCopy.lastLinkAttempt;
   delete cleanCopy._normCache;
   delete cleanCopy.dirty;
+  delete cleanCopy._syncBase;
+  delete cleanCopy._noteVariants;
   return {
     docId,
     payload: stripUndefinedDeep({
@@ -1377,7 +1514,7 @@ function isChunkStorageEnabled() {
 }
 
 function buildCleanProfPayloadForCloud(uid, allowCoverToast = true) {
-  const safeProf = { ...prof };
+  const safeProf = KirokuEngine.profileWithoutCollectionFields(prof);
   delete safeProf.email;
   delete safeProf.ownerEmail;
   delete safeProf.statsSummary;
@@ -1415,648 +1552,11 @@ function buildCleanProfPayloadForCloud(uid, allowCoverToast = true) {
   return rawPayload;
 }
 
-// Проверка до записи и при переключении версии. Добавление без замены работает и без сети.
-async function prepareCloudImportReplace(uid, target, opts) {
-  const session = _cloudSessionToken;
-  const revision = Number(opts.expectedRevision ?? getCloudSyncMeta(uid).colRev);
-  const count = Number(opts.expectedCount ?? items.length);
-  const canContinue = () => user?.uid === uid && auth?.currentUser?.uid === uid && !user.isLocal &&
-    session === _cloudSessionToken && loaded && !isAccountDeletionInProgress() &&
-    isInitialCloudSyncDone(uid) && !isInitialCloudSyncBlocked(uid) && !isCloudWriteBlocked() &&
-    !getUnsyncedPendingCounts().total && items.length === count && Number(prof.colRev) === revision &&
-    Number(getCloudSyncMeta(uid).colRev) === revision && (!opts.sameCollection || opts.sameCollection());
-  if (!target.length || !canContinue() || typeof runTransaction !== 'function') throw KirokuEngine.cloudImportConflict();
-  const owned = await withCloudTimeout(getDocsFromServer(query(collection(db, 'items'), where('userId', '==', uid))));
-  const unconfirmed = snap => snap?.metadata?.fromCache !== false || snap.metadata.hasPendingWrites;
-  if (!canContinue() || unconfirmed(owned) || owned.docs.some(unconfirmed)) throw KirokuEngine.cloudImportConflict();
-  const plan = KirokuEngine.planCloudImportReplace({
-    uid, revision, count, profile: prof, items, isTitleDoc, documents: owned.docs.map(d => ({ id: d.id, data: d.data() }))
-  });
-  const switchProfile = update => runTransaction(db, async tx => {
-    const ref = doc(db, 'items', 'prof_' + uid);
-    const snap = await tx.get(ref);
-    if (!canContinue() || unconfirmed(snap) || !plan.matchesProfile(snap.data())) throw KirokuEngine.cloudImportConflict();
-    tx.set(ref, update, { merge: true });
-  });
-  const attempt = SESSION_WRITER_ID + '_' + Date.now();
-  // При потерянном ответе сервер мог успеть включить эту версию. Удаляем
-  // только подтверждённые неактивные части своей попытки в той же сессии.
-  const discardDraft = async (prefix, batches) => {
-    for (const batch of batches) {
-      if (user?.uid !== uid || auth.currentUser?.uid !== uid || session !== _cloudSessionToken || isCloudWriteBlocked()) return;
-      await runTransaction(db, async tx => {
-        const profile = await tx.get(doc(db, 'items', 'prof_' + uid));
-        const active = profile.data();
-        if (unconfirmed(profile) || active?.userId !== uid || !active.colStorageV2 ||
-            KirokuEngine.normalizeChunkPrefixForUid(uid, active.colChunkPrefix) === prefix) return;
-        const refs = batch.map(ch => doc(db, 'items', prefix + ch.chunkIdx));
-        const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
-        snaps.forEach((snap, i) => {
-          const value = snap.data();
-          if (!unconfirmed(snap) && value?.userId === uid && value.isColChunk && value.importAttempt === attempt) tx.delete(refs[i]);
-        });
-      }, { maxAttempts: 1 });
-    }
-  };
-  return { canContinue, obsoleteIds: plan.obsoleteIds, switchProfile, session, attempt, discardDraft };
-}
-
-function captureChunkWriter(uid, opts) {
-  const current = captureCloudOwner(uid);
-  return () => {
-    if (current()) return true;
-    if (opts.transactionalChunkReplace && opts.throwOnError) throw KirokuEngine.cloudImportConflict();
-    return false;
-  };
-}
-
-async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
-  if (opts._isInternalCommitPass) {
-    return await _saveCollectionChunksToCloudImpl(uid, listToPack, opts);
-  }
-  const current = captureChunkWriter(uid, opts);
-  const prevCommit = _chunkCommitInFlight || Promise.resolve();
-  const curCommit = prevCommit.catch(() => {}).then(() => current() && _saveCollectionChunksToCloudImpl(uid, listToPack, opts));
-  _chunkCommitInFlight = curCommit;
-  try {
-    return await curCommit;
-  } finally {
-    if (_chunkCommitInFlight === curCommit) _chunkCommitInFlight = null;
-  }
-}
-
-async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
-  invalidateDirtyItemsCache();
-  const current = captureChunkWriter(uid, opts);
-  if (!current() || !isChunkStorageEnabled()) return false;
-  const itemsArr = Array.isArray(listToPack) ? listToPack : [];
-  const isTransactionalReplace = Boolean(opts.transactionalChunkReplace);
-  const replacement = isTransactionalReplace ? await prepareCloudImportReplace(uid, itemsArr, opts) : null;
-  if (!current()) return false;
-
-  // Жёсткая защита: пока первичная облачная синхронизация для uid не завершена (или завершилась ошибкой),
-  // запрещаем перезаписывать prof_col_* и prof.colCount, чтобы не стереть коллекцию на новом устройстве!
-  const syncMeta = getCloudSyncMeta(uid);
-  const knownCloudCount = (prof && prof.colCount != null)
-    ? Number(prof.colCount)
-    : (syncMeta && syncMeta.colCount != null ? Number(syncMeta.colCount) : null);
-  const explicitEmptyAllowed = Boolean(opts.explicitEmptyAllowed || isExplicitEmptyDeletePending(uid));
-  const guard = (typeof KirokuEngine !== 'undefined' && KirokuEngine.canWriteCollectionChunksToCloud)
-    ? KirokuEngine.canWriteCollectionChunksToCloud({
-        initialCloudSyncDone: isInitialCloudSyncDone(uid),
-        initialCloudSyncBlocked: isInitialCloudSyncBlocked(uid),
-        localCount: itemsArr.length,
-        knownCloudCount,
-        explicitEmptyAllowed,
-        forceAllowOverwrite: !replacement && Boolean(opts.forceAllowOverwrite)
-      })
-    : { allowed: isInitialCloudSyncDone(uid) && !isInitialCloudSyncBlocked(uid), reason: 'fallback' };
-
-  if (!guard.allowed) {
-    try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-    setSync();
-    if (opts.throwOnError) {
-      const err = new Error('Запись в облако отложена до завершения первичной синхронизации (' + guard.reason + ')');
-      err.code = 'initial-sync-pending';
-      throw err;
-    }
-    return false;
-  }
-
-  if (isCloudWriteBlocked()) {
-    try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-    setSync();
-    return false;
-  }
-
-  let packSnapshot = itemsArr.slice();
-  if (!replacement && !opts.skipServerRevCheck && !opts.forceAllowOverwrite) {
-    try {
-      const pSnap = await readDocResilient(doc(db, 'items', 'prof_' + uid), true, CLOUD_READ_SDK_TIMEOUT_MS);
-      if (!current()) return false;
-      const decision = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateServerRevBeforeChunkWrite === 'function')
-        ? KirokuEngine.evaluateServerRevBeforeChunkWrite({
-            skipServerRevCheck: Boolean(opts.skipServerRevCheck),
-            forceAllowOverwrite: !replacement && Boolean(opts.forceAllowOverwrite),
-            serverExists: Boolean(pSnap && pSnap.exists()),
-            serverFromCache: Boolean(pSnap && pSnap.metadata?.fromCache),
-            remoteColRev: pSnap && pSnap.exists() ? Number(pSnap.data()?.colRev || 0) : 0,
-            remoteClearedRev: pSnap && pSnap.exists() ? Number(pSnap.data()?.colClearedRev || 0) : 0,
-            remoteColCount: pSnap && pSnap.exists() && pSnap.data()?.colCount != null ? Number(pSnap.data().colCount) : null,
-            remoteWriter: pSnap && pSnap.exists() ? String(pSnap.data()?.colChunkWriter || '') : '',
-            localKnownRev: Number(syncMeta?.colRev || prof?.colRev || 0),
-            localAckClearedRev: Number(syncMeta?.ackClearedRev || 0),
-            sessionWriter: SESSION_WRITER_ID
-          })
-        : { action: 'proceed' };
-
-      if (decision.action === 'abort_unverified') {
-        try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-        if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
-        setSync();
-        if (opts.throwOnError) {
-          const cacheErr = new Error('Не удалось проверить актуальность версии коллекции на сервере.');
-          cacheErr.code = 'unavailable';
-          throw cacheErr;
-        }
-        return false;
-      }
-
-      if (decision.action === 'sync_before_write') {
-        // Не ждём активную загрузку из облака — она сама ждёт flushPendingCloudChanges (избегаем deadlock)
-        if (_cloudSyncInFlight) {
-          try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-          if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
-          setSync();
-          if (opts.throwOnError) {
-            const busyErr = new Error('Идёт загрузка изменений из облака — запись отложена и будет повторена автоматически.');
-            busyErr.code = 'unavailable';
-            throw busyErr;
-          }
-          return false;
-        }
-        const pd = pSnap.data();
-        const profConfirmedFromServer = Boolean(pSnap && pSnap.exists() && !pSnap.metadata?.fromCache);
-        applyServerProfileDocToLocal(uid, pd, !profConfirmedFromServer);
-        const syncedOk = await syncItemsFromCloud(uid, true, { deferPostSyncPush: true, profFromServer: profConfirmedFromServer });
-        if (!current()) return false;
-        if (!syncedOk || isInitialCloudSyncBlocked(uid)) {
-          try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-          if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
-          setSync();
-          if (opts.throwOnError) {
-            const syncErr = new Error('На другом устройстве есть более новые изменения — не удалось завершить сверку перед записью.');
-            syncErr.code = 'unavailable';
-            throw syncErr;
-          }
-          return false;
-        }
-        if (itemsArr !== items && itemsArr.length && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.mergeCloudListWithDirtyLocal === 'function') {
-          const reMerged = KirokuEngine.mergeCloudListWithDirtyLocal(items, itemsArr);
-          items = deduplicateListByIdAndCleanupCloud(reMerged.items.map(fix), false);
-        }
-        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterUnpackedItemsByDeletes === 'function') {
-          items = KirokuEngine.filterUnpackedItemsByDeletes(items, getPendingDeletes(uid), window._recentlyDeletedIds, uid);
-        }
-        packSnapshot = items.slice();
-        if (
-          packSnapshot.length === 0
-          && !explicitEmptyAllowed
-          && !opts.forceAllowOverwrite
-          && Number(prof?.colCount || 0) === 0
-          && Number(prof?.colClearedRev || 0) >= Number(prof?.colRev || 0)
-        ) {
-          const staleDeletes = getPendingDeletes(uid);
-          if (staleDeletes.length) removePendingDeletes(staleDeletes, uid);
-          try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
-          setExplicitEmptyDeletePending(uid, false);
-          flushLocalItemsNow(true);
-          recordLastCloudSyncTimestamp(uid);
-          resetPendingQueueAutoRetry();
-          setSync();
-          return true;
-        }
-      }
-    } catch (probeErr) {
-      if (!current()) return false;
-      const probePermPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateChunkPermissionDeniedAction === 'function')
-        ? KirokuEngine.evaluateChunkPermissionDeniedAction({
-            errorCode: probeErr?.code,
-            errorMessage: probeErr?.message,
-            colStorageV2Active: Boolean(prof?.colStorageV2 || Number(prof?.colChunkCount || 0) > 0),
-            alreadyRetriedWithFreshToken: Boolean(opts._tokenRefreshedRetry)
-          })
-        : { isPermissionDenied: String(probeErr?.code || '').toLowerCase().includes('permission-denied'), shouldRefreshTokenRetry: !opts._tokenRefreshedRetry && String(probeErr?.code || '').toLowerCase().includes('permission-denied') };
-      if (probePermPlan.shouldRefreshTokenRetry && typeof auth !== 'undefined' && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
-        try {
-          await withCloudTimeout(auth.currentUser.getIdToken(true), 6000);
-          if (current()) {
-            return await _saveCollectionChunksToCloudImpl(uid, listToPack, { ...opts, _tokenRefreshedRetry: true, _isInternalCommitPass: true });
-          }
-        } catch (refreshErr) {}
-      }
-      try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-      if (!opts.silent) handleCloudError(probeErr, true);
-      else if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
-      if (opts.throwOnError) throw probeErr;
-      return false;
-    }
-  }
-
-  const mediaOffloadRes = await offloadCollectionBase64MediaToStorage(uid, packSnapshot, { liveItems: replacement ? [] : items });
-  if (!current()) return false;
-  if (replacement && (!replacement.canContinue() ||
-      packSnapshot.some(it => KirokuEngine.isRasterBase64DataUrl(it.poster, 120001)))) throw KirokuEngine.cloudImportConflict();
-
-  const committedIds = new Set();
-  const committedTsMap = new Map();
-  const committedPendingDeletes = getPendingDeletes(uid);
-  packSnapshot.forEach(it => {
-    if (it && it.id != null) {
-      const k = String(it.id);
-      committedIds.add(k);
-      committedTsMap.set(k, Number(it.updatedAt || 0));
-    }
-  });
-  const chunks = KirokuEngine.packCollectionChunks(packSnapshot);
-  const prevCount = Math.max(0, Number(prof.colChunkCount || 0));
-  const defaultPrefix = `prof_col_${uid}_`;
-  const prevPrefix = KirokuEngine.normalizeChunkPrefixForUid(uid, prof.colChunkPrefix);
-  const latestSyncMeta = getCloudSyncMeta(uid);
-  const writeRevState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCollectionWriteRevState === 'function')
-    ? KirokuEngine.computeCollectionWriteRevState({
-        nowMs: Date.now(),
-        currentColRev: Number(prof?.colRev || latestSyncMeta?.colRev || 0),
-        currentClearedRev: Number(prof?.colClearedRev || latestSyncMeta?.colClearedRev || 0),
-        localAckClearedRev: Number(latestSyncMeta?.ackClearedRev || 0),
-        itemCount: packSnapshot.length,
-        explicitEmptyAllowed,
-        forceAllowOverwrite: !replacement && Boolean(opts.forceAllowOverwrite),
-        knownCloudCount
-      })
-    : {
-        colRev: Date.now(),
-        colClearedRev: packSnapshot.length === 0 ? Date.now() : Number(prof?.colClearedRev || 0)
-      };
-  const revVal = writeRevState.colRev;
-  const nextColClearedRev = Number(writeRevState.colClearedRev || 0);
-  try {
-    // 1. Готовим батчи чанков, список лишних старых чанков и метаданные профиля prof_${uid}
-    const chunkBatches = (typeof KirokuEngine !== 'undefined' && KirokuEngine.splitChunksIntoBatches)
-      ? KirokuEngine.splitChunksIntoBatches(chunks, 8, 5500000)
-      : (chunks.length ? [chunks] : []);
-
-    let autoDirtyProf = false;
-    if (!opts.extraProfPayload) {
-      try { autoDirtyProf = localStorage.getItem('profDirty_' + uid) === '1'; } catch (e) {}
-    }
-    const effectiveExtraProf = (opts.extraProfPayload && typeof opts.extraProfPayload === 'object')
-      ? opts.extraProfPayload
-      : (autoDirtyProf ? buildCleanProfPayloadForCloud(uid, false) : null);
-
-    // План записи: useVersionedPrefix=false — «на месте» в 1 writeBatch; true — под новым префиксом prof_col_{uid}_r{rev}_
-    const buildChunkWritePlan = useVersionedPrefix => {
-      const activeChunkPrefix = !chunks.length ? '' : useVersionedPrefix
-        ? KirokuEngine.buildChunkPrefixForRev(uid, revVal) : prevPrefix;
-      const writeChunkPrefix = activeChunkPrefix || defaultPrefix;
-      const profStoredChunkPrefix = (activeChunkPrefix && activeChunkPrefix !== defaultPrefix) ? activeChunkPrefix : '';
-      const activeChunkDocIdSet = new Set(chunks.map(ch => `${writeChunkPrefix}${ch.chunkIdx}`));
-      const stalePendingChunkDeletes = committedPendingDeletes.filter(
-        dId => dId && String(dId).startsWith(defaultPrefix) && !activeChunkDocIdSet.has(String(dId))
-      );
-
-      const excessList = replacement?.obsoleteIds || KirokuEngine.collectSupersededChunkDocIds({
-        uid, activePrefix: activeChunkPrefix, newChunkCount: chunks.length, prevPrefix, prevChunkCount: prevCount,
-        discoveredChunkDocIds: [...(Array.isArray(opts.extraOldChunkDocIds) ? opts.extraOldChunkDocIds : []), ...stalePendingChunkDeletes]
-      });
-
-      const profMetaUpdate = stripUndefinedDeep({
-        ...(effectiveExtraProf || {}),
-        kind: 'profile', isProfile: true, userId: uid, colStorageV2: true,
-        colChunkPrefix: profStoredChunkPrefix, colChunkCount: chunks.length, colChunkRev: revVal,
-        colChunkWriter: SESSION_WRITER_ID, colRev: revVal, colCount: packSnapshot.length,
-        ...(nextColClearedRev > 0 ? { colClearedRev: nextColClearedRev } : {}),
-        schemaMigratedV4: true
-      });
-      const profMetaBytes = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.utf8ByteLength === 'function')
-        ? KirokuEngine.utf8ByteLength(JSON.stringify(profMetaUpdate))
-        : JSON.stringify(profMetaUpdate).length * 2;
-      const canCombineInOneBatch = !useVersionedPrefix && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.canCombineChunksAndProfileInSingleBatch === 'function')
-        ? KirokuEngine.canCombineChunksAndProfileInSingleBatch(chunkBatches, excessList.length, profMetaBytes)
-        : false);
-
-      return { writeChunkPrefix, profStoredChunkPrefix, activeChunkDocIdSet, excessList, profMetaUpdate, canCombineInOneBatch };
-    };
-
-    // Импорт с заменой и большие коллекции (>1 батча) пишутся 3-фазно под новым rev, чтобы обрыв не смешал чанки версий
-    let useVersionedChunkWrite = isTransactionalReplace;
-    let writePlan = buildChunkWritePlan(useVersionedChunkWrite);
-    if (!useVersionedChunkWrite && !writePlan.canCombineInOneBatch) {
-      useVersionedChunkWrite = true;
-      writePlan = buildChunkWritePlan(true);
-    }
-    const { writeChunkPrefix, profStoredChunkPrefix, activeChunkDocIdSet, excessList, profMetaUpdate } = writePlan;
-
-    if (useVersionedChunkWrite) {
-      // Фаза 1–2: пишем новые чанки под новым rev, затем переключаем указатель в prof_{uid}
-      try {
-        for (const batchChunks of chunkBatches) {
-          const b = writeBatch(db);
-          batchChunks.forEach(ch => {
-            b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
-              kind: 'profile', isProfile: true, isColChunk: true, userId: uid,
-              ...(replacement ? { importAttempt: replacement.attempt } : {}),
-              chunkIdx: ch.chunkIdx, chunkTotal: ch.chunkTotal, chunkRev: revVal, count: ch.count, payloadJson: ch.payloadJson
-            });
-          });
-          await track(b.commit());
-          if (!current()) return false;
-        }
-        if (replacement) {
-          // Не обрываем подтверждение по локальному таймеру. После сетевого таймаута
-          // сервер всё ещё мог принять запись и сделать новые документы активными.
-          await replacement.switchProfile(profMetaUpdate);
-          if (user?.uid !== uid || replacement.session !== _cloudSessionToken) throw KirokuEngine.cloudImportConflict();
-        } else {
-          await track(setDoc(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true }));
-        }
-      } catch (versionedWriteErr) {
-        if (!current()) return false;
-        if (replacement) {
-          await replacement.discardDraft(writeChunkPrefix, chunkBatches).catch(() => {});
-        } else if (writeChunkPrefix !== prevPrefix && writeChunkPrefix !== defaultPrefix) {
-          const orphanIds = [...activeChunkDocIdSet].filter(id => id && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid);
-          if (orphanIds.length) addPendingDeletes(orphanIds, uid);
-        }
-        throw versionedWriteErr;
-      }
-    } else {
-      // Быстрый атомарный путь: 1 writeBatch (чанки + удаление лишних + prof_${uid}) вместо 2 последовательных round-trip!
-      const singleBatch = writeBatch(db);
-      (chunkBatches[0] || []).forEach(ch => {
-        singleBatch.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
-          kind: 'profile', isProfile: true, isColChunk: true, userId: uid,
-          chunkIdx: ch.chunkIdx, chunkTotal: ch.chunkTotal, chunkRev: revVal, count: ch.count, payloadJson: ch.payloadJson
-        });
-      });
-      excessList.forEach(dId => singleBatch.delete(doc(db, 'items', dId)));
-      singleBatch.set(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true });
-      await track(singleBatch.commit());
-    }
-
-    if (!current()) return false;
-    prof.colStorageV2 = true;
-    prof.colChunkPrefix = profStoredChunkPrefix;
-    prof.colChunkCount = chunks.length;
-    prof.colChunkRev = revVal;
-    prof.colChunkWriter = SESSION_WRITER_ID;
-    prof.colRev = revVal;
-    prof.colCount = packSnapshot.length;
-    if (nextColClearedRev > 0) prof.colClearedRev = nextColClearedRev;
-    prof.schemaMigratedV4 = true;
-    const prevAckClearedRev = Number(getCloudSyncMeta(uid)?.ackClearedRev || 0);
-    setCloudSyncMeta({
-      colRev: revVal,
-      colCount: packSnapshot.length,
-      ...(nextColClearedRev > 0 ? {
-        colClearedRev: nextColClearedRev,
-        ackClearedRev: Math.max(prevAckClearedRev, nextColClearedRev)
-      } : {}),
-      lastFullSyncAt: Date.now(),
-      schemaMigratedV4: true
-    }, uid);
-    setExplicitEmptyDeletePending(uid, false);
-    if (effectiveExtraProf) {
-      try { localStorage.removeItem('profDirty_' + uid); } catch (e) {}
-      _lastSavedProfJson = JSON.stringify({ ...effectiveExtraProf, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
-    }
-    if (committedPendingDeletes.length) {
-      removePendingDeletes(committedPendingDeletes, uid);
-    }
-
-    // Фаза 3 (после переключения указателя в prof_{uid}): удаляем устаревшие старые чанки.
-    // Если очистка оборвалась (квота/сеть), новая коллекция уже активна на сервере, а остаток старых чанков ставится в pendingDeletes.
-    if (useVersionedChunkWrite && excessList.length) {
-      let delIdx = 0;
-      try {
-        for (; delIdx < excessList.length; delIdx += 350) {
-          const bDel = writeBatch(db);
-          excessList.slice(delIdx, delIdx + 350).forEach(dId => bDel.delete(doc(db, 'items', dId)));
-          await track(bDel.commit());
-          if (!current()) return false;
-        }
-      } catch (cleanupErr) {
-        if (!current()) return false;
-        const remainingOld = excessList.slice(delIdx).filter(id => id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid);
-        const pending = replacement ? KirokuEngine.filterPendingDeletesAgainstActiveItems(remainingOld, packSnapshot, uid) : remainingOld;
-        if (pending.length) addPendingDeletes(pending, uid);
-        if (user?.uid === uid) handleCloudError(cleanupErr, true);
-      }
-    }
-
-    if (replacement && (user?.uid !== uid || replacement.session !== _cloudSessionToken)) return false;
-    const preserveExternalItemsOnReplace = isTransactionalReplace || Boolean(opts.forceAllowOverwrite);
-    let hasStillDirty = false;
-    const clearDirtyForList = targetList => {
-      targetList.forEach(it => {
-        if (!it || !it.dirty) return;
-        const committedTs = committedTsMap.get(String(it.id));
-        const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
-          ? KirokuEngine.shouldClearDirtyAfterCommit(it.updatedAt, committedTs)
-          : Number(it.updatedAt || 0) === Number(committedTs || 0);
-        if (canClear) delete it.dirty;
-        else hasStillDirty = true;
-      });
-    };
-    clearDirtyForList(packSnapshot);
-    if (!preserveExternalItemsOnReplace && items !== packSnapshot) clearDirtyForList(items);
-    invalidateDirtyItemsCache();
-
-    const livePendingDeletesNow = getPendingDeletes(uid);
-    const hasMidFlightMutations = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.hasUncommittedCollectionMutations === 'function')
-      ? KirokuEngine.hasUncommittedCollectionMutations({
-          committedIds,
-          committedTsMap,
-          liveItems: preserveExternalItemsOnReplace ? packSnapshot : items,
-          livePendingDeletes: livePendingDeletesNow,
-          committedPendingDeletes
-        })
-      : (hasStillDirty || livePendingDeletesNow.length > 0);
-    if (hasMidFlightMutations) hasStillDirty = true;
-    const hasDeferredLargeMedia = Number(mediaOffloadRes?.transientRemainingLargeCount || 0) > 0;
-    if (hasDeferredLargeMedia) hasStillDirty = true;
-
-    if (hasStillDirty) {
-      try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-    } else {
-      try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
-      recordLastCloudSyncTimestamp(uid);
-      resetPendingQueueAutoRetry();
-    }
-    profSaveLocal(true);
-    if (!preserveExternalItemsOnReplace || items === packSnapshot) {
-      flushLocalItemsNow(items.length === 0 && explicitEmptyAllowed);
-    }
-    setSync();
-    if (hasStillDirty && !hasDeferredLargeMedia && !isCloudWriteBlocked()) {
-      setTimeout(() => {
-        if (user && !user.isLocal && user.uid === uid && !isCloudWriteBlocked()) {
-          scheduleChunkCloudSync(false);
-        }
-      }, 400);
-    }
-    return true;
-  } catch (err) {
-    // Не отправляем старую коллекцию повторно и не переходим на поштучную запись
-    // после неподтверждённой замены. Действующую версию определит следующая сверка.
-    if (replacement) throw err;
-    if (!current()) return false;
-    const permPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateChunkPermissionDeniedAction === 'function')
-      ? KirokuEngine.evaluateChunkPermissionDeniedAction({
-          errorCode: err?.code,
-          errorMessage: err?.message,
-          colStorageV2Active: Boolean(prof?.colStorageV2 || Number(prof?.colChunkCount || 0) > 0),
-          alreadyRetriedWithFreshToken: Boolean(opts._tokenRefreshedRetry)
-        })
-      : (() => {
-          const code = String(err?.code || '').toLowerCase();
-          const isPd = code.includes('permission-denied') || code.includes('permission_denied');
-          const v2Active = Boolean(prof?.colStorageV2 || Number(prof?.colChunkCount || 0) > 0);
-          return {
-            isPermissionDenied: isPd,
-            shouldRefreshTokenRetry: isPd && !opts._tokenRefreshedRetry,
-            shouldDisableChunkStorage: isPd && Boolean(opts._tokenRefreshedRetry) && !v2Active,
-            shouldClearChunksDirtyFlag: isPd && Boolean(opts._tokenRefreshedRetry) && !v2Active,
-            shouldFallbackToLegacy: isPd && Boolean(opts._tokenRefreshedRetry) && !v2Active
-          };
-        })();
-
-    if (permPlan.shouldRefreshTokenRetry && typeof auth !== 'undefined' && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
-      try {
-        await withCloudTimeout(auth.currentUser.getIdToken(true), 6000);
-        if (current()) {
-          return await _saveCollectionChunksToCloudImpl(uid, listToPack, { ...opts, _tokenRefreshedRetry: true, _isInternalCommitPass: true });
-        }
-      } catch (refreshErr) {}
-    }
-
-    if (permPlan.shouldDisableChunkStorage) {
-      _chunkStorageDenied = true;
-      if (permPlan.shouldClearChunksDirtyFlag) {
-        try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
-      }
-      setSync();
-      return false;
-    }
-
-    try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-    if (!opts.silent) handleCloudError(err, true);
-    else if (navigator.onLine && !isCloudQuotaBlocked()) schedulePendingQueueAutoRetry(uid);
-    setSync();
-    if (opts.throwOnError) throw err;
-    return false;
-  }
-}
-
-async function loadCollectionChunksFromCloud(uid, chunkCount, forceServer = false, opts = {}) {
-  const cnt = Math.max(0, Number(chunkCount || 0));
-  if (!uid || cnt === 0) return [];
-  const prefetched = opts.prefetchedChunks instanceof Map ? opts.prefetchedChunks : null;
-  const readOpts = { fastRest: Boolean(opts.fastRest), token: opts.token || '' };
-  const rawPrefix = opts.chunkPrefix !== undefined ? opts.chunkPrefix : (prof?.colChunkPrefix || '');
-  const chunkPrefix = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeChunkPrefixForUid === 'function')
-    ? KirokuEngine.normalizeChunkPrefixForUid(uid, rawPrefix)
-    : `prof_col_${uid}_`;
-  const fetchAll = async (useServer, allowPrefetched) => {
-    let usedPrefetched = false;
-    const snaps = await Promise.all(
-      Array.from({ length: cnt }, (_, idx) => {
-        const docId = `${chunkPrefix}${idx}`;
-        if (allowPrefetched && prefetched && prefetched.has(docId)) {
-          const cachedSnap = prefetched.get(docId);
-          if (cachedSnap && cachedSnap.exists() && (!useServer || !cachedSnap.metadata?.fromCache)) {
-            usedPrefetched = true;
-            return Promise.resolve(cachedSnap);
-          }
-        }
-        return readDocResilient(doc(db, 'items', docId), useServer, CLOUD_READ_SDK_TIMEOUT_MS, readOpts);
-      })
-    );
-    const docs = snaps.filter(s => s && s.exists()).map(s => s.data());
-    const anyFromCache = snaps.some(s => Boolean(s?.metadata?.fromCache));
-    const check = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.validateLoadedChunks === 'function')
-      ? KirokuEngine.validateLoadedChunks(docs, cnt)
-      : { valid: docs.length === cnt, missingIndices: [], revMismatch: false };
-    return { docs, anyFromCache, usedPrefetched, valid: check.valid, revMismatch: Boolean(check.revMismatch) };
-  };
-
-  let res = await fetchAll(Boolean(forceServer), true);
-  const retryPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldRetryChunkLoadFromServer === 'function')
-    ? KirokuEngine.shouldRetryChunkLoadFromServer({
-        valid: res.valid,
-        anyFromCache: res.anyFromCache,
-        usedPrefetched: res.usedPrefetched,
-        revMismatch: res.revMismatch,
-        isOnline: navigator.onLine,
-        alreadyRetried: false
-      })
-    : { shouldRetry: (!res.valid || res.anyFromCache) && navigator.onLine, delayMs: res.revMismatch ? 450 : 0 };
-
-  if (retryPlan.shouldRetry) {
-    if (retryPlan.delayMs > 0) {
-      await new Promise(r => setTimeout(r, retryPlan.delayMs));
-    }
-    // Если кэш/предзагрузка/гонка записи вернули неполный или рассогласованный набор чанков — дочитываем строго с сервера
-    res = await fetchAll(true, false);
-  }
-  if (!res.valid || !res.docs.length) return null;
-  return KirokuEngine.unpackCollectionChunks(res.docs).map(fix);
-}
-
-let _chunkSyncTimerResolve = null;
-function runSerializedChunkWrite(uid, listSnapshot, opts = {}) {
-  if (_chunkSyncTimer) {
-    clearTimeout(_chunkSyncTimer);
-    _chunkSyncTimer = 0;
-  }
-  if (_chunkSyncTimerResolve) {
-    const prevResolve = _chunkSyncTimerResolve;
-    _chunkSyncTimerResolve = null;
-    try { prevResolve(false); } catch (e) {}
-  }
-  const current = captureChunkWriter(uid, opts);
-  const prev = _chunkSyncInFlight || Promise.resolve();
-  const cur = prev.catch(() => {}).then(() => current() && saveCollectionChunksToCloud(uid, listSnapshot, opts));
-  _chunkSyncInFlight = cur;
-  return cur.finally(() => {
-    if (_chunkSyncInFlight === cur) _chunkSyncInFlight = null;
-  });
-}
-
-function scheduleChunkCloudSync(immediate = false) {
-  if (isAccountDeletionInProgress()) return Promise.resolve(false);
-  if (!user || user.isLocal || !isChunkStorageEnabled()) return Promise.resolve(false);
-  const uid = user.uid;
-  const hasRealChanges = immediate || items.some(x => x && x.dirty) || getPendingDeletes(uid).length > 0;
-  if (hasRealChanges) {
-    try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
-  }
-
-  // Пока первичная синхронизация облака не завершена (или заблокирована), НЕ перезаписываем colRev/colCount и ждём слияния с облаком!
-  if (!isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) {
-    setSync();
-    return Promise.resolve(false);
-  }
-
-  if (isCloudWriteBlocked()) {
-    setSync();
-    return Promise.resolve(false);
-  }
-  if (_chunkSyncTimer) {
-    clearTimeout(_chunkSyncTimer);
-    _chunkSyncTimer = 0;
-  }
-  if (_chunkSyncTimerResolve) {
-    const prevResolve = _chunkSyncTimerResolve;
-    _chunkSyncTimerResolve = null;
-    try { prevResolve(false); } catch (e) {}
-  }
-  const runNow = () => runSerializedChunkWrite(uid, items, { silent: false });
-  if (immediate) return runNow();
-  return new Promise(resolve => {
-    _chunkSyncTimerResolve = resolve;
-    _chunkSyncTimer = setTimeout(() => {
-      _chunkSyncTimer = 0;
-      _chunkSyncTimerResolve = null;
-      runNow().then(resolve);
-    }, 1800);
-  });
-}
-
 function scheduleColRevBump(bumpOpts = {}) {
   if (isAccountDeletionInProgress()) return;
   if (!user || user.isLocal) return;
   if (!isInitialCloudSyncDone(user.uid) || isInitialCloudSyncBlocked(user.uid)) return;
+  if (prof.colStorageV2) return;
   const uid = user.uid;
   const syncMeta = getCloudSyncMeta(uid);
   const explicitClear = Boolean(
@@ -2094,16 +1594,14 @@ function scheduleColRevBump(bumpOpts = {}) {
     lastFullSyncAt: Date.now()
   }, uid);
   profSaveLocal();
-  if (isChunkStorageEnabled() && prof.colStorageV2) {
-    return;
-  }
   if (isCloudWriteBlocked()) {
     try { localStorage.setItem('profDirty_' + uid, '1'); } catch (e) {}
     return;
   }
+  const current = captureCloudOwner(uid);
   clearTimeout(_colRevBumpTimer);
   _colRevBumpTimer = setTimeout(() => {
-    if (!user || user.isLocal || user.uid !== uid) return;
+    if (!current() || prof.colStorageV2) return;
     if (isCloudWriteBlocked() || !isInitialCloudSyncDone(uid) || isInitialCloudSyncBlocked(uid)) return;
     const revVal = Number(prof.colRev || Date.now());
     const clearedVal = Number(prof.colClearedRev || 0);
@@ -2113,7 +1611,8 @@ function scheduleColRevBump(bumpOpts = {}) {
       ...(clearedVal > 0 ? { colClearedRev: clearedVal } : {}),
       lastFullSyncAt: Date.now()
     }, uid);
-    setDoc(doc(db, 'items', 'prof_' + uid), {
+    const ref = doc(db, 'items', 'prof_' + uid);
+    const update = {
       kind: 'profile',
       isProfile: true,
       userId: uid,
@@ -2122,7 +1621,12 @@ function scheduleColRevBump(bumpOpts = {}) {
       ...(clearedVal > 0 ? { colClearedRev: clearedVal } : {}),
       colChunkWriter: SESSION_WRITER_ID,
       schemaMigratedV4: Boolean(prof.schemaMigratedV4)
-    }, { merge: true }).catch(err => handleCloudError(err, true));
+    };
+    runTransaction(db, async tx => {
+      const header = requireCollectionProfile(await tx.get(ref), uid);
+      if (!current() || isCloudWriteBlocked() || header?.colStorageV2 || header?.colRev >= revVal) return;
+      tx.set(ref, update, { merge: true });
+    }).catch(err => { if (current()) handleCloudError(err, true); });
   }, 2600);
 }
 
@@ -2234,6 +1738,7 @@ const cloudSave = it => {
   it.updatedAt = Date.now();
   fix(it);
   if (!user || user.isLocal) {
+    invalidateDirtyItemsCache();
     saveLocalItems();
     setSync();
     return Promise.resolve();
@@ -2267,6 +1772,10 @@ const cloudSave = it => {
 };
 
 function legacyCloudSaveSingleItem(it) {
+  if (it._noteVariants?.length) {
+    setSync();
+    return Promise.resolve(false);
+  }
   const docId = getCloudDocId(it);
   const legacyUid = user?.uid;
   const current = captureCloudOwner(legacyUid);
@@ -2281,7 +1790,8 @@ function legacyCloudSaveSingleItem(it) {
     const timer = setTimeout(() => {
       _cloudSaveTimers.delete(docId);
       if (!current()) return resolve(false);
-      const latestItem = items.find(x => x.id === it.id) || it;
+      const latestItem = items.find(x => x.id === it.id);
+      if (!latestItem || latestItem._noteVariants?.length) return resolve(false);
       if (isCloudWriteBlocked()) {
         latestItem.dirty = true;
         invalidateDirtyItemsCache();
@@ -2297,12 +1807,13 @@ function legacyCloudSaveSingleItem(it) {
         .then(async () => {
           if (!current()) return;
           await offloadCollectionBase64MediaToStorage(legacyUid, [latestItem], { liveItems: items });
-          if (!current()) return;
+          if (!current() || latestItem._noteVariants?.length || !items.includes(latestItem)) return false;
           const { payload } = prepareTitleForCloud(latestItem, legacyUid);
-          return await track(setDoc(doc(db, 'items', docId), payload));
+          await track(setDoc(doc(db, 'items', docId), payload));
+          return true;
         })
-        .then(() => {
-          if (!current()) return;
+        .then(sent => {
+          if (!sent || !current() || latestItem._noteVariants?.length) return;
           const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
             ? KirokuEngine.shouldClearDirtyAfterCommit(latestItem.updatedAt, committedUpdatedAt)
             : Number(latestItem.updatedAt || 0) === committedUpdatedAt;
@@ -2359,9 +1870,11 @@ async function startLocalMode(msg) {
   user = { uid: 'local_user', isLocal: true, displayName: prof.name || 'Моя коллекция', email: '', photoURL: prof.avatar || '', metadata: { creationTime: new Date().toISOString() } };
   showSessionScreen(true);
   $('hdrAvatar').src = user.photoURL || FALL; $('profName').textContent = user.displayName; $('avatar').src = user.photoURL || FALL;
-  const local = await loadLocalItemsAsync('local_user');
+  const localRead = {};
+  const local = await loadLocalItemsAsync('local_user', localRead);
   if (session !== _cloudSessionToken) return;
   if (window.isCurrentStorageSession?.() === false) return window.expireClearedSession?.();
+  startTabCollection('local_user', local, localRead);
   items = local; loaded = true; setSync(); refresh(); profPaint();
   if (!cgGrid.children.length) cgLoad(true); homeTab();
   if (typeof window.scheduleWeeklyBackupCheck === 'function') {
@@ -2370,124 +1883,182 @@ async function startLocalMode(msg) {
   if (msg) toast(msg);
 }
 
-// Перенос локальной коллекции в облако (Этап 1 п.7):
-// Спрашивает один раз на аккаунт и устройство, запоминает отказ, позволяет удалить локальную копию,
-// объединяет локальные данные с облачными без потери полей, а также вызывается кнопкой из окна «Данные»
+// Сличаем не только число записей. Пока открыт вопрос о переносе,
+// в другой вкладке могли добавить заметку или изменить прогресс.
+function sameMigrationRows(before, rows) {
+  return before.size === rows.length && rows.every(it => {
+    const base = before.get(String(it.id));
+    return base && !KirokuEngine.changedItemFields(it, base).length &&
+      JSON.stringify(base._noteVariants || []) === JSON.stringify(it._noteVariants || []);
+  });
+}
+
+async function deleteLocalCollectionAfterConfirmation(before, current) {
+  const ok = await uiConfirm(
+    'Удалить локальную коллекцию из этого браузера? Записей — ' + before.size +
+    '. Правки, которые остались только в локальном режиме, будут потеряны. Облачный аккаунт и резервные снимки сохранятся.',
+    'Удалить локальную коллекцию', true);
+  if (!ok || !current()) return false;
+  const clear = async () => {
+    const latest = await loadLocalItemsAsync('local_user');
+    if (!current()) return false;
+    if (!sameMigrationRows(before, latest)) {
+      toast('Локальные данные изменились. Удаление отменено.', true);
+      return false;
+    }
+    const keys = ['items_local_user', 'items_local_user_meta', 'localItems', 'localItems_meta', 'offlineItemsCache'];
+    try {
+      // Не позволяем уже открытой локальной вкладке записать старую коллекцию обратно.
+      localStorage.setItem('cacheEpoch_local_user', Date.now() + '_' + Math.random());
+      if (!await idbVault.del(keys)) throw new Error();
+      keys.forEach(key => localStorage.removeItem(key));
+      const copies = await Promise.all(keys.map(key => idbVault.get(key)));
+      if (keys.some(key => localStorage.getItem(key) !== null) || copies.some(x => x !== undefined)) throw new Error();
+      if (current()) toast('Локальная коллекция удалена.');
+      return true;
+    } catch (e) {
+      if (current()) toast('Не удалось подтвердить очистку. Проверь локальную коллекцию в этом браузере.', true);
+      return false;
+    }
+  };
+  return withCollectionLock('local_user', clear);
+}
+
+let migrationSession = null;
 async function checkMigrateLocalItemsToCloud(manual = false) {
   if (!user || user.isLocal) {
-    if (manual) toast('Перенос доступен только при входе в облачный аккаунт', true);
-    return;
+    if (manual) toast('Сначала войди в облачный аккаунт.', true);
+    return false;
   }
-  const declineKey = 'localMigrateDeclined_' + user.uid;
-  const doneKey = 'localMigrateDone_' + user.uid;
-  if (!manual && (localStorage.getItem(declineKey) === '1' || localStorage.getItem(doneKey) === '1')) return;
-
+  const uid = user.uid;
+  const current = captureCloudOwner(uid);
+  const ready = () => current() && loaded && isInitialCloudSyncDone(uid) && !isInitialCloudSyncBlocked(uid) &&
+    !isCloudWriteBlocked() && !getUnsyncedPendingCounts({ fresh: true }).total;
+  if (migrationSession === _cloudSessionToken || (!manual && typeof dlgDone === 'function')) return false;
+  const declineKey = 'localMigrateDeclined_' + uid;
+  const doneKey = 'localMigrateDone_' + uid;
+  const remember = key => { try { localStorage.setItem(key, '1'); } catch (e) {} };
+  try {
+    if (!manual && (localStorage.getItem(declineKey) === '1' || localStorage.getItem(doneKey) === '1')) return false;
+  } catch (e) {}
+  const session = migrationSession = _cloudSessionToken;
   try {
     const localArr = await loadLocalItemsAsync('local_user');
+    if (!current()) return false;
     if (!localArr.length) {
-      if (manual) toast('Локальная копия на этом устройстве пуста.');
-      return;
+      if (manual) toast('Локальная коллекция на этом устройстве пуста.');
+      return false;
     }
-
-    const toInsert = [];
-    const toMerge = [];
-    localArr.forEach(loc => {
-      const match = findDuplicateMatch(loc, items);
-      if (!match) {
-        toInsert.push(loc);
-      } else {
-        // Проверяем, есть ли в локальной записи дополнительные данные (оценка, заметка, списки), которых нет в облачной
-        const merged = mergeTwoDuplicateItems(match, loc);
-        if (JSON.stringify(merged) !== JSON.stringify(match)) {
-          toMerge.push(merged);
-        }
-      }
+    if (!ready()) {
+      if (manual) toast('Сначала закончи синхронизацию с облаком. Локальная коллекция сохранена.', true);
+      return false;
+    }
+    const source = collectionById(localArr, true);
+    const target = collectionById(items, true);
+    const candidates = localArr.map(it => {
+      const row = KirokuEngine.snapshotItemFields(it);
+      if (it._noteVariants?.length) row.myNote = noteVersions(it).filter(Boolean).join('\n\n');
+      return row;
     });
-
-    if (!toInsert.length && !toMerge.length) {
-      try { localStorage.setItem(doneKey, '1'); } catch (e) {}
-      if (manual) {
-        if (await uiConfirm(`Все записи из локальной копии (${localArr.length} шт.) уже присутствуют в твоём облачном аккаунте.\nУдалить локальную копию с устройства?`, 'Удалить локальную копию', true)) {
-          localStorage.removeItem('localItems');
-          localStorage.removeItem('items_local_user');
-          await Promise.allSettled([idbVault.del('localItems'), idbVault.del('items_local_user')]);
-          toast('Локальная копия очищена ✓');
-        }
-      }
-      return;
-    }
-
-    let actionChoice = 'migrate';
-    const ok = await dlgOpen(() => {
-      $('dlgTitle').textContent = `☁ Найдена локальная коллекция (${localArr.length} шт.)`;
-      $('dlgText').textContent = `Новых тайтлов для добавления: ${toInsert.length} шт.\nСуществующих тайтлов для дополнения данными: ${toMerge.length} шт.\nОблачные данные не стираются — записи аккуратно объединятся.`;
-      const body = $('dlgBody'); body.replaceChildren();
-      const sel = el('select');
-      sel.add(new Option(`☁ Перенести и объединить с облаком (+${toInsert.length} новых, ${toMerge.length} дополнить)`, 'migrate'));
-      sel.add(new Option('⏭ Не переносить сейчас (больше не спрашивать при входе)', 'decline'));
-      sel.add(new Option('🗑 Удалить локальную копию без переноса', 'delete_local'));
-      sel.onchange = () => { actionChoice = sel.value; };
-      body.append(sel);
-    }, 'Выполнить', false, () => actionChoice);
-
-    if (!ok) {
-      if (!manual) {
-        try { localStorage.setItem(declineKey, '1'); } catch (e) {}
-      }
-      return;
-    }
-
-    if (ok === 'decline') {
-      try { localStorage.setItem(declineKey, '1'); } catch (e) {}
-      toast('Хорошо! Перенести локальную коллекцию всегда можно вручную в окне «💾 Данные».');
-      return;
-    }
-
-    if (ok === 'delete_local') {
-      if (!(await uiConfirm(`Точно удалить локальную копию (${localArr.length} тайтлов) с этого устройства без переноса?`, 'Удалить локальную копию', true))) return;
-      localStorage.removeItem('localItems');
-      localStorage.removeItem('items_local_user');
-      await Promise.allSettled([idbVault.del('localItems'), idbVault.del('items_local_user')]);
-      try { localStorage.setItem(doneKey, '1'); } catch (e) {}
-      toast('Локальная копия удалена.');
-      return;
-    }
-
-    // Выполняем перенос и объединение с откатом при ошибке облака (Этап 1 п.3)
-    const prevSnapshot = items.map(x => ({ ...x }));
-    const usedIds = new Set(items.map(i => String(i.id)));
-    const preparedInsert = toInsert.map(loc => {
-      let idVal = Number(loc.id) || 0;
-      while (!idVal || usedIds.has(String(idVal))) idVal = newId();
-      usedIds.add(String(idVal));
-      return fix({ ...loc, id: idVal, _docId: user.uid + '_' + idVal });
+    const diff = KirokuEngine.computeImportDiffSummary({
+      rawCandidates: candidates, currentItems: items, preserveEntries: true,
+      createFastDuplicateIndexFn: createFastDuplicateIndex, findDuplicateMatchFn: findDuplicateMatch,
+      mergeTwoDuplicateItemsFn: mergeTwoDuplicateItems
     });
+    if (diff.duplicates.length + diff.toAdd.length !== localArr.length || source.size !== localArr.length) {
+      toast('Не все записи удалось распознать. Перенос отменён, локальная коллекция сохранена.', true);
+      return false;
+    }
+    const toMerge = diff.enrichedExisting.filter(it => KirokuEngine.changedItemFields(it, target.get(String(it.id))).length);
+    if (!diff.toAdd.length && !toMerge.length) {
+      remember(doneKey);
+      if (manual && await uiActionConfirm({
+        title: 'Новых записей для переноса нет',
+        message: 'В облаке уже есть совпадения. Оценки, заметки и другие поля локальной копии могут отличаться. Её можно оставить на устройстве.',
+        okLabel: 'Перейти к удалению', danger: true
+      })) await deleteLocalCollectionAfterConfirmation(source, current);
+      return false;
+    }
+    let choice;
+    const action = await dlgOpen(() => {
+      $('dlgTitle').textContent = 'Локальная коллекция на этом устройстве';
+      $('dlgText').textContent = 'Новых записей — ' + diff.toAdd.length + '. Дополнится — ' + toMerge.length +
+        '.\nПри объединении могут измениться заметки, оценки, списки и прогресс. Исходная коллекция останется в локальном режиме.';
+      choice = el('select', 'migration-choice');
+      choice.setAttribute('aria-label', 'Действие с локальной коллекцией');
+      choice.add(new Option('Перенести и объединить с облаком', 'migrate'));
+      choice.add(new Option('Больше не спрашивать при входе', 'decline'));
+      choice.add(new Option('Удалить без переноса…', 'delete_local'));
+      $('dlgBody').replaceChildren(choice);
+    }, 'Продолжить', false, () => choice.value);
+    if (!current() || !action) return false;
+    if (action === 'decline') {
+      remember(declineKey);
+      toast('Позже можно перенести коллекцию через «Данные и импорт».');
+      return false;
+    }
+    if (action === 'delete_local') {
+      if (await deleteLocalCollectionAfterConfirmation(source, current) && current()) remember(doneKey);
+      return false;
+    }
+    const latest = await loadLocalItemsAsync('local_user');
+    if (!current()) return false;
+    if (action !== 'migrate' || !ready() || !sameMigrationRows(source, latest) || !sameMigrationRows(target, items)) {
+      toast('Данные или соединение изменились. Открой перенос ещё раз. Исходная коллекция сохранена.', true);
+      return false;
+    }
 
-    const allToSave = [...preparedInsert, ...toMerge];
-    await batchSaveItems(allToSave, { requireCloud: true });
+    if (toMerge.length) {
+      // Локальный оригинал остаётся в браузере, а снимок нужен для отката
+      // тех полей, которые дополняются в уже существующей облачной записи.
+      const snapshot = preparePreOperationJsonSnapshot('import_merge');
+      const saved = await persistPreOpSnapshotToSafetyCache(snapshot);
+      if (!current()) return false;
+      if (!saved) {
+        toast('Не удалось проверить снимок перед объединением. Перенос остановлен.', true);
+        return false;
+      }
+      const checkedSource = await loadLocalItemsAsync('local_user');
+      if (!current()) return false;
+      if (!ready() || !isCurrentBackupSnapshot(snapshot) || !sameMigrationRows(source, checkedSource)) {
+        toast('Во время проверки снимка данные изменились. Открой перенос ещё раз.', true);
+        return false;
+      }
+    }
 
-    toMerge.forEach(m => {
-      const idx = items.findIndex(x => x.id === m.id);
-      if (idx > -1) items[idx] = m;
+    const usedIds = new Set(target.keys());
+    const additions = diff.toAdd.map(loc => {
+      let id = Number(loc.id);
+      while (!Number.isSafeInteger(id) || id <= 0 || usedIds.has(String(id))) id = newId();
+      usedIds.add(String(id));
+      return fix({ ...loc, id, _docId: uid + '_' + id });
     });
-    items.push(...preparedInsert);
-    items = deduplicateListByIdAndCleanupCloud(items, false);
-    saveLocalItems();
-    localStorage.removeItem('localItems');
-    localStorage.removeItem('items_local_user');
-    await Promise.allSettled([idbVault.del('localItems'), idbVault.del('items_local_user')]);
-    try {
-      localStorage.setItem(doneKey, '1');
-      localStorage.removeItem(declineKey);
-    } catch (e) {}
+    const changes = new Map(toMerge.map(it => [String(it.id), it]));
+    clearRestoredItemDeletes(additions, uid);
+    items = items.map(it => changes.get(String(it.id)) || it).concat(additions);
+    const updates = [...additions, ...toMerge];
+    const transfer = batchSaveItems(updates, { requireCloud: true });
     refresh();
-    toast(`Локальная коллекция перенесена: +${preparedInsert.length} новых, обновлено ${toMerge.length} шт.!`);
+    const result = await transfer;
+    if (!current()) return false;
+    if (!result?.synced || (isChunkStorageEnabled() && (collectionBasis?.uid !== uid ||
+        !updates.every(it => collectionBasis.rows.has(String(it.id)))))) throw new Error();
+    remember(doneKey);
+    try { localStorage.removeItem(declineKey); } catch (e) {}
+    toast('Облако подтвердило перенос. Локальная коллекция осталась на устройстве.');
+    return true;
   } catch (e) {
-    toast('Ошибка переноса локальной коллекции: ' + (e.code || e.message), true);
+    if (current()) {
+      setSync();
+      toast('Перенос не подтверждён. Исходная коллекция сохранена. Проверь очередь отправки.', true);
+    }
+    return false;
+  } finally {
+    if (migrationSession === session) migrationSession = null;
   }
 }
 
-async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
+async function flushPendingCloudChanges(showToast = false) {
   if (isAccountDeletionInProgress()) return false;
   if (!user || user.isLocal || isCloudWriteBlocked()) return false;
   const uid = user.uid;
@@ -2542,12 +2113,10 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
       const ok = await runSerializedChunkWrite(uid, items, {
         silent: !showToast,
         throwOnError: false,
-        extraProfPayload,
-        skipServerRevCheck: Boolean(flushOpts?.skipServerRevCheck)
+        extraProfPayload
       });
       if (!current()) return false;
       if (ok) {
-        if (pendingDeletes.length) removePendingDeletes(pendingDeletes, uid);
         recordLastCloudSyncTimestamp(uid);
         resetPendingQueueAutoRetry();
         setSync();
@@ -2588,9 +2157,10 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
         removePendingDeletes(chunk, uid);
       }
     }
-    if (dirtyItems.length) {
-      for (let i = 0; i < dirtyItems.length; i += 350) {
-        const chunk = dirtyItems.slice(i, i + 350);
+    const readyItems = dirtyItems.filter(it => !it._noteVariants?.length);
+    if (readyItems.length) {
+      for (let i = 0; i < readyItems.length; i += 350) {
+        const chunk = readyItems.slice(i, i + 350);
         const committedTs = new Map(chunk.map(dIt => [String(dIt.id), Number(dIt.updatedAt || 0)]));
         const b = writeBatch(db);
         chunk.forEach(dIt => {
@@ -2604,7 +2174,7 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
           const canClear = (typeof KirokuEngine !== 'undefined' && KirokuEngine.shouldClearDirtyAfterCommit)
             ? KirokuEngine.shouldClearDirtyAfterCommit(dIt.updatedAt, ts)
             : Number(dIt.updatedAt || 0) === Number(ts || 0);
-          if (canClear) delete dIt.dirty;
+          if (canClear && !dIt._noteVariants?.length) delete dIt.dirty;
         });
         invalidateDirtyItemsCache();
       }
@@ -2619,8 +2189,10 @@ async function flushPendingCloudChanges(showToast = false, flushOpts = {}) {
         return false;
       }
     }
-    if (dirtyItems.length || pendingDeletes.length) {
-      scheduleColRevBump();
+    if (readyItems.length || pendingDeletes.length) scheduleColRevBump();
+    if (items.some(it => it.dirty || it._noteVariants?.length)) {
+      setSync();
+      return false;
     }
     try { localStorage.removeItem('colChunksDirty_' + uid); } catch (e) {}
     recordLastCloudSyncTimestamp(uid);
@@ -2651,6 +2223,8 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
     try {
       let ownList = null;
       let loadedFromChunks = false;
+      let readVersion = KirokuEngine.collectionVersion(prof);
+      const details = {};
       let profConfirmedFromServer = Boolean(syncOpts && syncOpts.profFromServer);
       const pendingDeletesArr = getPendingDeletes(effUid);
 
@@ -2659,7 +2233,16 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       if (isChunkStorageEnabled() && prof.colStorageV2) {
         const chunkCnt = Math.max(0, Number(prof.colChunkCount || 0));
         if (chunkCnt === 0) {
-          if (items.length === 0) {
+          // У пустого списка нет частей, по которым можно проверить версию.
+          // Старое указание об очистке из кэша само по себе ничего не удаляет.
+          if (!profConfirmedFromServer) {
+            const snap = await withCloudTimeout(getDocFromServer(doc(db, 'items', 'prof_' + effUid)));
+            if (!current()) return false;
+            const header = requireCollectionProfile(snap, effUid);
+            if (!header || !KirokuEngine.sameCollectionVersion(header, readVersion)) throw collectionConflict();
+            profConfirmedFromServer = true;
+          }
+          if (items.length === 0 && !Number(readVersion.colClearedRev)) {
             // Если в профиле colStorageV2=true и chunkCnt===0 при пустой локальной коллекции — сначала проверяем legacy-документы на сервере!
             checkingLegacyAfterEmptyV2 = true;
           } else {
@@ -2671,7 +2254,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
             let unpacked = null;
             try {
               unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
-                chunkPrefix: prof.colChunkPrefix || '',
+                chunkPrefix: readVersion.colChunkPrefix, version: readVersion, details,
                 prefetchedChunks: syncOpts.prefetchedChunks,
                 token: syncOpts.token || '',
                 fastRest: Boolean(syncOpts.fastRest || items.length === 0)
@@ -2683,7 +2266,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
                 const freshTok = await withCloudTimeout(auth.currentUser.getIdToken(true), 6000).catch(() => '');
                 if (!current()) return false;
                 unpacked = await loadCollectionChunksFromCloud(effUid, chunkCnt, Boolean(force), {
-                  chunkPrefix: prof.colChunkPrefix || '',
+                  chunkPrefix: readVersion.colChunkPrefix, version: readVersion, details,
                   token: freshTok || syncOpts.token || '',
                   fastRest: Boolean(syncOpts.fastRest || items.length === 0)
                 });
@@ -2693,11 +2276,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
             }
             if (!current()) return false;
             if (Array.isArray(unpacked)) {
-              // Фильтруем распакованные чанки по pendingDeletes и _recentlyDeletedIds, чтобы удалённые офлайн тайтлы не воскресали!
-              const filteredUnpacked = (typeof KirokuEngine !== 'undefined' && KirokuEngine.filterUnpackedItemsByDeletes)
-                ? KirokuEngine.filterUnpackedItemsByDeletes(unpacked, pendingDeletesArr, window._recentlyDeletedIds, effUid)
-                : unpacked;
-              ownList = deduplicateListByIdAndCleanupCloud(filteredUnpacked, false);
+              ownList = unpacked;
               loadedFromChunks = true;
             }
           } catch (chunkErr) {
@@ -2748,6 +2327,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
         }
         if (recoveredProfDoc && !snapFromCache) {
           profConfirmedFromServer = true;
+          readVersion = KirokuEngine.collectionVersion(recoveredProfDoc);
         }
 
         // Если в ответе userId==effUid уже есть чанки prof_col_*, отбираем только активную ревизию по prof.colChunkPrefix / chunkRev!
@@ -2757,7 +2337,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
         const discoveredChunks = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.selectActiveDiscoveredChunks === 'function')
           ? KirokuEngine.selectActiveDiscoveredChunks(rawDiscoveredChunkEntries, prof, effUid)
           : rawDiscoveredChunkEntries.map(e => e.data);
-        const pendingDelSet = new Set(pendingDeletesArr);
+        const pendingDelSet = new Set(pendingTitleDeletes(effUid));
         const extractedLegacyDocs = deduplicateListByIdAndCleanupCloud(
           docsList
             .filter(d => {
@@ -2783,17 +2363,13 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
             err.code = 'unavailable';
             throw err;
           }
-          const unpackedFromFallback = KirokuEngine.unpackCollectionChunks(discoveredChunks).map(fix);
-          const filteredFromFallback = (typeof KirokuEngine !== 'undefined' && KirokuEngine.filterUnpackedItemsByDeletes)
-            ? KirokuEngine.filterUnpackedItemsByDeletes(unpackedFromFallback, pendingDeletesArr, window._recentlyDeletedIds, effUid)
-            : unpackedFromFallback;
-          ownList = deduplicateListByIdAndCleanupCloud(filteredFromFallback, false);
+          ownList = unpackVerifiedCollection(discoveredChunks, readVersion);
+          details.hashes = await collectionChunkHashes(discoveredChunks);
+          if (!current()) return false;
           loadedFromChunks = true;
           prof.colStorageV2 = true;
           prof.colChunkCount = Math.max(Number(prof.colChunkCount || 0), expectedChunks);
           profSaveLocal(true);
-        } else if (extractedLegacyDocs.length > 0) {
-          ownList = extractedLegacyDocs;
         } else if (prof.colStorageV2 && Number(prof.colChunkCount || 0) > 0 && isChunkStorageEnabled()) {
           // Профиль ожидает V2-чанки, но они не прочитались полностью — не допускаем обрезку коллекции!
           const err = new Error('Не удалось загрузить облачные чанки коллекции');
@@ -2807,6 +2383,7 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       }
 
       // Защита legacy-коллекции на новом устройстве: если профиль не переведён на V2 (или V2 с 0 чанков при пустой коллекции), ответ пришёл пустым из кэша/офлайна — блокируем запись чанков!
+      if (snapFromCache || !KirokuEngine.sameCollectionVersion(prof, readVersion)) throw collectionConflict();
       const explicitEmptyFromOpts = Boolean(syncOpts && syncOpts.explicitEmptyAllowed);
       const expectedRemoteItems = !Boolean(explicitEmptyFromOpts || isExplicitEmptyDeletePending(effUid))
         && (Number(prof.colCount || 0) > 0 || Number(prof.colChunkCount || 0) > 0);
@@ -2836,29 +2413,13 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       }
 
       // Умное объединение несинхронизированных локальных правок (dirty: true) с облаком по updatedAt и дополняющим полям
-      const dirtyLocalItems = items.filter(x => x && x.dirty);
-      let dirtyMergedNeedsPush = dirtyLocalItems.length;
-      if (dirtyLocalItems.length) {
-        if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.mergeCloudListWithDirtyLocal === 'function') {
-          const mergeRes = KirokuEngine.mergeCloudListWithDirtyLocal(ownList, items);
-          ownList = mergeRes.items.map(fix);
-          dirtyMergedNeedsPush = mergeRes.dirtyStillPendingCount;
-        } else {
-          dirtyLocalItems.forEach(dIt => {
-            const oIdx = ownList.findIndex(o => String(o.id) === String(dIt.id));
-            if (oIdx > -1) {
-              if ((dIt.updatedAt || 0) >= (ownList[oIdx].updatedAt || 0)) ownList[oIdx] = dIt;
-            } else {
-              ownList.push(dIt);
-            }
-          });
-        }
-        if (dirtyMergedNeedsPush > 0 && isChunkStorageEnabled()) {
-          try { localStorage.setItem('colChunksDirty_' + effUid, '1'); } catch (e) {}
-        }
+      const merged = mergeWithCloudRows(effUid, ownList, items, readVersion, details.hashes);
+      ownList = merged.items.map(fix);
+      const dirtyMergedNeedsPush = merged.dirtyStillPendingCount;
+      if (dirtyMergedNeedsPush && isChunkStorageEnabled()) {
+        try { localStorage.setItem('colChunksDirty_' + effUid, '1'); } catch (e) {}
       }
 
-      // Сохраняем локально загруженные base64-обложки, если облачный документ пришёл без постера и не новее локального
       if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.preserveLocalUploadedPostersOnCloudMerge === 'function' && items.length > 0) {
         ownList = KirokuEngine.preserveLocalUploadedPostersOnCloudMerge(ownList, items);
       }
@@ -2912,9 +2473,12 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
         loaded = true;
         if (emptyPlan.shouldClearDirtyChunksFlag) {
           try { localStorage.removeItem('colChunksDirty_' + effUid); } catch (e) {}
-          if (pendingDeletesArr.length) removePendingDeletes(pendingDeletesArr, effUid);
         }
-        if (explicitEmpty) setExplicitEmptyDeletePending(effUid, false);
+        // После фильтрации очереди локально уже пусто, хотя на сервере
+        // ещё есть записи. Разрешение на их удаление нужно до подтверждения.
+        if (explicitEmpty && collectionBasis?.rows.size === 0 && profConfirmedFromServer) {
+          setExplicitEmptyDeletePending(effUid, false);
+        }
         saveLocalItems(true);
       } else if (emptyPlan.action === 'restore_safety_or_empty') {
         const sb = await idbVault.get(getUidStorageKey('safetyBackup'));
@@ -2962,11 +2526,10 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
       if (!syncOpts?.deferPostSyncPush) {
         if (!loadedFromChunks && isChunkStorageEnabled() && items.length > 0 && !isCloudWriteBlocked()) {
           const extraProfPayload = hasDirtyProf ? buildCleanProfPayloadForCloud(effUid, false) : null;
-          const packedOk = await runSerializedChunkWrite(effUid, items, { silent: true, extraProfPayload, skipServerRevCheck: true }).catch(() => false);
+          await runSerializedChunkWrite(effUid, items, { silent: true, extraProfPayload }).catch(() => false);
           if (!current()) return false;
-          if (packedOk && pendingDeletesArr.length) removePendingDeletes(pendingDeletesArr, effUid);
         } else if (dirtyMergedNeedsPush > 0 || pendingDeletesArr.length || hasDirtyChunks || hasDirtyProf) {
-          await flushPendingCloudChanges(false, { skipServerRevCheck: true });
+          await flushPendingCloudChanges(false);
           if (!current()) return false;
         }
       }
@@ -3014,6 +2577,16 @@ async function syncItemsFromCloud(effUid, force = false, syncOpts = {}) {
 window.flushLocalItemsNow = flushLocalItemsNow;
 window.profSaveLocal = profSaveLocal;
 
+function reportManualSyncResult(confirmed) {
+  const pending = getUnsyncedPendingCounts({ fresh: true });
+  if (pending.noteConflicts) toast('Сравни версии заметок, чтобы закончить синхронизацию.', true);
+  else if (pending.pendingImages) toast('Изображения ещё не отправлены. Оставь локальную копию до повторной отправки.', true);
+  else if (pending.total) toast('В очереди ещё есть изменения. Проверь подключение и повтори отправку.', true);
+  else if (confirmed && !cloudAccessError) toast('Синхронизация с облаком завершена ✓');
+  else if (!cloudAccessError) toast('Облако пока не подтвердило синхронизацию. Повторим автоматически.', true);
+  return Boolean(confirmed && !cloudAccessError && !pending.total);
+}
+
 window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
   if (!user || user.isLocal) {
     if (manual) toast('Сейчас включён локальный режим без облака.');
@@ -3035,8 +2608,8 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
     }
     return false;
   }
-  if (!auth.currentUser) {
-    if (manual) toast('Сессия авторизации ещё инициализируется, подожди пару секунд.', true);
+  if (!auth.currentUser || !loaded) {
+    if (manual) toast('Дождись загрузки аккаунта и сохранённых на устройстве правок.', true);
     return false;
   }
   if (!manual && isCloudQuotaBlocked()) {
@@ -3049,15 +2622,13 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
   if (_initialCloudAttemptInFlight) {
     const prevOk = await _initialCloudAttemptInFlight;
     if (!manual || prevOk) {
-      if (manual && prevOk && !cloudAccessError) toast('Синхронизация с облаком завершена ✓');
-      return prevOk;
+      return manual ? reportManualSyncResult(prevOk) : prevOk;
     }
   }
   if (_cloudSyncInFlight) {
     const prevSyncOk = await _cloudSyncInFlight;
     if (!manual || prevSyncOk) {
-      if (manual && prevSyncOk && !cloudAccessError) toast('Синхронизация с облаком завершена ✓');
-      return prevSyncOk;
+      return manual ? reportManualSyncResult(prevSyncOk) : prevSyncOk;
     }
   }
 
@@ -3072,6 +2643,7 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
   _cloudEmptyNoticeDismissed = false;
   if (manual) {
     _initialCloudRetryCount = 0;
+    if (getUnsyncedPendingCounts().pendingImages && !isCloudQuotaBlocked()) _storageUploadBlockedUntil = 0;
     clearCloudErrorState(effUid);
   }
   const showCalmLoad = items.length === 0;
@@ -3150,9 +2722,8 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
       if (showCalmLoad) isInitialCloudLoading = false;
       setSync();
       if (showCalmLoad) render();
-      if (manual && serverConfirmed && !cloudAccessError) toast('Синхронизация с облаком завершена ✓');
-      else if (manual && !serverConfirmed && !cloudAccessError) toast('Не удалось полностью подтвердить синхронизацию — повторим автоматически.', true);
-      return serverConfirmed;
+      if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
+      return manual ? reportManualSyncResult(serverConfirmed) : serverConfirmed;
     } catch (err) {
       if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
       if (showCalmLoad) isInitialCloudLoading = false;
@@ -3216,7 +2787,9 @@ async function hydrateLocalSessionView(uObj) {
     $('avatar').src = prof.avatar || uObj.photoURL || FALL;
 
     await hydratePendingDeletesFromIdb(effUid);
-    let cachedLocal = await loadLocalItemsAsync(effUid);
+    if (session !== _cloudSessionToken) return;
+    const localRead = {};
+    let cachedLocal = await loadLocalItemsAsync(effUid, localRead);
     const hydrateSyncMeta = getCloudSyncMeta(effUid);
     const hydrateClearedEmpty = Boolean(
       Number(hydrateSyncMeta.colClearedRev || 0) > 0
@@ -3230,6 +2803,8 @@ async function hydrateLocalSessionView(uObj) {
     if (session !== _cloudSessionToken) return;
     if (window.isCurrentStorageSession?.() === false) return window.expireClearedSession?.();
     items = deduplicateListByIdAndCleanupCloud(cachedLocal, false);
+    startTabCollection(effUid, items, localRead);
+    restoreEditedFields(effUid, items);
     loaded = true;
     setSync();
     profPaint();
@@ -3308,7 +2883,7 @@ function applyServerProfileDocToLocal(effUid, pd, isFromCache = false) {
     _lastCommittedProfStorageUrls = [...new Set([..._lastCommittedProfStorageUrls, ...serverMediaUrls])];
   }
   if (!hasLocalDirtyProf) {
-    const safeProfSnapshot = stripUndefinedDeep({ ...prof, kind: 'profile', isProfile: true, userId: effUid });
+    const safeProfSnapshot = stripUndefinedDeep({ ...KirokuEngine.profileWithoutCollectionFields(prof), kind: 'profile', isProfile: true, userId: effUid });
     delete safeProfSnapshot.email; delete safeProfSnapshot.ownerEmail; delete safeProfSnapshot.statsSummary; delete safeProfSnapshot.friends;
     _lastSavedProfJson = JSON.stringify({ ...safeProfSnapshot, lastVisit: 0, colRev: 0, colCount: 0, colClearedRev: 0 });
   }
@@ -3389,7 +2964,7 @@ async function forcePullProfileAndCollectionFromServer(effUid, sessionToken) {
 }
 
 async function runInitialCloudSyncAttempt(effUid, sessionToken, { showLoadingIfEmpty = true } = {}) {
-  if (!effUid || sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
+  if (!loaded || !effUid || sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
   if (!needsInitialCloudSync(effUid)) {
     stopInitialCloudSyncRetries();
     return true;
@@ -3517,6 +3092,7 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
   if (unsub) { unsub(); unsub = null; }
 
   // Слушаем ТОЛЬКО 1 документ профиля (вместо чтения всей коллекции из тысяч документов при каждом F5!)
+  let latestProfileEvent = 0;
   let initialProfileHandled = Boolean(alreadyForceSynced);
   let emptyCacheForceTried = Boolean(alreadyForceSynced);
   const finishOrRetryInitial = ok => {
@@ -3538,7 +3114,22 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
   unsub = onSnapshot(doc(db, 'items', 'prof_' + effUid),
     async pSnap => {
       if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
-      const isFromCache = Boolean(pSnap.metadata && pSnap.metadata.fromCache);
+      if (pSnap.metadata?.hasPendingWrites) return;
+      const isFromCache = Boolean(pSnap.metadata?.fromCache);
+      if (isFromCache && (collectionBasis?.version || _cloudSyncInFlight || _initialCloudAttemptInFlight)) return;
+      const event = ++latestProfileEvent;
+      // Подтверждение нашей собственной записи уже обрабатывается в очереди.
+      // Его повторная отправка создала бы бесконечный цикл при отказе Storage.
+      if (_chunkCommitInFlight && pSnap.data()?.colChunkWriter === SESSION_WRITER_ID) return;
+      // Пока читаются части одной версии, профиль может обновиться несколько раз.
+      // Дожидаемся чтения и обрабатываем последнее событие, иначе новая версия
+      // разделит старый запрос и останется незамеченной до ручной сверки.
+      const reading = _initialCloudAttemptInFlight || _cloudSyncInFlight;
+      if (reading) {
+        try { await reading; } catch (e) { /* Свежий снимок позволит повторить чтение. */ }
+        if (event !== latestProfileEvent || sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return;
+        if (Number(pSnap.data()?.colRev || 0) < Number(collectionBasis?.version?.colRev || 0)) return;
+      }
       if (!isFromCache && !isCloudQuotaBlocked()) clearCloudErrorState(effUid);
 
       const localSyncMeta = getCloudSyncMeta(effUid);
@@ -3579,7 +3170,7 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
       }
 
       const lastFullSyncAt = Number(localSyncMeta.lastFullSyncAt || 0);
-      const localRev = Number(localSyncMeta.colRev || 0);
+      const localRev = Number(collectionBasis?.version?.colRev || 0);
       const localAckClearedRev = Number(localSyncMeta.ackClearedRev || 0);
       const remoteWriter = pSnap.exists() ? String(pSnap.data()?.colChunkWriter || '') : '';
       const hasPendingWrites = Boolean(pSnap.metadata && pSnap.metadata.hasPendingWrites);
@@ -3600,7 +3191,9 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
           })
         : (!initialProfileHandled && (items.length === 0 || (remoteColRev && remoteColRev > localRev)));
 
-      if (shouldPull) {
+      const needsBasis = !hasPendingWrites && !isFromCache && remoteWriter !== SESSION_WRITER_ID &&
+        (!collectionBasis?.version || !KirokuEngine.sameCollectionVersion(collectionBasis.version, prof));
+      if (shouldPull || needsBasis) {
         if (_initialCloudAttemptInFlight) return;
         const wasEmpty = items.length === 0 && navigator.onLine;
         if (wasEmpty && !isInitialCloudLoading) {
@@ -3636,7 +3229,7 @@ function attachCloudProfileListener(effUid, sessionToken, alreadyForceSynced = f
           setTimeout(() => checkMigrateLocalItemsToCloud(false), 1200);
           setTimeout(() => { if (typeof restoreUncertainMatchesFromStorage === 'function') restoreUncertainMatchesFromStorage(); }, 800);
         }
-        await flushPendingCloudChanges(false);
+        if (remoteWriter !== SESSION_WRITER_ID || !collectionBasis?.version) await flushPendingCloudChanges(false);
         // Не перерисовываем всю сетку refresh() впустую, если items не менялись — обновляем только профиль и стартовую вкладку!
         profPaint();
         homeTab();
@@ -3789,6 +3382,9 @@ async function activateCloudUserSession(uObj) {
 }
 
 function resetSessionMemoryState() {
+  collectionBasis = null;
+  stopTabCollection();
+  deletionQueue = null;
   if (user) window.clearPrivateViews?.();
   user = null; items = []; loaded = false;
   cancelLegacySaveTimers();
@@ -3914,7 +3510,7 @@ async function performAccountLogoutCleanup({ wipeLocal = false, targetUid = '' }
   if (targetUid && user?.uid !== targetUid) return false;
   const session = _cloudSessionToken;
   if (!wipeLocal && targetUid && !isAccountDeletionInProgress()) {
-    const saved = await Promise.all([_localItemsDirty ? flushLocalItemsNow(false) : true, profSaveLocal(true)]);
+    const saved = await Promise.all([(_localItemsDirty || hasQueuedLocalWrite()) ? flushLocalItemsNow(false) : true, profSaveLocal(true)]);
     if (session !== _cloudSessionToken) return false;
     if (saved.includes(false)) {
       toast('Не удалось сохранить данные. Перед выходом скачай копию JSON.', true);

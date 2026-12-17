@@ -7,12 +7,25 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ENGINE_SRC = fs.readFileSync(path.join(REPO_ROOT, 'kiroku_engine.js'), 'utf8');
+const SYNC_SRC = fs.readFileSync(path.join(REPO_ROOT, 'app_sync.js'), 'utf8');
 const CLOUD_SRC = fs.readFileSync(path.join(REPO_ROOT, 'app_cloud.js'), 'utf8');
 const APP_SRC = fs.readFileSync(path.join(REPO_ROOT, 'app.js'), 'utf8');
 const accountStart = APP_SRC.indexOf('function getAccountDeletionStage(uid)');
 const accountEnd = APP_SRC.indexOf('window.purgeUserLocalCaches = purgeUserLocalCaches;');
 assert.ok(accountStart >= 0 && accountEnd > accountStart);
 const ACCOUNT_SRC = APP_SRC.slice(accountStart, accountEnd);
+const appPart = (start: string, end: string) => {
+  const offset = APP_SRC.indexOf(start);
+  const stop = APP_SRC.indexOf(end, offset + start.length);
+  assert.ok(offset >= 0 && stop > offset, start);
+  return APP_SRC.slice(offset, stop);
+};
+const COLLECTION_SRC = [
+  appPart('function getBackupScopeUid()', 'function getManualBackupMeta('),
+  appPart('async function batchSaveItems(', 'window.exportData ='),
+  appPart('function clearRestoredItemDeletes(', 'function describeImportUpdate('),
+  appPart('function noteVersions(', 'function clearPrivateViews(')
+].join('\n');
 
 function deepClone<T>(val: T): T {
   if (val === null || val === undefined || typeof val !== 'object') return val;
@@ -333,15 +346,31 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       emitSnapshotForDoc(docRef.id, false);
     },
 
-    // Повторяем чтение профиля внутри транзакции перед сменой указателя на новую коллекцию.
-    runTransaction: async (_db: any, execute: (tx: any) => Promise<void>) => {
-      const writes: Array<() => Promise<void>> = [];
-      await execute({
-        get: (ref: any) => firestoreApi.getDocFromServer(ref),
-        delete: (ref: any) => writes.push(() => firestoreApi.deleteDoc(ref)),
-        set: (ref: any, data: any, options: any) => writes.push(() => firestoreApi.setDoc(ref, data, options)),
-      });
-      for (const write of writes) await write();
+    // Как в Firestore, проверяем версии всех прочитанных документов перед общей записью.
+    // Два клиента не могут одновременно подтвердить правки от одной и той же версии.
+    runTransaction: async (_db: any, execute: (tx: any) => Promise<any>, options: any = {}) => {
+      for (let attempt = 1; ; attempt++) {
+        const reads = new Map<string, unknown>();
+        const batch = firestoreApi.writeBatch(_db);
+        const result = await execute({
+          get: (ref: any) => {
+            if (!reads.has(ref.id)) reads.set(ref.id, server.serverDocs.get(ref.id));
+            return firestoreApi.getDocFromServer(ref);
+          },
+          delete: (ref: any) => batch.delete(ref),
+          update: (ref: any, data: any) => {
+            if (!server.serverDocs.has(ref.id)) throw makeFirestoreErr('not-found');
+            return batch.set(ref, data, { merge: true });
+          },
+          set: (ref: any, data: any, setOpts: any) => batch.set(ref, data, setOpts),
+        });
+        if ([...reads].some(([id, value]) => server.serverDocs.get(id) !== value)) {
+          if (attempt < (options.maxAttempts ?? 5)) continue;
+          throw makeFirestoreErr('aborted');
+        }
+        await batch.commit();
+        return result;
+      }
     },
     writeBatch: (_db: any) => {
       const ops: Array<{ type: 'set' | 'delete'; id: string; data?: Record<string, any>; merge?: boolean }> = [];
@@ -530,11 +559,14 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
   };
 
   const idbVaultMock = {
-    async get(k: string) {
+    async get(k: string, withMeta = false) {
+      if (withMeta) return { items: deepClone(storage.idbMap.get(k)), meta: deepClone(storage.idbMap.get(k + '_meta')) };
       return storage.idbMap.has(k) ? deepClone(storage.idbMap.get(k)) : undefined;
     },
-    async set(k: string, v: any) {
+    async set(k: string, v: any, meta?: any) {
       storage.idbMap.set(String(k), deepClone(v));
+      if (meta) storage.idbMap.set(k + '_meta', deepClone(meta));
+      return true;
     },
     async del(k: string | string[]) {
       for (const key of Array.isArray(k) ? k : [k]) storage.idbMap.delete(key);
@@ -637,6 +669,8 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     setTimeout: trackedSetTimeout,
     clearTimeout: trackedClearTimeout,
     fetch: mockFetch,
+    crypto: globalThis.crypto,
+    TextEncoder,
     AbortController: globalThis.AbortController,
     location: { protocol: 'https:', hostname: 'kirokucho.test' },
     Option: function (text: string, value: string) { return { text, value }; },
@@ -742,6 +776,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       if (!sandbox.loaded) return;
       const uid = sandbox.user?.uid || 'local_user';
       const key = `items_${uid}`;
+      if (!sandbox.user?.isLocal) sandbox.saveEditedFields(uid, sandbox.items);
       const list = sandbox.items.map((x: any) => ({ ...x }));
       if (!forceEmpty && list.length === 0) {
         const prev = JSON.parse(localStorageMock.getItem(key) || '[]');
@@ -757,6 +792,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       } else if (forceEmpty) {
         idbVaultMock.set(`safetyBackup_${uid}`, []);
       }
+      return true;
     },
     saveLocalItems: (optsOrForceEmpty: any = false) => {
       sandbox.invalidateDirtyItemsCache?.();
@@ -785,7 +821,8 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     },
     mergeTwoDuplicateItems: (a: any, b: any) => ({ ...b, ...a }),
     findDuplicateMatch: () => null,
-    batchSaveItems: async () => {},
+    createFastDuplicateIndex: () => ({ add() {} }),
+    isCurrentStorageSession: () => true,
     restoreUncertainMatchesFromStorage: () => {},
   };
 
@@ -805,7 +842,9 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
 
   const ctx = vm.createContext(sandbox);
   vm.runInContext(ENGINE_SRC, ctx, { filename: 'kiroku_engine.js' });
+  vm.runInContext(SYNC_SRC, ctx, { filename: 'app_sync.js' });
   vm.runInContext(CLOUD_SRC, ctx, { filename: 'app_cloud.js' });
+  vm.runInContext(COLLECTION_SRC, ctx, { filename: 'app.js' });
   vm.runInContext(ACCOUNT_SRC, ctx, { filename: 'app.js' });
 
   // Expose top-level lexically-scoped functions/helpers from app_cloud.js inside the same VM scope
@@ -1502,7 +1541,7 @@ test('Integration (B9): transactional chunk replace writes r{rev} chunks first, 
     // Verify strict 3-phase ordering: Phase 1 (r{rev} chunk set) -> Phase 2 (prof_{uid} switch) -> Phase 3 (old chunk delete) with no spurious extra writes
     const txOps = h.state.writeLog.slice(writeStartIdx);
     const setChunkIdx = txOps.findIndex(op => op.op === 'batch.set' && op.id === `${newPrefix}0`);
-    const switchProfIdx = txOps.findIndex(op => op.op === 'setDoc' && op.id === `prof_${uid}`);
+    const switchProfIdx = txOps.findIndex(op => op.op === 'batch.set' && op.id === `prof_${uid}`);
     const deleteOldIdx = txOps.findIndex(op => op.op === 'batch.delete' && op.id === `prof_col_${uid}_0`);
     assert.ok(setChunkIdx >= 0);
     assert.ok(switchProfIdx > setChunkIdx);
@@ -2054,7 +2093,7 @@ test('Смена пользователя очищает только време
 });
 
 for (const fault of ['lost-reply', 'different-draft']) {
-  test('Очистка отменённой замены не удаляет активную версию или чужую попытку — ' + fault, async () => {
+  test('Потерянный ответ проверяется по указателю, чужие черновики не удаляются — ' + fault, async () => {
     const uid = 'cleanup_guard';
     const old = [{ id: 21, title: 'Исходник', category: 'Фильм', status: 'В планах' }];
     const h = createCloudTestHarness({ server: createSharedServer(packServerChunksForMock(uid, old)), uid });
@@ -2069,9 +2108,17 @@ for (const fault of ['lost-reply', 'different-draft']) {
         else h.setServerDoc(draftId, { ...h.getServerDoc(draftId), importAttempt: 'other' }, false);
         throw makeFirestoreErr('unavailable');
       };
-      await assert.rejects(() => h.api.runSerializedChunkWrite(uid, [{ ...old[0], id: 22 }], {
+      const write = h.api.runSerializedChunkWrite(uid, [{ ...old[0], id: 22 }], {
         transactionalChunkReplace: true, throwOnError: true, expectedRevision: 1000, expectedCount: 1
-      }));
+      });
+      if (fault === 'lost-reply') {
+        assert.equal(await write, true);
+        assert.equal(h.getServerDoc('prof_col_' + uid + '_0'), undefined);
+        assert.equal(h.api.getState().prof.colCount, 1);
+      } else {
+        await assert.rejects(write);
+        assert.ok(h.getServerDoc('prof_col_' + uid + '_0'));
+      }
       assert.ok(h.getServerDoc(draftId));
       if (fault === 'lost-reply') assert.equal(h.getServerDoc('prof_' + uid)?.colChunkPrefix + '0', draftId);
       else assert.equal(h.getServerDoc(draftId)?.importAttempt, 'other');
@@ -2319,4 +2366,560 @@ test('Возврат удалённой обложки получает дейс
     assert.ok(uploaded && restored.endsWith(uploaded.token));
     assert.ok(h.server.storageFiles.has(pathOf(avatar)));
   } finally { h.dispose(); }
+});
+
+const syncTitle = (id: number, patch: Record<string,any> = {}) => ({
+  kind: 'title', id, title: 'Запись ' + id, category: 'Сериал', status: 'Смотрю/Читаю',
+  watchedEps: 2, eps: 24, myNote: 'Старая заметка', updatedAt: 100, ...patch
+});
+function activeCollection(h: ReturnType<typeof createCloudTestHarness>, uid: string) {
+  const profile = h.getServerDoc('prof_' + uid)!;
+  const prefix = profile.colChunkPrefix || 'prof_col_' + uid + '_';
+  const chunks = Array.from({length: profile.colChunkCount}, (_, idx) => h.getServerDoc(prefix + idx));
+  assert.ok(chunks.every(ch => ch?.chunkRev === profile.colChunkRev));
+  const result = h.sandbox.KirokuEngine.unpackCollectionChunks(chunks);
+  assert.equal(result.length, profile.colCount);
+  return [...result];
+}
+
+async function startPair(initial = [syncTitle(1)]) {
+  const uid = 'same_owner';
+  const server = createSharedServer(packServerChunksForMock(uid, initial));
+  const a = createCloudTestHarness({ server, uid });
+  const b = createCloudTestHarness({ server, uid });
+  await Promise.all([a, b].map(h => h.api.activateCloudUserSession(h.sandbox.auth.currentUser)));
+  const save = (h: typeof a) => h.api.runSerializedChunkWrite(uid, h.sandbox.items);
+  return { a, b, uid, save, dispose() { a.dispose(); b.dispose(); } };
+}
+
+test('Два устройства сохраняют одновременно. Обе новые записи доступны после повторного входа', async () => {
+  const {a, b, uid, save, dispose} = await startPair();
+  try {
+    a.sandbox.items.push(syncTitle(2, {dirty:true}));
+    b.sandbox.items.push(syncTitle(3, {dirty:true}));
+    assert.deepEqual(await Promise.all([save(a), save(b)]), [true, true]);
+    assert.deepEqual(activeCollection(a, uid).map(x => x.id).sort(), [1,2,3]);
+    const fresh = createCloudTestHarness({server: a.server, uid});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      assert.deepEqual([...fresh.sandbox.items].map(x => x.id).sort(), [1,2,3]);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('Сохранение профиля с другого устройства не отменяет замену и не портит счётчик или указатель', async () => {
+  const {a,b,uid,dispose} = await startPair();
+  try {
+    await a.api.runSerializedChunkWrite(uid, [syncTitle(2), syncTitle(3)], {
+      transactionalChunkReplace:true, expectedRevision:1000, expectedCount:1, throwOnError:true
+    });
+    const before = a.getServerDoc('prof_' + uid)!;
+    b.sandbox.prof.name = 'Другое имя';
+    b.sandbox.prof.theme = 'light';
+    assert.equal(await b.api.profCloud(false), true);
+    const after = b.getServerDoc('prof_' + uid)!;
+    assert.equal(after.name, 'Другое имя');
+    assert.equal(after.theme, 'light');
+    assert.equal(a.sandbox.KirokuEngine.sameCollectionVersion(before, after), true);
+    assert.deepEqual(activeCollection(b, uid).map(x => x.id), [2,3]);
+  } finally { dispose(); }
+});
+
+for (const first of ['note', 'progress']) {
+  test('Правка уже заполненной заметки и прогресс не отменяют друг друга. Сначала ' + first, async () => {
+    const {a, b, uid, save, dispose} = await startPair();
+    try {
+      Object.assign(a.sandbox.items[0], { myNote:'Новая заметка', updatedAt:200, dirty:true });
+      Object.assign(b.sandbox.items[0], { watchedEps:5, updatedAt:300, dirty:true });
+      for (const h of first === 'note' ? [a,b] : [b,a]) assert.equal(await save(h), true);
+      const [merged] = activeCollection(a, uid);
+      assert.equal(merged.myNote, 'Новая заметка');
+      assert.equal(merged.watchedEps, 5);
+      assert.equal(merged._syncBase, undefined);
+    } finally { dispose(); }
+  });
+}
+
+test('После двух удалений при заполненном localStorage вся очередь остаётся в IndexedDB и переживает повторный вход', async () => {
+  const uid = 'offline_queue';
+  const server = createSharedServer(packServerChunksForMock(uid, [syncTitle(1),syncTitle(2),syncTitle(3)]));
+  const storage = createSharedStorage();
+  const key = 'pendingCloudDeletes_' + uid;
+  const first = createCloudTestHarness({uid, storage, server});
+  try {
+    await first.api.activateCloudUserSession(first.sandbox.auth.currentUser);
+    first.setOnline(false);
+    const set = first.sandbox.localStorage.setItem;
+    first.sandbox.localStorage.setItem = (k:string,v:string) => {
+      if (k === key) throw new Error('QuotaExceededError');
+      set(k,v);
+    };
+    for (const id of [2, 3]) {
+      first.sandbox.items = first.sandbox.items.filter((it:any) => it.id !== id);
+      first.api.addPendingDeletes([uid + '_' + id], uid);
+      first.sandbox.saveLocalItems();
+    }
+    assert.deepEqual([...first.api.getPendingDeletes(uid)], [uid+'_2',uid+'_3']);
+    assert.deepEqual(storage.idbMap.get(key), [uid+'_2',uid+'_3']);
+  } finally { first.dispose(); }
+  const next = createCloudTestHarness({uid, storage, server, online:false});
+  try {
+    await next.api.activateCloudUserSession(next.sandbox.auth.currentUser);
+    assert.deepEqual([...next.api.getPendingDeletes(uid)], [uid+'_2',uid+'_3']);
+    next.setOnline(true);
+    await next.api.forceCloudSyncNow(true);
+    assert.deepEqual(activeCollection(next, uid).map(x => x.id), [1]);
+    assert.deepEqual([...next.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(storage.idbMap.get(key), []);
+  } finally { next.dispose(); }
+});
+
+test('Одиночный документ старого формата остаётся в очереди до подтверждённого удаления. Текущая часть защищена', async () => {
+  const {a,uid,dispose} = await startPair();
+  try {
+    const id = uid + '_4', active = 'prof_col_' + uid + '_0';
+    a.setServerDoc(id, {userId:uid, ...syncTitle(4)}, false);
+    a.api.addPendingDeletes([active, id, uid + '_5'],uid);
+    a.faults.failWritePredicate = ops => ops.some(op => op.id === id && op.type === 'delete') ? 'permission-denied' : '';
+    assert.equal(await a.api.flushPendingCloudChanges(), false);
+    assert.ok(a.api.getPendingDeletes(uid).includes(id));
+    assert.ok(a.getServerDoc(id));
+    assert.ok(a.getServerDoc(active));
+    a.faults.failWritePredicate = null;
+    assert.equal(await a.api.flushPendingCloudChanges(), true);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.equal(a.getServerDoc(id), undefined);
+    assert.deepEqual(activeCollection(a, uid).map(x => x.id), [1]);
+  } finally { dispose(); }
+});
+
+test('Две версии заметки переживают отмену и повторный вход. Выбор не меняет остальную карточку', async () => {
+  const { a, b, uid, save, dispose } = await startPair();
+  try {
+    Object.assign(a.sandbox.items[0], { myNote: 'С компьютера', dirty: true, updatedAt: 200 });
+    Object.assign(b.sandbox.items[0], { myNote: 'С телефона', watchedEps: 9, dirty: true, updatedAt: 250 });
+    assert.equal(await save(a), true);
+    assert.equal(await save(b), false);
+    const [remote] = activeCollection(a, uid);
+    assert.equal(remote.myNote, 'С компьютера');
+    assert.equal(remote.watchedEps, 9);
+    assert.equal(remote._noteVariants, undefined);
+    const before = b.state.writeLog.length;
+    b.sandbox.dlgOpen = async () => null;
+    assert.equal(await b.sandbox.editCollectionNote(), false);
+    assert.equal(await b.api.forceCloudSyncNow(true), false);
+    assert.equal(b.state.writeLog.length, before, 'Ожидание выбора не вызывает повторную запись');
+    assert.equal(b.api.getUnsyncedPendingCounts().noteConflicts, 1);
+    const fresh = createCloudTestHarness({ server: b.server, uid, storage: b.storage });
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      assert.equal(await fresh.api.forceCloudSyncNow(false), true);
+      const it = fresh.sandbox.items[0];
+      assert.deepEqual([...fresh.sandbox.noteVersions(it)], ['С телефона', 'С компьютера']);
+      fresh.sandbox.dlgOpen = async () => 'С телефона\n\nС компьютера';
+      assert.equal(await fresh.sandbox.editCollectionNote(), true);
+      assert.equal(await save(fresh), true);
+      const [combined] = activeCollection(a, uid);
+      assert.equal(combined.myNote, 'С телефона\n\nС компьютера');
+      assert.equal(combined.watchedEps, 9);
+      assert.equal(fresh.api.getUnsyncedPendingCounts().total, 0);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('Несохранённая правка прогресса после перезапуска не затирает новую заметку', async () => {
+  const { a, b, uid, save, dispose } = await startPair();
+  try {
+    b.setOnline(false);
+    Object.assign(b.sandbox.items[0], { watchedEps: 12, dirty: true, updatedAt: 400 });
+    b.sandbox.saveLocalItems();
+    const [copy] = b.storage.idbMap.get('items_' + uid);
+    assert.deepEqual(copy._syncBase, { watchedEps: 2 });
+    Object.assign(a.sandbox.items[0], { myNote: 'После отключения сети', dirty: true, updatedAt: 300 });
+    await save(a);
+    const fresh = createCloudTestHarness({ server: b.server, uid, storage: b.storage });
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      assert.equal(await fresh.api.forceCloudSyncNow(true), true);
+      const [restored] = activeCollection(a, uid);
+      assert.equal(restored.myNote, 'После отключения сети');
+      assert.equal(restored.watchedEps, 12);
+      assert.equal(restored._syncBase, undefined);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('После отказа Storage прошлые ссылки доступны, новые файлы остаются в очереди до явного повтора', async () => {
+  const fields = ['poster', 'banner', 'badgeCharImg'];
+  const old = Object.fromEntries(fields.map(key => [key, 'https://example.test/old/' + key]));
+  const { a, uid, save, dispose } = await startPair([syncTitle(1, old)]);
+  try {
+    const next = Object.fromEntries(fields.map((key, i) => [key, 'data:image/png;base64,' + 'AQID'.repeat(31000 + i)]));
+    a.faults.failStorageStatus = 403;
+    Object.assign(a.sandbox.items[0], next, { dirty: true, fav: true, updatedAt: 200 });
+    assert.equal(await save(a), false);
+    const [row] = activeCollection(a, uid);
+    assert.equal(row.fav, true);
+    const backup = a.sandbox.KirokuEngine.buildFullBackupPayload({ items: a.sandbox.items }).items[0];
+    for (const k of fields) {
+      assert.equal(row[k], old[k]);
+      assert.ok(backup[k] === next[k], k);
+    }
+    const counts = a.api.getUnsyncedPendingCounts();
+    assert.equal(counts.pendingImages, 3);
+    assert.equal(counts.total, 1);
+    const writes = a.state.writeLog.length;
+    assert.equal(await a.api.flushPendingCloudChanges(), false);
+    assert.equal(a.state.writeLog.length, writes);
+    a.faults.failStorageStatus = null;
+    assert.equal(await a.sandbox.triggerOneClickPendingFlush(), true);
+    const [uploaded] = activeCollection(a, uid);
+    for (const k of fields) assert.ok(uploaded[k]?.startsWith('https://firebasestorage.googleapis.com/'), k);
+    assert.equal(a.api.getUnsyncedPendingCounts().total, 0);
+  } finally { dispose(); }
+});
+
+for (const mode of ['success', 'false', 'offline', 'server-refused', 'changed-source', 'changed-account']) {
+  test('Перенос сохраняет исходную локальную коллекцию. Сценарий ' + mode, async () => {
+    const { a, uid, dispose } = await startPair();
+    try {
+      const source = [syncTitle(1, { title: 'Отдельная запись', myNote: 'Из браузера' })];
+      const localKey = 'items_local_user';
+      a.storage.idbMap.set(localKey, source);
+      a.sandbox.dlgOpen = async () => {
+        if (mode === 'offline') a.setOnline(false);
+        if (mode === 'server-refused') a.faults.failWriteCode = 'resource-exhausted';
+        if (mode === 'changed-source') source[0].myNote = 'Свежий текст';
+        if (mode === 'changed-account') a.sandbox.auth.currentUser.uid = 'other';
+        if (mode === 'false') a.sandbox.runSerializedChunkWrite = async () => false;
+        return 'migrate';
+      };
+      const ok = await a.sandbox.checkMigrateLocalItemsToCloud(true);
+      assert.equal(ok, mode === 'success');
+      assert.equal(a.storage.localStorageMap.get('localMigrateDone_' + uid), ok ? '1' : undefined);
+      assert.deepEqual(a.storage.idbMap.get(localKey), source);
+      const after = activeCollection(a, uid);
+      assert.equal(after.length, ok ? 2 : 1);
+      if (ok) {
+        assert.equal(after[1].title, 'Отдельная запись');
+        assert.notEqual(after[1].id, after[0].id);
+      } else if (['false', 'server-refused'].includes(mode)) {
+        assert.equal(a.api.getUnsyncedPendingCounts().dirtyItems, 1);
+        assert.equal(a.storage.idbMap.get('items_' + uid).length, 2);
+      } else assert.equal(a.sandbox.items.length, 1);
+    } finally { dispose(); }
+  });
+}
+
+test('Изменение подборки во время отправки не теряется даже в ту же миллисекунду', async () => {
+  const { a, uid, save, dispose } = await startPair([syncTitle(1, { lists: ['Семья'] })]);
+  try {
+    const item = a.sandbox.items[0];
+    Object.assign(item, { dirty: true, rating: '8', updatedAt: 200 });
+    const run = a.sandbox.runTransaction;
+    a.sandbox.runTransaction = (...args: any[]) => {
+      a.sandbox.runTransaction = run;
+      item.lists.push('Вечер');
+      return run(...args);
+    };
+    assert.equal(await save(a), false);
+    assert.deepEqual([...activeCollection(a, uid)[0].lists], ['Семья']);
+    assert.equal(a.api.getUnsyncedPendingCounts().dirtyItems, 1);
+    assert.equal(await save(a), true);
+    assert.deepEqual([...activeCollection(a, uid)[0].lists], ['Семья', 'Вечер']);
+  } finally { dispose(); }
+});
+
+test('Одновременная отправка нескольких пакетов с одинаковым временем не смешивает две версии', async () => {
+  const { a, b, uid, save, dispose } = await startPair();
+  try {
+    for (const [h, start] of [[a, 10], [b, 20]] as const) {
+      h.sandbox.Date = class extends Date { static now() { return 1797512556190; } };
+      for (let n = 0; n < 9; n++) {
+        h.sandbox.items.push(syncTitle(n + start, { dirty: true, description: 'x'.repeat(341000) }));
+      }
+    }
+    assert.deepEqual(await Promise.all([save(a), save(b)]), [true, true]);
+    const profile = a.getServerDoc('prof_' + uid)!;
+    assert.equal(profile.colChunkCount, 18);
+    const all = activeCollection(a, uid);
+    assert.deepEqual(all.map(it => it.id).sort((x, y) => x - y), [1, ...Array.from({ length: 19 }, (_, i) => i + 10).filter(n => n !== 19)]);
+    const prefix = 'prof_col_' + uid + '_r1797512556190';
+    const starts = [a, b].map(h => h.state.writeLog.find(op => op.id.startsWith(prefix))?.id);
+    assert.ok(starts.every(Boolean));
+    assert.notEqual(starts[0], starts[1]);
+    const left = [...a.server.serverDocs.keys()].filter(id => id.startsWith('prof_col_'));
+    assert.equal(left.length, profile.colChunkCount);
+    assert.ok(left.every(id => id.startsWith(profile.colChunkPrefix)));
+  } finally { dispose(); }
+});
+
+test('Ошибка второго пакета оставляет целую исходную коллекцию и доступные для повтора правки', async () => {
+  const { a, uid, save, dispose } = await startPair();
+  try {
+    for (let n = 0; n < 9; n++) {
+      a.sandbox.items.push(syncTitle(10 + n, { dirty: true, description: 'x'.repeat(341000) }));
+    }
+    a.faults.failWritePredicate = ops => ops.some(op => op.type === 'set' && op.id.endsWith('_8')) ? 'unavailable' : '';
+    assert.equal(await save(a), false);
+    assert.deepEqual(activeCollection(a, uid).map(it => it.id), [1]);
+    assert.equal(a.api.getUnsyncedPendingCounts().dirtyItems, 9);
+    assert.ok(![...a.server.serverDocs.keys()].some(id => id.startsWith('prof_col_' + uid + '_r')));
+    a.faults.failWritePredicate = null;
+    assert.equal(await save(a), true);
+    assert.equal(activeCollection(a, uid).length, 10);
+  } finally { dispose(); }
+});
+
+test('После потери связи старая версия в ответе сервера не разрешает удалить ещё переключаемую коллекцию', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    const run = a.sandbox.runTransaction;
+    let complete: (() => Promise<any>) | undefined;
+    a.sandbox.runTransaction = async (...args: any[]) => {
+      a.sandbox.runTransaction = run;
+      complete = () => run(...args);
+      throw makeFirestoreErr('deadline-exceeded');
+    };
+    await assert.rejects(() => a.api.runSerializedChunkWrite(uid, [syncTitle(33)], {
+      transactionalChunkReplace: true, throwOnError: true, expectedRevision: 1000, expectedCount: 1
+    }), { code: 'deadline-exceeded' });
+    assert.deepEqual(activeCollection(a, uid).map(it => it.id), [1]);
+    assert.ok(complete);
+    await complete();
+    assert.deepEqual(activeCollection(a, uid).map(it => it.id), [33]);
+  } finally { dispose(); }
+});
+
+test('Повторная очистка старого документа не скрывает фильм, возвращённый на другом устройстве', async () => {
+  const { a, b, uid, save, dispose } = await startPair([syncTitle(1), syncTitle(2)]);
+  try {
+    const id = uid + '_2';
+    a.setServerDoc(id, { ...syncTitle(2), userId: uid }, false);
+    a.faults.failWritePredicate = ops => ops.some(op => op.type === 'delete' && op.id === id) ? 'unavailable' : '';
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+    assert.ok(a.api.getPendingDeletes(uid).includes(id));
+    assert.equal(a.sandbox._recentlyDeletedIds.size, 0);
+    assert.deepEqual(activeCollection(a, uid).map(it => it.id), [1]);
+    await b.api.forceCloudSyncNow(false);
+    b.sandbox.items.push(syncTitle(2, { dirty: true, myNote: 'Возвращён из файла', updatedAt: Date.now() }));
+    assert.equal(await save(b), true);
+    const fresh = createCloudTestHarness({ server: a.server, uid, storage: a.storage });
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      await fresh.api.forceCloudSyncNow(true);
+      assert.equal(fresh.sandbox.items.find((it: any) => it.id === 2)?.myNote, 'Возвращён из файла');
+      assert.equal(activeCollection(fresh, uid).find(it => it.id === 2)?.myNote, 'Возвращён из файла');
+      assert.deepEqual([...fresh.api.getPendingDeletes(uid)], []);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('При одной правке из трёх частей целиком передаётся только изменённая', async () => {
+  const { a, uid, save, dispose } = await startPair([1, 2, 3].map(id => syncTitle(id, { description: 'x'.repeat(342000) })));
+  try {
+    let full = 0, revisions = 0;
+    const run = a.sandbox.runTransaction;
+    a.sandbox.runTransaction = (db: any, execute: any, opts: any) => run(db, (tx: any) => execute({
+      ...tx,
+      update(ref: any, data: any) {
+        assert.deepEqual(Object.keys(data), ['chunkRev']);
+        revisions++;
+        tx.update(ref, data);
+      },
+      set(ref: any, data: any, options: any) {
+        if (data.isColChunk) full++;
+        tx.set(ref, data, options);
+      }
+    }), opts);
+    Object.assign(a.sandbox.items[1], { dirty: true, updatedAt: 200, watchedEps: 4 });
+    assert.equal(await save(a), true);
+    assert.deepEqual([full, revisions], [1, 2]);
+    assert.deepEqual(activeCollection(a, uid).map(it => it.watchedEps), [2, 4, 2]);
+
+    // В браузере без Web Crypto нет надёжного сравнения, выдаём полные документы.
+    a.sandbox.crypto = undefined;
+    Object.assign(a.sandbox.items[0], { dirty: true, updatedAt: 300, watchedEps: 5 });
+    assert.equal(await save(a), true);
+    assert.deepEqual([full, revisions], [4, 2]);
+    assert.deepEqual(activeCollection(a, uid).map(it => it.watchedEps), [5, 4, 2]);
+  } finally { dispose(); }
+});
+
+test('Профиль обновился дважды во время чтения. Последняя версия приходит без ручной сверки', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    const load = a.sandbox.loadCollectionChunksFromCloud;
+    let resume!: () => void;
+    const pause = new Promise<void>(resolve => { resume = resolve; });
+    let markRead!: () => void;
+    const captured = new Promise<void>(resolve => { markRead = resolve; });
+    const revisions: number[] = [];
+    a.sandbox.loadCollectionChunksFromCloud = async (...args: any[]) => {
+      const first = !revisions.length;
+      revisions.push(args[3].version.colRev);
+      const result = await load(...args);
+      if (first) {
+        markRead();
+        await pause;
+      }
+      return result;
+    };
+    const reading = a.api.syncItemsFromCloud(uid, true, { profFromServer: true });
+    await captured;
+    for (const rev of [2000, 3000]) {
+      const docs = packServerChunksForMock(uid, [syncTitle(1, { myNote: 'Версия ' + rev })], {}, rev, 'phone');
+      a.setServerDoc('prof_col_' + uid + '_0', docs['prof_col_' + uid + '_0'], false);
+      a.setServerDoc('prof_' + uid, docs['prof_' + uid]);
+    }
+    resume();
+    await reading;
+    const limit = Date.now() + 2000;
+    while (a.sandbox.items[0]?.myNote !== 'Версия 3000' && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(a.sandbox.items[0].myNote, 'Версия 3000');
+    assert.deepEqual(revisions, [1000, 3000]);
+  } finally { dispose(); }
+});
+
+test('Устаревшая отметка об очистке из кэша не удаляет локальные записи', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    Object.assign(a.sandbox.prof, { colCount: 0, colChunkCount: 0, colRev: 2000, colClearedRev: 2000 });
+    assert.equal(await a.api.syncItemsFromCloud(uid, true, { profFromServer: false }), false);
+    assert.equal(a.sandbox.items[0]?.myNote, 'Старая заметка');
+    assert.equal(activeCollection(a, uid).length, 1);
+  } finally { dispose(); }
+});
+
+for (const mode of ['confirmed', 'failed', 'stale']) {
+  test('Перенос дополняет существующую запись только после проверки снимка. Сценарий ' + mode, async () => {
+    const { a, uid, dispose } = await startPair();
+    try {
+      const source = [syncTitle(1, { myNote: 'Другой текст' })];
+      a.storage.idbMap.set('items_local_user', source);
+      a.sandbox.dlgOpen = async () => 'migrate';
+      a.sandbox.findDuplicateMatch = (_: any, pool: any[]) => pool[0];
+      a.sandbox.mergeTwoDuplicateItems = (old: any, local: any) => ({ ...old, myNote: local.myNote });
+      a.sandbox.preparePreOperationJsonSnapshot = (key: string) => ({ key, note: a.sandbox.items[0].myNote });
+      a.sandbox.isCurrentBackupSnapshot = () => true;
+      let saved: any;
+      a.sandbox.persistPreOpSnapshotToSafetyCache = async (value: any) => {
+        saved = value;
+        if (mode === 'stale') source[0].myNote = 'Свежая правка';
+        return mode !== 'failed';
+      };
+      const ok = await a.sandbox.checkMigrateLocalItemsToCloud(true);
+      assert.deepEqual(saved, {key: 'import_merge', note: 'Старая заметка'});
+      assert.equal(ok, mode === 'confirmed');
+      assert.equal(activeCollection(a, uid)[0].myNote, ok ? 'Другой текст' : 'Старая заметка');
+      assert.equal(a.sandbox.items[0].myNote, ok ? 'Другой текст' : 'Старая заметка');
+      assert.deepEqual(a.storage.idbMap.get('items_local_user'), source);
+    } finally { dispose(); }
+  });
+}
+
+test('Возврат сети и показ страницы во время чтения IndexedDB дожидаются локальных правок', async () => {
+  const uid = 'slow_local_read';
+  const server = createSharedServer(packServerChunksForMock(uid, [syncTitle(1, { myNote: 'С компьютера' })]));
+  const h = createCloudTestHarness({ server, uid });
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  try {
+    let entered!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    h.sandbox.loadLocalItemsAsync = async () => {
+      entered();
+      await paused;
+      return [syncTitle(1, { watchedEps: 8, dirty: true, _syncBase: { watchedEps: 2 } })];
+    };
+    h.storage.localStorageMap.set('colChunksDirty_' + uid, '1');
+    const login = h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+    await reached;
+    for (const reason of ['pageshow', 'visible', 'online']) h.sandbox.triggerInitialCloudSyncResume(reason);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.state.readLog.length, 0);
+    assert.equal(h.state.writeLog.length, 0);
+    assert.equal(h.api.getState().initialSyncDone, false);
+    assert.equal(await h.api.forceCloudSyncNow(true), false);
+    release();
+    await login;
+    const limit = Date.now() + 2000;
+    while ((!h.api.getState().initialSyncDone || h.api.getUnsyncedPendingCounts().total) && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const row = activeCollection(h, uid)[0];
+    assert.equal(row.myNote, 'С компьютера');
+    assert.equal(row.watchedEps, 8);
+    assert.equal(h.sandbox.items[0].myNote, row.myNote);
+    assert.equal(h.sandbox.items[0].watchedEps, row.watchedEps);
+  } finally { release(); h.dispose(); }
+});
+
+for (const mode of ['online', 'reload', 'other-device']) {
+  test('Удаление последней записи без сети завершается после подключения. Сценарий ' + mode, async () => {
+    const { a, b, uid, save, dispose } = await startPair();
+    let next;
+    try {
+      a.setOnline(false);
+      await a.sandbox.batchDeleteItemsWithUndo(a.sandbox.items);
+      assert.equal(a.api.getPendingDeletes(uid).length, 1);
+      if (mode === 'other-device') {
+        b.sandbox.items.push(syncTitle(2, { dirty: true }));
+        assert.equal(await save(b), true);
+      }
+      if (mode === 'reload') {
+        next = createCloudTestHarness({ server: a.server, uid, storage: a.storage, online:false });
+        await next.api.activateCloudUserSession(next.sandbox.auth.currentUser);
+      }
+      const h = next || a;
+      h.setOnline(true);
+      assert.equal(await h.api.forceCloudSyncNow(true), true);
+      assert.deepEqual(activeCollection(h, uid).map(x => x.id), mode === 'other-device' ? [2] : []);
+      assert.deepEqual([...h.api.getPendingDeletes(uid)], []);
+      assert.equal(h.sandbox.isExplicitEmptyDeletePending(uid), false);
+    } finally { next?.dispose(); dispose(); }
+  });
+}
+
+for (const mode of ['cleanup', 'shared-tab']) {
+  test('Соседняя вкладка не возвращает удалённую коллекцию. Сценарий ' + mode, async () => {
+    const { a, b, uid, save, dispose } = await startPair();
+    try {
+      if (mode === 'cleanup') {
+        a.faults.failWritePredicate = ops => ops.some(op => op.type === 'delete') ? 'permission-denied' : '';
+      }
+      await a.sandbox.batchDeleteItemsWithUndo(a.sandbox.items);
+      if (mode === 'cleanup') {
+        assert.ok(a.api.getPendingDeletes(uid).length);
+        a.faults.failWritePredicate = null;
+        assert.equal(await a.api.flushPendingCloudChanges(), true);
+      } else {
+        b.api.setCloudSyncMeta(a.api.getCloudSyncMeta(uid), uid);
+      }
+      assert.equal(await b.api.forceCloudSyncNow(true), true);
+      assert.equal(b.sandbox.items.length, 0);
+      b.sandbox.items.push(syncTitle(2, { dirty: true }));
+      assert.equal(await save(b), true);
+      assert.deepEqual(activeCollection(a, uid).map(it => it.id), [2]);
+    } finally { dispose(); }
+  });
+}
+
+test('Старое поштучное хранилище не отправляет заметку до выбора текста', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    a.api.setChunkStorageDenied(true);
+    const it = a.sandbox.items[0];
+    Object.assign(it, { myNote: 'Локальная', _noteVariants: ['Другая'], dirty: true });
+    assert.equal(await a.api.flushPendingCloudChanges(), false);
+    await a.api.cloudSave(it);
+    assert.equal(a.getServerDoc(uid + '_1'), undefined);
+    assert.equal(it.dirty, true);
+    assert.deepEqual(it._noteVariants, ['Другая']);
+    delete it._noteVariants;
+    assert.equal(await a.api.flushPendingCloudChanges(), true);
+    assert.equal(a.getServerDoc(uid + '_1')?.myNote, 'Локальная');
+  } finally { dispose(); }
 });

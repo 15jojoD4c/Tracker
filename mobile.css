@@ -394,7 +394,7 @@ body:not([data-pview=profile]) #sectionName { display:none }
 .cloud-banner-actions .btn {
   flex: 1 1 auto;
   justify-content: center;
-  min-height: 33px;
+  min-height: 44px;
 }
 
 /* Верхние вкладки на планшете/широком телефоне и нижняя панель навигации */

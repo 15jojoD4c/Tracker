@@ -3705,3 +3705,84 @@ test('Скажи, что любишь меня — сериал и отдель�
   assert.equal(findMatch({ ...tv, id: undefined, mal: 999 }, [tv]), null);
   assert.equal(findMatch({ category: 'Аниме', shikiId: tv.mal, format: 'TV' }, [tv]), tv);
 });
+
+test('JSON определяется по полям формата, поле category само по себе не даёт права на замену', () => {
+  const inspect = KirokuEngine.inspectImportJson;
+  assert.equal(inspect([{ category: { name: 'Аниме' }, title_ru: 'Тайтл', watched_episodes: 2 }]).kind, 'anixart');
+  assert.equal(inspect({ bookmarks: [{ title: 'Закладки', profile_list_status: 'Смотрю' }] }).kind, 'anixart');
+  assert.equal(inspect([{ category: 'Аниме', target_id: 1, target_title: 'Сериал' }]).kind, 'shikimori');
+  assert.equal(inspect([{ category: 'Драма', title: 'Кино' }]).kind, 'table');
+  assert.equal(inspect([{ id: 11, category: 'Кино', title: 'Кино' }]).kind, 'backup');
+  for (const version of [1, 2, 3, 4]) assert.equal(inspect({ version, items: [] }).kind, 'backup');
+  assert.throws(() => inspect({ version: 5, items: [] }), /версия/);
+  assert.throws(() => inspect({ invalid: true }), /список/);
+});
+
+test('Профиль переносится по согласию, без полей аккаунта и со ссылками на новые номера карточек', () => {
+  const profile = {
+    name: 'Анна', bday: '2000-12-31', realName: 'Имя', bio: 'Книги', theme: 'white', cardView: 'list',
+    cardSize: 240, customColor: '#112233', avatar: 'data:image/png;base64,QQ==', cover: 'https://example.org/a.jpg',
+    customLists: ['КИНО', 'Книги'], listMeta: { КИНО: { desc: 'Другое' }, Книги: { desc: 'Романы', cn: 'a' } },
+    favChars: [{ name: 'Персонаж', sourceId: '23' }], showMyNotes: false, bgAll: false, role: 'admin', userId: 'uid'
+  };
+  const payload = KirokuEngine.buildFullBackupPayload({ items: [], profile });
+  assert.equal(payload.profile.avatar, profile.avatar);
+  assert.equal(payload.profile.cover, profile.cover);
+  assert.ok(!('role' in payload.profile) && !('userId' in payload.profile));
+  const current = { name: 'Иван', customLists: ['Кино'], listMeta: { Кино: { desc: 'Оставить' } }, bgAll: true };
+  const merge = KirokuEngine.buildBackupProfilePatch(current, payload.profile);
+  assert.deepEqual(merge, { customLists: ['Кино', 'Книги'], listMeta: { ...current.listMeta, Книги: profile.listMeta.Книги } });
+  const restore = KirokuEngine.buildBackupProfilePatch(current,
+    { ...payload.profile, role: 'admin', colRev: 123, userId: 'uid', email: 'private' }, true, new Map([['23', '78']]));
+  assert.equal(restore.favChars[0].sourceId, '78');
+  for (const key of ['role', 'colRev', 'userId', 'email']) assert.equal(key in restore, false);
+  for (const key of ['avatar', 'cover', 'name', 'bday', 'realName', 'bio', 'theme', 'cardView', 'cardSize', 'customColor', 'showMyNotes', 'bgAll']) {
+    assert.equal(restore[key], payload.profile[key]);
+  }
+  const invalid = KirokuEngine.buildBackupProfilePatch(current, { avatar: 'data:text/plain,foo', cover: 'file:///a' }, true);
+  assert.equal('avatar' in invalid || 'cover' in invalid, false);
+  assert.equal(current.name, 'Иван');
+});
+
+test('Облачная замена требует завершённой сверки без локальной очереди, локальная работает без сети', () => {
+  const check = KirokuEngine.resolveMassReplaceAvailability;
+  const online = { isCloudUser: true, isOnline: true, hasAuthUser: true, itemsCount: 2 };
+  for (const condition of [{ initialSyncDone: false }, { initialSyncBlocked: true }, { unconfirmedChanges: true }, { storageUnavailable: true }]) {
+    const status = check({ ...online, ...condition });
+    assert.equal(status.available, false);
+    assert.equal(status.canDownloadCopy, true);
+    assert.match(status.message, /свер/i);
+  }
+  assert.equal(check({ isCloudUser: false, initialSyncDone: false, isOnline: false }).available, true);
+});
+
+test('Совпадения в источнике не портят повторный предпросмотр, JSON восстанавливает разные одноимённые записи', () => {
+  const rawCandidates = [{ id: 1, title: 'Кино', myNote: 'Часть 1' }, { id: 2, title: 'Кино', myNote: 'Часть 2' }];
+  const opts = { rawCandidates, findDuplicateMatchFn: (_x: any, pool: any[]) => pool[0] };
+  const table = KirokuEngine.computeImportDiffSummary(opts);
+  assert.equal(table.toAdd.length, 1);
+  assert.equal(rawCandidates[0].myNote, 'Часть 1');
+  const restore = KirokuEngine.computeImportDiffSummary({ ...opts, replaceAll: true, preserveEntries: true });
+  assert.deepEqual(restore.toAdd.map((x: any) => x.id), [1, 2]);
+  assert.equal(restore.duplicates.length, 0);
+});
+
+test('Три разных снимка остаются доступны даже если выполнены за одну минуту', () => {
+  let list: any[] = [];
+  for (let i = 1; i <= 4; i++) {
+    list = KirokuEngine.appendWeeklyAutoBackupSnapshot(list, { id: 'a' + i, ts: i, json: String(i) }, 3, true);
+  }
+  assert.deepEqual(list.map(x => x.id), ['a4', 'a3', 'a2']);
+  assert.ok(KirokuEngine.collectUserLocalCacheKeysToPurge('abc').localStorageKeys.includes('verifiedBackup_abc'));
+});
+
+test('Повторная попытка замены не вытесняет три разные версии одинаковыми снимками', () => {
+  let list: any[] = [];
+  for (const [index, title] of ['Один', 'Второй', 'Третья', 'Третья', 'Третья'].entries()) {
+    const ts = 1000 + index;
+    const desc = KirokuEngine.buildPreOpSnapshotDescriptor({items:[{id:1,title}], nowMs:ts, operationKey:'import_replace'});
+    list = KirokuEngine.appendWeeklyAutoBackupSnapshot(list, {id:'preop_' + index, count:1, ts, json:desc.json}, 3, true);
+  }
+  assert.deepEqual(list.map(x => JSON.parse(x.json).items[0].title), ['Третья','Второй','Один']);
+  assert.equal(list[0].id, 'preop_4');
+});

@@ -973,6 +973,7 @@
       idbUpdatedAt = 0,
       lsItems = null,
       lsUpdatedAt = 0,
+      lsPaired = false,
       lsMetaCount = null
     } = opts || {};
 
@@ -995,7 +996,7 @@
     if (lsTs > idbTs) {
       // При первом апгрейде со старой версии (idbTs === 0) для огромной коллекции >1500 записей
       // с одинаковой длиной предпочитаем полную копию из IndexedDB (в LS описания обрезаются)
-      if (idbTs === 0 && idbItems.length > 1500 && idbItems.length === lsItems.length) {
+      if (!lsPaired && idbTs === 0 && idbItems.length > 1500 && idbItems.length === lsItems.length) {
         return { items: idbItems, source: 'idb', updatedAt: lsTs };
       }
       return { items: hydrateStrippedBase64FromIdb(lsItems, idbItems), source: 'ls', updatedAt: lsTs };
@@ -1324,6 +1325,56 @@
     };
   }
 
+  function cloudImportConflict() {
+    return Object.assign(new Error('Состояние коллекции изменилось. Нужна повторная сверка.'), { code: 'import-conflict' });
+  }
+
+  // Поля версии фиксируются при проверке, чтобы повторное чтение в транзакции
+  // не сравнивало сервер с уже изменившимся локальным профилем.
+  function planCloudImportReplace({ uid, revision, count, profile, items, documents, isTitleDoc }) {
+    const prefix = normalizeChunkPrefixForUid(uid, profile.colChunkPrefix);
+    const chunkCount = Number(profile.colChunkCount);
+    const chunkRev = Number(profile.colChunkRev || revision);
+    const clearedRev = Number(profile.colClearedRev || 0);
+    const writer = String(profile.colChunkWriter || '');
+    const matchesProfile = remote => Boolean(
+      remote && remote.userId === uid && Number(remote.colRev) === revision &&
+      Number(remote.colCount) === count && Number(remote.colChunkCount) === chunkCount &&
+      Number(remote.colChunkRev || remote.colRev) === chunkRev && String(remote.colChunkWriter || '') === writer &&
+      Number(remote.colClearedRev || 0) === clearedRev && normalizeChunkPrefixForUid(uid, remote.colChunkPrefix) === prefix
+    );
+    const byId = new Map(documents.map(d => [d.id, d.data]));
+    if (!Number.isSafeInteger(revision) || !Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > 500 ||
+        !count || count !== items.length || !matchesProfile(byId.get('prof_' + uid))) throw cloudImportConflict();
+
+    const chunks = [];
+    const obsoleteIds = [];
+    for (let i = 0; i < chunkCount; i++) {
+      const id = prefix + i;
+      const data = byId.get(id);
+      if (!data?.isColChunk || data.userId !== uid || data.chunkIdx !== i ||
+          data.chunkTotal !== chunkCount || Number(data.chunkRev) !== chunkRev) throw cloudImportConflict();
+      chunks.push(data);
+      obsoleteIds.push(id);
+    }
+    if (!validateLoadedChunks(chunks, chunkCount).valid) throw cloudImportConflict();
+    const remoteItems = unpackCollectionChunks(chunks);
+    const localById = new Map(items.map(it => [String(it.id), it]));
+    if (remoteItems.length !== count || remoteItems.some(it => {
+      const local = localById.get(String(it.id));
+      return !local || Number(local.updatedAt || 0) !== Number(it.updatedAt || 0);
+    })) throw cloudImportConflict();
+
+    // Только реальные документы владельца. ID записей и документов могут отличаться.
+    for (const { id, data } of documents) {
+      if (!id.startsWith('prof_') && data?.userId === uid && isTitleDoc(data) && data.title) {
+        if (Number(data.updatedAt || 0) > revision) throw cloudImportConflict();
+        obsoleteIds.push(id);
+      }
+    }
+    return { matchesProfile, obsoleteIds };
+  }
+
   function buildChunkPrefixForRev(uid, rev) {
     const cleanUid = String(uid || '').trim();
     if (!cleanUid) return '';
@@ -1501,7 +1552,7 @@
 
     for (let i = 0; i < prevCnt; i++) {
       candidates.add(`${prevNorm}${i}`);
-      if (activeNorm && activeNorm !== defPrefix) {
+      if (activeNorm && activeNorm !== defPrefix && activeNorm !== prevNorm) {
         candidates.add(`${defPrefix}${i}`);
       }
     }
@@ -5127,8 +5178,8 @@
         return {
           title: '⬇ Скачать резервную копию (.json)',
           message: itemCount > 0
-            ? `На устройство сохранится файл .json со всей твоей текущей коллекцией (${formatRussianTitleCount(itemCount)}), подборками и настройками профиля.\n\n` +
-              'В самой коллекции и в облаке ничего не изменится — это просто резервная копия для страховки или переноса.'
+            ? `В JSON войдут коллекция (${formatRussianTitleCount(itemCount)}), подборки, заметки и настройки профиля. Сетевые картинки сохранятся ссылками.\n\n` +
+              'Файл не зашифрован. Храни его в защищённом месте. После загрузки нажми «Проверить файл».'
             : 'Твоя коллекция сейчас пуста — в файле пока нечего сохранять.',
           okLabel: itemCount > 0 ? 'Скачать файл' : 'Понятно',
           danger: false,
@@ -5624,6 +5675,7 @@
       'schemaMigratedV4_' + effUid,
       'lastBackup_' + effUid,
       'lastBackupCount_' + effUid,
+      'verifiedBackup_' + effUid,
       'weeklyAutoBackupMeta_' + effUid,
       'weeklyAutoDownloadOpt_' + effUid,
       'backupReminderSnooze_' + effUid
@@ -10255,7 +10307,7 @@
           daysSinceBackup: 0,
           hasFreshAutoSnapshot,
           daysSinceAutoSnapshot,
-          message: `Файл резервной копии (.json) ещё ни разу не скачивался (в коллекции ${itemCount} записей). Рекомендуем скачать снимок на устройство.`
+          message: `В коллекции ${itemCount} записей. Скачай JSON и выбери «Проверить файл», чтобы подтвердить копию.`
         };
       }
       return {
@@ -10282,7 +10334,7 @@
         daysSinceBackup,
         hasFreshAutoSnapshot,
         daysSinceAutoSnapshot,
-        message: `Последний файл бэкапа (.json) скачивался ${daysSinceBackup} дн. назад${addedSinceBackup > 0 ? ` (+${addedSinceBackup} новых записей)` : ''}. Рекомендуем сохранить свежую копию.`
+        message: `Последней проверенной копии ${daysSinceBackup} дн.${addedSinceBackup > 0 ? ` (+${addedSinceBackup} новых записей)` : ''}. Рекомендуем сохранить свежую копию.`
       };
     }
 
@@ -10295,7 +10347,7 @@
         daysSinceBackup,
         hasFreshAutoSnapshot,
         daysSinceAutoSnapshot,
-        message: `После последнего скачанного бэкапа добавлено +${addedSinceBackup} записей — стоит обновить .json копию.`
+        message: `После последней проверенной копии добавлено +${addedSinceBackup} записей — стоит обновить .json копию.`
       };
     }
 
@@ -10309,6 +10361,98 @@
       daysSinceAutoSnapshot,
       message: ''
     };
+  }
+
+  function backupImage(value) {
+    if (typeof value !== 'string') return '';
+    const s = value.trim();
+    if (isRasterBase64DataUrl(s, 1)) return s;
+    if (!/^https?:\/\/[^\s"'<>\\]+$/i.test(s)) return '';
+    try {
+      const url = new URL(s);
+      return url.hostname && !url.username && !url.password ? s : '';
+    } catch (e) { return ''; }
+  }
+
+  // Поля идентификации, права доступа и служебное состояние облака из файла не читаются.
+  function buildBackupProfilePatch(current, incoming, restorePersonal = false, itemIds = new Map()) {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return {};
+    const patch = {};
+    const isRecord = val => val && typeof val === 'object' && !Array.isArray(val);
+    const listNames = new Map();
+    const meta = {};
+    const safeListName = val => typeof val === 'string' && !['__proto__', 'prototype', 'constructor'].includes(val.trim());
+    const listMeta = val => ({
+      desc: typeof val.desc === 'string' ? val.desc : '',
+      cn: typeof val.cn === 'string' ? val.cn : ''
+    });
+    for (const p of [current, incoming]) {
+      if (!Array.isArray(p?.customLists)) continue;
+      for (const name of p.customLists) {
+        if (!safeListName(name) || !name.trim()) continue;
+        const key = name.trim().toLowerCase();
+        if (!listNames.has(key)) listNames.set(key, name.trim());
+      }
+    }
+    if (listNames.size && Array.isArray(incoming.customLists)) patch.customLists = [...listNames.values()];
+    if (isRecord(incoming.listMeta)) {
+      for (const [k, value] of Object.entries(incoming.listMeta)) {
+        if (safeListName(k) && isRecord(value)) meta[listNames.get(k.trim().toLowerCase()) || k] = listMeta(value);
+      }
+      if (Object.keys(meta).length) patch.listMeta = { ...meta, ...(current?.listMeta || {}) };
+    }
+    if (!restorePersonal) return patch;
+    for (const key of ['name', 'bio', 'realName', 'mood', 'bday', 'manualFolderName']) {
+      if (typeof incoming[key] === 'string') patch[key] = incoming[key];
+    }
+    if (isRecord(incoming.manualFolderMeta)) patch.manualFolderMeta = listMeta(incoming.manualFolderMeta);
+    if (incoming.manualFolderMeta === null) patch.manualFolderMeta = null;
+    for (const key of ['avatar', 'cover']) {
+      const image = backupImage(incoming[key]);
+      if (image || incoming[key] === '') patch[key] = image;
+    }
+    const normalized = extractNormalizedProfileSettings(incoming);
+    for (const key of ['theme', 'acc', 'cardView', 'cardSize', 'cardStyle', 'customColor', 'coverColor']) {
+      if (incoming[key] != null && normalized[key] != null) patch[key] = normalized[key];
+    }
+    for (const key of ['bgAll', 'showMyNotes']) {
+      if (typeof incoming[key] === 'boolean') patch[key] = incoming[key];
+    }
+    if (isRecord(incoming.cloudRetrySettings)) patch.cloudRetrySettings = normalizeCloudRetrySettings(incoming.cloudRetrySettings);
+    if (Array.isArray(incoming.equippedMedals)) {
+      patch.equippedMedals = incoming.equippedMedals.filter(x => typeof x === 'string' || typeof x === 'number');
+    }
+    if (Array.isArray(incoming.favChars)) {
+      patch.favChars = incoming.favChars.map(normalizeFavCharacterEntry).filter(Boolean).map(ch => {
+        if (ch.sourceId) ch.sourceId = String(itemIds.get(ch.sourceId) || '');
+        for (const key of ['img', 'vaImg', 'sourcePoster']) {
+          if (ch[key]) ch[key] = backupImage(ch[key]);
+        }
+        return ch;
+      });
+    }
+    return patch;
+  }
+
+  /** Опознаём формат по специфичным полям до проверки общей категории. */
+  function inspectImportJson(data, fileName = '') {
+    const rows = Array.isArray(data) ? data : [data?.items, data?.bookmarks, data?.releases].find(Array.isArray);
+    if (!rows) throw new Error('В JSON не найден список записей.');
+    const has = keys => rows.some(x => x && typeof x === 'object' && keys.some(k => Object.hasOwn(x, k)));
+    const fromBackup = Array.isArray(data.items) && (data.version != null || data.profile != null);
+    let kind = 'table';
+    if (has(['target_title', 'target_id'])) kind = 'shikimori';
+    else if (has(['title_ru', 'title_original', 'profile_list_status', 'episodes_released', 'watched_episodes'])) kind = 'anixart';
+    else if (fromBackup || rows.some(x => typeof x?.title === 'string' &&
+      (x.extSrc != null || x.titleEn != null || x.myNote != null ||
+       (['Фильм', 'Кино', 'Аниме', 'Сериал', 'Манга', 'Ранобэ', 'Манхва', 'Маньхуа', 'Мультфильм', 'Додзинси'].includes(x.category) &&
+        (x.status != null || x.id != null))))) kind = 'backup';
+    else if (/anix/i.test(fileName)) kind = 'anixart';
+    if (kind === 'backup' && data.version != null &&
+        (!Number.isInteger(Number(data.version)) || Number(data.version) < 1 || Number(data.version) > 4)) {
+      throw new Error('Неизвестная версия резервной копии. Поддерживаются версии с 1 по 4.');
+    }
+    return { kind, rows };
   }
 
   /**
@@ -10350,6 +10494,9 @@
         mood: p.mood || '',
         realName: p.realName || '',
         bday: p.bday || '',
+        avatar: backupImage(p.avatar),
+        cover: backupImage(p.cover),
+        ...(Array.isArray(p.equippedMedals) ? { equippedMedals: [...p.equippedMedals] } : {}),
         theme: p.theme != null ? p.theme : (params.theme || ''),
         acc: p.acc != null ? Number(p.acc) : Number(params.acc || 0),
         cardStyle: p.cardStyle || '',
@@ -10431,12 +10578,26 @@
     };
   }
 
+  // Повторная попытка после сетевого сбоя не должна вытеснять историю одинаковыми снимками.
+  function samePreOpSnapshot(a, b) {
+    if (!String(a?.id).startsWith('preop_') || !String(b?.id).startsWith('preop_') ||
+        a.count !== b.count || a.json?.length !== b.json?.length) return false;
+    try {
+      const first = JSON.parse(a.json);
+      const second = JSON.parse(b.json);
+      if (first.version !== 4 || second.version !== 4 || !first.exportedAt || !second.exportedAt) return false;
+      first.exportedAt = second.exportedAt;
+      return JSON.stringify(first) === JSON.stringify(second);
+    } catch (e) { return false; }
+  }
+
   /**
    * @param {any[]} existingList
    * @param {{ id?: string; ts?: number; count?: number; sizeBytes?: number; json?: string }} newEntry
    * @param {number} [maxCount]
+   * @param {boolean} [preserveRecent] не склеивать разные снимки за одну минуту
    */
-  function appendWeeklyAutoBackupSnapshot(existingList, newEntry, maxCount = WEEKLY_AUTO_BACKUP_MAX_SNAPSHOTS) {
+  function appendWeeklyAutoBackupSnapshot(existingList, newEntry, maxCount = WEEKLY_AUTO_BACKUP_MAX_SNAPSHOTS, preserveRecent = false) {
     const cap = Math.max(1, Math.min(10, Number(maxCount) || WEEKLY_AUTO_BACKUP_MAX_SNAPSHOTS));
     const list = Array.isArray(existingList)
       ? existingList.filter(e => e && typeof e === 'object' && Number(e.ts || 0) > 0 && typeof e.json === 'string' && e.json.length > 0)
@@ -10457,8 +10618,9 @@
     };
     const filtered = list.filter(e => {
       if (String(e.id || '') === entryId) return false;
+      if (preserveRecent && samePreOpSnapshot(e, normalizedNew)) return false;
       // Склеиваем дубликаты, снятые в пределах 60 секунд
-      if (Math.abs(Number(e.ts || 0) - entryTs) < 60 * 1000) return false;
+      if (!preserveRecent && Math.abs(Number(e.ts || 0) - entryTs) < 60 * 1000) return false;
       return true;
     });
     filtered.push(normalizedNew);
@@ -10556,8 +10718,8 @@
     if (opKey === 'import_replace') {
       filePrefix = 'Kirokucho_PreImportReplace';
       title = 'Страховочный снимок перед заменой коллекции (.json)';
-      reason = 'При замене текущие тайтлы и подборки сотрутся и уступят место данным из импорта.';
-      keepBrowserCopyHint = 'Перед заменой снимок также сохранится в страховочный кэш браузера.';
+      reason = 'В коллекции останутся тайтлы из файла. Подборки будут объединены.';
+      keepBrowserCopyHint = 'Перед заменой сайт запишет и проверит снимок в этом браузере. Если проверка не пройдёт, замена отменится.';
     } else if (opKey === 'dedup') {
       filePrefix = 'Kirokucho_PreDedup';
       title = 'Страховочный снимок перед удалением дублей (.json)';
@@ -10595,6 +10757,7 @@
    *   rawCandidates?: any[];
    *   currentItems?: any[];
    *   replaceAll?: boolean;
+   *   preserveEntries?: boolean;
    *   createFastDuplicateIndexFn?: (pool: any[]) => any;
    *   findDuplicateMatchFn?: (cand: any, pool: any[], index: any) => any;
    *   mergeTwoDuplicateItemsFn?: (base: any, incoming: any) => any;
@@ -10627,10 +10790,11 @@
     const duplicates = [];
     const enrichedExisting = [];
 
-    for (const cand of rawCandidates) {
-      if (!cand || !String(cand.title || '').trim()) continue;
+    for (const input of rawCandidates) {
+      if (!input || typeof input.title !== 'string' || !input.title.trim()) continue;
+      const cand = { ...input, tags: Array.isArray(input.tags) ? [...input.tags] : [], lists: Array.isArray(input.lists) ? [...input.lists] : [] };
       const dupInCol = findMatch(cand, basePool, colDupIndex);
-      const dupInBatch = findMatch(cand, toAdd, batchDupIndex);
+      const dupInBatch = params.preserveEntries ? null : findMatch(cand, toAdd, batchDupIndex);
       if (dupInCol) {
         const beforeJson = JSON.stringify(dupInCol);
         const merged = mergeTwo(dupInCol, cand);
@@ -10668,6 +10832,10 @@
    * @param {{
    *   isCloudUser?: boolean;
    *   hasAuthUser?: boolean;
+   *   initialSyncDone?: boolean;
+   *   initialSyncBlocked?: boolean;
+   *   unconfirmedChanges?: boolean;
+   *   storageUnavailable?: boolean;
    *   isOnline?: boolean;
    *   isOfflineFallback?: boolean;
    *   isQuotaBlocked?: boolean;
@@ -10729,7 +10897,7 @@
       reasonCode = 'offline';
       shortReason = 'нет подключения к интернету';
       message =
-        'Сейчас нет подключения к интернету. Полная замена коллекции перезаписывает облачные чанки и доступна только онлайн. ' +
+        'Для замены коллекции в облаке нужен интернет. ' +
         'Сейчас ты можешь скачать копию текущей коллекции на устройство или добавить недостающие тайтлы локально.';
       toastMessage = 'Массовая замена недоступна: нет подключения к интернету.';
     } else if (isOfflineFallback) {
@@ -10748,6 +10916,19 @@
       toastMessage = 'Массовая замена недоступна: облачная сессия ещё не подтверждена.';
     }
 
+    if (reasonCode === 'ok' && (params.initialSyncDone === false || params.initialSyncBlocked || params.unconfirmedChanges)) {
+      reasonCode = 'sync_pending';
+      shortReason = 'нужна сверка с облаком';
+      message = 'Сначала нажми «Сверить с облаком» и дождись окончания синхронизации. Затем открой файл заново. Добавление доступно и без сети.';
+      toastMessage = 'Замена отменена. Сначала заверши сверку с облаком.';
+    }
+
+    if (reasonCode === 'ok' && params.storageUnavailable) {
+      reasonCode = 'storage_unavailable';
+      shortReason = 'не подтверждена полная версия коллекции';
+      message = 'Для безопасной замены нужна полная копия с версией облака. Сверь коллекцию и проверь доступ к облаку. Добавление записей доступно.';
+      toastMessage = 'Не удалось подтвердить версию коллекции. Доступно только добавление.';
+    }
     const available = reasonCode === 'ok';
     return {
       available,
@@ -12046,6 +12227,8 @@
     matchesCategoryFilter,
     computeCategoryStatusCounts,
     validateLoadedChunks,
+    planCloudImportReplace,
+    cloudImportConflict,
     buildChunkPrefixForRev,
     normalizeChunkPrefixForUid,
     buildChunkDocId,
@@ -12211,6 +12394,8 @@
     compactLocalStorageQuotaGuard,
     evaluateBackupReminderState,
     buildFullBackupPayload,
+    inspectImportJson,
+    buildBackupProfilePatch,
     evaluateWeeklyAutoBackupPlan,
     appendWeeklyAutoBackupSnapshot,
     computeBackupReminderSnoozeUntil,

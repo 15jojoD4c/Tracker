@@ -11,6 +11,22 @@ h1,h2,h3,.logo{font-family:'Plus Jakarta Sans','Inter',sans-serif;letter-spacing
 
 .app-container{max-width:1380px;margin:0 auto;padding:0 20px 48px}
 
+/* Удаление аккаунта и повторная попытка после сбоя */
+.fs.removal-heading,.meta.removal-hint{color:var(--tx)}
+.meta.removal-hint{margin:0;flex:1 1 190px}
+#deleteMyAccountBtn,#removalActions .btn{min-height:44px;font-size:14px;white-space:normal}
+#accountRemovalNotice{width:min(480px,calc(100vw - 28px));max-height:88vh;overflow:auto;overscroll-behavior:contain;padding:22px;border:1px solid var(--bd);border-radius:var(--radius-lg);background:var(--card);color:var(--tx);box-shadow:0 12px 48px #0004}
+#accountRemovalNotice::backdrop{background:rgba(6,8,14,.72)}
+#removalTitle{font-size:20px;margin:0 0 12px}
+#removalSummary{line-height:1.55;font-size:15px;white-space:pre-line;overflow-wrap:anywhere}
+#removalActions:not([hidden]){display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:10px;margin-top:18px}
+#removalActions .btn:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+#dlgText{overflow-wrap:anywhere}
+.account-removal #dlgModal .btn,.account-removal #dlgModal input{min-height:44px;white-space:normal;line-height:1.3}
+.account-removal #dlgModal .mb{flex-wrap:wrap}
+.account-removal #dlgModal .mb .btn{flex:1 1 auto}
+.account-removal #dlgModal .mc>*{min-width:0;flex-shrink:0}
+
 /* Экран входа */
 #authScreen{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:16px;background:var(--card);border:1px solid var(--bd);border-radius:var(--radius-lg);max-width:440px;margin:6vh auto;padding:36px 28px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
 .auth-logo{width:52px;height:52px;border-radius:var(--radius-md);background:var(--ac);display:grid;place-items:center;font-size:22px;color:#fff;font-weight:800}

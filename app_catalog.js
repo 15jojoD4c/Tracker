@@ -6762,9 +6762,14 @@ if ($('cgPick')) {
 }
 
 // Случайный выбор и рекомендации на странице тайтла
-const rndSeen = new Set();
 const simPreviewCache = new Map();
-try { JSON.parse(localStorage.getItem('rndSeen') || '[]').forEach(k => rndSeen.add(k)); } catch (e) {}
+function readRandomHistory() {
+  try {
+    const seen = JSON.parse(localStorage.getItem(getUidStorageKey('rndSeen')) || '[]');
+    if (Array.isArray(seen)) return new Set(seen.slice(-300));
+  } catch (e) {}
+  return new Set();
+}
 
 // Загрузка похожих тайтлов ТОЛЬКО по нажатию кнопки «🔗 Похожие» с сохранением кэша simPreviewCache (Этап 3 п.6)
 async function loadSimilarTitlesIntoBox(r, targetBox) {
@@ -6865,6 +6870,7 @@ async function loadSimilarTitlesIntoBox(r, targetBox) {
 }
 
 async function cgRandom() {
+  const session = _cloudSessionToken;
   $('cgPickMenuPop')?.classList.remove('open');
   const b = $('cgRand'); if (b) b.disabled = true;
   try {
@@ -6872,30 +6878,35 @@ async function cgRandom() {
     const rp = q ? 1 : 1 + Math.floor(Math.random() * (md === 'new' || md === 'soon' ? 3 : md === 'top' ? 10 : 20));
     let res = await cgFetch(rp, 24, q, md);
     if (!res.length && rp > 1) res = await cgFetch(1, 24, q, md);
+    if (!user || session !== _cloudSessionToken || !isCurrentStorageSession()) return;
+    const rndSeen = readRandomHistory();
     const fresh = res.filter(r => !has(r) && cgPass(r) && !rndSeen.has(cgKey(r))), pool = fresh.length ? fresh : res;
     if (!pool.length) throw new Error('ничего не пришло');
     const pick = pool[Math.floor(Math.random() * pool.length)];
     rndSeen.add(cgKey(pick));
-    try { localStorage.setItem('rndSeen', JSON.stringify([...rndSeen].slice(-300))); } catch (e) {}
+    try { localStorage.setItem(getUidStorageKey('rndSeen'), JSON.stringify([...rndSeen].slice(-300))); } catch (e) {}
     openFullTitlePage(pick, false, { random: true });
-  } catch (e) { toast('Не удалось получить случайный тайтл: ' + e.message, true); }
-  if (b) b.disabled = false;
+  } catch (e) { if (session === _cloudSessionToken) toast('Не удалось получить случайный тайтл: ' + e.message, true); }
+  finally { if (b) b.disabled = false; }
 }
 
 async function cgThree() {
+  const session = _cloudSessionToken;
   $('cgPickMenuPop')?.classList.remove('open');
   const b = $('cgThree'); if (b) b.disabled = true;
   try {
     const md = $('cgMode').value, rp = cg.q ? 1 : 1 + Math.floor(Math.random() * (md === 'new' || md === 'soon' ? 3 : md === 'top' ? 10 : 20));
     let res = await cgFetch(rp, 24, cg.q, md);
     if (!res.length && rp > 1) res = await cgFetch(1, 24, cg.q, md);
+    if (!user || session !== _cloudSessionToken || !isCurrentStorageSession()) return;
+    const rndSeen = readRandomHistory();
     const pool = res.filter(r => !has(r) && cgPass(r) && !rndSeen.has(cgKey(r))).sort(() => Math.random() - 0.5).slice(0, 3);
     if (!pool.length) throw new Error('ничего подходящего');
     resetRuCards();
     cgGrid.replaceChildren(); pool.forEach(cgCard); cgMarks(); $('cgMore').style.display = 'none';
     toast('Три случайных варианта — выбирай'); ruCards();
-  } catch (e) { toast('Не удалось подобрать: ' + e.message, true); }
-  if (b) b.disabled = false;
+  } catch (e) { if (session === _cloudSessionToken) toast('Не удалось подобрать: ' + e.message, true); }
+  finally { if (b) b.disabled = false; }
 }
 
 $('cgThree').onclick = cgThree;
@@ -6904,13 +6915,32 @@ $('cgRand').onclick = cgRandom;
 let _sequelsScanAbort = null;
 let _sequelsLastResults = [];
 let _sequelsFilterMode = 'all';
-let _sequelsScanState = {
-  relationRecords: [],
-  checkedColIds: new Set(),
-  checkedKeys: new Set(),
-  movieOffset: 0,
-  aniGroupsScanned: false
-};
+const emptySequelsState = () => ({
+  relationRecords: [], checkedColIds: new Set(), checkedKeys: new Set(),
+  movieOffset: 0, aniGroupsScanned: false
+});
+let _sequelsScanState = emptySequelsState();
+
+function resetPrivateCatalogState() {
+  clearTimeout(cgT);
+  cg.t++;
+  cg.q = '';
+  cg.page = 1;
+  _cgAbortCtrl?.abort();
+  _cgBusy = false;
+  _cgLookupIdx = null;
+  _cgLookupCount = -1;
+  window._cgInCreatorView = false;
+  cgSeenKeys.clear();
+  cgSeenItems = [];
+  simPreviewCache.clear();
+  _sequelsScanAbort?.abort();
+  _sequelsScanAbort = null;
+  _sequelsLastResults = [];
+  _sequelsScanState = emptySequelsState();
+  for (const id of ['cgHeroTrack', 'cgGrid', 'cgCreatorMatchesBar', 'cgCharacterMatchesBar',
+    'sequelsList', 'sequelsSummary', 'sequelsProgressTxt']) $(id)?.replaceChildren();
+}
 
 function renderSequelsListUI() {
   const listEl = $('sequelsList');
@@ -7030,6 +7060,7 @@ async function runSequelsCheckScan(opts = {}) {
   const loadMoreBtn = $('sequelsLoadMoreBtn');
 
   const setProg = (pct, txt) => {
+    if (_sequelsScanAbort !== ctrl) return;
     if (progWrap) progWrap.style.display = 'flex';
     if (progBar) progBar.style.width = `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
     if (progTxt) progTxt.textContent = txt;
@@ -7038,13 +7069,7 @@ async function runSequelsCheckScan(opts = {}) {
   if (!loadMore) {
     _sequelsLastResults = [];
     _sequelsFilterMode = 'all';
-    _sequelsScanState = {
-      relationRecords: [],
-      checkedColIds: new Set(),
-      checkedKeys: new Set(),
-      movieOffset: 0,
-      aniGroupsScanned: false
-    };
+    _sequelsScanState = emptySequelsState();
     if (tabsEl) tabsEl.style.display = 'none';
     if (listEl) listEl.replaceChildren();
     if (loadMoreBtn) loadMoreBtn.style.display = 'none';
@@ -7343,6 +7368,7 @@ async function runSequelsCheckScan(opts = {}) {
         bumpProg(`Проверяем сиквелы фильмов (${getCheckedCount()} из ${totalCheckable})…`);
       }
     }
+    if (_sequelsScanAbort !== ctrl) return;
     _sequelsScanState.movieOffset = batchPlan.movieOffset + moviesScannedInBatch;
 
     let missing = (typeof KirokuEngine !== 'undefined' && KirokuEngine.extractMissingSequels)
@@ -7366,6 +7392,7 @@ async function runSequelsCheckScan(opts = {}) {
       } catch (e) {}
     }
 
+    if (_sequelsScanAbort !== ctrl) return;
     _sequelsLastResults = missing;
 
     const checkedTotal = getCheckedCount();

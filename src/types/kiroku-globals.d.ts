@@ -242,7 +242,9 @@ interface Window {
   startApp?: () => void;
   refreshDataModalTimestamps?: () => void;
   scheduleWeeklyBackupCheck?: (delayMs?: number) => void;
-  deleteAllUserFirebaseStorageObjects?: (uid: string, itemsList?: any[], profObj?: any) => Promise<number>;
+  getAccountDeletionStage?: (uid: string) => '' | 'documents' | 'files' | 'account';
+  deleteAllUserFirebaseStorageObjects?: (uid: string) => Promise<number>;
+  purgeUserLocalCaches?: (uid: string) => Promise<boolean>;
   invalidateDirtyItemsCache?: () => void;
   _tmdbApiMirrorMonitor?: any;
   _tmdbImgMirrorMonitor?: any;

@@ -333,7 +333,7 @@ function _finalizePosterFailure(imgEl) {
 
 // Многоступенчатый индивидуальный фоллбэк постера для каждого <img>:
 // Для TMDB: wsrv.nl -> imagetmdb.com -> imagetmdb.cub.red -> nl.imagetmdb.com -> imagetmdb.cub.black -> imagetmdb.cubnotrip.top -> i0.wp.com -> прямой URL
-// Для остальных источников: 1) wsrv.nl -> 2) i0.wp.com -> 3) прямой URL
+// Для открытых каталогов доступны зеркала. Личные ссылки остаются на исходном сервере.
 // При исчерпании всех CDN-кандидатов -> 4) Jikan v4 (аниме/манга/ранобэ) или TMDB fresh poster (фильмы/сериалы) -> 5) FALL
 function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
   if (!imgEl || imgEl.dataset.posterFailed === '1') return;
@@ -378,7 +378,8 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
     imgEl.dataset.rawPoster = raw;
     imgEl.dataset.posterCandIdx = String(candIdx);
 
-    const tmdbChain = _getTmdbMirrorChain(raw);
+    const isPublic = KirokuEngine.isPublicCatalogPoster(raw);
+    const tmdbChain = isPublic ? _getTmdbMirrorChain(raw) : [];
     if (tmdbChain.length) {
       let nextIdx = step;
       if (nextIdx === 0) {
@@ -403,13 +404,13 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
     if (step === 0 && currentSrc.includes('wsrv.nl')) step = 1;
     else if (step === 0 && currentSrc.includes('i0.wp.com/')) step = 2;
 
-    if (step < 1 && /^https?:\/\//i.test(raw) && !currentSrc.includes('wsrv.nl') && _hostCircuitBreaker.canTry('wsrv.nl')) {
+    if (isPublic && step < 1 && /^https?:\/\//i.test(raw) && !currentSrc.includes('wsrv.nl') && _hostCircuitBreaker.canTry('wsrv.nl')) {
       imgEl.dataset.posterStep = '1';
       imgEl.src = 'https://wsrv.nl/?url=' + encodeURIComponent(raw);
       _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 6500);
       return;
     }
-    if (step < 2 && /^https?:\/\//i.test(raw)) {
+    if (isPublic && step < 2 && /^https?:\/\//i.test(raw)) {
       imgEl.dataset.posterStep = '2';
       imgEl.src = 'https://i0.wp.com/' + raw.replace(/^https?:\/\//i, '');
       _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, 6500);
@@ -602,6 +603,11 @@ function dlgOpen(build, okLabel, danger, getVal) {
     const m = $('dlgModal'), done = (v, keepHistory = false) => {
       if (dlgDone !== done) return;
       dlgDone = null;
+      m?.querySelectorAll('input[type="password"]').forEach(field => {
+        if (field instanceof HTMLInputElement) field.value = '';
+      });
+      if (ok) ok.onclick = null;
+      if (cancel) cancel.onclick = null;
       hideModalElement(m, keepHistory);
       res(v);
     };
@@ -1081,6 +1087,19 @@ const getUidStorageKey = prefix => prefix + '_' + (user && user.uid ? user.uid :
 let _cloudProfLoaded = false;
 const isBase64DataUrl = v => typeof v === 'string' && v.startsWith('data:');
 
+// Перед записью проверяем отметку очистки и в «проснувшейся» вкладке,
+// где событие storage ещё могло не выполниться.
+let browserSession = /** @type {{uid: string, epoch: string} | null} */ (null);
+function readCacheEpoch(uid) {
+  try { return localStorage.getItem('cacheEpoch_' + uid) || ''; } catch (e) { return ''; }
+}
+function beginStorageSession(uid) {
+  browserSession = { uid, epoch: readCacheEpoch(uid) };
+}
+function isCurrentStorageSession() {
+  return !browserSession || (user?.uid === browserSession.uid && browserSession.epoch === readCacheEpoch(browserSession.uid));
+}
+
 // IndexedDB-хранилище без лимита в 5 МБ (мгновенно сохраняет и восстанавливает 500+ тайтлов, аватар и обложку даже при обновлении кода)
 const idbVault = (() => {
   let dbProm = /** @type {Promise<IDBDatabase> | null} */ (null);
@@ -1127,9 +1146,10 @@ const idbVault = (() => {
     },
     /** @param {{ count: number, updatedAt: number, paired: boolean } | null} [meta] */
     async set(key, val, meta = null) {
+      const session = browserSession;
       try {
         const d = await open();
-        if (!d) return false;
+        if (!d || session !== browserSession || !isCurrentStorageSession()) return false;
         await new Promise((res, rej) => {
           const tx = d.transaction('kv', 'readwrite');
           tx.oncomplete = () => res(true);
@@ -1154,16 +1174,19 @@ const idbVault = (() => {
     async del(key) {
       try {
         const d = await open();
-        if (!d) return;
+        if (!d) return false;
         await new Promise((res, rej) => {
           const tx = d.transaction('kv', 'readwrite');
-          tx.objectStore('kv').delete(key);
+          const store = tx.objectStore('kv');
+          for (const id of Array.isArray(key) ? key : [key]) store.delete(id);
           tx.oncomplete = () => res(true);
           tx.onerror = () => rej(tx.error);
           tx.onabort = () => rej(tx.error || new Error('IDB transaction aborted'));
         });
+        return true;
       } catch (e) {
         warnIdbWriteError(e);
+        return false;
       }
     }
   };
@@ -1241,7 +1264,7 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
   if (typeof window !== 'undefined' && typeof window.invalidateDirtyItemsCache === 'function') {
     window.invalidateDirtyItemsCache();
   }
-  if (!loaded) return;
+  if (!loaded || !isCurrentStorageSession()) return false;
   const uidKey = getUidStorageKey('items');
   const idbItems = items.map(it => (it && typeof it === 'object') ? { ...it } : it);
   const slimItems = items.map(stripItemBase64ForLocal);
@@ -1312,6 +1335,7 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
 
   if (slimItems.length > 0) {
     idbVault.get(safetyKey).then(prevSafety => {
+      if (user !== owner || !isCurrentStorageSession() || nowTs !== _lastLocalItemsWrite) return;
       if (allowSafetyShrink || !Array.isArray(prevSafety) || slimItems.length >= prevSafety.length) {
         idbVault.set(safetyKey, idbItems);
         if (slimItems.length <= 400) {
@@ -1340,7 +1364,7 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
 
 /** @param {boolean | { forceEmpty?: boolean, allowSafetyShrink?: boolean }=} optsOrForceEmpty */
 const saveLocalItems = (optsOrForceEmpty = false) => {
-  if (!loaded) return;
+  if (!loaded || !isCurrentStorageSession()) return;
   if (typeof window !== 'undefined' && typeof window.invalidateDirtyItemsCache === 'function') {
     window.invalidateDirtyItemsCache();
   }
@@ -1421,8 +1445,10 @@ let _profLocalTimer = /** @type {ReturnType<typeof setTimeout> | number} */ (0);
 let _lastSavedProfJson = '';
 let _lastLocalSavedProfJson = '';
 const profSaveLocal = (immediate = false) => {
+  const session = browserSession;
   const run = () => {
     _profLocalTimer = 0;
+    if (!user || session !== browserSession || !isCurrentStorageSession()) return false;
     const uid = (user && user.uid) || 'local_user';
     const lsData = prepareProfForLocal(prof);
     const json = JSON.stringify(lsData);
@@ -1432,14 +1458,16 @@ const profSaveLocal = (immediate = false) => {
 
     const idbData = prepareProfForIDB(prof);
     const writing = idbVault.set('prof_' + uid, idbData);
+    let completeLocalCopy = false;
     if (uid === 'local_user') idbVault.set('prof', idbData);
     try {
       localStorage.setItem('prof_' + uid, json);
+      completeLocalCopy = !isBase64DataUrl(prof.avatar) && !isBase64DataUrl(prof.cover);
       if (uid === 'local_user') localStorage.setItem('prof', json);
     } catch (e) {
       try { localStorage.removeItem('ruCache'); } catch (e2) {}
     }
-    return writing;
+    return writing.then(saved => saved || completeLocalCopy);
   };
   if (immediate) {
     clearTimeout(_profLocalTimer);

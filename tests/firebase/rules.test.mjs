@@ -1,0 +1,167 @@
+// Проверки используют только эмуляторы на этом компьютере и вымышленные профили.
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { assertFails, initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { collection, deleteDoc, doc, getDocFromServer, getDocsFromServer, query, runTransaction,
+  setDoc, setLogLevel, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { deleteObject, getMetadata, listAll, ref, uploadBytes } from 'firebase/storage';
+
+const projectId = 'demo-kirokucho';
+const config = JSON.parse(readFileSync(new URL('../../firebase.emulators.json', import.meta.url), 'utf8'));
+const emulator = name => ({
+  host: '127.0.0.1',
+  port: config.emulators[name].port,
+  rules: readFileSync(new URL('../../' + name + '.rules', import.meta.url), 'utf8')
+});
+const env = await initializeTestEnvironment({ projectId, firestore: emulator('firestore'), storage: emulator('storage') });
+after(() => env.cleanup());
+setLogLevel('silent');
+const own = (database, id) => query(collection(database, 'items'), where('userId', '==', id));
+const runId = Date.now();
+function fixture(label) {
+  const uid = 'reader_' + runId + '_' + label;
+  const owner = env.authenticatedContext(uid);
+  const other = env.authenticatedContext(uid + '_two');
+  const guest = env.unauthenticatedContext();
+  const db = owner.firestore();
+  const item = (id, database = db) => doc(database, 'items', id);
+  const profile = { kind: 'profile', isProfile: true, userId: uid };
+  const chunk = { ...profile, isColChunk: true, chunkIdx: 0, chunkTotal: 1, chunkRev: 123, payloadJson: '[]' };
+  const title = { userId: uid, kind: 'title', title: 'Книга', id: 8 };
+  const seed = async () => {
+    const batch = writeBatch(db);
+    batch.set(item('prof_' + uid), profile);
+    batch.set(item('prof_col_' + uid + '_r123_0'), chunk);
+    batch.set(item(uid + '_8'), title);
+    await batch.commit();
+  };
+  return { uid, owner, other, guest, db, item, profile, chunk, title, seed };
+}
+
+test('Новый владелец видит отсутствие профиля, создаёт и повторно читает его', async () => {
+  const { uid, item, profile } = fixture('profile');
+  const p = item('prof_' + uid);
+  assert.equal((await getDocFromServer(p)).exists(), false);
+  await setDoc(p, { ...profile, name: 'Профиль' });
+  assert.equal((await getDocFromServer(p)).data().name, 'Профиль');
+  await updateDoc(p, { name: 'Новое имя' });
+  assert.equal((await getDocFromServer(p)).data().name, 'Новое имя');
+});
+
+test('Можно сохранить простую и версионную части и сменить активную версию в транзакции', async () => {
+  const { uid, db, item, profile, chunk, title } = fixture('chunks');
+  await setDoc(item('prof_' + uid), profile);
+  for (const prefix of ['prof_col_' + uid + '_', 'prof_col_' + uid + '_r123_']) {
+    const part = item(prefix + '0');
+    await setDoc(part, chunk);
+    await updateDoc(part, { count: 0 });
+    assert.equal((await getDocFromServer(part)).data().chunkRev, 123);
+    await runTransaction(db, async tx => {
+      const current = item('prof_' + uid);
+      assert.equal((await tx.get(current)).data().userId, uid);
+      tx.update(current, { colChunkPrefix: prefix, colChunkCount: 1 });
+    });
+  }
+  await setDoc(item(uid + '_8'), title);
+  const ownDocs = await getDocsFromServer(own(db, uid));
+  assert.equal(ownDocs.size, 4);
+  assert.ok(ownDocs.docs.every(d => d.data().userId === uid));
+});
+
+test('Гость и другой профиль не могут читать, менять или стирать личные данные', async () => {
+  const { uid, item, db, other, guest, profile, chunk, title, seed } = fixture('privacy');
+  await seed();
+  for (const database of [other.firestore(), guest.firestore()]) {
+    for (const id of ['prof_' + uid, 'prof_col_' + uid + '_r123_0', uid + '_8']) {
+      const ref = item(id, database);
+      await assertFails(getDocFromServer(ref));
+      await assertFails(updateDoc(ref, { userId: uid + '_two' }));
+      await assertFails(deleteDoc(ref));
+    }
+    await assertFails(getDocsFromServer(own(database, uid)));
+    await assertFails(getDocsFromServer(collection(database, 'items')));
+  }
+  await assertFails(getDocsFromServer(collection(db, 'items')));
+  await assertFails(setDoc(item(uid + '_two_8'), title));
+  await assertFails(setDoc(item('prof_col_' + uid + '_two_0'), chunk));
+  await assertFails(setDoc(item('prof_' + uid + '_two'), profile));
+  await assertFails(setDoc(item('wall_' + uid), title));
+  await assertFails(updateDoc(item('prof_' + uid), { role: 'admin' }));
+  await assertFails(updateDoc(item(uid + '_8'), { userId: uid + '_two' }));
+  await assertFails(setDoc(item('prof_col_' + uid + '_1'), { ...chunk, chunkIdx: -1 }));
+});
+
+test('Старые данные доступны только владельцу, включая профиль и части без поля userId', async () => {
+  const { uid, item, title } = fixture('legacy');
+  const legacy = uid + '_old';
+  const client = env.authenticatedContext(legacy).firestore();
+  const ids = ['prof_' + legacy, 'prof_rucache_' + legacy, 'prof_col_' + legacy + '_0', legacy + '_55'];
+  await env.withSecurityRulesDisabled(async context => {
+    const seed = context.firestore();
+    for (const id of ids) await setDoc(item(id, seed), { kind: 'profile' });
+    await setDoc(item('oldItem' + uid, seed), { ...title, userId: legacy });
+  });
+  for (const id of [...ids, 'oldItem' + uid]) {
+    assert.equal((await getDocFromServer(item(id, client))).exists(), true);
+    await assertFails(getDocFromServer(item(id)));
+    await assertFails(deleteDoc(item(id)));
+    await deleteDoc(item(id, client));
+  }
+});
+
+test('Явный владелец важнее совпавшего префикса, включая старые записи', async () => {
+  const { uid, item, profile, chunk, title } = fixture('mismatch');
+  const records = [
+    ['prof_' + uid, profile],
+    ['prof_col_' + uid + '_0', chunk],
+    [uid + '_9', title]
+  ];
+  await env.withSecurityRulesDisabled(async context => {
+    const db = context.firestore();
+    for (const [id, data] of records) await setDoc(item(id, db), { ...data, userId: uid + '_two' });
+  });
+  for (const [id, data] of records) {
+    await assertFails(getDocFromServer(item(id)));
+    await assertFails(setDoc(item(id), data));
+    await assertFails(deleteDoc(item(id)));
+  }
+});
+
+test('Отсутствующий кэш нельзя удалить. Подтверждённые документы удаляются одним пакетом', async () => {
+  const { uid, item, db, seed } = fixture('wipe');
+  await seed();
+  const missing = item('prof_rucache_' + uid);
+  assert.equal((await getDocFromServer(missing)).exists(), false);
+  await assertFails(deleteDoc(missing));
+  const batch = writeBatch(db);
+  const docs = await getDocsFromServer(own(db, uid));
+  assert.equal(docs.size, 3);
+  docs.forEach(d => batch.delete(d.ref));
+  await batch.commit();
+  assert.equal((await getDocsFromServer(own(db, uid))).size, 0);
+});
+
+test('Список и файлы Storage видны владельцу, неподходящие файлы отклоняются', async () => {
+  const { uid, owner, other, guest } = fixture('files');
+  const bucket = 'gs://' + projectId + '.appspot.com';
+  const storage = owner.storage(bucket);
+  const path = 'users/' + uid + '/posters/8.jpg';
+  const photo = ref(storage, path);
+  const jpeg = { contentType: 'image/jpeg' };
+  const data = Uint8Array.of(255, 216, 255, 217);
+  await uploadBytes(photo, data, jpeg);
+  assert.equal((await getMetadata(photo)).size, data.length);
+  assert.equal((await listAll(ref(storage, 'users/' + uid + '/posters'))).items.length, 1);
+  for (const ctx of [guest, other]) {
+    const client = ctx.storage(bucket);
+    await assertFails(getMetadata(ref(client, path)));
+    await assertFails(listAll(ref(client, 'users/' + uid)));
+    await assertFails(uploadBytes(ref(client, path), data, jpeg));
+    await assertFails(deleteObject(ref(client, path)));
+  }
+  await assertFails(uploadBytes(photo, data, {contentType: 'text/plain'}));
+  await assertFails(uploadBytes(photo, new Uint8Array(2 * 1024 * 1024 + 1), jpeg));
+  await deleteObject(photo);
+  assert.equal((await listAll(ref(storage, 'users/' + uid + '/posters'))).items.length, 0);
+});

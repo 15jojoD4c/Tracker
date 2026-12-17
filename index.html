@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261328" as="script">
-<link rel="preload" href="./app_core.js?v=20261328" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261328" as="script">
-<link rel="preload" href="./app_collection.js?v=20261328" as="script">
-<link rel="preload" href="./app_modals.js?v=20261328" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261328" as="script">
-<link rel="preload" href="./app.js?v=20261328" as="script">
-<link rel="stylesheet" href="./style.css?v=20261328">
-<link rel="stylesheet" href="./mobile.css?v=20261328" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261329" as="script">
+<link rel="preload" href="./app_core.js?v=20261329" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261329" as="script">
+<link rel="preload" href="./app_collection.js?v=20261329" as="script">
+<link rel="preload" href="./app_modals.js?v=20261329" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261329" as="script">
+<link rel="preload" href="./app.js?v=20261329" as="script">
+<link rel="stylesheet" href="./style.css?v=20261329">
+<link rel="stylesheet" href="./mobile.css?v=20261329" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -702,18 +702,28 @@ body:not(.auth-checking) #bootScreen{display:none}
       <span class="fld-hint" id="pfBgAllHint">Если включить, выбранная выше обложка или градиент станут мягко затемнённым фоном на всех страницах.</span>
     </span>
   </label>
-  <div class="fs" style="color:#fda4af">⚠ Управление аккаунтом</div>
+  <div class="fs removal-heading">Управление аккаунтом</div>
   <div class="row" style="justify-content:space-between;background:rgba(225,29,72,.08);border:1px solid rgba(244,63,94,.28);padding:10px 12px;border-radius:var(--radius-md)">
-    <span class="meta" style="margin:0;flex:1;color:#fecdd3">Полное удаление всех твоих тайтлов, профиля, комментариев и учётной записи</span>
-    <button class="btn btn-d" id="deleteMyAccountBtn" type="button" style="padding:7px 12px;font-size:12.5px">🗑 Удалить аккаунт</button>
+    <span class="meta removal-hint">Удаление коллекции, профиля и учётной записи. Перед этим можно скачать копию.</span>
+    <button class="btn btn-d" id="deleteMyAccountBtn" type="button">Удалить аккаунт</button>
   </div>
   <input type="file" id="pfFile" accept="image/*" style="display:none">
   <div class="mb"><button class="btn btn-s" id="pfCancel" type="button">Отмена</button><button class="btn" id="pfSave" type="button">Сохранить</button></div>
 </div></div>
 
-<div id="toasts"></div>
+<dialog id="accountRemovalNotice" aria-labelledby="removalTitle" aria-describedby="removalSummary">
+  <h2 id="removalTitle" tabindex="-1"></h2>
+  <div id="removalSummary" role="status"></div>
+  <div id="removalActions" hidden>
+    <button type="button" class="btn btn-s" id="removalDownload">Скачать JSON</button>
+    <button type="button" class="btn btn-s" id="removalKeep">Оставить аккаунт</button>
+    <button type="button" class="btn btn-s" id="removalLogout">Выйти</button>
+    <button type="button" class="btn btn-d" id="removalRetry">Повторить удаление</button>
+  </div>
+</dialog>
+<div id="toasts" aria-live="polite"></div>
 <button id="scrollTopBtn" class="scroll-top-btn" type="button" title="Наверх" aria-label="Прокрутить наверх">↑</button>
-<nav id="botnav">
+<nav id="botnav" hidden>
   <button data-go="catalog" class="on" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Каталог</span></button>
   <button data-go="collection" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16 M9 4v16 M14 5l5 14 M3 20h18"/></svg><span>Моя коллекция</span></button>
   <button data-go="profile" type="button"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0"/></svg><span>Профиль</span></button>
@@ -967,7 +977,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261328";
+const APP_VER = "20261329";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1276,12 +1286,15 @@ try {
     memoryLocalCache: () => ({}),
     GoogleAuthProvider: class { setCustomParameters() {} },
     EmailAuthProvider: { credential: () => ({}) },
-    signInWithPopup: noop, signInWithRedirect: noop, getRedirectResult: () => Promise.resolve(null),
-    linkWithPopup: noop, linkWithCredential: noop, reauthenticateWithPopup: noop, reauthenticateWithCredential: noop,
-    updatePassword: noop, verifyBeforeUpdateEmail: noop, signOut: noop,
+    signInWithPopup: offlineErr, signInWithRedirect: offlineErr, getRedirectResult: () => Promise.resolve(null),
+    linkWithPopup: offlineErr, linkWithCredential: offlineErr, reauthenticateWithPopup: offlineErr, reauthenticateWithCredential: offlineErr,
+    updatePassword: offlineErr, verifyBeforeUpdateEmail: offlineErr, signOut: offlineErr,
     onAuthStateChanged: (_a, cb) => {
       let cachedUid = "";
-      try { cachedUid = localStorage.getItem("lastCloudUid") || ""; } catch (err) {}
+      try {
+        cachedUid = localStorage.getItem("lastCloudUid") || "";
+        if (cachedUid === localStorage.getItem("pendingFirebaseLogout") || localStorage.getItem("useLocalMode") === "1") cachedUid = "";
+      } catch (err) {}
       if (cachedUid) {
         setTimeout(() => cb({ uid: cachedUid, email: localStorage.getItem("lastCloudEmail") || "", displayName: localStorage.getItem("lastCloudName") || "Моя коллекция" }), 0);
       } else {
@@ -1289,9 +1302,9 @@ try {
       }
       return () => {};
     },
-    signInWithEmailAndPassword: noop, createUserWithEmailAndPassword: noop,
-    sendPasswordResetEmail: noop, sendEmailVerification: noop, deleteUser: noop,
-    collection: () => ({}), doc: () => ({}), setDoc: noop, deleteDoc: noop,
+    signInWithEmailAndPassword: offlineErr, createUserWithEmailAndPassword: offlineErr,
+    sendPasswordResetEmail: offlineErr, sendEmailVerification: offlineErr, deleteUser: offlineErr,
+    collection: () => ({}), doc: () => ({}), setDoc: offlineErr, deleteDoc: offlineErr,
     getDoc: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
     getDocFromCache: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
     getDocFromServer: offlineErr,
@@ -1302,7 +1315,7 @@ try {
     serverTimestamp: () => Date.now(), deleteField: () => undefined,
     onSnapshot: () => () => {},
     disableNetwork: noop, enableNetwork: noop,
-    writeBatch: () => ({ set() {}, delete() {}, commit: noop })
+    writeBatch: () => ({ set() {}, delete() {}, commit: offlineErr })
   });
 }
 

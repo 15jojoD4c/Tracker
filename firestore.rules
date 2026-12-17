@@ -31,8 +31,10 @@ service cloud.firestore {
     }
 
     function isChunkDocId(docId) {
-      return docId.startsWith('prof_col_' + request.auth.uid + '_')
-        && docId.matches('^prof_col_[a-zA-Z0-9_.:\\-]+_[0-9]+$');
+      let prefix = 'prof_col_' + request.auth.uid + '_';
+      return docId.size() > prefix.size()
+        && docId[0:prefix.size()] == prefix
+        && docId[prefix.size():docId.size()].matches('^(r[0-9]+_)?[0-9]+$');
     }
 
     function isRuCacheDocId(docId) {
@@ -48,7 +50,20 @@ service cloud.firestore {
     }
 
     function isUserPrefixedTitleId(docId) {
-      return docId.startsWith(request.auth.uid + '_') && !isReservedGlobalPrefix(docId);
+      let prefix = request.auth.uid + '_';
+      return !isReservedGlobalPrefix(docId)
+        && docId.size() > prefix.size()
+        && docId[0:prefix.size()] == prefix
+        && docId[prefix.size():docId.size()].matches('^[0-9]+$');
+    }
+
+    // В старых документах без userId владелец определяется по полному префиксу.
+    // Если userId указан, никакой префикс не может заменить его проверку.
+    function ownsExistingDoc(docId) {
+      let hasOwner = 'userId' in existing();
+      return docId.matches('^prof_.*')
+        ? isOwnedReservedDocId(docId) && (!hasOwner || existing().userId == request.auth.uid)
+        : (hasOwner ? existing().userId == request.auth.uid : isUserPrefixedTitleId(docId));
     }
 
     function hasNoPrivilegeFields(data) {
@@ -97,14 +112,7 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidDocId(docId) && (
         resource == null
           ? (isOwnedReservedDocId(docId) || isUserPrefixedTitleId(docId))
-          : (
-              docId.startsWith('prof_')
-                ? (isOwnedReservedDocId(docId) && (!('userId' in existing()) || existing().userId == request.auth.uid))
-                : (
-                    (existing().userId is string && existing().userId == request.auth.uid)
-                    || (isUserPrefixedTitleId(docId) && !('userId' in existing()))
-                  )
-            )
+          : ownsExistingDoc(docId)
       );
 
       // Запросы коллекции (where('userId', '==', uid)):
@@ -118,43 +126,23 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidDocId(docId) && (
         (isProfileDocId(docId) && isValidProfilePayload(incoming()))
         || (isChunkDocId(docId) && isValidChunkPayload(incoming()))
-        || (!isReservedGlobalPrefix(docId) && isValidTitlePayload(incoming()))
+        || (isUserPrefixedTitleId(docId) && isValidTitlePayload(incoming()))
       );
 
       // Обновление:
       // строго только владелец (userId неизменяем), без смены типа/префикса и без создания/правки соц. документов
-      allow update: if isSignedIn() && isValidDocId(docId) && existing() != null && (
-        (
-          isProfileDocId(docId)
-          && (!('userId' in existing()) || existing().userId == request.auth.uid)
-          && isValidProfilePayload(incoming())
-        )
-        || (
-          isChunkDocId(docId)
-          && (!('userId' in existing()) || existing().userId == request.auth.uid)
-          && isValidChunkPayload(incoming())
-        )
-        || (
-          !isReservedGlobalPrefix(docId)
-          && (
-            (existing().userId is string && existing().userId == request.auth.uid)
-            || (isUserPrefixedTitleId(docId) && !('userId' in existing()))
-          )
-          && isValidTitlePayload(incoming())
-        )
-      );
+      allow update: if isSignedIn() && isValidDocId(docId) && resource != null
+        && ownsExistingDoc(docId) && (
+          (isProfileDocId(docId) && isValidProfilePayload(incoming()))
+          || (isChunkDocId(docId) && isValidChunkPayload(incoming()))
+          || (!isReservedGlobalPrefix(docId) && isValidTitlePayload(incoming()))
+        );
 
       // Удаление:
       // разрешено только владельцу (включая очистку всех своих документов при удалении аккаунта);
       // чужие документы (включая чужие prof_*, prof_col_*, тайтлы и старые соц. документы) удалить нельзя
-      allow delete: if isSignedIn() && isValidDocId(docId) && existing() != null && (
-        docId.startsWith('prof_')
-          ? (isOwnedReservedDocId(docId) && (!('userId' in existing()) || existing().userId == request.auth.uid))
-          : (
-              (existing().userId is string && existing().userId == request.auth.uid)
-              || (isUserPrefixedTitleId(docId) && !('userId' in existing()))
-            )
-      );
+      allow delete: if isSignedIn() && isValidDocId(docId)
+        && resource != null && ownsExistingDoc(docId);
     }
   }
 }

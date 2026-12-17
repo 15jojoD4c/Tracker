@@ -1594,7 +1594,7 @@ test('firebaseConfig is defined once in index.html and referenced without duplic
   const appCore = fs.readFileSync(path.join(repoRoot, 'app_core.js'), 'utf8');
   assert.ok(indexHtml.includes('window.__FIREBASE_CONFIG__'));
   assert.ok(appCore.includes('window.__FIREBASE_CONFIG__'));
-  for (const file of ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js']) {
+  for (const file of ['app_core.js', 'app_sync.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js']) {
     const content = fs.readFileSync(path.join(repoRoot, file), 'utf8');
     assert.equal(/apiKey\s*:\s*["']AIza/.test(content), false, `${file} must not duplicate apiKey`);
   }
@@ -1874,7 +1874,7 @@ test('prepareEmailPasswordCredentials trims email while preserving exact leading
 
 test('password inputs across all client scripts never strip whitespace with .trim()', () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-  for (const file of ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app.js']) {
+  for (const file of ['app_core.js', 'app_sync.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app.js']) {
     const source = fs.readFileSync(path.join(repoRoot, file), 'utf8');
     assert.equal(/\$\(['"]passAuthInput['"]\)\s*\??\.value[^;\n]*\.trim\s*\(/.test(source), false, `${file} trimmed passAuthInput`);
     assert.equal(/passInp\s*\??\.value[^;\n]*\.trim\s*\(/.test(source), false, `${file} trimmed passInp`);
@@ -1953,6 +1953,7 @@ test('auto-app-ver plugin computes deterministic content hashes and rewrites ?v=
     fs.writeFileSync(path.join(tmpDir, 'mobile.css'), '@media{}');
     fs.writeFileSync(path.join(tmpDir, 'kiroku_engine.js'), 'window.KirokuEngine={};');
     fs.writeFileSync(path.join(tmpDir, 'app_core.js'), 'console.log(1);');
+    fs.writeFileSync(path.join(tmpDir, 'app_sync.js'), 'console.log(7);');
     fs.writeFileSync(path.join(tmpDir, 'app_cloud.js'), 'console.log(2);');
     fs.writeFileSync(path.join(tmpDir, 'app_collection.js'), 'console.log(3);');
     fs.writeFileSync(path.join(tmpDir, 'app_modals.js'), 'console.log(4);');
@@ -1994,6 +1995,7 @@ test('split core modules stay modular, syntactically valid, registered in asset 
 
   const expectedCoreSplits: Array<[string, RegExp]> = [
     ['app_core.js', /const\s+saveLocalItems\s*=/],
+    ['app_sync.js', /function runSerializedChunkWrite/],
     ['app_cloud.js', /window\.startApp\s*=\s*function\s+startApp\s*\(/],
     ['app_collection.js', /function\s+createCollectionCardNode\s*\(/],
     ['app_modals.js', /function\s+openAdd\s*\(/],
@@ -2009,7 +2011,14 @@ test('split core modules stay modular, syntactically valid, registered in asset 
     assert.ok(indexHtml.includes(`href="./${file}?v=`), `${file} missing preload link in index.html`);
   }
 
-  const orderedScripts = ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app_catalog.js', 'app.js'];
+  const orderedScripts = ['app_core.js', 'app_sync.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app_catalog.js', 'app.js'];
+  const preloads = indexHtml.match(/<link\b[^>]*\bas="script"[^>]*>/g) || [];
+  for (const file of ['kiroku_engine.js', ...orderedScripts]) {
+    const links = preloads.filter(link => link.includes(`href="./${file}?v=`));
+    assert.equal(links.length, 1, file);
+    // В противном случае Vite предварительно загрузит вторую копию из assets.
+    assert.match(links[0], /\bvite-ignore\b/, file);
+  }
   let prevIdx = -1;
   for (const script of orderedScripts) {
     const marker = `loadScriptOrdered("./${script}?v=" + APP_VER)`;
@@ -2045,7 +2054,7 @@ test('client modules contain zero legacy window-global mutable sync/delete/modal
     'window._afPickedMeta',
     'window._migrationRetriedOnEmpty',
   ];
-  for (const file of ['app_core.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app_catalog.js', 'app.js']) {
+  for (const file of ['app_core.js', 'app_sync.js', 'app_cloud.js', 'app_collection.js', 'app_modals.js', 'app_catalog.js', 'app.js']) {
     const src = fs.readFileSync(path.join(repoRoot, file), 'utf8');
     for (const flag of forbiddenGlobals) {
       assert.equal(src.includes(flag), false, `${file} must not reference legacy global flag ${flag}`);
@@ -3873,4 +3882,136 @@ test('Повторная попытка замены не вытесняет т�
   }
   assert.deepEqual(list.map(x => JSON.parse(x.json).items[0].title), ['Третья','Второй','Один']);
   assert.equal(list[0].id, 'preop_4');
+});
+
+test('Изменения разных полей объединяются в обоих направлениях, в том числе очистка старой заметки', () => {
+  const base = { id: 8, myNote: 'Старая', watchedEps: 4, fav: true, rating: '7',
+    lists: ['Общая', 'Убрать'], criteria: { art: 5, music: 4 }, updatedAt: 100 };
+  const computer = { ...base, myNote: '', fav: false, lists: ['Общая', 'Компьютер'],
+    criteria: { art: 9, music: 4 }, updatedAt: 200 };
+  const phone = { ...base, watchedEps: 8, rating: '9', lists: ['Общая', 'Убрать', 'Телефон'],
+    criteria: { art: 5, music: 8 }, updatedAt: 300 };
+  for (const [left, right] of [[computer, phone], [phone, computer]]) {
+    const {item, needsPush} = KirokuEngine.mergeDirtyItemWithRemote({ ...left, dirty: true }, right, base);
+    assert.equal(needsPush, true);
+    assert.equal(item.myNote, '');
+    assert.equal(item.watchedEps, 8);
+    assert.equal(item.rating, '9');
+    assert.equal(item.fav, false);
+    assert.deepEqual(item.criteria, {art: 9, music: 8});
+    assert.deepEqual(new Set(item.lists), new Set(['Общая', 'Компьютер', 'Телефон']));
+    assert.equal(item._noteVariants, undefined);
+  }
+  assert.equal(base.myNote, 'Старая');
+});
+
+test('Конфликт заметок сохраняет второй текст локально, резервная копия содержит оба варианта без служебных полей', () => {
+  const base = { id: 42, myNote: 'До правок', updatedAt: 1 };
+  const local = { ...base, myNote: 'Моя заметка', dirty: true, updatedAt: 2 };
+  const remote = { ...base, myNote: 'Вторая версия', updatedAt: 3 };
+  const {item} = KirokuEngine.mergeDirtyItemWithRemote(local, remote, base);
+  assert.equal(item.myNote, local.myNote);
+  assert.deepEqual(item._noteVariants, [remote.myNote]);
+  const next = KirokuEngine.mergeDirtyItemWithRemote(item, remote, remote).item;
+  assert.deepEqual(next._noteVariants, [remote.myNote]);
+  const backup = KirokuEngine.buildFullBackupPayload({ items: [next] });
+  assert.equal(backup.items[0].myNote, 'Моя заметка\n\nВторая версия');
+  for (const payload of [JSON.stringify(backup), KirokuEngine.packCollectionChunks([item])[0].payloadJson]) {
+    assert.doesNotMatch(payload, /_syncBase|_noteVariants|До правок/);
+  }
+});
+
+test('Согласование вкладок сохраняет оба добавления и удаление, не восстанавливает старый прогресс', () => {
+  const first = { id: 1, title: 'Книга', watchedEps: 1, myNote: 'До правок', updatedAt: 1 };
+  const second = { id: 2, title: 'Удалена' };
+  const base = new Map<string,any>([['1', first], ['2', second]]);
+  const a = [{ ...first, watchedEps: 7, updatedAt: 2 }, { id: 3, title: 'Третья' }];
+  const b = [{ ...first, myNote: 'Новый текст', updatedAt: 3 }, second, { id: 4, title: 'Четвёртая' }];
+  for (const [local, stored] of [[a, b], [b, a]]) {
+    const result = KirokuEngine.mergeTabCollection(base, local, stored);
+    assert.deepEqual(result.map((i:any) => i.id).sort(), [1,3,4]);
+    assert.equal(result[0].myNote, 'Новый текст');
+    assert.equal(result[0].watchedEps, 7);
+  }
+});
+
+test('Обычное сохранение профиля исключает версию коллекции и не меняет исходный объект', () => {
+  const profile = { name: 'Пользователь', theme: 'dark', colStorageV2: true, colChunkPrefix: 'prof_col_u_r1_',
+    colChunkCount: 2, colChunkRev: 3, colChunkWriter: 'previous', colCount: 12, colRev: 4, colClearedRev: 1, schemaMigratedV4: true };
+  assert.deepEqual(KirokuEngine.profileWithoutCollectionFields(profile), { name: profile.name, theme: profile.theme });
+  assert.equal(KirokuEngine.sameCollectionVersion(profile, { ...profile, name: 'Новое' }), true);
+  for (const key of Object.keys(KirokuEngine.collectionVersion(profile))) {
+    assert.equal(KirokuEngine.sameCollectionVersion(profile, { ...profile, [key]: null }), false, key);
+  }
+});
+
+test('Неподтверждённый черновик нельзя выбрать по времени или количеству частей', () => {
+  const prefix = 'prof_col_u_r179751255619012345678901234567890_';
+  const draft = { id: prefix + '0', data: { chunkIdx: 0, chunkTotal: 1, chunkRev: 1797512556190,
+    importAttempt: 'id', payloadJson: '[{"id":42}]' } };
+  const lookup = (profile: any) => KirokuEngine.selectActiveDiscoveredChunks([draft], profile, 'u');
+  assert.equal(lookup(null).length, 0);
+  assert.equal(lookup({ colChunkPrefix: 'prof_col_u_r222_', colChunkRev: 1797512556190 }).length, 0);
+  assert.equal(lookup({ colStorageV2: true, colChunkCount: 0, colClearedRev: 2000 }).length, 0);
+  assert.equal(lookup({ colChunkPrefix: prefix }).length, 1);
+  assert.equal(KirokuEngine.parseChunkDocIdMeta(draft.id, 'u').rev, 1797512556190);
+});
+
+test('Выбранная в соседней вкладке версия заметки сохраняется при дальнейших правках', () => {
+  const old = { id: 1, myNote: 'Слева', _noteVariants: ['Справа'], watchedEps: 3 };
+  const baseline = new Map([['1', old]]);
+  for (const chosen of ['Слева', 'Справа', 'Слева\n\nСправа', '']) {
+    const resolved = { id: 1, myNote: chosen, watchedEps: 3 };
+    const progress = { ...old, watchedEps: 6 };
+    for (const [first, second] of [[resolved, progress], [progress, resolved]]) {
+      const [it] = KirokuEngine.mergeTabCollection(baseline, [first], [second]);
+      assert.equal(it.watchedEps, 6);
+      assert.equal(it.myNote, chosen);
+      assert.equal(it._noteVariants, undefined);
+    }
+  }
+});
+
+test('Очередь объясняет, когда нужно выбрать заметку или повторить загрузку изображений', () => {
+  const cfg = { hasUser: true, itemsCount: 2, pendingTotal: 1, canFlush: true, canBackup: true,
+    dismissedKey: 'pending', noteConflicts: 1 };
+  const state = KirokuEngine.resolveCloudStatusBannerState;
+  assert.equal(state(cfg).showNoteReview, true);
+  assert.equal(state(cfg).showFlush, false);
+  assert.equal(state({ ...cfg, isLocal: true, pendingTotal: 0, dismissedKey: 'local' }).showNoteReview, true);
+  assert.equal(state({ ...cfg, hasUser: false }).visible, false);
+  assert.equal(state({ ...cfg, isAuthOrInitialLoading: true }).showNoteReview, false);
+  const mixed = state({ ...cfg, pendingImages: 3 });
+  assert.equal(mixed.showFlush, true);
+  assert.equal(mixed.showNoteReview, true);
+  assert.match(mixed.desc, /3 изображения/);
+});
+
+test('Пустой список после упаковки не отменяет добавление новой подборки или тега', () => {
+  for (const key of ['lists', 'tags']) {
+    const base = {id: 1, [key]: ['А']};
+    const clear = {id: 1, [key]: [], updatedAt: 3};
+    for (const updatedAt of [2, 4]) {
+      const add = {id: 1, [key]: ['А', 'Б'], updatedAt};
+      for (const [left, right] of [[add, clear], [clear, add]]) {
+        const [remote] = KirokuEngine.unpackCollectionChunks(KirokuEngine.packCollectionChunks([right]));
+        const { item } = KirokuEngine.mergeDirtyItemWithRemote({ ...left, dirty: true }, remote, base);
+        assert.deepEqual(item[key], ['Б']);
+      }
+    }
+  }
+});
+
+test('До выбора заметки сохраняются все версии, включая новый текст с третьего устройства', () => {
+  const local = { id: 1, myNote: 'А', _noteVariants: ['Б'], dirty: true, _syncBase: { myNote: 'Б' } };
+  const clean = { id: 1, myNote: 'А' };
+  const base = new Map([['1', clean]]);
+  const [stored] = KirokuEngine.mergeTabCollection(base, [clean], [local]);
+  assert.equal(stored.dirty, true);
+  assert.deepEqual(stored._syncBase, local._syncBase);
+  for (const dirty of [true, false]) {
+    const {items} = KirokuEngine.mergeCloudListWithDirtyLocal([{id: 1, myNote: 'В'}], [{...stored, dirty}], base);
+    assert.deepEqual([items[0].myNote, ...items[0]._noteVariants], ['А','Б','В']);
+    assert.equal(items[0].dirty, true);
+  }
 });

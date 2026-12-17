@@ -242,6 +242,8 @@ interface Window {
   startApp?: () => void;
   refreshDataModalTimestamps?: () => void;
   scheduleWeeklyBackupCheck?: (delayMs?: number) => void;
+  hasQueuedLocalWrite?: () => boolean;
+  coordinateLocalSave?: (write: (stamp?: number) => boolean | Promise<boolean | undefined> | undefined, closing: boolean) => boolean | Promise<boolean | undefined> | undefined;
   getAccountDeletionStage?: (uid: string) => '' | 'documents' | 'files' | 'account';
   deleteAllUserFirebaseStorageObjects?: (uid: string) => Promise<number>;
   purgeUserLocalCaches?: (uid: string) => Promise<boolean>;
@@ -263,7 +265,7 @@ declare const GoogleAuthProvider: {
   new (): { setCustomParameters: (params: Record<string, any>) => void };
 };
 
-// Cross-module functions defined in app_cloud.js / app_collection.js / app_modals.js / app_catalog.js / app.js
+// Cross-module functions defined in app_sync.js / app_cloud.js / app_collection.js / app_modals.js / app_catalog.js / app.js
 declare function _jikanJson(url: string, timeoutMs?: number): Promise<any>;
 declare function fetchTmdbJson(url: string, timeoutMs?: number): Promise<any>;
 declare function getActiveTmdbKey(): string;

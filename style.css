@@ -1482,7 +1482,17 @@ html[data-theme=white] .sync.warn.clickable{background:#fef3c7;border-color:#fcd
 .cloud-banner-title{font-weight:700;font-size:13.5px;color:#fff;display:flex;align-items:center;gap:6px}
 .cloud-banner-desc{color:#d1d5db;font-size:12.5px}
 .cloud-banner-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.cloud-banner-actions .btn{padding:6px 12px;font-size:12.5px}
+.cloud-banner-actions .btn{padding:6px 12px;font-size:12.5px;min-height:44px}
+#dlgModal .mc:has(.note-choices, .collection-note-text) > * { min-width: 0; flex-shrink: 0 }
+#dlgModal .mc:has(.note-choices, .collection-note-text) .btn { min-height: 44px }
+.collection-note-text { width: 100%; font-size: 16px; resize: vertical; min-height: 110px; max-height: 48vh }
+.note-choices { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) }
+.note-choice { display: flex; align-items: flex-start; gap: 10px; min-height: 46px; padding: 12px; cursor: pointer; color: var(--tx); border: 1px solid var(--bd); border-radius: var(--radius-sm); background: var(--inp) }
+.note-choice:has(:checked) { border-color: var(--ac); box-shadow: inset 0 0 0 1px var(--ac) }
+.note-choice:focus-within { outline: 2px solid var(--ach); outline-offset: 2px }
+.note-choice input[type=radio] { flex: 0 0 20px; width: 20px; height: 20px; margin: 0; accent-color: var(--ac) }
+.note-choice span { display: block; min-width: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap }
+.note-choice strong + span { margin-top: 5px }
 html[data-theme=white] .cloud-status-banner.is-quota{background:#fffbeb;border-color:#f59e0b}
 html[data-theme=white] .cloud-status-banner.is-offline,html[data-theme=white] .cloud-status-banner.is-error{background:#fef2f2;border-color:#ef4444}
 html[data-theme=white] .cloud-status-banner.is-local{background:#f0f9ff;border-color:#38bdf8}
@@ -3902,6 +3912,10 @@ html[data-theme] .modal .mc .btn-s:not(.on,:hover,:disabled,.active) { backgroun
 #themeModal #accTh button.on::before { content:'✓ ';margin-right:4px }
 #dataModal .mc { gap:10px }
 #dataModal #universalImportBtn { font-size:15px!important }
+#migrateLocalBtn[hidden] { display:none!important }
+#dlgBody .migration-choice { width:100%; min-width:0; max-width:100%; min-height:44px }
+#dlgModal .mc:has(.migration-choice) > * { min-width:0; flex-shrink:0 }
+body:has(#dlgModal[style*="display: flex"] :is(.note-choices,.collection-note-text,.migration-choice)) #toasts { z-index: 1499 }
 #dataModal #quickSnapshotBtn,#dataModal .mc #manualCloudSyncBtn.btn { background:var(--tint)!important;color:var(--link);border:1px solid var(--bd) }
 #dataModal :is(#quickSnapshotBtn,#manualCloudSyncBtn):hover { border-color:var(--ac) }
 #dataModal .data-backup-btns-row { align-items:stretch }

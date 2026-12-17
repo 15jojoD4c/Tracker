@@ -38,15 +38,17 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261329" as="script">
-<link rel="preload" href="./app_core.js?v=20261329" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261329" as="script">
-<link rel="preload" href="./app_collection.js?v=20261329" as="script">
-<link rel="preload" href="./app_modals.js?v=20261329" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261329" as="script">
-<link rel="preload" href="./app.js?v=20261329" as="script">
-<link rel="stylesheet" href="./style.css?v=20261329">
-<link rel="stylesheet" href="./mobile.css?v=20261329" media="(max-width: 768px)">
+<!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
+<link rel="preload" href="./kiroku_engine.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261330" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261330" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261330">
+<link rel="stylesheet" href="./mobile.css?v=20261330" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -753,6 +755,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div style="background:var(--inp);border:1px solid var(--bd);border-radius:var(--radius-md);padding:14px;display:flex;flex-direction:column;gap:10px">
     <button class="btn" id="universalImportBtn" type="button" style="width:100%;padding:11px 16px;font-size:14px">Загрузить файл</button>
     <div class="meta" style="margin:0;line-height:1.45">Поддерживаются таблицы закладок из <b>Anixart</b> (.csv, .tsv, .txt, .json), резервные копии <b>.json</b>, списки <b>Shikimori / MyAnimeList</b> (.xml, .json) и выгрузки <b>Кинопоиска</b>. Перед добавлением откроется предпросмотр с выбором категории.</div>
+    <button class="btn btn-s" id="migrateLocalBtn" type="button" hidden>Перенести локальную коллекцию в облако</button>
     <button class="btn btn-s" id="shikiImportBtn" type="button" style="width:100%">Импорт по никнейму (AniList / Shikimori)</button>
   </div>
 
@@ -832,7 +835,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 
 <button id="modalX" type="button">✕ Закрыть</button>
 
-<div id="dlgModal" class="modal" style="z-index:1500"><div class="mc" style="max-width:520px">
+<div id="dlgModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="dlgTitle" aria-describedby="dlgText" style="z-index:1500"><div class="mc" style="max-width:520px">
   <h3 id="dlgTitle" style="margin:0">Подтверждение</h3>
   <div id="dlgText" class="meta" style="margin:0;white-space:pre-line;font-size:13px;line-height:1.5"></div>
   <div id="dlgBody" style="display:flex;flex-direction:column;gap:10px"></div>
@@ -977,7 +980,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261329";
+const APP_VER = "20261330";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1335,6 +1338,7 @@ try {
   if (engineResult instanceof Error) throw engineResult;
   await Promise.all([
     loadScriptOrdered("./app_core.js?v=" + APP_VER),
+    loadScriptOrdered("./app_sync.js?v=" + APP_VER),
     loadScriptOrdered("./app_cloud.js?v=" + APP_VER),
     loadScriptOrdered("./app_collection.js?v=" + APP_VER),
     loadScriptOrdered("./app_modals.js?v=" + APP_VER),

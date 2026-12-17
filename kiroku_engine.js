@@ -30,6 +30,7 @@
       '_docId',
       'kind',
       'archived',
+      '_syncBase', '_noteVariants',
       '_posterInIdb',
       '_badgeInIdb'
     ]);
@@ -41,10 +42,7 @@
       if (v === 0 && (k === 'rewatchCount' || k === 'watchedEps' || k === 'completedAt' || k === 'aniId' || k === 'mal' || k === 'eps' || k === 'vols' || k === 'dur')) continue;
       out[k] = v;
     }
-    // Если постер — огромный base64 (>120 КБ), не раздуваем облачный чанк
-    if (typeof out.poster === 'string' && out.poster.startsWith('data:') && out.poster.length > 120000) {
-      delete out.poster;
-    }
+    for (const k of pendingImageFields(out)) delete out[k];
     if (out.id === undefined || out.id === null) return null;
     return out;
   }
@@ -709,7 +707,10 @@
     const prevCleared = Math.max(0, Number(currentClearedRev) || 0, Number(localAckClearedRev) || 0);
     const cnt = Math.max(0, Number(itemCount) || 0);
     if (cnt === 0) {
-      const explicitClear = Boolean(explicitEmptyAllowed || forceAllowOverwrite);
+      // Повторная очистка старых документов не отменяет уже подтверждённое
+      // удаление последней записи. Его должна увидеть и другая вкладка.
+      const keepClear = knownCloudCount === 0 && currentClearedRev > 0 && currentClearedRev >= currentColRev;
+      const explicitClear = Boolean(explicitEmptyAllowed || forceAllowOverwrite || keepClear);
       const colClearedRev = explicitClear
         ? revVal
         : (knownCloudCount === 0 ? (prevCleared > 0 ? prevCleared : revVal) : prevCleared);
@@ -775,10 +776,11 @@
       && rClearedRev >= rColRev
     );
 
-    if (hasConfirmedClearMarker && rClearedRev > lAckCleared) {
+    // Соседняя вкладка может первой подтвердить очистку в общем кэше.
+    if (hasConfirmedClearMarker && rClearedRev >= lAckCleared) {
       return {
         action: 'apply_remote_clear',
-        reason: 'remote_cleared_marker',
+        reason: rClearedRev === lAckCleared ? 'already_acked_remote_clear' : 'remote_cleared_marker',
         forceResetLocal: true,
         shouldClearDirtyChunksFlag: true,
         ackClearedRev: rClearedRev,
@@ -1437,7 +1439,9 @@
         isChunkDoc: true,
         isVersioned: true,
         prefix: `${defPrefix}r${verMatch[1]}_`,
-        rev: Number(verMatch[1]) || 0,
+        // Новые префиксы содержат 13 цифр времени и 20 цифр случайного
+        // суффикса. В сравнении времени не участвует случайная часть.
+        rev: Number(verMatch[1].length === 33 ? verMatch[1].slice(0, 13) : verMatch[1]) || 0,
         chunkIdx: Number(verMatch[2])
       };
     }
@@ -1463,9 +1467,14 @@
       const id = String(entry.id || '');
       const raw = typeof entry.data === 'function' ? entry.data() : (entry.data || entry);
       if (!raw || typeof raw !== 'object') continue;
-      entries.push({ id, raw, meta: parseChunkDocIdMeta(id, cleanUid) });
+      const meta = parseChunkDocIdMeta(id, cleanUid);
+      // Полностью записанный черновик ещё не стал активной коллекцией.
+      // Его нельзя подхватывать при поиске старых документов без указателя.
+      if (raw.importAttempt && (!meta.isVersioned || meta.prefix !== profData?.colChunkPrefix)) continue;
+      entries.push({ id, raw, meta });
     }
     if (!entries.length) return [];
+    if (profData?.colStorageV2 && profData.colChunkCount === 0 && profData.colClearedRev > 0) return [];
 
     const hasExplicitPrefix = Boolean(profData && String(profData.colChunkPrefix || '').trim());
     const expectedPrefix = hasExplicitPrefix
@@ -1474,7 +1483,7 @@
     const defPrefix = cleanUid ? `prof_col_${cleanUid}_` : '';
 
     if (expectedPrefix && expectedPrefix !== defPrefix) {
-      const byPrefix = entries.filter(e => e.id.startsWith(expectedPrefix));
+      const byPrefix = entries.filter(e => e.meta.prefix === expectedPrefix);
       if (byPrefix.length) return byPrefix.map(e => e.raw);
       const targetRev = Number(profData?.colChunkRev || 0);
       if (targetRev > 0) {
@@ -1577,6 +1586,12 @@
 
   // --- B10: Хранение пользовательских base64-обложек, аватаров и постеров в Firebase Storage ---
   const STORAGE_RASTER_DATA_URL_RE = /^data:image\/(jpeg|jpg|png|webp|gif|avif|bmp);base64,([A-Za-z0-9+/=\s]+)$/i;
+
+  // Встроенное изображение такого размера требует отдельной загрузки в Storage.
+  function pendingImageFields(it) {
+    return ['poster', 'banner', 'badgeCharImg'].filter(k =>
+      typeof it?.[k] === 'string' && it[k].length > 120000 && it[k].startsWith('data:'));
+  }
 
   function isRasterBase64DataUrl(val, minLength = 256) {
     if (typeof val !== 'string') return false;
@@ -5359,7 +5374,167 @@
     };
   }
 
-  function mergeDirtyItemWithRemote(localItem, remoteItem) {
+  // Служебные поля коллекции меняются только вместе с её содержимым.
+  const COLLECTION_META = ['colStorageV2', 'colChunkPrefix', 'colChunkCount', 'colChunkRev',
+    'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'];
+
+  function profileWithoutCollectionFields(profile) {
+    const out = { ...profile };
+    for (const key of COLLECTION_META) delete out[key];
+    return out;
+  }
+
+  function collectionVersion(profile) {
+    const p = profile || {};
+    return {
+      colStorageV2: Boolean(p.colStorageV2),
+      colChunkPrefix: String(p.colChunkPrefix || ''),
+      colChunkCount: Number(p.colChunkCount || 0),
+      colChunkRev: Number(p.colChunkRev || 0),
+      colChunkWriter: String(p.colChunkWriter || ''),
+      colRev: Number(p.colRev || 0),
+      colCount: p.colCount == null ? null : Number(p.colCount),
+      colClearedRev: Number(p.colClearedRev || 0)
+    };
+  }
+
+  function sameCollectionVersion(a, b) {
+    const left = collectionVersion(a);
+    const right = collectionVersion(b);
+    return Object.keys(left).every(key => left[key] === right[key]);
+  }
+
+  const IGNORED_SYNC_FIELDS = new Set(['dirty', '_docId', '_syncBase', '_noteVariants', '_normCache',
+    '_knownStatusFromImport', 'lastLinkAttempt', 'userId', 'updatedAt', 'kind', 'archived',
+    '_posterInIdb', '_badgeInIdb', '__proto__', 'prototype', 'constructor']);
+
+  function sameField(a, b) {
+    if (a === b) return true;
+    if (a == null || b == null) {
+      // При упаковке пустые поля, нулевой прогресс и снятые флажки пропускаются.
+      const other = a ?? b;
+      return other == null || other === '' || other === 0 || other === false ||
+        (Array.isArray(other) && other.length === 0);
+    }
+    return typeof a === 'object' && typeof b === 'object' && JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function changedItemFields(item, base) {
+    const keys = new Set([...Object.keys(item || {}), ...Object.keys(base || {})]);
+    return [...keys].filter(k => !IGNORED_SYNC_FIELDS.has(k) && !sameField(item?.[k], base?.[k]));
+  }
+
+  // Копируем вложенные списки и оценки. Редактор может изменить их на месте.
+  function snapshotItemFields(item) {
+    const out = {};
+    for (const [k, v] of Object.entries(item)) {
+      if (IGNORED_SYNC_FIELDS.has(k) && k !== 'updatedAt') continue;
+      out[k] = v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
+    }
+    return out;
+  }
+
+  // Для продолжения после закрытия браузера достаточно старых значений изменённых полей.
+  function itemSyncBasePatch(item, base) {
+    if (!base) return null;
+    const patch = {};
+    for (const k of changedItemFields(item, base)) {
+      const was = base[k];
+      patch[k] = typeof was === 'string' && was.startsWith('data:image/') ? null : (was ?? null);
+    }
+    return patch;
+  }
+
+  function mergeItemVersions(base, local, remote) {
+    const result = { ...remote };
+    const localWinsTie = Number(local.updatedAt || 0) >= Number(remote.updatedAt || 0);
+    // После выбора текста в соседней вкладке не возвращаем старые варианты
+    // при следующей отметке прогресса. Новые правки по-прежнему сравниваем.
+    const resolved = base._noteVariants?.length && (!local._noteVariants?.length || !remote._noteVariants?.length);
+    const variants = new Set(resolved ? [] : [
+      ...(Array.isArray(local._noteVariants) ? local._noteVariants : []),
+      ...(Array.isArray(remote._noteVariants) ? remote._noteVariants : [])
+    ].filter(v => typeof v === 'string'));
+    if (resolved) delete result._noteVariants;
+    for (const key of changedItemFields(local, base)) {
+      const left = local[key], right = remote[key], was = base[key];
+      if (sameField(left, right)) continue;
+      if (!sameField(right, was)) {
+        if (key === 'myNote') {
+          variants.add(String(right ?? ''));
+        } else if (key === 'lists' || key === 'tags') {
+          // Упаковка пропускает пустой массив. Удаление прежних значений
+          // совместимо с добавлением новых на другом устройстве.
+          const previous = new Set(Array.isArray(was) ? was : []);
+          const localSet = new Set(Array.isArray(left) ? left : []);
+          const remoteSet = new Set(Array.isArray(right) ? right : []);
+          result[key] = [...new Set([...remoteSet, ...localSet])].filter(v => !previous.has(v) || (localSet.has(v) && remoteSet.has(v)));
+          continue;
+        } else if (key === 'criteria' && left && right && typeof left === 'object' && typeof right === 'object') {
+          const criteria = { ...right };
+          for (const field of changedItemFields(left, was || {})) {
+            if (!sameField(right[field], was?.[field]) && !localWinsTie) continue;
+            if (Object.hasOwn(left, field)) criteria[field] = left[field];
+            else delete criteria[field];
+          }
+          result[key] = criteria;
+          continue;
+        } else if (!localWinsTie) continue;
+      }
+      if (Object.hasOwn(local, key)) result[key] = left;
+      else delete result[key];
+    }
+    if (variants.size) {
+      if (!resolved && local._noteVariants?.length) {
+        variants.add(String(result.myNote ?? ''));
+        result.myNote = local.myNote || '';
+      }
+      variants.delete(String(result.myNote ?? ''));
+      if (variants.size) result._noteVariants = [...variants];
+      else delete result._noteVariants;
+    }
+    const changed = changedItemFields(result, remote).length > 0;
+    if (changed) result.updatedAt = Math.max(Number(remote.updatedAt || 0) + 1, Number(local.updatedAt || 0));
+    return { item: result, changed };
+  }
+
+  // Согласование двух вкладок. Если исходная строка исчезла только с одной
+  // стороны, неизменённая копия из другой вкладки не возвращает её назад.
+  function mergeTabCollection(baseById, localList, storedList) {
+    const byId = new Map(storedList.map(item => [String(item.id), item]));
+    const out = [];
+    for (const local of localList) {
+      const key = String(local.id);
+      const base = baseById.get(key);
+      const stored = byId.get(key);
+      byId.delete(key);
+      if (!stored) {
+        if (!base || changedItemFields(local, base).length) out.push(local);
+        continue;
+      }
+      if (!base) {
+        out.push(local.dirty || Number(local.updatedAt) >= Number(stored.updatedAt) ? local : stored);
+        continue;
+      }
+      const merged = mergeItemVersions(base, local, stored);
+      const item = merged.item;
+      if (local.dirty && (merged.changed || item._noteVariants?.length)) {
+        item.dirty = true;
+        if (local._syncBase) item._syncBase = { ...stored._syncBase, ...local._syncBase };
+      } else if (!local.dirty && !item._noteVariants?.length && !changedItemFields(stored, base).length) {
+        delete item.dirty;
+        delete item._syncBase;
+      }
+      out.push(item);
+    }
+    for (const [id, stored] of byId) {
+      const base = baseById.get(id);
+      if (!base || changedItemFields(stored, base).length) out.push(stored);
+    }
+    return out;
+  }
+
+  function mergeDirtyItemWithRemote(localItem, remoteItem, base = null) {
     if (!localItem && !remoteItem) return { item: null, winner: 'remote', needsPush: false };
     if (!remoteItem) {
       return { item: { ...localItem, dirty: true }, winner: 'local', needsPush: true };
@@ -5368,6 +5543,18 @@
       const cleanRemote = { ...remoteItem };
       delete cleanRemote.dirty;
       return { item: cleanRemote, winner: 'remote', needsPush: false };
+    }
+
+    if (base || localItem._noteVariants?.length) {
+      const { item, changed } = mergeItemVersions(base || remoteItem, localItem, remoteItem);
+      if (changed || item._noteVariants?.length) {
+        item.dirty = true;
+        item._syncBase = itemSyncBasePatch(item, remoteItem);
+        return { item, winner: 'merged', needsPush: true };
+      }
+      delete item.dirty;
+      delete item._syncBase;
+      return { item, winner: 'remote', needsPush: false };
     }
 
     const localTs = Number(localItem.updatedAt || 0);
@@ -5447,13 +5634,13 @@
     return { item: merged, winner: 'remote', needsPush: false };
   }
 
-  function mergeCloudListWithDirtyLocal(remoteList, localList) {
+  function mergeCloudListWithDirtyLocal(remoteList, localList, baseById = new Map()) {
     const out = (Array.isArray(remoteList) ? remoteList : []).map(it => (it && typeof it === 'object' ? { ...it } : it));
     const idxById = new Map();
     out.forEach((it, idx) => {
       if (it && it.id !== undefined && it.id !== null) idxById.set(String(it.id), idx);
     });
-    const dirtyLocals = (Array.isArray(localList) ? localList : []).filter(x => x && x.dirty);
+    const dirtyLocals = (Array.isArray(localList) ? localList : []).filter(x => x?.dirty || x?._noteVariants?.length);
     let dirtyStillPendingCount = 0;
     let localWinsCount = 0;
     let mergedCount = 0;
@@ -5465,7 +5652,7 @@
       const key = String(dIt.id);
       if (idxById.has(key)) {
         const idx = idxById.get(key);
-        const res = mergeDirtyItemWithRemote(dIt, out[idx]);
+        const res = mergeDirtyItemWithRemote(dIt, out[idx], baseById.get(key));
         if (res.item) out[idx] = res.item;
         if (res.winner === 'local') localWinsCount++;
         else if (res.winner === 'merged') mergedCount++;
@@ -5661,6 +5848,7 @@
       'colChunksDirty_' + effUid,
       'explicitEmptyDelete_' + effUid,
       'pendingCloudDeletes_' + effUid,
+      'pendingCloudDeletes_' + effUid + '_meta',
       'cloudSyncMeta_' + effUid,
       'cloudQuotaUntil_' + effUid,
       'lastCloudSync_' + effUid,
@@ -5690,6 +5878,7 @@
       'prof_' + effUid,
       'explicitEmptyDelete_' + effUid,
       'pendingCloudDeletes_' + effUid,
+      'pendingCloudDeletes_' + effUid + '_meta',
       'cloudSyncMeta_' + effUid,
       'safetyBackup_' + effUid,
       'lastImportMeta_' + effUid,
@@ -5877,7 +6066,7 @@
       ...rem
     } = remRaw;
 
-    const SYNC_META_KEYS = ['colStorageV2', 'colChunkPrefix', 'colChunkCount', 'colChunkRev', 'colChunkWriter', 'colRev', 'colCount', 'colClearedRev', 'schemaMigratedV4'];
+    const SYNC_META_KEYS = COLLECTION_META;
 
     if (hasLocalDirtyProf) {
       const merged = { ...loc };
@@ -5968,6 +6157,8 @@
     const dirtyChunks = Boolean(c.dirtyChunks);
 
     if (dirtyItems > 0) parts.push(`тайтлов: ${dirtyItems}`);
+    if (c.noteConflicts > 0) parts.push(`заметок для сверки: ${c.noteConflicts}`);
+    if (c.pendingImages > 0) parts.push(`изображений: ${c.pendingImages}`);
     if (pendingDeletes > 0) parts.push(`удалений: ${pendingDeletes}`);
     if (dirtyProf) parts.push('настройки профиля');
     if (!parts.length && dirtyChunks) parts.push('изменения коллекции');
@@ -6192,6 +6383,8 @@
       itemsCount = 0,
       pendingTotal = 0,
       pendingBreakdown = '',
+      noteConflicts = 0,
+      pendingImages = 0,
       dismissedKey = '',
       canFlush = false,
       canBackup = false,
@@ -6301,7 +6494,30 @@
       showDismiss = true;
     }
 
-    if (!mode || (dismissedKey && dismissedKey === dismissKey)) {
+    const reviewNotes = noteConflicts > 0 && !isAuthOrInitialLoading;
+    const reviewImages = pendingImages > 0 && !isAuthOrInitialLoading && !isLocal;
+    if (reviewNotes || reviewImages) {
+      if (mode === 'is-pending' || mode === 'is-local' || !mode) {
+        mode = 'is-pending';
+        title = reviewNotes ? (noteConflicts === 1 ? 'У заметки есть разные версии' : 'У заметок есть разные версии')
+          : (pendingImages === 1 ? 'Изображение ещё не отправлено' : 'Изображения ещё не отправлены');
+        desc = '';
+        showFlush = !isLocal && (reviewImages || totalPending > noteConflicts);
+      }
+      if (reviewNotes) {
+        if (noteConflicts > 1) desc += ` Проверь ${noteConflicts} ${_pluralRuWord(noteConflicts, 'заметку', 'заметки', 'заметок')}.`;
+        desc += ' Выбери один вариант или сохрани все тексты.';
+      }
+      if (reviewImages) {
+        const word = _pluralRuWord(pendingImages, 'изображение', 'изображения', 'изображений');
+        desc += ` Пока только на этом устройстве — ${pendingImages} ${word}. Повтори отправку или скачай копию до выхода.`;
+      }
+      desc = desc.trim();
+      showDismiss = false;
+      dismissKey = 'sync_review';
+    }
+
+    if (!mode || (showDismiss && dismissedKey && dismissedKey === dismissKey)) {
       return {
         visible: false,
         mode: '',
@@ -6336,6 +6552,7 @@
       dismissKey,
       title,
       desc,
+      showNoteReview: reviewNotes,
       showFlush: effFlush,
       showRetry: effRetry,
       showBackup: effBackup,
@@ -10500,8 +10717,18 @@
           badgeCharImg: _bci,
           badgeCharName: _bcn,
           dirty: _dirty,
+          _syncBase: _base,
+          _noteVariants: alternatives,
           ...rest
         } = it;
+        // Загруженный вручную файл до отправки в Storage может быть единственной копией.
+        if (isRasterBase64DataUrl(_bci, 1)) {
+          rest.badgeCharImg = _bci;
+          if (_bcn) rest.badgeCharName = _bcn;
+        }
+        if (Array.isArray(alternatives) && alternatives.length) {
+          rest.myNote = [...new Set([it.myNote || '', ...alternatives])].filter(Boolean).join('\n\n');
+        }
         return rest;
       });
     return {
@@ -12402,6 +12629,14 @@
     shouldRetryChunkLoadFromServer,
     shouldReuseActiveCloudSession,
     extractProfileDocFromCloudDocs,
+    collectionVersion,
+    sameCollectionVersion,
+    profileWithoutCollectionFields,
+    snapshotItemFields,
+    changedItemFields,
+    itemSyncBasePatch,
+    mergeItemVersions,
+    mergeTabCollection,
     mergeDirtyItemWithRemote,
     mergeCloudListWithDirtyLocal,
     hasUncommittedCollectionMutations,
@@ -12512,6 +12747,7 @@
     extractSeasonPartMarker,
     normalizeLocalSaveOptions,
     isRasterBase64DataUrl,
+    pendingImageFields,
     parseBase64ImageDataUrl,
     computeMediaFingerprintHex,
     buildFirebaseStorageMediaPath,

@@ -38,15 +38,15 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen progress{margin-top:12px;width:164px;height:5px;accent-color:var(--ac,#51d893)}
 #bootScreen [hidden]{display:none}
 </style>
-<link rel="preload" href="./kiroku_engine.js?v=20261327" as="script">
-<link rel="preload" href="./app_core.js?v=20261327" as="script">
-<link rel="preload" href="./app_cloud.js?v=20261327" as="script">
-<link rel="preload" href="./app_collection.js?v=20261327" as="script">
-<link rel="preload" href="./app_modals.js?v=20261327" as="script">
-<link rel="preload" href="./app_catalog.js?v=20261327" as="script">
-<link rel="preload" href="./app.js?v=20261327" as="script">
-<link rel="stylesheet" href="./style.css?v=20261327">
-<link rel="stylesheet" href="./mobile.css?v=20261327" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261328" as="script">
+<link rel="preload" href="./app_core.js?v=20261328" as="script">
+<link rel="preload" href="./app_cloud.js?v=20261328" as="script">
+<link rel="preload" href="./app_collection.js?v=20261328" as="script">
+<link rel="preload" href="./app_modals.js?v=20261328" as="script">
+<link rel="preload" href="./app_catalog.js?v=20261328" as="script">
+<link rel="preload" href="./app.js?v=20261328" as="script">
+<link rel="stylesheet" href="./style.css?v=20261328">
+<link rel="stylesheet" href="./mobile.css?v=20261328" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -748,18 +748,29 @@ body:not(.auth-checking) #bootScreen{display:none}
 
   <div class="fs">Резервная копия и порядок в коллекции</div>
   <div id="dataBackupReminderBanner" class="data-backup-reminder" style="display:none" role="status"></div>
+  <div class="meta">В JSON открытым текстом сохраняются заметки, профиль и ссылки на картинки. Храни файл в защищённом месте. Для картинок по ссылкам понадобится интернет.</div>
   <div class="row data-backup-btns-row" style="gap:8px">
     <button class="btn btn-s" id="exportDataBtn" type="button" style="flex:1">⬇ Скачать бэкап (.json)</button>
     <button class="btn" id="quickSnapshotBtn" type="button" title="Мгновенно скачать свежий .json снимок коллекции без лишних подтверждений">Быстрый снимок</button>
   </div>
-  <div id="dataLastBackupMeta" class="data-btn-meta">Последний бэкап: ещё не скачивался</div>
-  <div id="dataLastAutoBackupMeta" class="data-btn-meta">Еженедельный авто-снимок (.json в браузере): ещё не создавался</div>
-  <button class="btn btn-s" id="downloadWeeklyAutoBackupBtn" type="button" style="display:none;width:100%">⬇ Скачать последний авто-бэкап (.json)</button>
+  <button class="btn btn-s" id="verifyBackupBtn" type="button" aria-describedby="verifyBackupHint">Проверить файл</button>
+  <input id="verifyBackupFile" type="file" accept=".json,application/json" hidden>
+  <div id="verifyBackupHint" class="meta">Выбери скачанный JSON. Сайт сравнит его с текущей коллекцией и профилем на этом устройстве. Данные не изменятся.</div>
+  <div id="dataLastBackupMeta" class="data-btn-meta" role="status">Файл ещё не проверялся</div>
+  <div id="dataLastAutoBackupMeta" class="data-btn-meta">Снимки в браузере</div>
+  <div id="snapshotHistory" hidden>
+    <select id="snapshotSelect" aria-label="Снимок в этом браузере"></select>
+    <div id="snapshotCaption" class="data-btn-meta" role="status"></div>
+    <div class="row">
+      <button class="btn btn-s" id="downloadWeeklyAutoBackupBtn" type="button">Скачать JSON</button>
+      <button class="btn btn-s" id="previewSnapshotBtn" type="button">Открыть для восстановления</button>
+    </div>
+  </div>
   <label class="data-auto-backup-opt" for="autoWeeklyDownloadChk">
     <input type="checkbox" id="autoWeeklyDownloadChk">
     <span>Автоматически скачивать файл .json раз в 7 дней</span>
   </label>
-  <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">Восстановить из локального кэша / страховочной копии</button>
+  <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">Найти недостающие записи в локальном кэше</button>
   <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">Навести порядок (дубликаты и обложки)</button>
   <button class="btn btn-s" id="autoBindManualItemsBtn" type="button" style="width:100%">Найти и привязать автоматически («Добавлено вручную»)</button>
 
@@ -956,7 +967,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261327";
+const APP_VER = "20261328";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

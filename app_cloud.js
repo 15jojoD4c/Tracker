@@ -1399,6 +1399,52 @@ function buildCleanProfPayloadForCloud(uid, allowCoverToast = true) {
   return rawPayload;
 }
 
+// Проверка до записи и при переключении версии. Добавление без замены работает и без сети.
+async function prepareCloudImportReplace(uid, target, opts) {
+  const session = _cloudSessionToken;
+  const revision = Number(opts.expectedRevision ?? getCloudSyncMeta(uid).colRev);
+  const count = Number(opts.expectedCount ?? items.length);
+  const canContinue = () => user?.uid === uid && auth?.currentUser?.uid === uid && !user.isLocal &&
+    session === _cloudSessionToken && loaded && !isAccountDeletionInProgress() &&
+    isInitialCloudSyncDone(uid) && !isInitialCloudSyncBlocked(uid) && !isCloudWriteBlocked() &&
+    !getUnsyncedPendingCounts().total && items.length === count && Number(prof.colRev) === revision &&
+    Number(getCloudSyncMeta(uid).colRev) === revision && (!opts.sameCollection || opts.sameCollection());
+  if (!target.length || !canContinue() || typeof runTransaction !== 'function') throw KirokuEngine.cloudImportConflict();
+  const owned = await withCloudTimeout(getDocsFromServer(query(collection(db, 'items'), where('userId', '==', uid))));
+  const unconfirmed = snap => snap?.metadata?.fromCache !== false || snap.metadata.hasPendingWrites;
+  if (!canContinue() || unconfirmed(owned) || owned.docs.some(unconfirmed)) throw KirokuEngine.cloudImportConflict();
+  const plan = KirokuEngine.planCloudImportReplace({
+    uid, revision, count, profile: prof, items, isTitleDoc, documents: owned.docs.map(d => ({ id: d.id, data: d.data() }))
+  });
+  const switchProfile = update => runTransaction(db, async tx => {
+    const ref = doc(db, 'items', 'prof_' + uid);
+    const snap = await tx.get(ref);
+    if (!canContinue() || unconfirmed(snap) || !plan.matchesProfile(snap.data())) throw KirokuEngine.cloudImportConflict();
+    tx.set(ref, update, { merge: true });
+  });
+  const attempt = SESSION_WRITER_ID + '_' + Date.now();
+  // При потерянном ответе сервер мог успеть включить эту версию. Удаляем
+  // только подтверждённые неактивные части своей попытки в той же сессии.
+  const discardDraft = async (prefix, batches) => {
+    for (const batch of batches) {
+      if (user?.uid !== uid || auth.currentUser?.uid !== uid || session !== _cloudSessionToken || isCloudWriteBlocked()) return;
+      await runTransaction(db, async tx => {
+        const profile = await tx.get(doc(db, 'items', 'prof_' + uid));
+        const active = profile.data();
+        if (unconfirmed(profile) || active?.userId !== uid || !active.colStorageV2 ||
+            KirokuEngine.normalizeChunkPrefixForUid(uid, active.colChunkPrefix) === prefix) return;
+        const refs = batch.map(ch => doc(db, 'items', prefix + ch.chunkIdx));
+        const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
+        snaps.forEach((snap, i) => {
+          const value = snap.data();
+          if (!unconfirmed(snap) && value?.userId === uid && value.isColChunk && value.importAttempt === attempt) tx.delete(refs[i]);
+        });
+      }, { maxAttempts: 1 });
+    }
+  };
+  return { canContinue, obsoleteIds: plan.obsoleteIds, switchProfile, session, attempt, discardDraft };
+}
+
 async function saveCollectionChunksToCloud(uid, listToPack, opts = {}) {
   if (opts._isInternalCommitPass) {
     return await _saveCollectionChunksToCloudImpl(uid, listToPack, opts);
@@ -1418,6 +1464,8 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
   if (isAccountDeletionInProgress()) return false;
   if (!uid || !user || user.isLocal || !isChunkStorageEnabled()) return false;
   const itemsArr = Array.isArray(listToPack) ? listToPack : [];
+  const isTransactionalReplace = Boolean(opts.transactionalChunkReplace);
+  const replacement = isTransactionalReplace ? await prepareCloudImportReplace(uid, itemsArr, opts) : null;
 
   // Жёсткая защита: пока первичная облачная синхронизация для uid не завершена (или завершилась ошибкой),
   // запрещаем перезаписывать prof_col_* и prof.colCount, чтобы не стереть коллекцию на новом устройстве!
@@ -1433,7 +1481,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
         localCount: itemsArr.length,
         knownCloudCount,
         explicitEmptyAllowed,
-        forceAllowOverwrite: Boolean(opts.forceAllowOverwrite)
+        forceAllowOverwrite: !replacement && Boolean(opts.forceAllowOverwrite)
       })
     : { allowed: isInitialCloudSyncDone(uid) && !isInitialCloudSyncBlocked(uid), reason: 'fallback' };
 
@@ -1455,13 +1503,13 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
   }
 
   let packSnapshot = itemsArr.slice();
-  if (!opts.skipServerRevCheck && !opts.forceAllowOverwrite) {
+  if (!replacement && !opts.skipServerRevCheck && !opts.forceAllowOverwrite) {
     try {
       const pSnap = await readDocResilient(doc(db, 'items', 'prof_' + uid), true, CLOUD_READ_SDK_TIMEOUT_MS);
       const decision = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateServerRevBeforeChunkWrite === 'function')
         ? KirokuEngine.evaluateServerRevBeforeChunkWrite({
             skipServerRevCheck: Boolean(opts.skipServerRevCheck),
-            forceAllowOverwrite: Boolean(opts.forceAllowOverwrite),
+            forceAllowOverwrite: !replacement && Boolean(opts.forceAllowOverwrite),
             serverExists: Boolean(pSnap && pSnap.exists()),
             serverFromCache: Boolean(pSnap && pSnap.metadata?.fromCache),
             remoteColRev: pSnap && pSnap.exists() ? Number(pSnap.data()?.colRev || 0) : 0,
@@ -1565,7 +1613,9 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
     }
   }
 
-  const mediaOffloadRes = await offloadCollectionBase64MediaToStorage(uid, packSnapshot, { liveItems: items });
+  const mediaOffloadRes = await offloadCollectionBase64MediaToStorage(uid, packSnapshot, { liveItems: replacement ? [] : items });
+  if (replacement && (!replacement.canContinue() ||
+      packSnapshot.some(it => KirokuEngine.isRasterBase64DataUrl(it.poster, 120001)))) throw KirokuEngine.cloudImportConflict();
 
   const committedIds = new Set();
   const committedTsMap = new Map();
@@ -1580,10 +1630,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
   const chunks = KirokuEngine.packCollectionChunks(packSnapshot);
   const prevCount = Math.max(0, Number(prof.colChunkCount || 0));
   const defaultPrefix = `prof_col_${uid}_`;
-  const prevPrefix = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeChunkPrefixForUid === 'function')
-    ? KirokuEngine.normalizeChunkPrefixForUid(uid, prof?.colChunkPrefix || '')
-    : defaultPrefix;
-  const isTransactionalReplace = Boolean(opts.transactionalChunkReplace);
+  const prevPrefix = KirokuEngine.normalizeChunkPrefixForUid(uid, prof.colChunkPrefix);
   const latestSyncMeta = getCloudSyncMeta(uid);
   const writeRevState = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCollectionWriteRevState === 'function')
     ? KirokuEngine.computeCollectionWriteRevState({
@@ -1593,7 +1640,7 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
         localAckClearedRev: Number(latestSyncMeta?.ackClearedRev || 0),
         itemCount: packSnapshot.length,
         explicitEmptyAllowed,
-        forceAllowOverwrite: Boolean(opts.forceAllowOverwrite),
+        forceAllowOverwrite: !replacement && Boolean(opts.forceAllowOverwrite),
         knownCloudCount
       })
     : {
@@ -1618,13 +1665,8 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
 
     // План записи: useVersionedPrefix=false — «на месте» в 1 writeBatch; true — под новым префиксом prof_col_{uid}_r{rev}_
     const buildChunkWritePlan = useVersionedPrefix => {
-      const activeChunkPrefix = useVersionedPrefix
-        ? (chunks.length > 0
-            ? ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildChunkPrefixForRev === 'function')
-                ? KirokuEngine.buildChunkPrefixForRev(uid, revVal)
-                : `prof_col_${uid}_r${revVal}_`)
-            : '')
-        : (chunks.length > 0 ? prevPrefix : '');
+      const activeChunkPrefix = !chunks.length ? '' : useVersionedPrefix
+        ? KirokuEngine.buildChunkPrefixForRev(uid, revVal) : prevPrefix;
       const writeChunkPrefix = activeChunkPrefix || defaultPrefix;
       const profStoredChunkPrefix = (activeChunkPrefix && activeChunkPrefix !== defaultPrefix) ? activeChunkPrefix : '';
       const activeChunkDocIdSet = new Set(chunks.map(ch => `${writeChunkPrefix}${ch.chunkIdx}`));
@@ -1632,28 +1674,10 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
         dId => dId && String(dId).startsWith(defaultPrefix) && !activeChunkDocIdSet.has(String(dId))
       );
 
-      const prefixChanged = useVersionedPrefix || (prevPrefix !== writeChunkPrefix) || (chunks.length === 0 && prevPrefix !== defaultPrefix);
-      let excessList = [];
-      if (prefixChanged && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectSupersededChunkDocIds === 'function') {
-        excessList = KirokuEngine.collectSupersededChunkDocIds({
-          uid, activePrefix: activeChunkPrefix, newChunkCount: chunks.length, prevPrefix, prevChunkCount: prevCount,
-          discoveredChunkDocIds: [...(Array.isArray(opts.extraOldChunkDocIds) ? opts.extraOldChunkDocIds : []), ...stalePendingChunkDeletes]
-        });
-      } else {
-        const excessChunkIds = new Set();
-        for (let oldIdx = chunks.length; oldIdx < prevCount; oldIdx++) {
-          const candidateId = `${prevPrefix}${oldIdx}`;
-          if (!activeChunkDocIdSet.has(candidateId)) excessChunkIds.add(candidateId);
-        }
-        if (Array.isArray(opts.extraOldChunkDocIds)) {
-          opts.extraOldChunkDocIds.forEach(dId => {
-            const id = dId ? String(dId) : '';
-            if (id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid) excessChunkIds.add(id);
-          });
-        }
-        stalePendingChunkDeletes.forEach(id => excessChunkIds.add(String(id)));
-        excessList = [...excessChunkIds];
-      }
+      const excessList = replacement?.obsoleteIds || KirokuEngine.collectSupersededChunkDocIds({
+        uid, activePrefix: activeChunkPrefix, newChunkCount: chunks.length, prevPrefix, prevChunkCount: prevCount,
+        discoveredChunkDocIds: [...(Array.isArray(opts.extraOldChunkDocIds) ? opts.extraOldChunkDocIds : []), ...stalePendingChunkDeletes]
+      });
 
       const profMetaUpdate = stripUndefinedDeep({
         ...(effectiveExtraProf || {}),
@@ -1690,14 +1714,24 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
           batchChunks.forEach(ch => {
             b.set(doc(db, 'items', `${writeChunkPrefix}${ch.chunkIdx}`), {
               kind: 'profile', isProfile: true, isColChunk: true, userId: uid,
+              ...(replacement ? { importAttempt: replacement.attempt } : {}),
               chunkIdx: ch.chunkIdx, chunkTotal: ch.chunkTotal, chunkRev: revVal, count: ch.count, payloadJson: ch.payloadJson
             });
           });
           await track(b.commit());
         }
-        await track(setDoc(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true }));
+        if (replacement) {
+          // Не обрываем подтверждение по локальному таймеру. После сетевого таймаута
+          // сервер всё ещё мог принять запись и сделать новые документы активными.
+          await replacement.switchProfile(profMetaUpdate);
+          if (user?.uid !== uid || replacement.session !== _cloudSessionToken) throw KirokuEngine.cloudImportConflict();
+        } else {
+          await track(setDoc(doc(db, 'items', 'prof_' + uid), profMetaUpdate, { merge: true }));
+        }
       } catch (versionedWriteErr) {
-        if (writeChunkPrefix !== prevPrefix && writeChunkPrefix !== defaultPrefix) {
+        if (replacement) {
+          await replacement.discardDraft(writeChunkPrefix, chunkBatches).catch(() => {});
+        } else if (writeChunkPrefix !== prevPrefix && writeChunkPrefix !== defaultPrefix) {
           const orphanIds = [...activeChunkDocIdSet].filter(id => id && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid);
           if (orphanIds.length) addPendingDeletes(orphanIds, uid);
         }
@@ -1758,11 +1792,13 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
         }
       } catch (cleanupErr) {
         const remainingOld = excessList.slice(delIdx).filter(id => id && !activeChunkDocIdSet.has(id) && id !== 'prof_' + uid && id !== 'prof_rucache_' + uid);
-        if (remainingOld.length) addPendingDeletes(remainingOld, uid);
-        handleCloudError(cleanupErr, true);
+        const pending = replacement ? KirokuEngine.filterPendingDeletesAgainstActiveItems(remainingOld, packSnapshot, uid) : remainingOld;
+        if (pending.length) addPendingDeletes(pending, uid);
+        if (user?.uid === uid) handleCloudError(cleanupErr, true);
       }
     }
 
+    if (replacement && (user?.uid !== uid || replacement.session !== _cloudSessionToken)) return false;
     const preserveExternalItemsOnReplace = isTransactionalReplace || Boolean(opts.forceAllowOverwrite);
     let hasStillDirty = false;
     const clearDirtyForList = targetList => {
@@ -1815,6 +1851,9 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
     }
     return true;
   } catch (err) {
+    // Не отправляем старую коллекцию повторно и не переходим на поштучную запись
+    // после неподтверждённой замены. Действующую версию определит следующая сверка.
+    if (replacement) throw err;
     const permPlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateChunkPermissionDeniedAction === 'function')
       ? KirokuEngine.evaluateChunkPermissionDeniedAction({
           errorCode: err?.code,
@@ -3727,6 +3766,7 @@ $('emailResetBtn').onclick = async () => {
 };
 
 function resetSessionMemoryState() {
+  window._recentlyDeletedIds = new Set();
   _accountDeletionInProgress = false;
   _explicitEmptyDeleteUids.clear();
   _chunkStorageDenied = false;

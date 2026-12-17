@@ -406,3 +406,321 @@ test('Стиль и цвет доступны в оформлении, сохр�
   const save = read('app_modals.js').match(/\$\('pfSave'\).onclick = [\s\S]*?\n};/)![0];
   assert.doesNotMatch(save,/cardStyle|customColor|pfCardStyle|pfCustomColor/);
 });
+
+// Настоящие обработчики импорта в изолированном контексте. Подменяем только DOM и хранилище.
+async function importHarness() {
+  const {createRequire} = await import('node:module');
+  const KirokuEngine = createRequire(import.meta.url)('../../kiroku_engine.js');
+  const fields: Record<string, any> = {};
+  const elements: any[] = [];
+  function el(tag: string, cls = '', textContent = '') {
+    const node: any = {
+      tag, cls, textContent, style: {}, children: [], classList: { toggle() {}, add() {} },
+      setAttribute() {}, add() {}, append(...args: any[]) { this.children.push(...args); },
+      replaceChildren() { this.children = []; }
+    };
+    elements.push(node);
+    return node;
+  }
+  const get = (id: string) => fields[id] ||= el('div');
+  const data = new Map<string, string>();
+  const db = new Map<string, any>();
+  const messages: string[] = [];
+  const s = vm.createContext({
+    KirokuEngine, document: { documentElement: { dataset: {} } }, user: { uid: 'local_user', isLocal: true },
+    navigator: { onLine: false }, loaded: true, items: [], prof: {}, _cloudSessionToken: 1, _recentlyDeletedIds: new Set(),
+    getUidStorageKey: (key:string) => key + '_local_user',
+    idbVault: { get: async (key: string) => structuredClone(db.get(key)), set: async (k: string, v: any) => db.set(k, structuredClone(v)) },
+    localStorage: { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v), removeItem: (k: string) => data.delete(k) },
+    el, $: get, Option: class {}, toast: (msg: string) => messages.push(msg),
+    triggerJsonDownload() {}, refreshDataModalTimestamps() {}, setDataSyncStatusBox() {},
+    saveLocalItems() {}, flushLocalItemsNow() {}, refresh() {}, hideModalElement() {},
+    profPaint() {}, profCloud() {}, profSaveLocal() {}, hasRu: (v:string) => /[А-я]/.test(v),
+    isValidPosterUrl: (s: string) => !!s, removeEventListener() {},
+    addEventListener(name: string, handler: (event: any) => void) {
+      if (name === 'storage') s.onStorage = handler;
+    },
+  });
+  s.window = s;
+  s.dlgOpen = async (build: () => void, _label: string, _danger: boolean, getValue: () => boolean) => {
+    elements.length = 0;
+    build();
+    s.onPreview?.();
+    return getValue();
+  };
+  const load = (file: string, start: string, end: string) => {
+    const src = read(file);
+    const from = src.indexOf(start), to = src.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    vm.runInContext(src.slice(from, to), s);
+  };
+  load('app_core.js', 'const CATS =', 'const FORMAT_RU');
+  load('app_collection.js', 'let lastId =', 'function getVisibleItems()');
+  load('app.js', 'function getBackupScopeUid()', 'function triggerJsonDownload');
+  load('app.js', 'function currentBackupParams()', 'async function maybeRunWeeklyAutoBackup');
+  load('app.js', 'window.exportData = () =>', 'async function previewShikimoriJson');
+  load('app.js', 'function mergeTwoDuplicateItems', 'function detectCollectionDuplicateGroups');
+  load('app.js', 'function hasExternalCatalogId(', 'function getLinkAttemptsMap');
+  function check(id: string) {
+    const input = elements.find(node => node.id === id);
+    input.checked = true;
+    input.onchange();
+  }
+  const replace = () => elements.find(node => node.className === 'import-mode-switch').children[1].onclick();
+  return {s, get, data, db, messages, check, replace};
+}
+
+const series = { id: 11, title: 'Сериал', tmdb: 'tv/11', category: 'Сериал', status: 'Смотрю/Читаю', watchedEps: 1, eps: 10 };
+const film = { id: 12, title: 'Кино', tmdb: 'movie/12', category: 'Фильм', status: 'В планах' };
+
+test('Отмена загрузки и чужая дата не считаются проверенной копией', async () => {
+  const {s, data} = await importHarness();
+  s.items = [series];
+  data.set('lastBackup', String(Date.now()));
+  data.set('lastBackupCount', '55');
+  let file = '';
+  s.triggerJsonDownload = (json:string) => { file = json; };
+  s.exportData();
+  assert.ok(file);
+  assert.equal(s.getManualBackupMeta().ts, 0);
+  const verify = (content:string) => s.verifyBackupFile({target:{files:[{ text: async () => content }]}});
+  await verify(file.replace('Сериал', 'Другой сериал'));
+  assert.equal(s.getManualBackupMeta().ts, 0);
+  await verify(file);
+  assert.equal(s.getManualBackupMeta().ts, Date.parse(JSON.parse(file).exportedAt));
+  assert.equal(s.getManualBackupMeta('other').ts, 0);
+  assert.equal(data.get('lastBackupCount'), '55');
+});
+
+test('Пустой и частично прочитанный JSON никогда не заменяют коллекцию', async () => {
+  const {s, get, db, replace} = await importHarness();
+  s.items = [series];
+  await s.previewAndExecuteImport([], 'JSON-бэкап', '', true);
+  s.onPreview = replace;
+  for (const bad of [null, {}, {title: ' '}, {...film, deleted:true}, {...film, title:'Повтор номера'}]) {
+    await s.previewJsonBackup({version:4, items:[film, bad]}, '');
+    assert.equal(get('dlgOk').disabled, true);
+    assert.match(get('dlgText').textContent, /Не прочитано — 1/);
+  }
+  assert.equal(s.items[0].id, 11);
+  assert.equal(db.size, 0);
+});
+
+test('До подтверждения обновления совпадений старый прогресс остаётся неизменным', async () => {
+  const {s, get, check, db} = await importHarness();
+  s.items = [series];
+  const raw = { version: 4, items: [{ ...series, status: 'Просмотрено/Прочитано', watchedEps: 10 }] };
+  await s.previewJsonBackup(raw, '');
+  assert.equal(s.items[0].watchedEps, 1);
+  assert.equal(get('dlgOk').disabled, true);
+  s.onPreview = () => check('importUpdateMatches');
+  await s.previewJsonBackup(raw, '');
+  assert.equal(s.items[0].watchedEps, 10);
+  assert.equal(JSON.parse(db.get('weeklyAutoBackups_local_user')[0].json).items[0].watchedEps, 1);
+});
+
+test('Сбой записи, подмена снимка или правка в ходе операции останавливают замену', async () => {
+  for (const reason of ['write', 'corrupt', 'editing', 'logout']) {
+    const {s, db, replace} = await importHarness();
+    s.items = [{ ...series }];
+    s.onPreview = replace;
+    s.idbVault.set = async (key: string, value: any[]) => {
+      if (reason === 'write') return;
+      if (reason === 'corrupt') value[0].json = '{}';
+      if (reason === 'editing') s.items[0].watchedEps = 3;
+      if (reason === 'logout') {
+        s._cloudSessionToken++;
+        s.user = { uid: 'other', isLocal: true };
+        s.items = [{...series, id: 33}];
+      }
+      db.set(key, value);
+    };
+    await s.previewJsonBackup({ version:4, items:[film] }, '');
+    assert.equal(s.items[0].id, reason === 'logout' ? 33 : 11);
+    assert.equal(s.items[0].watchedEps, reason === 'editing' ? 3 : 1);
+    assert.equal(s.items.length, 1);
+  }
+});
+
+test('Восстановление JSON версии 4 и откат из браузера сохраняют прогресс, связи и личные сведения', async () => {
+  const {s, check, db, replace} = await importHarness();
+  const old = [{...series, myNote:'Посмотреть', lists:['Советы']}];
+  s.items = old;
+  s.prof = {name:'Текущий', showMyNotes:true};
+  const items = [{...film, tmdbCollectionId:'123'}, {...film, id:15, title:'Другое название', tmdb:'movie/15', tmdbCollectionId:'123'}];
+  const payload = s.KirokuEngine.buildFullBackupPayload({ items, profile:{name:'Новый', showMyNotes:false} });
+  s.onPreview = () => { replace(); check('importRestoreProfile'); };
+  await s.previewJsonBackup(payload, '');
+  assert.equal(s.items.length, 2);
+  assert.equal(s.KirokuEngine.computeFranchiseStats(s.items).totalFranchises, 1);
+  assert.equal(s.prof.name, 'Новый');
+  assert.equal(s.prof.showMyNotes, false);
+  const oldJson = db.get('weeklyAutoBackups_local_user')[0].json;
+  s._recentlyDeletedIds = new Set(['11', 'local_user_11', '22']);
+  await s.previewJsonBackup(JSON.parse(oldJson), '');
+  assert.equal(s.items[0].myNote, 'Посмотреть');
+  assert.equal(s.items[0].watchedEps, 1);
+  assert.deepEqual([...s.items[0].lists], ['Советы']);
+  assert.equal(s.prof.name, 'Текущий');
+  assert.equal(s.prof.showMyNotes, true);
+  assert.deepEqual([...s._recentlyDeletedIds], ['22']);
+});
+
+test('Старые JSON и пересечение номеров не повреждают профиль и привязку персонажа', async () => {
+  const {s, check} = await importHarness();
+  s.items = [series];
+  s.prof = {name:'Текущий'};
+  await s.previewJsonBackup({ version:1, items:[{...film, category:'Кино'}], profile:{name:'Другое имя'} }, '');
+  assert.equal(s.items[1].category, 'Фильм');
+  assert.equal(s.prof.name, 'Текущий');
+  s.onPreview = () => check('importRestoreProfile');
+  await s.previewJsonBackup({
+    version:3, items:[{...film, id:series.id, title:'Новый фильм', tmdb:'movie/50', franchiseKey:'мой', relatedIds:['ani:1']}],
+    profile:{name:'Новый', favChars:[{name:'Персонаж', sourceId:String(series.id)}]}
+  }, '');
+  assert.equal(s.items.length, 3);
+  assert.notEqual(s.items[2].id, series.id);
+  assert.equal(s.prof.favChars[0].sourceId, String(s.items[2].id));
+  assert.equal(s.items[2].franchiseKey, 'мой');
+  assert.equal(s.items[2].relatedIds[0], 'ani:1');
+});
+
+test('JSON только с профилем нельзя использовать для очистки списка', async () => {
+  const {s, check, get, db} = await importHarness();
+  const raw = { version: 4, profile: {name: 'Из снимка'}, items: [] };
+  s.prof = {name:'Текущий'};
+  s.items = [series];
+  await s.previewJsonBackup(raw, '');
+  assert.equal(s.prof.name, 'Текущий');
+  assert.equal(get('dlgOk').disabled, true);
+  s.onPreview = () => check('importRestoreProfile');
+  await s.previewJsonBackup(raw, '');
+  assert.equal(s.prof.name, 'Из снимка');
+  assert.equal(s.items[0].id, 11);
+  assert.equal(JSON.parse(db.get('weeklyAutoBackups_local_user')[0].json).profile.name, 'Текущий');
+});
+
+test('Незнакомый статус и ошибочный прогресс разрешают только добавление на разбор', async () => {
+  const {s, get, replace} = await importHarness();
+  s.items = [series];
+  s.onPreview = replace;
+  for (const fields of [{status:'Новый статус'}, {category:'Драма'}, {watchedEps:'ошибка'}]) {
+    await s.previewJsonBackup({ version:4, items:[{...film, ...fields}] }, '');
+    assert.equal(get('dlgOk').disabled, true);
+    assert.equal(s.items.length, 1);
+    assert.equal(s.items[0].id, 11);
+  }
+  s.onPreview = null;
+  await s.previewJsonBackup({version:4, items:[{...film,status:'Неизвестно'}]}, '');
+  assert.equal(s.items[1].needsReview, true);
+});
+
+test('Копию одного профиля можно проверить, но для новой коллекции нужна отдельная копия', async () => {
+  const {s} = await importHarness();
+  s.prof = {name:'Имя без коллекции'};
+  let file = '';
+  s.triggerJsonDownload = (json:string) => { file = json; };
+  s.exportData();
+  await s.verifyBackupFile({target:{files:[{ text: async () => file }]}});
+  assert.equal(s.getManualBackupMeta().countRaw, '0');
+  s.items = [series];
+  assert.equal(s.getManualBackupMeta().ts, 0);
+});
+
+// Моделируем транзакции хранилища. Запрос может не пройти как на записи списка,
+// так и на записи даты. Обработчики сохранения и повторной загрузки берём с сайта.
+async function storageHarness() {
+  const harness = await importHarness();
+  const {s, db} = harness;
+  const fail = { idbKey: '', ls: false };
+  const transaction = () => {
+    const changes = new Map<string, unknown>();
+    let aborted = false;
+    const tx: any = {
+      abort() { aborted = true; },
+      objectStore: () => ({
+        get: (key:string) => ({result: structuredClone(db.get(key))}),
+        put(value:unknown, key:string) {
+          if (key === fail.idbKey) throw new Error('QuotaExceededError');
+          changes.set(key, structuredClone(value));
+        }
+      })
+    };
+    queueMicrotask(() => {
+      if (aborted) return tx.onabort?.();
+      changes.forEach((value,k) => db.set(k, value));
+      tx.oncomplete();
+    });
+    return tx;
+  };
+  s.indexedDB = {open: () => {
+    const req: any = { result:{transaction} };
+    queueMicrotask(() => req.onsuccess());
+    return req;
+  }};
+  const set = s.localStorage.setItem;
+  s.localStorage.setItem = (key:string, value:string) => {
+    if (fail.ls) throw new Error('QuotaExceededError');
+    set(key, value);
+  };
+  s.clearTimeout = clearTimeout;
+  const core = read('app_core.js');
+  const storage = vm.runInContext(core.slice(core.indexOf('const isBase64DataUrl ='), core.indexOf('let _profLocalTimer =')) +
+    '\n({flush:flushLocalItemsNow, read:loadLocalItemsAsync, pending:hasPendingLocalItemsSave})', s);
+  s.items = [{...series}];
+  assert.equal(await storage.flush(), true);
+  return {...harness, storage, fail};
+}
+
+test('Список и дата записываются вместе. Отказ одного хранилища не возвращает старую коллекцию', async () => {
+  for (const idbKey of ['items_local_user', 'items_local_user_meta', '']) {
+    const {s, fail, db, storage} = await storageHarness();
+    const oldDate = db.get('items_local_user_meta').updatedAt;
+    fail.idbKey = idbKey;
+    fail.ls = !idbKey;
+    s.items = [{...film}];
+    assert.equal(await storage.flush(), true);
+    assert.equal(storage.pending(), false);
+    assert.equal((await storage.read())[0].id, film.id);
+    if (idbKey) {
+      assert.equal(db.get('items_local_user')[0].id, series.id);
+      assert.equal(db.get('items_local_user_meta').updatedAt, oldDate);
+    }
+  }
+});
+
+test('При нехватке места импорт предлагает скачать JSON, сохраняет снимок и допускает повторную запись', async () => {
+  const {s, fail, storage, replace, db, messages} = await storageHarness();
+  fail.idbKey = 'items_local_user';
+  fail.ls = true;
+  s.onPreview = replace;
+  await s.previewJsonBackup({ version:4, items:[film] }, '');
+  assert.equal(storage.pending(), true);
+  assert.match(messages.at(-1)!, /До закрытия вкладки скачай JSON/);
+  assert.equal(JSON.parse(db.get('weeklyAutoBackups_local_user')[0].json).items[0].id, series.id);
+  assert.equal(s.items[0].id, film.id);
+  fail.ls = false;
+  fail.idbKey = '';
+  assert.equal(await storage.flush(), true);
+  assert.equal(storage.pending(), false);
+  assert.equal((await storage.read())[0].id, film.id);
+});
+
+test('Изменения соседней вкладки до открытия файла и во время подтверждения останавливают импорт', async () => {
+  for (const before of [true, false]) {
+    const {s, db, messages, replace} = await importHarness();
+    s.items = [series];
+    const change = () => s.onStorage({key:'items_local_user'});
+    if (before) change();
+    s.onPreview = () => { replace(); if (!before) change(); };
+    await s.previewJsonBackup({ version:4, items:[film] }, '');
+    assert.equal(s.items[0].id, series.id);
+    assert.equal(db.size, 0);
+    assert.match(messages.at(-1)!, /обнови страницу/i);
+    s._cloudSessionToken++;
+    s.onStorage({key:'items_other'});
+    s.onPreview = replace;
+    await s.previewJsonBackup({ version:4, items:[film] }, '');
+    assert.equal(s.items[0].id, film.id);
+  }
+});

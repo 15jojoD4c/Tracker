@@ -328,6 +328,16 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       emitSnapshotForDoc(docRef.id, false);
     },
 
+    // Повторяем чтение профиля внутри транзакции перед сменой указателя на новую коллекцию.
+    runTransaction: async (_db: any, execute: (tx: any) => Promise<void>) => {
+      const writes: Array<() => Promise<void>> = [];
+      await execute({
+        get: (ref: any) => firestoreApi.getDocFromServer(ref),
+        delete: (ref: any) => writes.push(() => firestoreApi.deleteDoc(ref)),
+        set: (ref: any, data: any, options: any) => writes.push(() => firestoreApi.setDoc(ref, data, options)),
+      });
+      for (const write of writes) await write();
+    },
     writeBatch: (_db: any) => {
       const ops: Array<{ type: 'set' | 'delete'; id: string; data?: Record<string, any>; merge?: boolean }> = [];
       return {
@@ -814,6 +824,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
     activateCloudUserSession,
     syncItemsFromCloud,
     saveCollectionChunksToCloud,
+    runSerializedChunkWrite,
     loadCollectionChunksFromCloud,
     flushPendingCloudChanges,
     reconcileAndFlushCloudOnResume,
@@ -1965,3 +1976,92 @@ test('Startup keeps the previous account hidden until authentication resolves', 
     h.dispose();
   }
 });
+
+for (const fault of [
+  'empty', 'stale-preview', 'newer-server', 'stale-cache', 'different-count', 'incomplete-chunks',
+  'pending-delete', 'account-changed', 'changed-before-switch', 'server-read-failed'
+]) {
+  test('Импорт с заменой сохраняет исходную коллекцию при сбое — ' + fault, async () => {
+    const uid = 'import_guard';
+    const old = [{ id: 21, title: 'Исходная запись', category: 'Фильм', status: 'В планах', updatedAt: 100 }];
+    const server = createSharedServer(packServerChunksForMock(uid, old));
+    const h = createCloudTestHarness({ server, uid });
+    try {
+      await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+      const oldProfile = h.getServerDoc('prof_' + uid)!;
+      const newProfile = { ...oldProfile, colRev: 2000, colChunkWriter: 'phone' };
+      const offset = h.state.writeLog.length;
+      const target = fault === 'empty' ? [] : [{ ...old[0], id: 22, title: 'Из файла' }];
+      if (fault === 'newer-server') h.setServerDoc('prof_' + uid, newProfile, false);
+      if (fault === 'stale-cache') h.faults.forceFromCacheReads = true;
+      if (fault === 'different-count') h.setServerDoc('prof_' + uid, { ...oldProfile, colCount: 2 }, false);
+      if (fault === 'incomplete-chunks') h.setServerDoc('prof_col_' + uid + '_0', null, false);
+      if (fault === 'pending-delete') h.api.addPendingDeletes(['42'], uid);
+      if (fault === 'account-changed') h.sandbox.auth = { currentUser: { uid: 'other' } };
+      if (fault === 'server-read-failed') h.faults.failQueryCode = 'unavailable';
+      if (fault === 'changed-before-switch') {
+        const run = h.sandbox.runTransaction;
+        h.sandbox.runTransaction = (...args: any[]) => {
+          h.setServerDoc('prof_' + uid, newProfile, false);
+          return run(...args);
+        };
+      }
+      await assert.rejects(() => h.api.runSerializedChunkWrite(uid, target, {
+        transactionalChunkReplace: true, throwOnError: true,
+        expectedRevision: fault === 'stale-preview' ? 999 : 1000, expectedCount: 1, sameCollection: () => true
+      }), (err: any) => err.code === (fault === 'server-read-failed' ? 'unavailable' : 'import-conflict'));
+      const writes = h.state.writeLog.slice(offset);
+      if (fault !== 'changed-before-switch') assert.equal(writes.length, 0);
+      else {
+        const staged = writes.find(op => op.id.startsWith('prof_col_' + uid + '_r'));
+        assert.ok(staged);
+        assert.equal(h.getServerDoc(staged.id), undefined);
+        assert.ok(h.getServerDoc('prof_col_' + uid + '_0'));
+        assert.ok(writes.every(op => op.id === staged.id));
+      }
+      assert.equal(h.getServerDoc('prof_' + uid)?.colRev,
+        fault === 'newer-server' || fault === 'changed-before-switch' ? 2000 : 1000);
+      assert.equal(h.api.getState().items[0].id, 21);
+      assert.equal(h.api.getState().pendingCounts.dirtyChunks, false);
+      assert.deepEqual([...h.api.getPendingDeletes(uid)], fault === 'pending-delete' ? ['42'] : []);
+    } finally { h.dispose(); }
+  });
+}
+
+test('Смена пользователя очищает только временные метки удаления предыдущей сессии', async () => {
+  const h = createCloudTestHarness({ uid: 'old_profile' });
+  try {
+    h.sandbox._recentlyDeletedIds.add('11');
+    h.api.addPendingDeletes(['old_profile_11'], 'old_profile');
+    await h.api.performAccountLogoutCleanup({ wipeLocal: false, targetUid: 'old_profile' });
+    assert.equal(h.sandbox._recentlyDeletedIds.size, 0);
+    assert.deepEqual([...h.api.getPendingDeletes('old_profile')], ['old_profile_11']);
+  } finally { h.dispose(); }
+});
+
+for (const fault of ['lost-reply', 'different-draft']) {
+  test('Очистка отменённой замены не удаляет активную версию или чужую попытку — ' + fault, async () => {
+    const uid = 'cleanup_guard';
+    const old = [{ id: 21, title: 'Исходник', category: 'Фильм', status: 'В планах' }];
+    const h = createCloudTestHarness({ server: createSharedServer(packServerChunksForMock(uid, old)), uid });
+    try {
+      await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+      const run = h.sandbox.runTransaction;
+      let draftId = '';
+      h.sandbox.runTransaction = async (...args: any[]) => {
+        if (draftId) return run(...args);
+        draftId = [...h.server.serverDocs.keys()].find(id => id.startsWith('prof_col_' + uid + '_r'))!;
+        if (fault === 'lost-reply') await run(...args);
+        else h.setServerDoc(draftId, { ...h.getServerDoc(draftId), importAttempt: 'other' }, false);
+        throw makeFirestoreErr('unavailable');
+      };
+      await assert.rejects(() => h.api.runSerializedChunkWrite(uid, [{ ...old[0], id: 22 }], {
+        transactionalChunkReplace: true, throwOnError: true, expectedRevision: 1000, expectedCount: 1
+      }));
+      assert.ok(h.getServerDoc(draftId));
+      if (fault === 'lost-reply') assert.equal(h.getServerDoc('prof_' + uid)?.colChunkPrefix + '0', draftId);
+      else assert.equal(h.getServerDoc(draftId)?.importAttempt, 'other');
+      assert.deepEqual([...h.api.getPendingDeletes(uid)], []);
+    } finally { h.dispose(); }
+  });
+}

@@ -1110,31 +1110,45 @@ const idbVault = (() => {
     return dbProm;
   };
   return {
-    async get(key) {
+    async get(key, withMeta = false) {
       try {
         const d = await open();
         if (!d) return null;
         return await new Promise((res, rej) => {
           const tx = d.transaction('kv', 'readonly');
-          const r = tx.objectStore('kv').get(key);
-          r.onsuccess = () => res(r.result);
-          r.onerror = () => rej(r.error);
+          const store = tx.objectStore('kv');
+          const r = store.get(key);
+          const meta = withMeta ? store.get(key + '_meta') : null;
+          tx.oncomplete = () => res(meta ? { items: r.result, meta: meta.result } : r.result);
+          tx.onabort = () => rej(tx.error);
+          tx.onerror = () => rej(tx.error);
         });
       } catch (e) { return null; }
     },
-    async set(key, val) {
+    /** @param {{ count: number, updatedAt: number, paired: boolean } | null} [meta] */
+    async set(key, val, meta = null) {
       try {
         const d = await open();
-        if (!d) return;
+        if (!d) return false;
         await new Promise((res, rej) => {
           const tx = d.transaction('kv', 'readwrite');
-          tx.objectStore('kv').put(val, key);
           tx.oncomplete = () => res(true);
           tx.onerror = () => rej(tx.error);
           tx.onabort = () => rej(tx.error || new Error('IDB transaction aborted'));
+          // Запись и её дата должны либо сохраниться вместе, либо вместе откатиться.
+          const store = tx.objectStore('kv');
+          try {
+            store.put(val, key);
+            if (meta) store.put(meta, key + '_meta');
+          } catch (e) {
+            try { tx.abort(); } catch (_) {}
+            rej(e);
+          }
         });
+        return true;
       } catch (e) {
         warnIdbWriteError(e);
+        return false;
       }
     },
     async del(key) {
@@ -1200,6 +1214,7 @@ const prepareProfForLocal = pObj => {
 
 let _saveLocalItemsTimer = /** @type {ReturnType<typeof setTimeout> | number} */ (0);
 let _localItemsDirty = false;
+let _lastLocalItemsWrite = 0;
 let _pendingLocalSaveSafetyShrink = false;
 const hasPendingLocalItemsSave = () => Boolean(_localItemsDirty || _saveLocalItemsTimer);
 const LOCAL_STORAGE_FULL_POSTERS_MAX_CHARS = 1200000;
@@ -1231,8 +1246,10 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
   const idbItems = items.map(it => (it && typeof it === 'object') ? { ...it } : it);
   const slimItems = items.map(stripItemBase64ForLocal);
   const safetyKey = getUidStorageKey('safetyBackup');
-  const nowTs = Date.now();
-  const metaPayload = { count: slimItems.length, updatedAt: nowTs };
+  const owner = user;
+  const local = Boolean(owner?.isLocal);
+  const nowTs = _lastLocalItemsWrite = Math.max(Date.now(), _lastLocalItemsWrite + 1);
+  const metaPayload = { count: slimItems.length, updatedAt: nowTs, paired: true };
 
   if (!forceEmpty && slimItems.length === 0) {
     const existingLocal = loadLocalItems();
@@ -1240,30 +1257,36 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
     try { metaCnt = Number(JSON.parse(localStorage.getItem(uidKey + '_meta') || '{}').count || 0); } catch (e) {}
     if (existingLocal.length > 0 || metaCnt > 0) return;
     // Дополнительно проверяем IndexedDB перед записью пустого массива, чтобы не затереть коллекцию при сбое localStorage
-    idbVault.get(uidKey).then(existingIdb => {
-      if (Array.isArray(existingIdb) && existingIdb.length > 0) return;
-      idbVault.set(uidKey, []);
-      idbVault.set(uidKey + '_meta', metaPayload);
-      if (user && user.isLocal) {
-        idbVault.set('localItems', []);
-        idbVault.set('localItems_meta', metaPayload);
-      }
+    return idbVault.get(uidKey).then(existingIdb => {
+      if (existingIdb === null || (Array.isArray(existingIdb) && existingIdb.length > 0) ||
+          owner !== user || items.length || nowTs !== _lastLocalItemsWrite) return false;
+      if (local) idbVault.set('localItems', [], metaPayload);
+      return idbVault.set(uidKey, [], metaPayload);
     });
-    return;
   }
 
   // Сначала синхронно обновляем localStorage + timestamp (успевает сохраниться даже при мгновенном закрытии вкладки)
   // Если полная коллекция вместе с загруженными обложками укладывается в безопасный бюджет (~2.4 МБ), пишем её целиком; иначе мягко откатываемся к slimItems с пометками _posterInIdb
-  const writeLsPayload = payloadStr => {
+  let fullLocalCopy = false;
+  const writeLsPayload = (payloadStr, full = false) => {
     localStorage.setItem(uidKey, payloadStr);
-    if (user && user.isLocal) localStorage.setItem('localItems', payloadStr);
+    const meta = JSON.stringify(metaPayload);
+    localStorage.setItem(uidKey + '_meta', meta);
+    fullLocalCopy = full || (slimItems.every((it, i) => it === items[i]) &&
+      (slimItems.length <= 1500 || !slimItems.some(it => it.description?.length > 120)));
+    if (local) {
+      try {
+        localStorage.setItem('localItems', payloadStr);
+        localStorage.setItem('localItems_meta', meta);
+      } catch (e) {} // Нехватка места для старого ключа не отменяет запись в основной.
+    }
   };
   try {
     if (idbItems.length <= 1500) {
       const fullJson = JSON.stringify(idbItems);
       if (fullJson.length <= LOCAL_STORAGE_FULL_POSTERS_MAX_CHARS) {
         try {
-          writeLsPayload(fullJson);
+          writeLsPayload(fullJson, true);
         } catch (quotaErr) {
           writeLsPayload(JSON.stringify(slimItems));
         }
@@ -1275,23 +1298,17 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
       const compactItems = slimItems.map(x => ({ ...x, description: (x.description || '').slice(0, 120) }));
       writeLsPayload(JSON.stringify(compactItems));
     }
-    localStorage.setItem(uidKey + '_meta', JSON.stringify(metaPayload));
-    if (user && user.isLocal) localStorage.setItem('localItems_meta', JSON.stringify(metaPayload));
   } catch (e) {
     try {
       localStorage.removeItem('ruCache');
       localStorage.removeItem(safetyKey);
       writeLsPayload(JSON.stringify(slimItems));
-      localStorage.setItem(uidKey + '_meta', JSON.stringify(metaPayload));
-      if (user && user.isLocal) localStorage.setItem('localItems_meta', JSON.stringify(metaPayload));
     } catch (e2) {}
   }
 
   // IndexedDB — основное хранилище без лимита 5 МБ: сохраняем полные тайтлы ВМЕСТЕ со своими загруженными base64-постерами
-  idbVault.set(uidKey, idbItems).then(() => idbVault.set(uidKey + '_meta', metaPayload));
-  if (user && user.isLocal) {
-    idbVault.set('localItems', idbItems).then(() => idbVault.set('localItems_meta', metaPayload));
-  }
+  const writing = idbVault.set(uidKey, idbItems, metaPayload);
+  if (local) idbVault.set('localItems', idbItems, metaPayload);
 
   if (slimItems.length > 0) {
     idbVault.get(safetyKey).then(prevSafety => {
@@ -1311,6 +1328,14 @@ const flushLocalItemsNow = (optsOrForceEmpty = false) => {
   if (typeof window.scheduleWeeklyBackupCheck === 'function') {
     window.scheduleWeeklyBackupCheck(1400);
   }
+  return writing.then(saved => {
+    if (saved || fullLocalCopy) return true;
+    if (owner === user && nowTs === _lastLocalItemsWrite && loaded) {
+      _localItemsDirty = true;
+      if (allowSafetyShrink) _pendingLocalSaveSafetyShrink = true;
+    }
+    return false;
+  });
 };
 
 /** @param {boolean | { forceEmpty?: boolean, allowSafetyShrink?: boolean }=} optsOrForceEmpty */
@@ -1370,16 +1395,11 @@ const loadLocalItemsAsync = async (forUid = '') => {
   let idbItems = /** @type {any[] | null} */ (null);
   let idbMeta = /** @type {any} */ (null);
   try {
-    const primaryIdb = await idbVault.get(uidKey);
-    if (Array.isArray(primaryIdb)) {
-      idbItems = primaryIdb;
-      idbMeta = await idbVault.get(uidKey + '_meta');
-    } else if (eff === 'local_user') {
-      const legacyIdb = await idbVault.get('localItems');
-      if (Array.isArray(legacyIdb)) {
-        idbItems = legacyIdb;
-        idbMeta = await idbVault.get('localItems_meta');
-      }
+    let copy = await idbVault.get(uidKey, true);
+    if (!Array.isArray(copy?.items) && eff === 'local_user') copy = await idbVault.get('localItems', true);
+    if (Array.isArray(copy?.items)) {
+      idbItems = copy.items;
+      idbMeta = copy.meta;
     }
   } catch (e) {}
 
@@ -1389,6 +1409,7 @@ const loadLocalItemsAsync = async (forUid = '') => {
         idbUpdatedAt: Number(idbMeta?.updatedAt || 0),
         lsItems,
         lsUpdatedAt: Number(lsMeta?.updatedAt || 0),
+        lsPaired: lsMeta?.paired === true,
         lsMetaCount: lsMeta && lsMeta.count !== undefined ? Number(lsMeta.count) : null
       })
     : { items: Array.isArray(idbItems) && (!Array.isArray(lsItems) || idbItems.length >= lsItems.length) ? idbItems : (lsItems || []) };
@@ -1410,7 +1431,7 @@ const profSaveLocal = (immediate = false) => {
     _lastLocalSavedProfJson = cacheSig;
 
     const idbData = prepareProfForIDB(prof);
-    idbVault.set('prof_' + uid, idbData);
+    const writing = idbVault.set('prof_' + uid, idbData);
     if (uid === 'local_user') idbVault.set('prof', idbData);
     try {
       localStorage.setItem('prof_' + uid, json);
@@ -1418,10 +1439,11 @@ const profSaveLocal = (immediate = false) => {
     } catch (e) {
       try { localStorage.removeItem('ruCache'); } catch (e2) {}
     }
+    return writing;
   };
   if (immediate) {
     clearTimeout(_profLocalTimer);
-    run();
+    return run();
   } else {
     clearTimeout(_profLocalTimer);
     _profLocalTimer = setTimeout(run, 350);

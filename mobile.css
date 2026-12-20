@@ -2249,3 +2249,9 @@ html[data-grid-size=sm] #itemsGrid:not(.list) .card-ep-count { min-width:0;overf
 #themeModal #accSw button { width:clamp(34px,9vw,38px);height:clamp(34px,9vw,38px) }
 #themeModal .mb .btn { font-size:13px;padding:8px 10px }
 #dataModal .mc .btn { font-size:13px;padding:10px }
+
+#reviewItemsBox .u-res-row{flex-wrap:wrap;gap:8px}
+#reviewItemsBox .u-res-row>div{flex-basis:calc(100% - 96px)!important}
+#reviewItemsBox .u-res-row button{flex:1 1 auto}
+#reviewItemsBox :is(button,select){min-height:44px}
+#reviewItemsBox .review-actions>*{flex:1 1 auto}

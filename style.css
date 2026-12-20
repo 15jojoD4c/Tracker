@@ -3109,6 +3109,15 @@ html[data-theme=white] .backup-reminder-banner.is-info .backup-reminder-title {
 }
 .import-preview-list > * + * { margin-top: 6px; border-top: 1px solid var(--bd); padding-top: 6px }
 .import-preview-list .meta { margin: 0 }
+.import-options:empty { display: none }
+.import-options .row { justify-content: space-between; font-size: 14px }
+.import-source { width: 100%; min-width: 0 }
+.import-source, .import-options select, .import-decision select { min-height: 44px; font-size: 14px }
+.import-decision { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px }
+.import-decision label { font-weight: 600 }
+.import-decision select { width: 100%; text-overflow: ellipsis }
+.import-preview-list .row { flex-wrap: wrap }
+.import-preview-list .row > * { white-space: normal }
 .import-preview-list b { min-width: 0; overflow-wrap: anywhere }
 .import-mode-switch {
   display: grid;
@@ -3922,7 +3931,7 @@ html[data-theme] .modal .mc .btn-s:not(.on,:hover,:disabled,.active) { backgroun
 #migrateLocalBtn[hidden] { display:none!important }
 #dlgBody .migration-choice { width:100%; min-width:0; max-width:100%; min-height:44px }
 #dlgModal .mc:has(.migration-choice) > * { min-width:0; flex-shrink:0 }
-body:has(#dlgModal[style*="display: flex"] :is(.note-choices,.collection-note-text,.migration-choice)) #toasts { z-index: 1499 }
+body:has(#dlgModal[style*="display: flex"] :is(.note-choices,.collection-note-text,.migration-choice,.import-preview-list,.import-source)) #toasts { z-index: 1499 }
 #dataModal #quickSnapshotBtn,#dataModal .mc #manualCloudSyncBtn.btn { background:var(--tint)!important;color:var(--link);border:1px solid var(--bd) }
 #dataModal :is(#quickSnapshotBtn,#manualCloudSyncBtn):hover { border-color:var(--ac) }
 #dataModal .data-backup-btns-row { align-items:stretch }

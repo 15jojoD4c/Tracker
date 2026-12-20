@@ -2923,3 +2923,46 @@ test('Старое поштучное хранилище не отправляе
     assert.equal(a.getServerDoc(uid + '_1')?.myNote, 'Локальная');
   } finally { dispose(); }
 });
+
+test('После повторного импорта тот же номер не удаляется при сверке и следующем входе', async () => {
+  const {a, uid, dispose} = await startPair([syncTitle(1), syncTitle(2)]);
+  try {
+    const doc = uid + '_2';
+    a.setServerDoc(doc, {...syncTitle(2), userId:uid}, false);
+    a.faults.failWritePredicate = ops => ops.some(op => op.type === 'delete' && op.id === doc) ? 'unavailable' : '';
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+    assert.ok(a.api.getPendingDeletes(uid).includes(doc));
+    const restored = syncTitle(2, {myNote:'Из JSON', updatedAt:Date.now()});
+    a.sandbox._recentlyDeletedIds.add('2');
+    a.sandbox.clearRestoredItemDeletes([restored], 'другой-профиль');
+    assert.ok(a.api.getPendingDeletes(uid).includes(doc));
+    a.sandbox.clearRestoredItemDeletes([restored], uid);
+    assert.ok(!a.sandbox._recentlyDeletedIds.has('2'));
+    assert.ok(!a.api.getPendingDeletes(uid).includes(doc));
+    a.faults.failWritePredicate = null;
+    a.sandbox.items.push(restored);
+    assert.ok((await a.sandbox.batchSaveItems([restored])).synced);
+    await a.api.forceCloudSyncNow(false);
+    const fresh = createCloudTestHarness({server:a.server, uid, storage:a.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      await fresh.api.forceCloudSyncNow(true);
+      assert.equal(fresh.sandbox.items.find((it:any) => it.id === 2)?.myNote, 'Из JSON');
+      assert.equal(activeCollection(fresh, uid).find(it => it.id === 2)?.myNote, 'Из JSON');
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('Перенос из локального режима сохраняет спорную запись отдельно от двух одноимённых в облаке', async () => {
+  const versions = [1984,2021].map((year,i) => syncTitle(i+1, {title:'Дюна', year, category:'Фильм', rating:''}));
+  const {a, uid, dispose} = await startPair(versions);
+  try {
+    const source = [syncTitle(3,{title:'Дюна',category:'Фильм',rating:'7'})];
+    a.storage.idbMap.set('items_local_user', source);
+    a.sandbox.dlgOpen = async () => 'migrate';
+    a.sandbox.createFastDuplicateIndex = (pool:any[]) => ({add() {}, findAll:() => pool});
+    assert.ok(await a.sandbox.checkMigrateLocalItemsToCloud(true));
+    assert.deepEqual(activeCollection(a, uid).map(it => [it.id,it.rating || '']), [[1,''],[2,''],[3,'7']]);
+    assert.deepEqual(a.storage.idbMap.get('items_local_user'), source);
+  } finally { dispose(); }
+});

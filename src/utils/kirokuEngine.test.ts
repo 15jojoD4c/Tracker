@@ -4205,3 +4205,72 @@ test('Даты из файлов сохраняют местный день, н�
   assert.equal(parse(Date.parse(instant) / 1000), Date.parse(instant));
   assert.equal(format(new Date(2024, 11, 31, 23, 55).getTime()), '2024-12-31');
 });
+
+test('Учитываем разные сезоны и спецвыпуски даже при общем номере, для ремейков сверяем год', () => {
+  const tv = {title:'Пример', category:'Аниме', format:'TV', aniId:15, year:'2022'};
+  for (const fields of [
+    {title:'Пример 2 сезон'}, {title:'Пример', titleEn:'Example Season 2'},
+    {title:'Пример. Часть 2'}, {format:'SPECIAL'}, {format:'OVA'}, {aniId:16}
+  ]) {
+    const other = {...tv, ...fields};
+    assert.deepEqual(KirokuEngine.selectDuplicateCandidates(tv, [other]), []);
+    assert.deepEqual(KirokuEngine.selectDuplicateCandidates(other, [tv]), []);
+  }
+  const old = {...tv, year:'2021', aniId:12};
+  const query = {...tv, aniId:0};
+  assert.deepEqual(KirokuEngine.selectDuplicateCandidates(query, [old]), []);
+  assert.deepEqual(KirokuEngine.selectDuplicateCandidates({...query, year:''}, [old, tv]), [old, tv]);
+  assert.deepEqual(KirokuEngine.selectDuplicateCandidates(tv, [query, tv]), [tv]);
+});
+
+test('Привязка при нескольких совпадениях требует выбора конкретной карточки', () => {
+  const manual = {id:1, title:'Черновик', isManual:true, rating:'8', needsReview:true};
+  const match = {title:'Сериал', category:'Аниме', aniId:4};
+  const a = {...match, id:2}, b = {...match, id:3, rating:'6'};
+  const list = [a,b,manual];
+  const bind = (targetId?: string) => KirokuEngine.planManualItemBindToCatalog(list, manual, match, {targetId, preferIncoming:true});
+  assert.equal(bind().action, 'choose');
+  assert.equal(bind('9').action, 'choose');
+  const result = bind('3');
+  assert.equal(result.action, 'merge');
+  assert.equal(result.targetItem.id, 3);
+  assert.equal(result.targetItem.rating, '8');
+  assert.equal(result.targetItem.needsReview, true);
+  assert.deepEqual(result.removedRawIds.map(Number), [1]);
+  assert.equal(b.rating, '6');
+});
+
+test('При конфликте выбираем оценку, дату и критерии, сохраняя прогресс повтора и ручную очистку томов', () => {
+  const first = {id:1, mal:1, category:'Манга', status:'Просмотрено/Прочитано', watchedEps:120, rating:'8', completedAt:100,
+    criteria:{story:7, art:5}, myNote:'Вариант А', lists:['А'], fav:true, volsCleared:true};
+  const next = {...first, id:2, status:'Пересматриваю', watchedEps:3, rewatchCount:2, volsCleared:false, vols:12,
+    rating:'6', completedAt:200, criteria:{story:6}, myNote:'Вариант', lists:['Б'], fav:false};
+  assert.equal(KirokuEngine.splitDuplicateGroupsByAutoEligibility([[first,next]]).autoGroups.length, 0);
+  assert.deepEqual(KirokuEngine.duplicatePersonalConflicts(first,next), ['оценка','дата','критерии']);
+  for (const incoming of [false,true]) {
+    const result = KirokuEngine.mergeDuplicatePersonalFields(first,next,incoming);
+    assert.equal(result.rating, incoming ? '6':'8');
+    assert.equal(result.completedAt, incoming ? 200:100);
+    assert.deepEqual(result.criteria, {story:incoming ? 6:7, art:5});
+    assert.equal(result.myNote, 'Вариант А\nВариант');
+    assert.equal(result.fav, true);
+    assert.equal(result.vols, 0);
+    assert.equal(result.volsCleared, true);
+    assert.equal(result.watchedEps, 3);
+    assert.equal(result.rewatchCount, 2);
+    assert.equal(result.status, 'Пересматриваю');
+    assert.deepEqual(result.lists, ['А','Б']);
+  }
+});
+
+test('Фоновый поиск различает ремейки с разной полнотой описания и проверяет номера каждой базы', () => {
+  const it = {title:'Знакомое название', titleOrig:'Original Title', category:'Фильм'};
+  const a = {...it, year:'1984', tmdb:'movie/1'};
+  const b = {title:it.title, category:it.category, year:'2021', tmdb:'movie/2'};
+  for (const results of [[a,b],[b,a]]) {
+    assert.equal(KirokuEngine.scoreAndClassifyImportCatalogMatch(it, results).confident, false);
+    assert.equal(KirokuEngine.scoreAndClassifyImportCatalogMatch({...it, year:'2021'}, results).match.tmdb, 'movie/2');
+  }
+  assert.equal(KirokuEngine.catalogIdentityConflict({mal:222,shikiId:1},{mal:1}), true);
+  assert.equal(KirokuEngine.catalogIdentityConflict({mal:222,shikiId:1},{mal:222}), false);
+});

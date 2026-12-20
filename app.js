@@ -673,7 +673,7 @@ async function batchSaveItems(listToSave, opts = {}) {
     try { localStorage.setItem('colChunksDirty_' + uid, '1'); } catch (e) {}
   }
   // Перед сетевым запросом фиксируем очередь, в том числе правки соседней вкладки.
-  const localSaved = Boolean(await flushLocalItemsNow(false));
+  const localSaved = Boolean(await flushLocalItemsNow(opts.allowSafetyShrink ? { allowSafetyShrink: true } : false));
   const deferred = () => {
     if (current()) setSync();
     if (requireCloud) throw Object.assign(new Error('Облако не подтвердило перенос.'), { code: 'sync-pending' });
@@ -909,12 +909,27 @@ function clearRestoredItemDeletes(restored, uid) {
   }
 }
 
+function importRecordLabel(it) {
+  const id = it.tmdb || (it.mal && 'MAL ' + it.mal) || (it.aniId && 'AniList ' + it.aniId) || it.imdbId || it.mdId;
+  return [it.title, it.year || 'год неизвестен', catLabel(it), it.format, id, !id && it.id && '№' + it.id].filter(Boolean).join(' · ');
+}
+
+function personalValuesLabel(it) {
+  return [it.status, it.rating && '★ ' + it.rating, it.watchedEps && 'прогресс ' + it.watchedEps,
+    it.rewatchCount && 'повторов ' + it.rewatchCount, KirokuEngine.formatCollectionDateInput(it.completedAt),
+    ...Object.entries(it.criteria || {}).map(([name, value]) =>
+      ({ story: 'сюжет', art: 'рисовка', music: 'музыка', chars: 'персонажи' }[name] || name) + ' ' + value)].filter(Boolean).join(' · ');
+}
+
 function describeImportUpdate(before, after) {
   if (!before) return 'Дополнить данные';
   const changes = [];
   if (before.status !== after.status) changes.push(before.status + ' → ' + after.status);
   if (Number(before.watchedEps || 0) !== Number(after.watchedEps || 0)) changes.push('прогресс ' + (before.watchedEps || 0) + ' → ' + after.watchedEps);
   if (before.rating !== after.rating && after.rating) changes.push('оценка ' + after.rating);
+  if (before.completedAt !== after.completedAt && after.completedAt) changes.push('дата ' + KirokuEngine.formatCollectionDateInput(after.completedAt));
+  if (before.rewatchCount !== after.rewatchCount && after.rewatchCount) changes.push('повторов ' + after.rewatchCount);
+  if (JSON.stringify(before.criteria || {}) !== JSON.stringify(after.criteria || {})) changes.push('оценки по критериям');
   if (before.myNote !== after.myNote) changes.push('заметка');
   if (!!before.fav !== !!after.fav) changes.push('избранное');
   if (JSON.stringify(before.lists || []) !== JSON.stringify(after.lists || [])) changes.push('подборки');
@@ -978,15 +993,22 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   const session = _cloudSessionToken;
   if (staleLocalSession === session) return toast(staleTabMessage, true);
   const sameSession = () => loaded && uid === getBackupScopeUid() && session === _cloudSessionToken;
-  const total = Math.max(Number(info.total) || 0, rawCandidates?.length || 0);
-  const valid = Array.isArray(rawCandidates) ? rawCandidates.filter(x => x && !x.deleted && typeof x.title === 'string' && x.title.trim()) : [];
-  const invalidNumbers = valid.filter(x => x._invalidNumbers).length;
-  const unsafeFields = info.invalidFields > 0 || invalidNumbers > 0;
-  const skipped = total - valid.length;
+  const table = info.table;
+  let total, valid, invalidNumbers, unsafeFields, skipped;
+  function setSource(rows) {
+    total = Math.max(Number(table?.total ?? info.total) || 0, rows?.length || 0);
+    valid = Array.isArray(rows) ? rows.filter(x => x && !x.deleted && typeof x.title === 'string' && x.title.trim()) : [];
+    invalidNumbers = valid.filter(x => x._invalidNumbers).length;
+    unsafeFields = info.invalidFields > 0 || invalidNumbers > 0 || Boolean(info.incomplete);
+    skipped = total - valid.length;
+  }
+  setSource(rawCandidates);
   const profileOnly = !total && info.backup && profBackup && !replaceAll &&
     Object.keys(KirokuEngine.buildBackupProfilePatch(prof, profBackup, true)).length > 0;
-  if (!valid.length && !profileOnly) return toast('Нет подходящих записей. Проверь файл. Коллекция не изменена.', true);
-  const isBackup = Boolean(info.backup || profBackup || replaceAll || sourceName === 'JSON-бэкап');
+  if (!valid.length && !profileOnly && !table?.hasHeader && !info.online) {
+    return toast('Нет подходящих записей. Проверь файл. Коллекция не изменена.', true);
+  }
+  const isBackup = Boolean(info.cache || info.backup || profBackup || replaceAll || sourceName === 'JSON-бэкап');
   const sameFileWarn = fileFingerprint && getSavedImportMeta()?.fingerprint === fileFingerprint
     ? 'Этот файл уже загружался. Проверь совпадения.\n' : '';
   const preReplaceSnapshot = preparePreOperationJsonSnapshot('import_replace');
@@ -996,7 +1018,9 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   let updateMatches = false;
   let restoreProfile = false;
   let effectiveReplaceAll = Boolean(replaceAll);
+  const choices = new Map(), preferences = new Map();
   const runDiffForMode = isReplace => KirokuEngine.computeImportDiffSummary({
+    choices, preferences,
     rawCandidates: overrideCategory ? valid.map(x => ({
       ...x, category: overrideCategory, subKind: overrideCategory === 'Манга' ? (x.subKind || 'Манга') : ''
     })) : valid,
@@ -1008,7 +1032,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     mergeTwoDuplicateItemsFn: mergeTwoDuplicateItems
   });
   let diff;
-  const canToggleReplaceMode = Boolean(items.length && isBackup && !profileOnly);
+  const canToggleReplaceMode = Boolean(items.length && isBackup && !info.cache && !profileOnly);
   let onNetChangeHandler = null;
   const confirmed = await dlgOpen(() => {
     const body = $('dlgBody');
@@ -1031,11 +1055,17 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       ['Манга', 'Все записи → Манга'],
       ['Ранобэ', 'Все записи → Ранобэ']
     ].forEach(([val, txt]) => catSel.add(new Option(txt, val)));
+    const resetDecisions = () => {
+      choices.clear();
+      preferences.clear();
+      updateCheck.checked = updateMatches = false;
+      paintImportPreviewState();
+    };
+    catSel.id = 'importCategory';
     catSel.value = overrideCategory;
     catSel.onchange = () => {
       overrideCategory = catSel.value;
-      updateCheck.checked = updateMatches = false;
-      paintImportPreviewState();
+      resetDecisions();
     };
     catRow.append(catLbl, catSel);
 
@@ -1061,26 +1091,59 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       paintImportPreviewState();
     };
 
+    const options = el('div', 'import-options');
+    if (table) {
+      const reload = () => {
+        setSource(table.jsonCandidates ? applyTableScale(table.jsonCandidates, table, true) : parseKinopoiskContent(table.text, table));
+        resetDecisions();
+      };
+      if (table.hasHeader != null) {
+        const label = el('label', 'data-auto-backup-opt');
+        const header = el('input');
+        header.id = 'importHasHeader';
+        header.type = 'checkbox';
+        header.checked = table.hasHeader;
+        header.onchange = () => { table.header = header.checked; reload(); };
+        label.append(header, el('span', null, 'Первая строка содержит заголовки'));
+        options.append(label);
+      }
+      const label = el('label', 'row');
+      const scale = el('select');
+      scale.id = 'importRatingScale';
+      scale.add(new Option('Из 10', '10'));
+      scale.add(new Option('Из 5 → из 10', '5'));
+      scale.value = String(table.scale);
+      scale.onchange = () => { table.scale = Number(scale.value); reload(); };
+      label.append(el('span', null, 'Мои оценки'), scale);
+      options.append(label);
+    }
     const listWrap = el('div', 'import-preview-list');
     listWrap.tabIndex = 0;
     let syncModeBtnsFn = null;
+    let showNew = 60, showMatches = 25;
     const paintImportPreviewState = () => {
       diff = runDiffForMode(effectiveReplaceAll);
       const massStatus = effectiveReplaceAll ? getMassReplaceAvailability() : { available: true };
       const massBlocked = effectiveReplaceAll && !massStatus.available;
       const unsafe = effectiveReplaceAll && (skipped > 0 || unsafeFields || !diff.toAdd.length || diff.toAdd.length !== total);
       const changeCount = !effectiveReplaceAll && updateMatches ? diff.enrichedExisting.length : 0;
+      const repeats = diff.duplicates.filter(d => d.batch).length;
       const noChanges = !diff.toAdd.length && !changeCount && !restoreProfile;
       updateRow.style.display = !effectiveReplaceAll && diff.enrichedExisting.length ? 'flex' : 'none';
       updateText.textContent = 'Обновить совпадения (' + diff.enrichedExisting.length + '). Могут измениться статус, прогресс, заметки и оценки.';
       const lines = [
         effectiveReplaceAll ? `⚠ Сейчас в коллекции ${items.length}. После замены останется ${diff.toAdd.length}.` : sameFileWarn,
-        profileOnly ? 'В файле есть только профиль. Текущие записи сохранятся.' : 'Всего записей — ' + total,
-        info.invalidFields ? 'В некоторых записях не распознаны категория, статус или дата. Проверь их перед добавлением.' : '',
+        profileOnly ? 'В файле есть только профиль. Текущие записи сохранятся.' :
+          info.online ? 'Получено — ' + total + '. Распознано — ' + valid.length + '. Не загружено — ' + skipped + '.' : 'Всего записей — ' + total,
+        info.incomplete || '',
+        diff.skippedMatches ? 'Без выбора будут пропущены спорные записи — ' + diff.skippedMatches + '.' : '',
+        diff.decisions.some(d => d.options) ? 'Выбери совпадение ниже. Для изменения коллекции включи «Обновить совпадения».' : '',
+        info.invalidFields ? 'В некоторых записях есть ошибки в полях. Проверь их перед добавлением.' : '',
         invalidNumbers ? `Некорректные числа в записях (${invalidNumbers}) пропущены. Проверь эти записи в разделе «Разобрать».` : '',
-        skipped ? `Не прочитано — ${skipped}. ${(info.rejected || []).slice(0, 3).join(', ')}` : '',
+        skipped && !info.online ? `Не прочитано — ${skipped}. ${(info.rejected || []).slice(0, 3).join(', ')}` : '',
         unsafe ? 'Замена заблокирована. Можно только добавить прочитанные записи.' : '',
-        !effectiveReplaceAll && !profileOnly ? `Добавится — ${diff.toAdd.length}. Обновится — ${changeCount}. Совпадений — ${diff.duplicates.length}.` : '',
+        !effectiveReplaceAll && !profileOnly ? `Добавится — ${diff.toAdd.length}. Обновится — ${changeCount}. Совпадений — ${diff.duplicates.length - repeats}.` : '',
+        repeats ? 'Повторов в файле — ' + repeats + '.' : '',
         diff.reviewList.length ? 'На разбор — ' + diff.reviewList.length : '',
         profBackup?.customLists?.length && !noChanges ? 'Подборки из файла дополнят текущие.' : ''
       ];
@@ -1112,32 +1175,74 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
         if (offerEl) snapshotSlot.append(offerEl);
       }
 
+      const scroll = listWrap.scrollTop;
       listWrap.replaceChildren();
-      if (!diff.toAdd.length && !diff.duplicates.length) {
+      for (const decision of diff.decisions) {
+        const { index, cand, options, conflicts, before, batch, preference, choice } = decision;
+        const row = el('div', 'import-decision');
+        const select = el('select');
+        select.id = (options ? 'importMatch' : 'importValues') + index;
+        const label = el('label', null, '№' + (index + 1) + ' · ' + importRecordLabel(cand) + ' · ' +
+          (options ? 'Выбери совпадение' : 'Различаются значения (' + conflicts.join(', ') + ')'));
+        label.htmlFor = select.id;
+        row.append(label);
+        if (options) {
+          row.append(el('div', 'meta', personalValuesLabel(cand)));
+          select.add(new Option('Пропустить эту запись', ''));
+          for (const option of options) {
+            select.add(new Option((option.key.startsWith('row:') ? 'Из файла · ' : '') + importRecordLabel(option.it), option.key));
+          }
+        } else {
+          row.append(el('div', 'meta', (batch ? 'Первая запись · ' : 'В коллекции · ') + personalValuesLabel(before)),
+            el('div', 'meta', 'Из файла · ' + personalValuesLabel(cand)));
+          select.add(new Option(batch ? 'Оставить значения первой записи' : 'Оставить свои значения', 'keep'));
+          select.add(new Option('Взять значения из этой строки', 'incoming'));
+        }
+        select.add(new Option('Добавить отдельно', 'add'));
+        select.value = options ? choice || '' : preference;
+        select.onchange = () => {
+          if (options) {
+            choices.set(index, select.value);
+            preferences.delete(index);
+          } else preferences.set(index, select.value);
+          paintImportPreviewState();
+          $(select.id)?.focus?.({ preventScroll: true });
+        };
+        row.append(select);
+        listWrap.append(row);
+      }
+      if (!diff.toAdd.length && !diff.duplicates.length && !diff.decisions.length) {
         listWrap.append(el('div', 'meta', 'В файле не найдено подходящих записей.'));
       } else {
-        diff.toAdd.slice(0, 60).forEach(x => {
+        const more = (label, expand) => {
+          const btn = el('button', 'btn btn-s', label);
+          btn.type = 'button';
+          btn.onclick = () => { expand(); paintImportPreviewState(); };
+          listWrap.append(btn);
+        };
+        diff.toAdd.slice(0, showNew).forEach(x => {
           const r = el('div', 'row'); r.style.justifyContent = 'space-between';
           r.append(
-            el('b', null, `＋ ${x.title} (${x.year || '—'}, ${catLabel(x)})`),
+            el('b', null, `＋ ${x.title} (${x.year || '—'}, ${catLabel(x)})` + (x.rating ? " · ★ " + x.rating : "")),
             el('span', x.needsReview ? 'review-badge' : 'chip', x.needsReview ? `📥 На разбор (${x.status})` : x.status)
           );
           listWrap.append(r);
         });
-        if (diff.toAdd.length > 60) listWrap.append(el('div', 'meta', `…и ещё ${diff.toAdd.length - 60} новых записей`));
+        if (diff.toAdd.length > showNew) more('Ещё новые записи · осталось ' + (diff.toAdd.length - showNew), () => { showNew += 100; });
         const changing = new Set(diff.enrichedExisting);
-        diff.duplicates.slice(0, 25).forEach(({ cand, existing }) => {
+        diff.duplicates.slice(0, showMatches).forEach(({ existing, batch }) => {
           const r = el('div', 'import-preview-entry');
           const possible = changing.has(existing);
           const label = possible ? (updateMatches ? 'Изменится' : 'Без изменений') :
-            (originalById.has(String(existing.id)) ? 'Без изменений' : 'Повтор в файле');
-          r.append(el('b', null, `${label} · ${cand.title}`));
+            (batch ? 'Повтор в файле' : 'Без изменений');
+          r.append(el('b', null, `${label} · ${importRecordLabel(existing)}`));
           if (possible) r.append(el('div', 'meta', (updateMatches ? '' : 'При обновлении — ') +
             describeImportUpdate(originalById.get(String(existing.id)), existing)));
           listWrap.append(r);
         });
-        if (diff.duplicates.length > 25) listWrap.append(el('div', 'meta', 'Ещё совпадений — ' + (diff.duplicates.length - 25)));
+        if (diff.duplicates.length > showMatches) more('Показать ещё совпадения · осталось ' + (diff.duplicates.length - showMatches), () => { showMatches += 100; });
       }
+      listWrap.scrollTop = scroll;
     };
 
     if (canToggleReplaceMode) {
@@ -1171,7 +1276,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
 
     body.append(massReplaceBlockSlot, snapshotSlot, updateRow);
     if (profBackup) body.append(profileRow);
-    if (!profileOnly) body.append(catRow, listWrap);
+    if (!profileOnly) body.append(catRow, options, listWrap);
     paintImportPreviewState();
     onNetChangeHandler = () => paintImportPreviewState();
     window.addEventListener('online', onNetChangeHandler);
@@ -1215,7 +1320,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
         ...x, id, _docId: uid + '_' + id,
         importBatchId: batchId, importSource: sourceName
       });
-      if (x._knownStatusFromImport === false || x._invalidNumbers) manualReview.add(id);
+      if (x.needsReview || x._knownStatusFromImport === false || x._invalidNumbers) manualReview.add(id);
       delete cleaned._invalidNumbers;
       delete cleaned._knownStatusFromImport;
       return cleaned;
@@ -1315,6 +1420,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       replaceAll ? `Коллекция заменена. Тайтлов — ${finalAdd.length}.` : profileOnly ? '' : `Добавлено — ${finalAdd.length}. Обновлено — ${updates.length}.`,
       restoreProfile && changeProfile ? 'Профиль восстановлен.' : '',
       reviewList.length ? 'На разбор — ' + reviewList.length + '.' : '',
+      diff.skippedMatches ? 'Пропущено спорных записей — ' + diff.skippedMatches + '.' : '',
       deferred ? 'Данные сохранены локально. Нужна синхронизация.' : ''
     ];
     toast(message.filter(Boolean).join(' '));
@@ -1357,7 +1463,22 @@ async function previewJsonBackup(raw, fp) {
     const isDone = KirokuEngine.hasCompletedItem({ status: resolvedStatus });
     const compTs = isDone ? KirokuEngine.parseCollectionDate(x.completedAt) : 0;
     const badDate = isDone && x.completedAt && x.completedAt !== '0' && !compTs;
-    const needsCheck = unknownCategory || !knownStatus || badDate;
+    const badId = ['id', 'mal', 'aniId', 'shikiId'].some(key => {
+      const value = x[key];
+      return value != null && value !== '' && (!['number', 'string'].includes(typeof value) ||
+        !Number.isSafeInteger(Number(value)) || Number(value) < 0);
+    });
+    const badCriteria = x.criteria != null && (typeof x.criteria !== 'object' || Array.isArray(x.criteria) ||
+      Object.values(x.criteria).some(n => !Number.isInteger(Number(n)) || Number(n) < 1 || Number(n) > 10));
+    const badText = ['titleEn', 'titleOrig', 'myNote', 'poster', 'romaji', 'alt'].some(k => x[k] != null && typeof x[k] !== 'string');
+    const badLists = ['tags', 'lists'].some(k => x[k] != null && (!Array.isArray(x[k]) || x[k].some(v => typeof v !== 'string')));
+    const badFlags = ['fav', 'pin', 'needsReview', 'skipAutoMatch', 'isManual', 'volsCleared']
+      .some(key => x[key] != null && ![true, false, 0, 1].includes(x[key]));
+    if (badText || badLists || badFlags || badId) {
+      rejected.push('#' + (index + 1) + ' — проверь номер, текст, списки и отметки');
+      return null;
+    }
+    const needsCheck = unknownCategory || !knownStatus || badDate || badCriteria;
     if (needsCheck) invalidFields++;
     const catVal = x.category === 'Кино' ? 'Фильм' : x.category === 'Мультфильм' ? 'Мультфильм' : (x.category === 'Манхва' || x.category === 'Маньхуа' || x.category === 'Додзинси') ? 'Манга' : CATS.includes(x.category) ? x.category : 'Фильм';
     const subK = x.category === 'Манхва' ? 'Манхва' : x.category === 'Маньхуа' ? 'Маньхуа' : x.category === 'Додзинси' ? 'Додзинси' : (x.subKind || (MANGA_SUBKINDS.includes(x.kind) ? x.kind : (catVal === 'Манга' ? 'Манга' : '')));
@@ -1385,7 +1506,7 @@ async function previewJsonBackup(raw, fp) {
       tags: Array.isArray(x.tags) ? x.tags.filter(t => typeof t === 'string') : [], lists: Array.isArray(x.lists) ? x.lists.filter(t => typeof t === 'string') : [], recBy: x.recBy || '',
       pin: !!x.pin, archived: false, skipAutoMatch: !!x.skipAutoMatch, isManual: !!x.isManual,
       eps: x.eps ?? 0, watchedEps: x.watchedEps ?? 0, vols: x.vols ?? 0,
-      ...(x.volsCleared === true && !Number(x.vols) ? { volsCleared: true } : {}),
+      ...(x.volsCleared && !Number(x.vols) ? { volsCleared: true } : {}),
       format: x.format || '', aniId: +x.aniId || 0, mal: +x.mal || 0, shikiId: +x.shikiId || 0,
       franchiseKey: typeof x.franchiseKey === 'string' ? x.franchiseKey : '',
       tmdbCollectionId: typeof x.tmdbCollectionId === 'string' || typeof x.tmdbCollectionId === 'number' ? String(x.tmdbCollectionId) : '',
@@ -1398,7 +1519,7 @@ async function previewJsonBackup(raw, fp) {
       originCountry: Array.isArray(x.originCountry) ? x.originCountry : undefined,
       isTmdbAnime: !!x.isTmdbAnime, isAnimatedSeries: !!x.isAnimatedSeries,
       addedAt: Number(x.addedAt) || 0, updatedAt: Number(x.updatedAt) || 0, lastActionAt: Number(x.lastActionAt) || 0,
-      myNote: x.myNote || '', criteria: x.criteria || null
+      myNote: x.myNote || '', criteria: badCriteria ? null : x.criteria || null
     });
   }).filter(Boolean);
 
@@ -1416,14 +1537,15 @@ async function previewShikimoriJson(jsonArr, fp) {
     const title = typeof name === 'string' ? name.trim() : '';
     if (!title) return null;
     const catType = entry.target_type === 'Manga' ? 'Манга' : 'Аниме';
-    const malId = Number(entry.target_id || entry.mal_id) || 0;
+    const shikiId = Number(entry.target_id) || 0;
+    const malId = Number(entry.mal_id || entry.malId) || shikiId;
     const knownSt = ST_SH[entry.status] || '';
     const status = knownSt || 'В планах';
     const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
     const compTs = isDone ? KirokuEngine.parseCollectionDate(entry.completed_at || entry.finished_at) : 0;
     const progress = catType === 'Манга' ? entry.chapters ?? entry.episodes : entry.episodes ?? entry.chapters;
     return prepareImportItem({
-      mal: malId, title, titleEn: title, category: catType, subKind: catType === 'Манга' ? 'Манга' : '',
+      mal: malId, shikiId, title, titleEn: title, category: catType, subKind: catType === 'Манга' ? 'Манга' : '',
       status,
       needsReview: Boolean(!knownSt || !malId), _knownStatusFromImport: Boolean(knownSt),
       rating: entry.score ? String(entry.score) : '',
@@ -1519,17 +1641,15 @@ function parseKinopoiskDate(str) {
   return KirokuEngine.parseCollectionDate(str);
 }
 
-function normalizeAnixartBatchRatings(candidates) {
-  const rated = (candidates || []).map(c => parseFloat(c.rating) || 0).filter(v => v > 0);
-  if (rated.length > 0 && rated.every(v => v >= 1 && v <= 5)) {
-    candidates.forEach(c => {
-      const r = parseFloat(c.rating) || 0;
-      if (r >= 1 && r <= 5) c.rating = String(+(r * 2).toFixed(1).replace(/\.0$/, ''));
-      const ex = parseFloat(c.extRating) || 0;
-      if (ex > 0 && ex <= 5) c.extRating = (ex * 2).toFixed(1);
-    });
-  }
-  return candidates;
+// Оценки не зависят от имени файла. При смене шкалы берём исходные числа.
+function applyTableScale(rows, options, anixart = false) {
+  options.scale ??= anixart && !rows.some(x => Number(x.rating) > 5) ? 5 : 10;
+  if (options.scale !== 5) return rows;
+  return rows.map(x => {
+    if (!x.rating) return x;
+    if (Number(x.rating) > 5) return { ...x, rating: '', needsReview: true, _invalidNumbers: true };
+    return prepareImportItem({ ...x, rating: String(+(Number(x.rating) * 2).toFixed(2)) });
+  });
 }
 
 function normalizeTableToken(value) {
@@ -1559,12 +1679,11 @@ function tableNumberText(value) {
   return /^(?:[-–—?]|n\/a|unknown|none|null|нет|не указано?|без оценки|не оценено)$/i.test(text) ? '' : text;
 }
 
-function tableRating(value, fiveStarScale, external = false) {
+function tableRating(value, external = false) {
   const text = tableNumberText(value);
   if (!text || /^0+(?:\.0+)?$/.test(text)) return '';
   if (!/^\d+(?:\.\d+)?$/.test(text)) return text;
   const num = Number(text);
-  if (fiveStarScale && num <= 5) return String(num * 2);
   // Внешние базы могут отдавать средний балл с тремя и более знаками.
   if (external && num <= 10) return String(+num.toFixed(2));
   return text;
@@ -1579,7 +1698,7 @@ function tableDuration(value) {
   return minutes || (/^0+(:00){1,2}$/.test(text) ? 0 : text);
 }
 
-function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiveStarScale = false) {
+function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм') {
   let titleRu = String(rec.titleRu || rec.ru || rec.nameRu || rec.title || '').trim();
   let titleOrig = String(rec.titleOrig || rec.orig || rec.nameEn || rec.originalTitle || '').trim();
   let year = String(rec.year || '').trim();
@@ -1613,8 +1732,8 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
   if (!titleRu && titleOrig) titleRu = titleOrig;
   if (!titleRu) return null;
 
-  const myRating = tableRating(rec.rating ?? rec.myRating ?? rec.vote, isFiveStarScale);
-  const extRating = tableRating(rec.kpRating ?? rec.imdbRating ?? rec.extRating, isFiveStarScale, true);
+  const myRating = tableRating(rec.rating ?? rec.myRating ?? rec.vote);
+  const extRating = tableRating(rec.kpRating ?? rec.imdbRating ?? rec.extRating, true);
   const imdbMatch = String(rec.imdb || rec.imdbId || rec.url || '').match(/tt\d{5,10}/i);
   const imdbId = imdbMatch ? imdbMatch[0].toLowerCase() : '';
   const dateTs = parseKinopoiskDate(rec.date || rec.completedAt || '');
@@ -1632,7 +1751,11 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
   const status = parsedStatus || 'В планах';
   const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
 
-  const cat = isRanobeHint ? 'Ранобэ' : isMangaHint ? 'Манга' : isAnimeHint ? 'Аниме' : isSeriesHint ? 'Сериал' : defaultCat;
+  const explicit = normalizeTableToken(rec.type || rec.category);
+  const knownType = /^(кино|фильм|film|movie|feature film|мультфильм)$/.test(explicit) ? 'Фильм'
+    : /^(сериал|мини[- ]сериал|мультсериал|tv|tv series|series|show|tv show|mini series)$/.test(explicit) ? 'Сериал'
+    : /^(аниме|anime|ova|ona|anime movie|аниме фильм)$/.test(explicit) ? 'Аниме' : '';
+  const cat = knownType || (isRanobeHint ? 'Ранобэ' : isMangaHint ? 'Манга' : isAnimeHint ? 'Аниме' : isSeriesHint ? 'Сериал' : defaultCat);
   const countText = value => tableNumberText(value).replace(/\s*(?:эп\.?|серий|серии|глав|главы|episodes|chapters)$/i, '');
   const rawEpsStr = countText(rec.eps ?? rec.episodes);
   const rawWatchedStr = countText(rec.watchedEpisodes ?? rec.watchedEps);
@@ -1665,7 +1788,7 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
   });
 }
 
-function parseKinopoiskContent(text, animeFile = false) {
+function parseKinopoiskContent(text, options = {}) {
   const trimmed = (text || '').trim();
   if (!trimmed) return [];
 
@@ -1692,7 +1815,7 @@ function parseKinopoiskContent(text, animeFile = false) {
         vols: x.vols ?? x.volumes,
         fav: x.fav ?? x.favorite ?? x.is_favorite
       })).filter(Boolean);
-    } catch (e) {}
+    } catch (e) { throw new Error('Не удалось прочитать список JSON.'); }
   }
 
   // 2. HTML / XLS-таблица экспорта Кинопоиска
@@ -1707,6 +1830,7 @@ function parseKinopoiskContent(text, animeFile = false) {
       const cYear = findCol(/год|year/i);
       const cRate = findCol(/моя оценка|оценка|rating|vote|балл/i);
       const cDate = findCol(tableDateHeader);
+      const cType = findCol(/^(тип|категория|type|category)$/i);
       const cStatus = findCol(tableStatusHeader);
       const cFav = findCol(tableFavoriteHeader);
       const cImdb = findCol(/imdb/i);
@@ -1721,6 +1845,7 @@ function parseKinopoiskContent(text, animeFile = false) {
         const rec = {
           titleRu: cRu >= 0 ? cells[cRu] : cells[1] || cells[0],
           titleOrig: cOrig >= 0 ? cells[cOrig] : '',
+          type: cType >= 0 ? cells[cType] : '',
           status: cStatus >= 0 ? cells[cStatus] : '',
           fav: cFav >= 0 ? cells[cFav] : '',
           year: cYear >= 0 ? cells[cYear] : '',
@@ -1734,8 +1859,10 @@ function parseKinopoiskContent(text, animeFile = false) {
         const cand = buildKinopoiskCandidateFromRecord(rec);
         if (cand) out.push(cand);
       }
-      if (out.length) return out;
+      options.total = rows.length - 1;
+      return out;
     }
+    return [];
   }
 
   // 3. CSV / TSV или построчный список с поддержкой многострочных кавычек внутри ячеек CSV
@@ -1788,10 +1915,9 @@ function parseKinopoiskContent(text, animeFile = false) {
 
   // Не перенаправляем файл в ветку isAnixartSlashTxt, если первая строка явно является CSV/TSV-заголовком (чтобы « / » внутри колонки альтернативных названий не ломал разбор CSV)
   const firstCsvSep = first.includes(';') ? ';' : first.includes('\t') ? '\t' : first.includes(',') ? ',' : '';
-  const isExplicitCsvTsvHeader = Boolean(firstCsvSep && (() => {
-    const hdrCells = splitCsvRow(first, firstCsvSep).map(h => h.replace(/^[\uFEFF"'\s]+|["'\s]+$/g, '').toLowerCase());
-    return hdrCells.length >= 2 && hdrCells.some(h => /название|оригинальн|альтернативн|title|name|фильм|аниме|релиз|тайтл|год|year|оценка|rating|score|статус|status|список|закладк|избранн|imdb|тип|формат|type|format/i.test(h));
-  })());
+  const headerCell = /^(?:название(?: (?:релиза|аниме|фильма))?|(?:русское|русскоязычное|оригинальное|английское) название|оригинал|альтернативные названия|title(?:_ru|_en|_orig)?|name(?:_ru|_en)?|original title|аниме|фильм|релиз|тайтл|год(?: выхода)?|year|(?:моя )?оценка|рейтинг|rating|score|vote|баллы?|статус|status|список|закладки|избранное|favorite|imdb(?: id)?|тип|категория|формат|type|category|format|дата|date|просмотрено(?: серий)?|серий|watched|episodes|заметка|note|жанр)$/i;
+  const hasHeaderCells = cells => cells.filter(h => headerCell.test(h.trim())).length >= 2;
+  const isExplicitCsvTsvHeader = firstCsvSep && hasHeaderCells(splitCsvRow(first, firstCsvSep));
 
   const isAnixartSlashTxt = !isExplicitCsvTsvHeader && lines.slice(0, 10).some(line => {
     const fields = splitAnixartSlashRow(line);
@@ -1801,7 +1927,9 @@ function parseKinopoiskContent(text, animeFile = false) {
   });
   if (isAnixartSlashTxt) {
     const firstCols = splitAnixartSlashRow(first).map(h => h.replace(/^[\uFEFF"'\s]+|["'\s]+$/g, '').toLowerCase());
-    const hasTxtHeader = !/^\d+$/.test(firstCols[0]) && firstCols.some(h => /название|оригинал|альтернатив|статус|список|^избранное$|^оценка$|^title$|^status$/i.test(h));
+    const hasTxtHeader = options.header ?? hasHeaderCells(firstCols);
+    options.hasHeader = hasTxtHeader;
+    options.total = lines.length - Number(hasTxtHeader);
     const findTxtCol = (re, ex = null) => firstCols.findIndex(h => re.test(h) && (!ex || !ex.test(h)));
     const tRu = findTxtCol(/русскоязычн|русское|^название$|^наименование$|название релиз|title_ru|^title$/i, /оригин|альтерн/i);
     const tOrig = findTxtCol(/оригинал|original|romaji|title_orig/i, /альтерн/i);
@@ -1848,20 +1976,22 @@ function parseKinopoiskContent(text, animeFile = false) {
         if (cand) outTxt.push(cand);
       }
     }
-    if (outTxt.length) return normalizeAnixartBatchRatings(outTxt);
+    return applyTableScale(outTxt, options, true);
   }
 
   const sep = first.includes(';') ? ';' : first.includes('\t') ? '\t' : first.includes(',') ? ',' : '';
 
-  if (sep && lines.length > 1) {
+  if (sep && (lines.length > 1 || sep !== ',' || splitCsvRow(first, sep).length >= 3 || isExplicitCsvTsvHeader)) {
     const hdr = splitCsvRow(first, sep).map(h => h.replace(/^[\uFEFF"'\s]+|["'\s]+$/g, '').toLowerCase());
-    const hasHeader = hdr.some(h => /название|title|name|фильм|аниме|релиз|тайтл|год|year|оценка|rating|score|статус|status|список|закладк|imdb/i.test(h));
+    const hasHeader = options.header ?? isExplicitCsvTsvHeader;
+    options.hasHeader = hasHeader;
+    options.total = lines.length - Number(hasHeader);
     const findCol = (re, excludeRe = null) => hdr.findIndex(h => re.test(h) && (!excludeRe || !excludeRe.test(h)));
     // Ищем русское/основное название, исключая колонки «оригинальное/альтернативное/английское название»
     let cRu = findCol(/русскоязычн|русское|^название$|^наименование$|название релиз|название аниме|фильм|^ru$|title_ru|name_ru|^title$|^name$|^аниме$|^тайтл$|^релиз$/i, /оригин|альтерн|англ|orig|romaji|en_/i);
     if (cRu < 0) cRu = findCol(/название|title|name/i, /оригин|альтерн|англ|orig|romaji/i);
     // ИСПРАВЛЕНИЕ БАГА №3: Разделяем колонку «Оригинальное название» (cOrig) и «Альтернативные названия» (cAlt)!
-    const cOrig = findCol(/оригинальн|английск|original|romaji|eng|title_en|title_orig|name_orig/i, /альтернативн|alt/i);
+    const cOrig = findCol(/оригинал|английск|original|romaji|eng|title_en|title_orig|name_orig/i, /альтернативн|alt/i);
     const cAlt = findCol(/альтернативн|другие назван|синоним|alt|synonyms/i);
     const cYear = findCol(/^год|год выход|year|released|aired/i);
     const cRate = findCol(/моя оценка|^оценка$|оценка пользовател|my_rating|user_rate|user_rating|^rating$|^score$|^vote$|балл/i);
@@ -1879,17 +2009,16 @@ function parseKinopoiskContent(text, animeFile = false) {
     const cNote = findCol(/заметк|комментар|отзыв|note|comment/i);
     const cGenre = findCol(/жанр|тег|genre|tag/i);
 
-    // Определяем, является ли CSV выгрузкой Anixart / аниме-списка
-    const sampleText = lines.slice(0, Math.min(25, lines.length)).join(' ');
-    const isAnixartOrAnimeCsv = (cEps >= 0 || cWatched >= 0 || cFav >= 0 || cAlt >= 0 || /anixart|аниме|anime|просмотрено серий|в планах|брошено|отложено|в избранном|добавлено|онгоинг|ova|ona|тв-1|тв-2|манга|ранобэ/i.test(sampleText)) && !/tt\d{6,}/i.test(sampleText);
-    const defaultCsvCat = animeFile || isAnixartOrAnimeCsv ? 'Аниме' : 'Фильм';
+    const animeColumns = hasHeader && cType < 0 && cImdb < 0 && (cWatched >= 0 || cEps >= 0 || cAlt >= 0);
+    const defaultCsvCat = animeColumns ? 'Аниме' : 'Фильм';
 
     const out = [];
     for (let i = hasHeader ? 1 : 0; i < lines.length; i++) {
       const cols = splitCsvRow(lines[i], sep);
       if (!cols.length || cols.every(c => !c)) continue;
+      const shortRow = /^\d{4}$/.test(cols[1]) || (cols.length === 2 && /^\d+(?:[.,]\d+)?$/.test(cols[1]));
       const rec = hasHeader ? {
-        titleRu: (cRu >= 0 && cols[cRu]) ? cols[cRu] : (cOrig >= 0 && cols[cOrig] ? cols[cOrig] : cols[0]),
+        titleRu: (cRu >= 0 && cols[cRu]) ? cols[cRu] : (cOrig >= 0 && cols[cOrig] ? cols[cOrig] : cRu < 0 ? cols[0] : ''),
         titleOrig: (cOrig >= 0 && cOrig !== cRu) ? (cols[cOrig] || '') : '',
         alt: (cAlt >= 0 && cAlt !== cRu && cAlt !== cOrig) ? (cols[cAlt] || '') : '',
         year: cYear >= 0 ? (cols[cYear] || '') : '',
@@ -1909,16 +2038,16 @@ function parseKinopoiskContent(text, animeFile = false) {
         genre: cGenre >= 0 ? (cols[cGenre] || '') : ''
       } : {
         titleRu: cols[0] || '',
-        titleOrig: cols[1] || '',
-        year: cols[2] || '',
-        rating: cols[3] || '',
-        date: cols[4] || '',
+        titleOrig: shortRow ? '' : cols[1] || '',
+        year: shortRow ? (/^\d{4}$/.test(cols[1]) ? cols[1] : '') : cols[2] || '',
+        rating: shortRow ? cols[2] || (cols[1]?.length !== 4 ? cols[1] : '') : cols[3] || '',
+        date: cols[shortRow ? 3 : 4] || '',
         imdbId: lines[i]
       };
       const cand = buildKinopoiskCandidateFromRecord(rec, defaultCsvCat);
       if (cand) out.push(cand);
     }
-    if (out.length) return animeFile || isAnixartOrAnimeCsv ? normalizeAnixartBatchRatings(out) : out;
+    return applyTableScale(out, options, animeColumns && cStatus >= 0);
   }
 
   // 4. Простой текстовый список (по одной записи на строке: «Название (2014) - 9»)
@@ -2017,9 +2146,26 @@ window.handleUniversalFileImport = async (e, expected = '') => {
       let parsed;
       try { parsed = JSON.parse(trimmed); }
       catch (err) { throw new Error('JSON повреждён или загружен не полностью. Проверь файл и повтори попытку.'); }
-      const { kind, rows: arr } = KirokuEngine.inspectImportJson(parsed, fName);
+      const { kind, rows: arr, ambiguous } = KirokuEngine.inspectImportJson(parsed);
+      let asBackup = kind === 'backup' || (expected === 'json' && kind === 'table');
+      if (ambiguous && !expected) {
+        let format;
+        const choice = await dlgOpen(() => {
+          $('dlgTitle').textContent = 'Как прочитать JSON?';
+          $('dlgText').textContent = 'В файле есть поля старой копии Tracker, но нет версии. Выбери источник и проверь записи в предпросмотре.';
+          format = el('select');
+          format.id = 'importJsonFormat';
+          format.className = 'import-source';
+          format.setAttribute('aria-label', 'Источник JSON');
+          format.add(new Option('Список с другого сайта', 'table'));
+          format.add(new Option('Моя копия Tracker', 'backup'));
+          $('dlgBody').replaceChildren(format);
+        }, 'Посмотреть записи', false, () => format.value);
+        if (!choice || uid !== getBackupScopeUid() || session !== _cloudSessionToken || !loaded) return;
+        asBackup = choice === 'backup';
+      }
       if (kind === 'shikimori') return await previewShikimoriJson(arr, fp);
-      if (kind === 'backup' || (expected === 'json' && kind === 'table')) return await previewJsonBackup(parsed, fp);
+      if (asBackup) return await previewJsonBackup(parsed, fp);
       const isAnixJson = kind === 'anixart';
       const jsonCandidates = arr.map(x => x && buildKinopoiskCandidateFromRecord({
         titleRu: x.title_ru || x.nameRu || x.titleRu || x.russian || x.title || x.name || '',
@@ -2038,21 +2184,18 @@ window.handleUniversalFileImport = async (e, expected = '') => {
         date: x.date || x.votedAt || x.completedAt || '',
         dur: x.duration || x.filmLength || x.dur || '',
         genre: Array.isArray(x.genres) ? x.genres.map(g => g?.genre || g?.name || g).join(', ') : (x.genres || x.genre || ''),
-        note: x.note || x.comment || ''
+        note: x.note || x.comment || x.myNote || ''
       }, isAnixJson ? 'Аниме' : 'Фильм')).filter(Boolean);
-      if (isAnixJson) normalizeAnixartBatchRatings(jsonCandidates);
-      return await previewAndExecuteImport(jsonCandidates, isAnixJson ? 'Anixart JSON' : 'JSON файл', fp, false, null, { total: arr.length });
+      const table = { total: arr.length, jsonCandidates };
+      const rows = isAnixJson ? applyTableScale(jsonCandidates, table, true) : jsonCandidates;
+      return await previewAndExecuteImport(rows, isAnixJson ? 'Anixart JSON' : 'JSON файл', fp, false, null, { total: arr.length, table: isAnixJson ? table : null });
     }
 
-    const animeFile = /anix|anime|аниме/i.test(fName);
-    const candidates = parseKinopoiskContent(trimmed, animeFile);
-    if (candidates.length) {
-      const isAnixFile = /anix|anime|аниме|shiki|закладк/i.test(fName) || candidates.some(c => c.category === 'Аниме');
-      if (animeFile) {
-        candidates.forEach(c => { if (c.category === 'Фильм') c.category = 'Аниме'; });
-      }
-      const srcLabel = isAnixFile ? `Таблица Anixart / CSV (${f.name})` : `Таблица / Список (${f.name})`;
-      await previewAndExecuteImport(candidates, srcLabel, fp, false, null);
+    const table = { text: trimmed };
+    const candidates = parseKinopoiskContent(trimmed, table);
+    if (candidates.length || table.hasHeader) {
+      await previewAndExecuteImport(candidates, 'Таблица / Список (' + f.name + ')', fp, false, null,
+        { total: table.total, table: table.scale ? table : null });
     } else {
       toast('Не удалось распознать записи в файле. Проверь, что это CSV, JSON, XML или текстовый список.', true);
     }
@@ -2079,32 +2222,12 @@ function itemCompletenessScore(it) {
   return s;
 }
 
-function mergeTwoDuplicateItems(best, other) {
-  const merged = { ...best };
-  if (!num(merged.rating) && num(other.rating)) merged.rating = other.rating;
-  if (!merged.criteria && other.criteria) merged.criteria = other.criteria;
-  if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickHigherPriorityMergedStatus === 'function') {
-    merged.status = KirokuEngine.pickHigherPriorityMergedStatus(merged.status, other.status);
-  } else if (merged.status === 'В планах' && other.status && other.status !== 'В планах') {
-    merged.status = other.status;
-  }
-  if (!merged.completedAt && other.completedAt) merged.completedAt = other.completedAt;
-  merged.fav = Boolean(merged.fav || other.fav);
-  merged.pin = Boolean(merged.pin || other.pin);
-  merged.rewatchCount = Math.max(num(merged.rewatchCount), num(other.rewatchCount));
-  merged.watchedEps = Math.max(Math.floor(num(merged.watchedEps)), Math.floor(num(other.watchedEps)));
+function mergeTwoDuplicateItems(best, other, preferIncoming = false) {
+  const merged = KirokuEngine.mergeDuplicatePersonalFields(best, other, preferIncoming);
   if (Array.isArray(other.seasonsMeta) && other.seasonsMeta.length && (!Array.isArray(merged.seasonsMeta) || other.seasonsMeta.length > merged.seasonsMeta.length)) {
     merged.seasonsMeta = other.seasonsMeta;
   }
   if (num(other.seasons) > num(merged.seasons)) merged.seasons = num(other.seasons);
-
-  if (other.myNote && !merged.myNote) merged.myNote = other.myNote;
-  else if (other.myNote && merged.myNote && !merged.myNote.includes(other.myNote)) {
-    merged.myNote = merged.myNote + '\n' + other.myNote;
-  }
-
-  merged.lists = [...new Set([...(merged.lists || []), ...(other.lists || [])])];
-  merged.tags = [...new Set([...(merged.tags || []), ...(other.tags || [])])];
 
   // Сохраняем лучший постер и полный список запасных постеров со всех баз
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.pickBestPosterForMergedItem === 'function') {
@@ -2200,7 +2323,10 @@ function mergeTwoDuplicateItems(best, other) {
     }
     delete merged.skipAutoMatch;
   }
-  merged.needsReview = Boolean(!hasExternalCatalogId(merged) && merged.needsReview && other.needsReview);
+  if (merged.eps && merged.watchedEps > merged.eps) {
+    merged.eps = Number(other.eps) >= merged.watchedEps ? other.eps : 0;
+  }
+  merged.needsReview = Boolean(best.needsReview || other.needsReview);
   delete merged._invalidNumbers;
   delete merged._knownStatusFromImport;
   return fix(merged);
@@ -2287,173 +2413,93 @@ function detectCollectionDuplicateGroups() {
   return groups;
 }
 
-async function commitDuplicateGroupsMerge(groups, opts = {}) {
-  if (!Array.isArray(groups) || !groups.length) return { mergedGroups: 0, deletedCount: 0, ok: true };
-  if (opts.exportBackup) {
-    try { window.exportData(); } catch (e) {}
-  }
-  const snapshotBeforeMerge = items.map(x => ({ ...x }));
-  const mergePlan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planDuplicateMerge === 'function')
-    ? KirokuEngine.planDuplicateMerge(items, groups, itemCompletenessScore, mergeTwoDuplicateItems, {
-        uid: user?.uid || '',
-        getDocIdFn: getCloudDocId
-      })
-    : (() => {
-        const winners = [];
-        const removedItems = [];
-        const removedRefs = new Set();
-        const winnerByRef = new Map();
-        const removedDocIdsSet = new Set();
-        const removedRawIdsSet = new Set();
-        groups.forEach(grp => {
-          const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
-          const baseRef = sorted[0];
-          let winner = { ...baseRef };
-          for (let k = 1; k < sorted.length; k++) {
-            const dupRef = sorted[k];
-            winner = mergeTwoDuplicateItems(winner, dupRef);
-            removedRefs.add(dupRef);
-            removedItems.push(dupRef);
-            if (String(dupRef.id) !== String(winner.id)) removedRawIdsSet.add(String(dupRef.id));
-            const pId = getCloudDocId(dupRef);
-            const wId = getCloudDocId(winner);
-            if (pId && pId !== wId) removedDocIdsSet.add(String(pId));
-            if (dupRef._docId && String(dupRef._docId) !== wId) removedDocIdsSet.add(String(dupRef._docId));
-          }
-          winner.updatedAt = Math.max(Number(winner.updatedAt || 0) + 1, Date.now());
-          winnerByRef.set(baseRef, winner);
-          winners.push(winner);
-        });
-        const nextItems = items.filter(x => !removedRefs.has(x)).map(x => winnerByRef.get(x) || x);
-        return {
-          nextItems,
-          winners,
-          removedItems,
-          removedDocIds: [...removedDocIdsSet],
-          removedRawIds: [...removedRawIdsSet]
-        };
-      })();
-
-  const toUpdate = mergePlan.winners;
-  const toDelete = mergePlan.removedItems;
-  const removedDocIds = mergePlan.removedDocIds;
-  const removedRawIds = mergePlan.removedRawIds;
-  if (!toDelete.length) return { mergedGroups: 0, deletedCount: 0, ok: true };
-
-  const nextMergedItems = deduplicateListByIdAndCleanupCloud(mergePlan.nextItems, false);
-
-  // Критический порядок фиксации (предотвращает гонку с saveCollectionChunksToCloud -> hasUncommittedCollectionMutations):
-  // 1) Сразу регистрируем удаляемые дубликаты в _recentlyDeletedIds и pendingDeletes (write-ahead),
-  // 2) Очищаем uncertainMatchesQueue от удалённых ID,
-  // 3) Обновляем live `items = nextMergedItems` и сбрасываем локальный кэш ДО запуска облачной записи чанков!
-  window._recentlyDeletedIds = window._recentlyDeletedIds || new Set();
-  removedRawIds.forEach(id => window._recentlyDeletedIds.add(String(id)));
-  removedDocIds.forEach(dId => window._recentlyDeletedIds.add(String(dId)));
-  if (user && !user.isLocal && removedDocIds.length && typeof addPendingDeletes === 'function') {
-    addPendingDeletes(removedDocIds, user.uid);
-  }
-  const removedRawSet = new Set(removedRawIds.map(String));
-  if (removedRawSet.size && Array.isArray(uncertainMatchesQueue) && uncertainMatchesQueue.length) {
-    let qChanged = false;
-    for (let qi = uncertainMatchesQueue.length - 1; qi >= 0; qi--) {
-      if (removedRawSet.has(String(uncertainMatchesQueue[qi]?.item?.id))) {
-        uncertainMatchesQueue.splice(qi, 1);
-        qChanged = true;
-      }
-    }
-    if (qChanged) saveUncertainMatchesCache();
-  }
-
-  items = nextMergedItems;
-  flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
-
-  // Единое сохранение объединённой коллекции через чанки (или legacy-батчи, если чанки отключены)
-  if (user && !user.isLocal && auth.currentUser) {
-    if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-      toUpdate.forEach(w => { w.dirty = true; });
-      try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-      flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
-      setSync();
-    } else {
-      try {
-        let savedViaChunks = false;
-        if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-          const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-          const ok = await chunkWriter(user.uid, items, { throwOnError: false });
-          if (ok) savedViaChunks = true;
-          else if (isChunkStorageEnabled()) {
-            toUpdate.forEach(w => { w.dirty = true; });
-            try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-            flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
-            setSync();
-            savedViaChunks = true;
-          }
-        }
-        if (!savedViaChunks) {
-          const ops = [
-            ...toUpdate.map(i => ['s', i]),
-            ...removedDocIds.map(dId => ['d', dId])
-          ];
-          for (let i = 0; i < ops.length; i += 350) {
-            const b = writeBatch(db);
-            ops.slice(i, i + 350).forEach(([mode, val]) => {
-              if (mode === 'd') {
-                b.delete(doc(db, 'items', val));
-              } else {
-                const { docId, payload } = prepareTitleForCloud(val, user.uid);
-                b.set(doc(db, 'items', docId), payload);
-              }
-            });
-            await track(b.commit());
-          }
-          if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-            removePendingDeletes(removedDocIds, user.uid);
-          }
-          if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
-        }
-      } catch (cloudErr) {
-        if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
-        removedRawIds.forEach(id => window._recentlyDeletedIds.delete(String(id)));
-        removedDocIds.forEach(dId => window._recentlyDeletedIds.delete(String(dId)));
-        if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-          removePendingDeletes(removedDocIds, user.uid);
-        }
-        items = snapshotBeforeMerge;
-        flushLocalItemsNow(false);
-        refresh();
-        toast('Объединение повторов отменено — ошибка облака: ' + (cloudErr.code || cloudErr.message), true);
-        return { mergedGroups: 0, deletedCount: 0, ok: false };
-      }
+// Один путь сохранения для явного объединения и привязки к существующей записи.
+async function saveMergedRecords(plan) {
+  const { nextItems, winners, removedRawIds, removedDocIds } = plan;
+  const uid = user.uid;
+  const session = _cloudSessionToken;
+  const current = () => user?.uid === uid && session === _cloudSessionToken;
+  const removed = new Set(removedRawIds.map(String));
+  const docIds = new Set([...removedDocIds, ...[...removed].map(id => uid + '_' + id)]);
+  for (const id of removed) window._recentlyDeletedIds.add(id);
+  for (const id of docIds) {
+    window._recentlyDeletedIds.add(id);
+    const pending = _cloudSaveTimers.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pending.resolve();
+      _cloudSaveTimers.delete(id);
     }
   }
-
+  if (!user.isLocal) addPendingDeletes([...docIds], uid);
+  for (let i = uncertainMatchesQueue.length - 1; i >= 0; i--) {
+    if (removed.has(String(uncertainMatchesQueue[i].item.id))) uncertainMatchesQueue.splice(i, 1);
+  }
+  saveUncertainMatchesCache();
+  items = nextItems;
+  let result;
+  try {
+    result = await batchSaveItems(winners, { allowSafetyShrink: true });
+    if (current() && !user.isLocal && !isChunkStorageEnabled() && result.synced) await flushPendingCloudChanges();
+  } catch (error) {
+    if (current()) result = { synced: false, localSaved: await flushLocalItemsNow({ allowSafetyShrink: true }) };
+  }
+  if (!current()) return null;
+  if (!user.isLocal && getPendingDeletes(uid).length) schedulePendingQueueAutoRetry(uid);
   refresh();
+  return result;
+}
 
-  if (!opts.suppressToast) {
-    const msg = opts.autoMode
-      ? `Автоматически склеено точных дублей из разных баз: ${toDelete.length} (групп: ${groups.length}) ✓`
-      : `Объединено групп: ${groups.length}, удалено лишних дублей: ${toDelete.length}!`;
-    toast(msg, false, {
+async function commitDuplicateGroupsMerge(groups, opts = {}) {
+  const stopped = { mergedGroups: 0, deletedCount: 0, ok: false };
+  if (!groups.length || !loaded || !user) return stopped;
+  const snapshot = opts.snapshot || preparePreOperationJsonSnapshot('dedup');
+  if (!await persistPreOpSnapshotToSafetyCache(snapshot) || !isCurrentBackupSnapshot(snapshot)) {
+    if (snapshot.session === _cloudSessionToken) toast('Объединение отменено. Данные изменились или не удалось проверить снимок.', true);
+    return stopped;
+  }
+  const live = new Set(items);
+  if (groups.some(group => group.some(it => !live.has(it)))) return stopped;
+  if (opts.exportBackup && !snapshot.downloadStarted) downloadPreOpJsonSnapshot(snapshot);
+  const score = it => opts.preferred?.has(it) ? Infinity : itemCompletenessScore(it);
+  const plan = KirokuEngine.planDuplicateMerge(items, groups, score, mergeTwoDuplicateItems, {
+    uid: user.uid, getDocIdFn: getCloudDocId
+  });
+  const changed = new Set([...plan.removedItems, ...plan.winners].map(it => String(it.id)));
+  const before = items.filter(it => changed.has(String(it.id))).map(it => structuredClone(it));
+  const expected = new Map(plan.winners.map(it => [String(it.id), KirokuEngine.snapshotItemFields(it)]));
+  const result = await saveMergedRecords(plan);
+  if (!result) return stopped;
+  const summary = { mergedGroups: groups.length, deletedCount: plan.removedItems.length, ok: true };
+  if (!result.localSaved) toast('Не удалось записать изменения в браузере. До закрытия вкладки скачай JSON.', true);
+  else if (!opts.suppressToast) {
+    const message = 'Объединено групп — ' + groups.length + '. Убрано повторов — ' + plan.removedItems.length + '.' +
+      (result.synced ? '' : ' Ожидается синхронизация.');
+    toast(message, false, {
       label: '↩ Отменить объединение',
       fn: async () => {
+        if (snapshot.session !== _cloudSessionToken || snapshot.uid !== getBackupScopeUid()) return;
+        // Не откатываем другие карточки и более свежие правки поверх объединения.
+        const affected = items.filter(it => changed.has(String(it.id)));
+        if (affected.length !== expected.size || affected.some(it => !expected.has(String(it.id)) ||
+            KirokuEngine.changedItemFields(it, expected.get(String(it.id))).length)) {
+          return toast('Карточки изменились. Для сравнения открой снимок «До объединения».', true);
+        }
+        clearRestoredItemDeletes(before, snapshot.uid);
+        items = items.filter(it => !changed.has(String(it.id))).concat(before);
+        refresh();
         try {
-          removedRawIds.forEach(id => window._recentlyDeletedIds?.delete(String(id)));
-          removedDocIds.forEach(dId => window._recentlyDeletedIds?.delete(String(dId)));
-          if (user && !user.isLocal && removedDocIds.length && typeof removePendingDeletes === 'function') {
-            removePendingDeletes(removedDocIds, user.uid);
-          }
-          items = snapshotBeforeMerge.map(fix);
-          flushLocalItemsNow(false);
-          await batchSaveItems(items);
-          refresh();
-          toast('Объединение повторов отменено — все записи возвращены.');
+          const saved = await batchSaveItems(before);
+          if (snapshot.session !== _cloudSessionToken) return;
+          toast(!saved.localSaved ? 'Скачай JSON до закрытия вкладки.' :
+            saved.synced ? 'Объединение отменено.' : 'Записи возвращены. Ожидается синхронизация.', !saved.localSaved);
         } catch (e) {
-          toast('Не удалось отменить в облаке: ' + (e.code || e.message), true);
+          if (snapshot.session === _cloudSessionToken) toast('Записи возвращены. Проверь синхронизацию.', true);
         }
       }
     });
   }
-  return { mergedGroups: groups.length, deletedCount: toDelete.length, ok: true };
+  return summary;
 }
 
 async function autoMergeExactDuplicatesInCollection(opts = {}) {
@@ -2487,45 +2533,49 @@ async function findAndMergeDuplicatesModal() {
   const preDedupSnapshot = preparePreOperationJsonSnapshot('dedup');
 
   const totalExtra = groups.reduce((s, g) => s + g.length - 1, 0);
-  const autoCnt = (split.autoGroups || []).length;
-  const manualCnt = (split.manualGroups || []).length;
-  const splitNote = autoCnt && manualCnt
-    ? `Найдено точных совпадений по ID: ${autoCnt} и спорных групп: ${manualCnt}. `
-    : (autoCnt ? `Найдены точные дубликаты по внешним ID (${autoCnt} групп). ` : '');
-
+  const selected = new Map();
   const confirmed = await dlgOpen(() => {
     $('dlgTitle').textContent = `🧹 Найдено групп дублей: ${groups.length} (лишних записей: ${totalExtra})`;
-    $('dlgText').textContent = `${splitNote}Для каждой группы выбрана самая полная запись, в которую объединятся оценки, заметки, избранное, подборки и пересмотры.`;
+    $('dlgText').textContent = 'Для каждой группы выбери основную запись или пропусти группу. Её оценка, дата и оценки по критериям имеют приоритет. Заметки и подборки объединятся. Сохраним больший прогресс, а при повторе — прогресс повтора.';
     const body = $('dlgBody'); body.replaceChildren();
     const offerEl = createPreOpSnapshotOfferElement(preDedupSnapshot);
     if (offerEl) body.append(offerEl);
-
-    const wrap = el('div');
-    wrap.style.cssText = 'max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:6px;background:rgba(0,0,0,.25);border-radius:var(--radius-sm);border:1px solid var(--bd);font-size:12.5px';
-    groups.forEach(grp => {
-      const sorted = [...grp].sort((x, y) => itemCompletenessScore(y) - itemCompletenessScore(x));
-      const best = sorted[0];
-      const isAutoExact = autoRefSet.has(grp);
-      const r = el('div', 'row'); r.style.justifyContent = 'space-between';
-      r.append(
-        el('b', null, `${best.title} (${best.year || '—'}, ${catLabel(best)})`),
-        el('span', 'chip', `${isAutoExact ? 'Точный ID · ' : ''}×${grp.length} → 1 (${best.status}${best.rating ? ', ★' + best.rating : ''})`)
-      );
-      wrap.append(r);
+    const wrap = el('div', 'import-preview-list');
+    const sync = () => {
+      const count = [...selected.keys()].reduce((sum, group) => sum + group.length - 1, 0);
+      $('dlgOk').disabled = !count;
+      $('dlgOk').textContent = count ? 'Объединить · убрать ' + count : 'Выбери записи';
+    };
+    groups.forEach((group, index) => {
+      const sorted = [...group].sort((a, b) => itemCompletenessScore(b) - itemCompletenessScore(a));
+      const row = el('div', 'import-decision');
+      const select = el('select');
+      select.id = 'dedupWinner' + index;
+      const label = el('label', null, 'Основная запись · ' + sorted[0].title);
+      label.htmlFor = select.id;
+      row.append(label);
+      select.add(new Option('Пропустить группу', ''));
+      sorted.forEach((it, i) => {
+        row.append(el('div', 'meta', (i + 1) + '. ' + importRecordLabel(it) + ' · ' + personalValuesLabel(it)));
+        select.add(new Option((i + 1) + '. ' + it.title + ' · ' + personalValuesLabel(it), String(i)));
+      });
+      select.value = autoRefSet.has(group) ? '0' : '';
+      select.onchange = () => {
+        if (select.value === '') selected.delete(group);
+        else selected.set(group, sorted[Number(select.value)]);
+        sync();
+      };
+      select.onchange();
+      row.append(select);
+      wrap.append(row);
     });
     body.append(wrap);
-  }, `Объединить и удалить ${totalExtra} дублей`, false, () => true);
-
-  if (!confirmed) return;
-
-  if (!await persistPreOpSnapshotToSafetyCache(preDedupSnapshot)) {
-    return toast('Объединение отменено. Не удалось проверить страховочный снимок.', true);
-  }
-  if (!preDedupSnapshot.downloadStarted) {
-    downloadPreOpJsonSnapshot(preDedupSnapshot);
-  }
-
-  await commitDuplicateGroupsMerge(groups, { exportBackup: false, autoMode: false });
+  }, 'Объединить', false, () => selected.size > 0);
+  if (!confirmed) return false;
+  const result = await commitDuplicateGroupsMerge([...selected.keys()], {
+    snapshot: preDedupSnapshot, preferred: new Set(selected.values()), exportBackup: true
+  });
+  return result.ok;
 }
 window.findAndMergeDuplicatesModal = findAndMergeDuplicatesModal;
 
@@ -2550,8 +2600,12 @@ function getItemLastLinkAttempt(it) {
   return Number(m[String(it.id)] || it.lastLinkAttempt || 0);
 }
 
-let catalogLinkingActive = false;
-let catalogLinkingStopRequested = false;
+let catalogLinkJob = null;
+
+function captureCatalogSession() {
+  const uid = user?.uid, token = _cloudSessionToken;
+  return () => loaded && user?.uid === uid && token === _cloudSessionToken && staleLocalSession !== token;
+}
 
 function saveUncertainMatchesCache() {
   const serialized = uncertainMatchesQueue.slice(0, 150).map(u => ({ itemId: u.item.id, candidates: u.candidates }));
@@ -2564,9 +2618,11 @@ function saveUncertainMatchesCache() {
 
 async function restoreUncertainMatchesFromStorage() {
   if (!items.length) return;
+  const current = captureCatalogSession();
   try {
     const key = getUidStorageKey('uncertainMatchesCache');
     let raw = await idbVault.get(key);
+    if (!current()) return;
     if (!Array.isArray(raw) || !raw.length) {
       raw = JSON.parse(localStorage.getItem(key) || '[]');
     }
@@ -2602,6 +2658,9 @@ async function restoreUncertainMatchesFromStorage() {
 // Этап 1 п.11 + Шаг 1: аккуратная привязка с защитой от перезаписи чужого контента и авто-починкой сериалов TMDB
 function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceManual = false) {
   if (!it || !match) return;
+  if (!forceManual && KirokuEngine.catalogIdentityConflict(it, match)) return;
+  const oldProgress = it.watchedEps;
+  const oldTotal = it.eps;
   const itHasId = hasExternalCatalogId(it);
   const matchHasId = hasExternalCatalogId(match);
   const sameExternalId = Boolean(
@@ -2622,7 +2681,8 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   // Защита: если привязка не по точному совпадающему ID и не ручной выбор, а форматы/серии несовместимы — не привязываем!
   if (!forceManual && !sameExternalId && !formatsCompatible) return;
 
-  const isRebindToDifferentEntity = Boolean(forceManual && !sameExternalId);
+  const isRebindToDifferentEntity = Boolean(forceManual && itHasId &&
+    (!sameExternalId || KirokuEngine.catalogIdentityConflict(it, match)));
   if (isRebindToDifferentEntity) {
     // Полная очистка старых ошибочных ID и метаданных каталога при перепривязке (личные поля status/fav/rating/myNote/lists/progress и загруженная вручную обложка сохраняются)
     delete it.aniId;
@@ -2802,7 +2862,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   if (match.isAnimatedSeries) it.isAnimatedSeries = true;
 
   if (Array.isArray(match.tags) && match.tags.length) {
-    if (!it.tags || !it.tags.length || forceManual) {
+    if (!it.tags || !it.tags.length || isRebindToDifferentEntity) {
       it.tags = [...match.tags];
     } else {
       const seenTags = new Set(it.tags.map(t => String(t).toLowerCase()));
@@ -2813,14 +2873,18 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
       }
     }
   }
-  if (it._knownStatusFromImport !== false) it.needsReview = false;
+  // Привязка не подтверждает неизвестный статус и не уменьшает личный прогресс.
+  if (oldProgress && it.eps && Number(it.eps) < Number(oldProgress)) {
+    it.eps = Number(oldTotal) >= Number(oldProgress) ? oldTotal : 0;
+  }
+  it.watchedEps = oldProgress;
   delete it._knownStatusFromImport;
   delete it.lastLinkAttempt;
   fix(it);
 }
 
 function dedupImportCandidatesList(lists) {
-  const seen = new Set();
+  const seen = new Map();
   const out = [];
   for (const list of (lists || [])) {
     if (!Array.isArray(list)) continue;
@@ -2837,8 +2901,11 @@ function dedupImportCandidatesList(lists) {
               : c.mdId
                 ? ('md:' + c.mdId)
                 : (`t:${normTitleStr(c.title || c.en || c.orig)}|${c.year || ''}|${c.category || ''}`);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      // Разные сезоны и спецвыпуски иногда имеют общий номер в одной базе.
+      const previous = seen.get(key) || [];
+      if (previous.some(x => !KirokuEngine.catalogIdentityConflict(x, c))) continue;
+      previous.push(c);
+      seen.set(key, previous);
       out.push(c);
     }
   }
@@ -2860,17 +2927,19 @@ async function findCatalogMatchForItem(it) {
     // 1. Если уже есть aniId — запрашиваем строго по id (если AniList доступен)
     if (Number(it.aniId) > 0 && !isAniListBlockedNow()) {
       const byAni = await _anilistRaw(null, mType, { id: Number(it.aniId), per: 1 }).catch(() => []);
-      if (byAni[0]) {
-        try { await ruFull(byAni[0]); } catch (e) {}
-        return { confident: true, match: byAni[0], candidates: byAni };
+      const exact = byAni.filter(x => Number(x.aniId) === Number(it.aniId) && !KirokuEngine.catalogIdentityConflict(it, x));
+      if (exact.length === 1) {
+        try { await ruFull(exact[0]); } catch (e) {}
+        return { confident: true, match: exact[0], candidates: byAni };
       }
     }
     // 2. Если уже есть idMal — запрашиваем по idMal (автофоллбэк в Shikimori GraphQL / Jikan при блоке AniList)
     if (Number(it.mal) > 0) {
       const byMal = await _anilistRaw(null, mType, { idMal: Number(it.mal), per: 3, format: it.category === 'Ранобэ' ? 'NOVEL' : undefined }).catch(() => []);
-      if (byMal[0]) {
-        try { await ruFull(byMal[0]); } catch (e) {}
-        return { confident: true, match: byMal[0], candidates: byMal };
+      const exact = byMal.filter(x => Number(x.mal) === Number(it.mal) && !KirokuEngine.catalogIdentityConflict(it, x));
+      if (exact.length === 1) {
+        try { await ruFull(exact[0]); } catch (e) {}
+        return { confident: true, match: exact[0], candidates: byMal };
       }
     }
     // 2.5 Если уже есть mdId (MangaDex) — догружаем детали напрямую
@@ -3163,9 +3232,10 @@ function updateCatalogLinkProgressUI(text, showStop = true) {
 
 // Догрузка полных метаданных (описание, жанры, студия, автор, aniId) для совпадений из Shikimori
 // пачками по 35 штук за 1 запрос к AniList (ускорение в 20–30 раз без 429) и фоллбэком на детальный API Shikimori
-async function enrichItemsByMalIdsBatch(itemsWithMal) {
+async function enrichItemsByMalIdsBatch(itemsWithMal, current) {
+  const enriched = new Set();
   const valid = (itemsWithMal || []).filter(i => i && Number(i.mal) > 0 && ['Аниме', 'Манга', 'Ранобэ'].includes(i.category));
-  if (!valid.length) return;
+  if (!valid.length) return enriched;
 
   if (!isAniListBlockedNow()) {
     for (const [mType, filterFn] of [['ANIME', i => i.category === 'Аниме'], ['MANGA', i => i.category !== 'Аниме']]) {
@@ -3173,16 +3243,20 @@ async function enrichItemsByMalIdsBatch(itemsWithMal) {
       if (!group.length) continue;
       const mals = [...new Set(group.map(i => Number(i.mal)).filter(Boolean))];
       for (let k = 0; k < mals.length; k += 35) {
-        if (catalogLinkingStopRequested || isAniListBlockedNow()) break;
+        if (!current() || isAniListBlockedNow()) break;
         const chunkMals = mals.slice(k, k + 35);
         let aniListNodes = [];
         try {
           aniListNodes = await _anilistRaw(null, mType, { idMalIn: chunkMals, per: 50 });
         } catch (e) {}
-        const byMal = new Map((aniListNodes || []).map(n => [Number(n.mal), n]));
+        if (!current()) return enriched;
         for (const it of group) {
-          const hit = byMal.get(Number(it.mal));
-          if (hit) applyCatalogMatchToItem(it, hit, true);
+          if (!chunkMals.includes(Number(it.mal))) continue;
+          const matches = (aniListNodes || []).filter(card => Number(card?.mal) === Number(it.mal) &&
+            !KirokuEngine.catalogIdentityConflict(it, card));
+          if (matches.length !== 1) continue;
+          applyCatalogMatchToItem(it, matches[0], true);
+          enriched.add(it);
         }
       }
     }
@@ -3196,25 +3270,27 @@ async function enrichItemsByMalIdsBatch(itemsWithMal) {
   ]) {
     const group = needShikiDetail.filter(filterFn);
     if (!group.length) continue;
-    const mals = [...new Set(group.map(i => Number(i.mal)).filter(Boolean))];
+    const shikiId = it => Number(it.shikiId || it.mal);
+    const ids = [...new Set(group.map(shikiId).filter(Boolean))];
     const extraFields = isAnime
       ? 'episodes episodesAired duration origin studios{name} videos{url kind}'
       : 'chapters volumes publishers{name}';
     const gql = `query($ids:String,$limit:PositiveInt){${field}(ids:$ids,limit:$limit){id malId name russian english japanese synonyms kind status score airedOn{year} releasedOn{year} isCensored genres{id name russian} description poster{originalUrl mainUrl} ${extraFields}}}`;
 
-    for (let k = 0; k < mals.length; k += 50) {
-      if (catalogLinkingStopRequested) break;
-      const chunkMals = mals.slice(k, k + 50);
+    for (let k = 0; k < ids.length; k += 50) {
+      if (!current()) return enriched;
+      const chunk = ids.slice(k, k + 50);
       try {
-        const gData = await shikiGraphQL(gql, { ids: chunkMals.join(','), limit: chunkMals.length });
-        const byMal = new Map();
-        (gData?.[field] || []).forEach(node => {
-          const mapped = mapShikimoriGraphQLNode(node, mType, false);
-          if (mapped.mal) byMal.set(Number(mapped.mal), mapped);
-        });
+        const gData = await shikiGraphQL(gql, { ids: chunk.join(','), limit: chunk.length });
+        if (!current()) return enriched;
+        const cards = (gData?.[field] || []).filter(node => chunk.includes(Number(node?.id)))
+          .map(node => mapShikimoriGraphQLNode(node, mType, false));
         for (const it of group) {
-          const mapped = byMal.get(Number(it.mal));
-          if (mapped) {
+          const hits = cards.filter(card => Number(card.shikiId) === shikiId(it) &&
+            !KirokuEngine.catalogIdentityConflict(it, card));
+          if (hits.length === 1) {
+            const mapped = hits[0];
+            enriched.add(it);
             if (mapped.desc && hasRu(mapped.desc) && (!it.description || !hasRu(it.description))) {
               it.description = mapped.desc;
             }
@@ -3230,156 +3306,108 @@ async function enrichItemsByMalIdsBatch(itemsWithMal) {
 
   // Если у каких-то записей постер всё ещё пустой — дотягиваем через Jikan v4 (cdn.myanimelist.net)
   for (const it of valid) {
-    if (catalogLinkingStopRequested) break;
+    if (!current()) return enriched;
     if (!isValidPosterUrl(it.poster) && Number(it.mal) > 0) {
-      const jp = await _fetchJikanPoster(it.mal, it.category);
-      if (jp) { it.poster = jp; fix(it); }
+      const jp = await _fetchJikanPoster(it.mal, it.category).catch(() => '');
+      if (jp) { it.poster = jp; fix(it); enriched.add(it); }
     }
   }
+  return enriched;
 }
 
 // Единая привязка ручной/несвязанной карточки к официальному тайтлу:
 // - Если официальный тайтл уже есть в коллекции -> объединяет (переносит статус, даты, оценку, заметки, подборки) и удаляет ручной дубль.
 // - Если его ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
 async function applyManualItemCatalogBind(item, cand, opts = {}) {
-  if (!item || !cand) return { action: 'noop', targetItem: item || null, removedItem: null };
-  let enrichedCand = { ...cand };
-  if (!opts.skipEnrich) {
-    if (enrichedCand.tmdb && typeof tmdbInfo === 'function') {
-      try { Object.assign(enrichedCand, await tmdbInfo(enrichedCand)); } catch (e) {}
-    } else if (['AniList', 'Jikan', 'MangaDex', 'Shikimori'].includes(enrichedCand.src) && typeof ruFull === 'function' && (!enrichedCand.desc || !hasRu(enrichedCand.desc))) {
-      try { await ruFull(enrichedCand); } catch (e) {}
-    }
+  const noop = { action: 'noop', targetItem: null };
+  if (!item || !cand || !items.includes(item)) return noop;
+  const current = captureCatalogSession();
+  const original = JSON.stringify(item);
+  const unchanged = () => current() && items.includes(item) && JSON.stringify(item) === original;
+  const automatic = Boolean(opts.automatic);
+  const match = { ...cand };
+  if (!automatic) {
+    try {
+      if (match.tmdb) Object.assign(match, await tmdbInfo(match));
+      else if (['AniList', 'Jikan', 'MangaDex', 'Shikimori'].includes(match.src)) await ruFull(match);
+    } catch (e) { /* Уже полученной карточки достаточно для ручного выбора. */ }
   }
+  if (!unchanged() || (opts.dialog && dlgDone !== opts.dialog)) return noop;
+  if (automatic && (!KirokuEngine.hasExternalCatalogIdPure(match) || KirokuEngine.catalogIdentityConflict(item, match) ||
+      (item.year && match.year && Number(item.year) !== Number(match.year) &&
+        !KirokuEngine.haveSharedExternalCatalogId(item, match)))) return noop;
 
-  const nowTs = Date.now();
-  const plan = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.planManualItemBindToCatalog === 'function')
-    ? KirokuEngine.planManualItemBindToCatalog(items, item, enrichedCand, {
-        sameFn: same,
-        mergeFn: mergeTwoDuplicateItems,
-        applyMatchFn: applyCatalogMatchToItem,
-        getDocIdFn: getCloudDocId,
-        profObj: prof,
-        nowTs
-      })
-    : (() => {
-        applyCatalogMatchToItem(item, enrichedCand, true, true);
-        item.isManual = false;
-        item.needsReview = false;
-        delete item.skipAutoMatch;
-        item.updatedAt = nowTs;
-        item.lastActionAt = nowTs;
-        return {
-          action: 'upgrade',
-          targetItem: item,
-          removedItem: null,
-          nextItems: items,
-          removedDocIds: [],
-          removedRawIds: []
-        };
-      })();
-
-  if (plan.targetItem) fix(plan.targetItem);
-
-  if (plan.action === 'merge') {
-    const removedRawIds = plan.removedRawIds || [];
-    const removedDocIds = plan.removedDocIds || [];
-    window._recentlyDeletedIds = window._recentlyDeletedIds || new Set();
-    removedRawIds.forEach(id => window._recentlyDeletedIds.add(String(id)));
-    removedDocIds.forEach(dId => window._recentlyDeletedIds.add(String(dId)));
-    if (user && !user.isLocal && removedDocIds.length && typeof addPendingDeletes === 'function') {
-      addPendingDeletes(removedDocIds, user.uid);
-    }
-    const removedRawSet = new Set(removedRawIds.map(String));
-    removedRawSet.add(String(item.id));
-    for (let qi = uncertainMatchesQueue.length - 1; qi >= 0; qi--) {
-      if (removedRawSet.has(String(uncertainMatchesQueue[qi]?.item?.id))) {
-        uncertainMatchesQueue.splice(qi, 1);
+  const makePlan = (targetId, preferIncoming) => KirokuEngine.planManualItemBindToCatalog(items, item, match, {
+    sameFn: same, mergeFn: mergeTwoDuplicateItems, targetId, preferIncoming,
+    applyMatchFn: (it, card, fill, force) => applyCatalogMatchToItem(it, card, fill, force && !automatic),
+    getDocIdFn: it => getCloudDocId({ ...it }), profObj: prof
+  });
+  let plan = makePlan();
+  if (plan.action === 'choose' || plan.action === 'merge') {
+    // Фоновый поиск никогда не удаляет карточки, даже с одинаковым номером.
+    if (automatic) return noop;
+    const snapshot = preparePreOperationJsonSnapshot('dedup');
+    const targets = plan.candidates || items.filter(it => it.id === plan.targetItem.id);
+    let select, priority;
+    const confirmed = await dlgOpen(() => {
+      $('dlgTitle').textContent = 'Объединить с записью в коллекции?';
+      $('dlgText').textContent = 'После привязки останется одна карточка. Заметки и подборки объединятся. Сохраним снимок «До объединения».';
+      const box = el('div', 'import-preview-list');
+      const row = el('div', 'import-decision');
+      row.append(el('b', null, importRecordLabel(item)), el('span', null, personalValuesLabel(item)));
+      select = el('select');
+      select.setAttribute('aria-label', 'Запись в коллекции');
+      if (targets.length > 1) select.add(new Option('Выбери запись', ''));
+      for (const target of targets) {
+        select.add(new Option(importRecordLabel(target), String(target.id)));
+        row.append(el('div', 'meta', importRecordLabel(target) + ' · ' + personalValuesLabel(target)));
       }
+      priority = el('select');
+      priority.setAttribute('aria-label', 'Оценка, критерии и дата при расхождении');
+      priority.add(new Option('Оставить из коллекции', 'keep'));
+      priority.add(new Option('Взять из этой записи', 'incoming'));
+      const result = el('div', 'meta');
+      select.onchange = priority.onchange = () => {
+        $('dlgOk').disabled = !select.value;
+        const chosen = select.value && makePlan(select.value, priority.value === 'incoming');
+        result.textContent = chosen?.targetItem ? 'Итог · ' + personalValuesLabel(chosen.targetItem) : '';
+      };
+      select.onchange();
+      row.append(select, el('span', null, 'Если различаются оценка, критерии или дата'), priority, result);
+      box.append(row);
+      $('dlgBody').replaceChildren(box);
+    }, 'Объединить', false, () => Boolean(select.value));
+    if (!confirmed || !unchanged()) return noop;
+    if (!await persistPreOpSnapshotToSafetyCache(snapshot) || !unchanged() || !isCurrentBackupSnapshot(snapshot)) {
+      if (current()) toast('Изменения отменены. Не удалось проверить снимок коллекции.', true);
+      return noop;
     }
+    plan = makePlan(select.value, priority.value === 'incoming');
+    if (plan.action !== 'merge' || String(plan.targetItem.id) !== select.value) return noop;
+    const saved = await saveMergedRecords({ ...plan, winners: [plan.targetItem] });
+    if (!saved) return noop;
+    return { ...plan, saved };
+  }
+  if (plan.action !== 'upgrade' || (automatic && !KirokuEngine.haveSharedExternalCatalogId(plan.targetItem, match))) return noop;
+  items = plan.nextItems;
+  const index = uncertainMatchesQueue.findIndex(entry => entry.item.id === item.id);
+  if (index >= 0) {
+    uncertainMatchesQueue.splice(index, 1);
     saveUncertainMatchesCache();
-
-    let liveTarget = plan.targetItem;
-    items = deduplicateListByIdAndCleanupCloud(plan.nextItems, false);
-    liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
-    if (liveTarget) {
-      liveTarget.dirty = true;
-      if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
-        await enrichItemsByMalIdsBatch([liveTarget]);
-      }
-    }
-    flushLocalItemsNow({ forceEmpty: false, allowSafetyShrink: true });
-
-    if (!opts.skipCloudNow && user && !user.isLocal && auth.currentUser) {
-      if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-        try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-        setSync();
-      } else {
-        try {
-          let savedViaChunks = false;
-          if (typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-            const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-            const ok = await chunkWriter(user.uid, items, { throwOnError: false });
-            if (ok) savedViaChunks = true;
-            else {
-              try { localStorage.setItem('colChunksDirty_' + user.uid, '1'); } catch (e) {}
-              setSync();
-              savedViaChunks = true;
-            }
-          }
-          if (!savedViaChunks) {
-            const b = writeBatch(db);
-            if (liveTarget) {
-              const { docId, payload } = prepareTitleForCloud(liveTarget, user.uid);
-              b.set(doc(db, 'items', docId), payload);
-            }
-            removedDocIds.forEach(dId => b.delete(doc(db, 'items', dId)));
-            await track(b.commit());
-            if (removedDocIds.length && typeof removePendingDeletes === 'function') {
-              removePendingDeletes(removedDocIds, user.uid);
-            }
-            if (typeof scheduleColRevBump === 'function') scheduleColRevBump();
-          }
-        } catch (cloudErr) {
-          if (typeof handleCloudError === 'function') handleCloudError(cloudErr, true);
-        }
-      }
-    }
-    return { ...plan, targetItem: liveTarget };
   }
-
-  if (plan.action === 'upgrade') {
-    items = plan.nextItems;
-    const liveTarget = items.find(x => String(x.id) === String(plan.targetItem?.id)) || plan.targetItem;
-    const qIdx = uncertainMatchesQueue.findIndex(u => String(u?.item?.id) === String(item.id));
-    if (qIdx > -1) {
-      uncertainMatchesQueue.splice(qIdx, 1);
-      saveUncertainMatchesCache();
-    }
-    if (liveTarget) {
-      if (Number(liveTarget.mal) > 0 && (!liveTarget.description || !(liveTarget.tags || []).length) && !opts.skipEnrich) {
-        await enrichItemsByMalIdsBatch([liveTarget]);
-      }
-      if (!opts.skipCloudNow) {
-        await cloudSave(liveTarget);
-      } else {
-        liveTarget.dirty = true;
-        saveLocalItems();
-      }
-    }
-    return { ...plan, targetItem: liveTarget };
+  if (!opts.skipCloudNow) {
+    plan.saved = await batchSaveItems([plan.targetItem]);
+    if (!current()) return noop;
   }
-
   return plan;
 }
 
 async function markItemAsSkippedForAutoMatch(it) {
-  if (!it) return;
+  if (!it || !items.includes(it)) return;
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.markItemSkipAutoMatch === 'function') {
     KirokuEngine.markItemSkipAutoMatch(it, Date.now(), { mutate: true });
   } else {
     it.skipAutoMatch = true;
-    it.needsReview = false;
     it.updatedAt = Date.now();
   }
   const qIdx = uncertainMatchesQueue.findIndex(u => String(u?.item?.id) === String(it.id));
@@ -3390,7 +3418,9 @@ async function markItemAsSkippedForAutoMatch(it) {
 }
 
 async function startCatalogLinkingForList(targetList, manualTrigger = false, opts = {}) {
-  if (catalogLinkingActive) {
+  const current = captureCatalogSession();
+  if (!current()) return;
+  if (catalogLinkJob?.current()) {
     if (manualTrigger) toast('Связывание с каталогом уже выполняется в фоне');
     return;
   }
@@ -3400,7 +3430,9 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
     if (!i) return false;
     if (i.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
     if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function') {
-      if (!KirokuEngine.isItemEligibleForAutoCatalogLink(i, { manualOnly, requireRichMeta: !manualOnly })) return false;
+      if (!KirokuEngine.isItemEligibleForAutoCatalogLink(i, {
+        manualOnly, requireRichMeta: !manualOnly, ignoreSkipFlag: opts.ignoreSkipFlag
+      })) return false;
     } else {
       const isBrokenTv = Boolean(
         String(i.tmdb || '').startsWith('tv/')
@@ -3415,6 +3447,7 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
 
   if (!queue.length) {
     await restoreUncertainMatchesFromStorage();
+    if (!current()) return;
     if (manualTrigger) {
       if (opts && opts.openReviewWhenDone && uncertainMatchesQueue.length) {
         openUncertainMatchesConfirmDialog();
@@ -3427,183 +3460,133 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
     return;
   }
 
-  catalogLinkingActive = true;
-  catalogLinkingStopRequested = false;
-  hideModalElement('dataModal');
+  const job = catalogLinkJob = { current, stopped: false };
+  const running = () => current() && catalogLinkJob === job && !job.stopped;
+  if (manualTrigger) hideModalElement('dataModal');
   try { localStorage.setItem(getUidStorageKey('catalogLinkPending'), '1'); } catch (e) {}
 
-  let linkedCount = 0;
-  let mergedCount = 0;
-  let cloudBlockedNotified = false;
-  const dirtyBatch = [];
-  const cloudPendingBatch = [];
-  let hadCollectionMerge = false;
-  const CLOUD_LINK_BATCH_THRESHOLD = 120;
-
-  const flushLocalDirtyBatch = () => {
-    if (!dirtyBatch.length) return;
-    const toLocal = dirtyBatch.splice(0, dirtyBatch.length);
-    toLocal.forEach(it => {
-      it.dirty = true;
-      if (!cloudPendingBatch.includes(it)) cloudPendingBatch.push(it);
-    });
-    saveLocalItems();
+  let linked = 0, failed = 0, deferred = false, localFailure = false;
+  const pending = new Set();
+  const changed = it => {
+    if (!user.isLocal) it.dirty = true;
+    pending.add(it);
+    updateSingleItemCardInDOM(it.id);
   };
-
-  const flushCloudPendingBatch = async () => {
-    flushLocalDirtyBatch();
-    if (!cloudPendingBatch.length && !hadCollectionMerge) return;
-    const toCloud = cloudPendingBatch.splice(0, cloudPendingBatch.length);
-    const needFullChunkFlush = hadCollectionMerge;
-    hadCollectionMerge = false;
-    if (typeof isCloudWriteBlocked === 'function' && isCloudWriteBlocked()) {
-      setSync();
-      return;
-    }
+  const flush = async () => {
+    if (!current() || !pending.size) return;
+    const live = new Set(items);
+    const changedItems = [...pending].filter(it => live.has(it));
+    pending.clear();
+    if (!changedItems.length) return;
     try {
-      if (needFullChunkFlush && user && !user.isLocal && auth.currentUser && typeof isChunkStorageEnabled === 'function' && isChunkStorageEnabled()) {
-        const chunkWriter = typeof runSerializedChunkWrite === 'function' ? runSerializedChunkWrite : saveCollectionChunksToCloud;
-        await chunkWriter(user.uid, items, { throwOnError: false });
-      } else if (toCloud.length) {
-        await batchSaveItems(toCloud);
-      }
+      const result = await batchSaveItems(changedItems);
+      deferred ||= !result.synced;
+      localFailure ||= !result.localSaved;
     } catch (e) {
-      if (!cloudBlockedNotified && typeof isCloudQuotaBlocked === 'function' && isCloudQuotaBlocked()) {
-        cloudBlockedNotified = true;
-        toast('Лимит Firebase исчерпан — продолжу связывание только в локальный кэш браузера.', true);
-      }
+      deferred = true;
+      if (current()) localFailure ||= !await flushLocalItemsNow();
     }
   };
 
-  // Шаг 1: Тайтлы, у которых УЖЕ есть mal ID (например, после импорта XML/JSON), обогащаем пачками по 35 штук за 1 запрос!
-  const alreadyHaveMal = queue.filter(i => Number(i.mal) > 0 && (!i.aniId || !i.description || !(i.tags || []).length));
-  if (alreadyHaveMal.length) {
-    updateCatalogLinkProgressUI(`⚡ Пакетная загрузка метаданных по ID: ${alreadyHaveMal.length} шт.…`);
-    await enrichItemsByMalIdsBatch(alreadyHaveMal);
-    alreadyHaveMal.forEach(it => {
+  // Работаем с копиями. Пока каталог отвечает, карточку могли изменить или удалить.
+  const enrich = async (group, count) => {
+    const originals = group.map(it => JSON.stringify(it));
+    const copies = originals.map(json => JSON.parse(json));
+    const enriched = await enrichItemsByMalIdsBatch(copies, running);
+    if (!running()) return;
+    group.forEach((it, i) => {
+      if (!items.includes(it) || JSON.stringify(it) !== originals[i]) return;
+      if (!enriched.has(copies[i])) {
+        if (count) failed++;
+        return;
+      }
+      if (count) linked++;
       recordItemLinkAttempt(it.id);
-      dirtyBatch.push(it);
-      linkedCount++;
-      updateSingleItemCardInDOM(it.id);
+      if (!KirokuEngine.changedItemFields(copies[i], it).length) return;
+      Object.assign(it, copies[i]);
+      changed(it);
     });
-    flushLocalDirtyBatch();
-    if (cloudPendingBatch.length >= CLOUD_LINK_BATCH_THRESHOLD) {
-      await flushCloudPendingBatch();
+  };
+
+  try {
+    const byMal = new Set(queue.filter(it => Number(it.mal) > 0 && (!it.aniId || !it.description || !it.tags?.length)));
+    const known = [...byMal];
+    for (let i = 0; i < known.length && running(); i += 105) {
+      updateCatalogLinkProgressUI('Загружаю сведения по номерам · ' + (i + 1) + ' из ' + known.length);
+      await enrich(known.slice(i, i + 105), true);
+      if (pending.size >= 100) await flush();
     }
-  }
 
-  // Шаг 2: Оставшиеся без ID тайтлы ищем по названию с защитой от 429 и последующим пакетным обогащением
-  const remainingQueue = queue.filter(i => !alreadyHaveMal.includes(i));
-  const pendingMalEnrich = [];
-  const CONCURRENCY = 2;
-
-  for (let idx = 0; idx < remainingQueue.length; idx += CONCURRENCY) {
-    if (catalogLinkingStopRequested) break;
-    const slice = remainingQueue.slice(idx, idx + CONCURRENCY);
-    updateCatalogLinkProgressUI(`🔗 Связываю с каталогом: ${Math.min(remainingQueue.length, idx + slice.length)} из ${remainingQueue.length} («${slice[0].title}»)… Связано: ${linkedCount}`);
-
-    let hitRateLimit = false;
-    await Promise.all(slice.map(async it => {
-      try {
-        const res = await findCatalogMatchForItem(it);
-        recordItemLinkAttempt(it.id);
-        if (res.confident && res.match) {
-          const bindRes = await applyManualItemCatalogBind(it, res.match, {
-            skipCloudNow: true,
-            skipEnrich: true
-          });
-          if (bindRes.action === 'merge') {
-            hadCollectionMerge = true;
-            mergedCount++;
-            linkedCount++;
-            if (bindRes.targetItem) {
-              dirtyBatch.push(bindRes.targetItem);
-              if (res.needsFullEnrich && Number(bindRes.targetItem.mal) > 0) pendingMalEnrich.push(bindRes.targetItem);
+    const remaining = queue.filter(it => !byMal.has(it));
+    const needDetails = [];
+    for (let idx = 0; idx < remaining.length && running(); idx += 2) {
+      const slice = remaining.slice(idx, idx + 2);
+      updateCatalogLinkProgressUI('Ищу в каталоге · ' + (idx + 1) + ' из ' + remaining.length + ' · ' + slice[0].title);
+      let rateLimit = false;
+      await Promise.all(slice.map(async it => {
+        if (!items.includes(it) || (it.skipAutoMatch && !opts.ignoreSkipFlag)) return;
+        const original = JSON.stringify(it);
+        try {
+          const res = await findCatalogMatchForItem({ ...it });
+          if (!running() || !items.includes(it) || original !== JSON.stringify(it)) return;
+          if (res.confident && res.match) {
+            const plan = await applyManualItemCatalogBind(it, res.match, { automatic: true, skipCloudNow: true });
+            if (!current()) return;
+            if (plan.action === 'upgrade') {
+              linked++;
+              recordItemLinkAttempt(it.id);
+              changed(plan.targetItem);
+              if (res.needsFullEnrich && plan.targetItem.mal) needDetails.push(plan.targetItem);
+              return;
             }
-          } else if (bindRes.targetItem) {
-            linkedCount++;
-            dirtyBatch.push(bindRes.targetItem);
-            if (res.needsFullEnrich && Number(bindRes.targetItem.mal) > 0) pendingMalEnrich.push(bindRes.targetItem);
-            updateSingleItemCardInDOM(bindRes.targetItem.id);
           }
-          const qIdx = uncertainMatchesQueue.findIndex(u => String(u.item.id) === String(it.id));
-          if (qIdx > -1) uncertainMatchesQueue.splice(qIdx, 1);
-        } else if (res.candidates && res.candidates.length) {
-          const allowCross = !['Аниме', 'Манга', 'Ранобэ'].includes(String(it.category || ''));
-          const cleanCands = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.filterAmbiguousCatalogCandidates === 'function')
-            ? KirokuEngine.filterAmbiguousCatalogCandidates(it, res.candidates, { allowCrossFilmToTv: allowCross, maxResults: 5 })
-            : res.candidates.slice(0, 5);
-          if (cleanCands.length) {
-            const existingQ = uncertainMatchesQueue.findIndex(u => String(u.item.id) === String(it.id));
-            if (existingQ > -1) uncertainMatchesQueue[existingQ] = { item: it, candidates: cleanCands };
-            else uncertainMatchesQueue.push({ item: it, candidates: cleanCands });
-          }
+          const candidates = KirokuEngine.filterAmbiguousCatalogCandidates(it, res.candidates || [], {
+            allowCrossFilmToTv: !['Аниме', 'Манга', 'Ранобэ'].includes(it.category), maxResults: 5
+          });
+          if (!candidates.length || hasExternalCatalogId(it)) { failed++; return; }
+          const index = uncertainMatchesQueue.findIndex(entry => entry.item.id === it.id);
+          const entry = { item: it, candidates };
+          if (index >= 0) uncertainMatchesQueue[index] = entry;
+          else uncertainMatchesQueue.push(entry);
+          recordItemLinkAttempt(it.id);
+        } catch (e) {
+          failed++;
+          if (e?.isRateLimit || e?.status === 429 || /429/.test(e?.message)) rateLimit = true;
         }
-      } catch (e) {
-        if (e && (e.isRateLimit || e.status === 429 || /429/.test(e.message || ''))) {
-          hitRateLimit = true;
-        }
-      }
-    }));
-
-    if (hitRateLimit) {
-      updateCatalogLinkProgressUI('⏳ Пауза 4 сек. (лимит запросов API)…');
-      await ruWait(4000);
+      }));
+      if (!running()) break;
+      if (needDetails.length >= 24) await enrich(needDetails.splice(0), false);
+      if (!running()) break;
+      if (pending.size >= 120) await flush();
+      else if (pending.size) saveLocalItems();
+      if (idx + 2 < remaining.length) await ruWait(rateLimit ? 4000 : 360);
     }
-
-    if (pendingMalEnrich.length >= 24) {
-      const chunk = pendingMalEnrich.splice(0, pendingMalEnrich.length);
-      await enrichItemsByMalIdsBatch(chunk);
-      chunk.forEach(it => updateSingleItemCardInDOM(it.id));
-    }
-
-    if (dirtyBatch.length >= 25) {
-      flushLocalDirtyBatch();
-      saveUncertainMatchesCache();
-      if (cloudPendingBatch.length >= CLOUD_LINK_BATCH_THRESHOLD) {
-        await flushCloudPendingBatch();
-      }
-    }
-    await ruWait(360);
+    if (needDetails.length && running()) await enrich(needDetails, false);
+  } catch (e) {
+    failed++;
+  } finally {
+    await flush();
+    if (catalogLinkJob === job) catalogLinkJob = null;
   }
-
-  if (pendingMalEnrich.length) {
-    await enrichItemsByMalIdsBatch(pendingMalEnrich);
-    pendingMalEnrich.forEach(it => updateSingleItemCardInDOM(it.id));
-    pendingMalEnrich.forEach(it => { if (!dirtyBatch.includes(it)) dirtyBatch.push(it); });
-  }
-
-  await flushCloudPendingBatch();
-  // После связывания/обогащения автоматически склеиваем точные кросс-базовые дубли (например, если запись получила общий mal_id)
-  if (linkedCount > 0 && typeof autoMergeExactDuplicatesInCollection === 'function') {
-    const autoDedupRes = await autoMergeExactDuplicatesInCollection({ suppressToast: true });
-    if (autoDedupRes && autoDedupRes.deletedCount > 0) {
-      mergedCount += autoDedupRes.deletedCount;
-    }
-  }
-  catalogLinkingActive = false;
+  if (!current()) return;
   try { localStorage.removeItem(getUidStorageKey('catalogLinkPending')); } catch (e) {}
   saveUncertainMatchesCache();
   refresh();
-
-  if (uncertainMatchesQueue.length) {
-    updateCatalogLinkProgressUI(`🔗 Готово! Автоматически привязано: ${linkedCount} из ${queue.length}. Спорных для проверки: ${uncertainMatchesQueue.length} шт.`, false);
-  } else {
-    updateCatalogLinkProgressUI('', false);
+  const review = uncertainMatchesQueue.length;
+  updateCatalogLinkProgressUI(review ? 'Нужна проверка совпадений · ' + review : '', false);
+  const message = (job.stopped ? 'Поиск остановлен. ' : '') + 'Привязано — ' + linked + ' из ' + queue.length + '.' +
+    (failed ? ' Нет ответа или подходящей карточки — ' + failed + '.' : '') +
+    (localFailure ? ' Не удалось сохранить в браузере. Скачай JSON.' : deferred ? ' Ожидается синхронизация.' : '');
+  if (manualTrigger || localFailure || review) {
+    toast(message, localFailure, review
+      ? { label: 'Проверить спорные', fn: () => current() && openUncertainMatchesConfirmDialog() }
+      : { label: 'Найти повторы', fn: () => current() && findAndMergeDuplicatesModal() });
   }
-  if (manualTrigger || linkedCount > 0) {
-    const mergeNote = mergedCount > 0 ? ` (из них объединено с дублями: ${mergedCount})` : '';
-    const extraAction = uncertainMatchesQueue.length
-      ? { label: `📋 Проверить спорные (${uncertainMatchesQueue.length})`, fn: () => openUncertainMatchesConfirmDialog() }
-      : { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() };
-    toast(`🔗 Привязано к базам: ${linkedCount} из ${queue.length}${mergeNote}!`, false, extraAction);
-  }
-  if (opts && opts.openReviewWhenDone && uncertainMatchesQueue.length) {
-    openUncertainMatchesConfirmDialog();
-  }
+  if (opts.openReviewWhenDone && review && !job.stopped) openUncertainMatchesConfirmDialog();
 }
 
 async function runAutoBindForManualCollection() {
+  const current = captureCatalogSession();
   const manualCandidates = items.filter(i =>
     typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function'
       ? KirokuEngine.isItemEligibleForAutoCatalogLink(i, { manualOnly: true })
@@ -3611,6 +3594,7 @@ async function runAutoBindForManualCollection() {
   );
   if (!manualCandidates.length) {
     await restoreUncertainMatchesFromStorage();
+    if (!current()) return;
     if (uncertainMatchesQueue.length) {
       openUncertainMatchesConfirmDialog();
       return;
@@ -3631,7 +3615,8 @@ if ($('cleanupAndEnrichBtn')) {
   $('cleanupAndEnrichBtn').onclick = async () => {
     const ok = await uiActionConfirm(getDataActionDialogCfg('cleanupAndEnrich'));
     if (!ok) return;
-    await findAndMergeDuplicatesModal();
+    const session = _cloudSessionToken;
+    if (await findAndMergeDuplicatesModal() === false || session !== _cloudSessionToken) return;
     const needLink = items.filter(i =>
       typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function'
         ? KirokuEngine.isItemEligibleForAutoCatalogLink(i, { requireRichMeta: false })
@@ -3645,7 +3630,7 @@ if ($('autoBindManualItemsBtn')) {
 }
 if ($('catalogLinkStopBtn')) {
   $('catalogLinkStopBtn').onclick = () => {
-    catalogLinkingStopRequested = true;
+    if (catalogLinkJob) catalogLinkJob.stopped = true;
     try { localStorage.removeItem(getUidStorageKey('catalogLinkPending')); } catch (e) {}
     updateCatalogLinkProgressUI('⏹ Фоновое связывание приостановлено.', false);
   };
@@ -3842,7 +3827,18 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
         pickB.disabled = true;
         pickB.textContent = '⏳…';
         try {
-          const bindRes = await applyManualItemCatalogBind(item, cand);
+          const current = captureCatalogSession();
+          const bindRes = await applyManualItemCatalogBind(item, cand, { dialog: dlgDone });
+          if (!current()) return;
+          if (bindRes.action === 'noop') {
+            pickB.disabled = false;
+            pickB.textContent = 'Привязать';
+            return;
+          }
+          if (bindRes.saved && !bindRes.saved.localSaved) {
+            refresh();
+            return toast('Не удалось сохранить в браузере. Скачай JSON до закрытия вкладки.', true);
+          }
           if (typeof onPicked === 'function') onPicked(bindRes, box);
         } catch (err) {
           pickB.disabled = false;
@@ -3884,6 +3880,7 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
 
 async function openSingleItemMatchPickerModal(it, initialCandidates = null, onResolved = null) {
   if (!it) return;
+  const current = captureCatalogSession();
   let cands = Array.isArray(initialCandidates) ? initialCandidates : null;
   if (!cands) {
     toast(`Ищу варианты для «${it.title}»…`);
@@ -3897,11 +3894,12 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
       cands = [];
     }
   }
+  if (!current() || !items.includes(it)) return;
   dlgOpen(() => {
     $('dlgTitle').textContent = hasExternalCatalogId(it)
       ? `🔄 Перепривязать тайтл: ${it.title}`
       : `🔗 Привязать к базе: ${it.title}`;
-    $('dlgText').textContent = 'Выбери официальный тайтл (нажми на постер или название для перехода на страницу тайтла). Если такой тайтл уже есть в коллекции, записи объединятся без дубля; если нет — карточка обновится и выйдет из «Добавлено вручную».';
+    $('dlgText').textContent = 'Нажми на постер или название, чтобы посмотреть страницу тайтла. При совпадении с записью в коллекции можно будет подтвердить объединение. После привязки карточка выйдет из «Добавлено вручную».';
     const body = $('dlgBody');
     body.replaceChildren();
     const card = buildMatchCandidatePickerCard(it, cands, {
@@ -3929,7 +3927,9 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
 window.openSingleItemMatchPickerModal = openSingleItemMatchPickerModal;
 
 async function openUncertainMatchesConfirmDialog() {
+  const current = captureCatalogSession();
   await restoreUncertainMatchesFromStorage();
+  if (!current()) return;
   // Очищаем очередь от уже привязанных, пропущенных или не имеющих чистых кандидатов записей
   let queueDirty = false;
   for (let i = uncertainMatchesQueue.length - 1; i >= 0; i--) {
@@ -3974,7 +3974,7 @@ async function openUncertainMatchesConfirmDialog() {
 
     const isSafeBulkCandidate = entry => {
       const top = entry?.candidates?.[0];
-      if (!top) return false;
+      if (!top || entry.candidates.length !== 1) return false;
       const sc = Number(top._matchScore || 0);
       const rsn = String(top._matchReason || '');
       return sc >= 55 && !/другой год|другой оригинал|другой тип|другой формат/i.test(rsn);
@@ -3991,22 +3991,18 @@ async function openUncertainMatchesConfirmDialog() {
         acceptSafeBtn.disabled = true;
         acceptSafeBtn.textContent = '⏳ Привязываю проверенные записи…';
         let linked = 0;
-        let merged = 0;
-        for (let idx = uncertainMatchesQueue.length - 1; idx >= 0; idx--) {
-          const entry = uncertainMatchesQueue[idx];
-          if (isSafeBulkCandidate(entry)) {
-            const res = await applyManualItemCatalogBind(entry.item, entry.candidates[0]);
-            if (res.action === 'merge') merged++;
-            if (res.action !== 'noop') linked++;
-            uncertainMatchesQueue.splice(idx, 1);
-          }
+        for (const entry of [...uncertainMatchesQueue]) {
+          if (!current()) return;
+          if (!isSafeBulkCandidate(entry)) continue;
+          const res = await applyManualItemCatalogBind(entry.item, entry.candidates[0], { automatic: true });
+          if (res.action === 'upgrade') linked++;
         }
+        if (!current()) return;
         saveUncertainMatchesCache();
         syncDialogHeader();
         if (dlgDone) dlgDone(true);
         refresh();
-        const mergeNote = merged > 0 ? ` (объединено с дублями: ${merged})` : '';
-        toast(`Привязано записей: ${linked} шт.${mergeNote}!`, false, { label: '🧹 Объединить дубликаты', fn: () => findAndMergeDuplicatesModal() });
+        toast('Привязано — ' + linked + '. Осталось проверить — ' + uncertainMatchesQueue.length + '.');
       };
       bulkRow.append(acceptSafeBtn);
     }
@@ -7707,7 +7703,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
       if (node.type === 'TMDB_MOVIE') {
         const titleStr = node.title?.english || node.title?.romaji || 'Фильм';
-        const matchedInCol = items.find(i => (node.tmdb && String(i.tmdb) === String(node.tmdb)) || same(i, { title: titleStr, category: 'Фильм', year: node.startDate?.year || '' }));
+        const matchedInCol = findInCollectionWithIndex({
+          tmdb: node.tmdb, title: titleStr, category: 'Фильм', year: node.startDate?.year || ''
+        }, getCatalogLookupIndex());
         const card = el('div', 'tp-rel-card' + (matchedInCol || node.isCurrent ? ' in-col' : ''));
         const im = el('img');
         applyPosterImg(im, node.coverImage?.large, { category: 'Фильм' });
@@ -7750,7 +7748,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         title: titleStr, category: resolvedCat, format: node.format,
         aniId: node.id, mal: node.idMal, year: node.startDate?.year
       };
-      const matchedInCol = items.find(i => same(i, relatedTitle));
+      const matchedInCol = findInCollectionWithIndex(relatedTitle, getCatalogLookupIndex());
       const card = el('div', 'tp-rel-card' + (matchedInCol ? ' in-col' : ''));
       const im = el('img');
       applyPosterImg(im, node.coverImage?.large, { mal: node.idMal, category: resolvedCat });
@@ -9633,18 +9631,86 @@ if ($('manualCloudSyncBtn')) {
 
 
 
-// В4. Онлайн-импорт Аниме и Манги с AniList / Shikimori через единую воронку предпросмотра (с поддержкой «Отменить этот импорт» и разбора!)
+// Список оценок и карточки Shikimori приходят разными запросами.
+// target_id относится к id Shikimori, а malId может отличаться.
+async function readShikimoriList(uid, targetType, current) {
+  const rates = [], seen = new Set(), details = new Map(), warnings = [];
+  const anime = targetType === 'Anime';
+  const field = anime ? 'animes' : 'mangas';
+  const label = anime ? 'Аниме' : 'Манга';
+  for (let page = 1; current(); page++) {
+    const path = '/api/v2/user_rates?user_id=' + uid + '&target_type=' + targetType + '&limit=1000&page=' + page;
+    const rows = await shiki(path).catch(() => null);
+    if (!current()) return;
+    if (!Array.isArray(rows)) {
+      warnings.push(label + ' — не получена страница ' + page + '. Размер оставшейся части неизвестен.');
+      break;
+    }
+    if (!rows.length) break;
+    const before = seen.size;
+    for (const rate of rows) {
+      const id = Number(rate?.target_id);
+      if (Number.isSafeInteger(id) && id > 0) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      rates.push(rate);
+    }
+    if (seen.size === before) {
+      warnings.push(label + ' — на странице ' + page + ' нет новых номеров. Список может быть неполным.');
+      break;
+    }
+  }
+  const ids = [...seen];
+  const query = 'query($ids:String,$limit:PositiveInt){' + field +
+    '(ids:$ids,limit:$limit){id malId name russian english kind status score airedOn{year} releasedOn{year} genres{name russian} poster{originalUrl mainUrl} ' +
+    (anime ? 'episodes duration' : 'chapters volumes') + '}}';
+  let failed = false;
+  for (let i = 0; i < ids.length && current(); i += 50) {
+    const missing = new Set(ids.slice(i, i + 50));
+    const collect = rows => {
+      if (!Array.isArray(rows)) return;
+      for (const card of rows) {
+        const id = Number(card?.id);
+        if (!missing.has(id)) continue;
+        const title = [card.russian, card.english, card.name].find(v => typeof v === 'string' && v.trim());
+        if (!title) continue;
+        details.set(id, { ...card, title: title.trim() });
+        missing.delete(id);
+      }
+    };
+    try {
+      const result = await shikiGraphQL(query, { ids: [...missing].join(','), limit: missing.size });
+      collect(result?.[field]);
+    } catch (e) { failed = true; }
+    if (!current()) return;
+    if (missing.size) {
+      try {
+        collect(await shiki('/api/' + field + '?ids=' + [...missing].join(',') + '&limit=' + missing.size));
+      } catch (e) { failed = true; }
+    }
+  }
+  const invalid = rates.length - ids.length;
+  if (invalid) warnings.push(label + ' — без верного номера ' + invalid + '.');
+  const absent = ids.filter(id => !details.has(id));
+  if (absent.length) warnings.push(label + ' — ' + (failed ? 'ошибка загрузки карточек' : 'нет карточки или названия после повтора') +
+    ' (' + absent.length + '). Номера ' + absent.slice(0, 5).join(', ') + (absent.length > 5 ? '…' : '.'));
+  return { rates, details, warnings };
+}
+
 if ($('shikiImportBtn')) {
   $('shikiImportBtn').onclick = () => {
+    const session = _cloudSessionToken, uid = user?.uid;
+    const current = () => loaded && user?.uid === uid && session === _cloudSessionToken;
     $('hybMorePop')?.classList.remove('open');
     hideModalElement('dataModal');
     let iNick, iPlatform;
-    dlgOpen(() => {
+    return dlgOpen(() => {
       $('dlgTitle').textContent = '🌐 Импорт по никнейму (AniList / Shikimori)';
-      $('dlgText').textContent = 'Что делает эта кнопка: загрузит твой список аниме и манги по никнейму в окно предпросмотра. Текущая коллекция не пострадает — перед добавлением можно проверить повторы и убрать лишнее.';
+      $('dlgText').textContent = 'Сначала покажем список аниме и манги для проверки. При недоступности Shikimori запрос с никнеймом или номером пользователя может пройти через публичный прокси.';
       const sel = el('select');
       sel.add(new Option('🅰 AniList — Аниме + Манга (по никнейму, работает без VPN)', 'anilist'));
-      sel.add(new Option('🌸 Shikimori — Аниме + Манга (по никнейму, до 1000+ тайтлов)', 'shiki'));
+      sel.add(new Option('🌸 Shikimori — Аниме + Манга (по никнейму)', 'shiki'));
       const inp = el('input'); inp.placeholder = 'Твой никнейм на выбранном сайте';
       const fileBtn = el('button', 'btn btn-s', '📂 Или выбрать XML / JSON файл экспорта (MAL / Shikimori)');
       fileBtn.type = 'button';
@@ -9652,7 +9718,14 @@ if ($('shikiImportBtn')) {
       iPlatform = sel; iNick = inp;
       $('dlgBody').replaceChildren(sel, inp, fileBtn);
     }, 'Загрузить для предпросмотра', false, () => ({ p: iPlatform.value, n: iNick.value.trim() })).then(async res => {
-      if (!res || !res.n) return;
+      if (!res?.n || !current()) return;
+      let total = 0;
+      const warnings = [];
+      const preview = (rows, label, key) => {
+        if (!current()) return;
+        return previewAndExecuteImport(rows, label + ' (' + res.n + ')', key + '_' + res.n + '_' + total,
+          false, null, { total, online: true, incomplete: warnings.join(' ') });
+      };
       toast(`Подключаюсь к ${res.p === 'shiki' ? 'Shikimori' : 'AniList'} (${res.n})…`);
       try {
         const candidates = [];
@@ -9660,18 +9733,26 @@ if ($('shikiImportBtn')) {
           const ST_MAP = { COMPLETED: 'Просмотрено/Прочитано', CURRENT: 'Смотрю/Читаю', PLANNING: 'В планах', DROPPED: 'Брошено', PAUSED: 'Отложено', REPEATING: 'Пересматриваю' };
           for (const mediaType of ['ANIME', 'MANGA']) {
             const q = `query($u:String,$t:MediaType){MediaListCollection(userName:$u,type:$t){lists{entries{status progress notes score(format:POINT_10) repeat updatedAt completedAt{year month day} media{id idMal isAdult countryOfOrigin format duration episodes volumes chapters startDate{year} averageScore genres coverImage{large} title{romaji english}}}}}}`;
-            const j = await fetchAniListGraphQL(q, { u: res.n, t: mediaType }, 6000);
-            const lists = j?.data?.MediaListCollection?.lists || [];
-            const entries = lists.flatMap(l => l.entries || []);
-            const mals = [...new Set(entries.map(e => e.media?.idMal).filter(Boolean))];
+            const j = await fetchAniListGraphQL(q, { u: res.n, t: mediaType }, 6000).catch(() => null);
+            if (!current()) return;
+            const lists = j?.data?.MediaListCollection?.lists;
+            if (!Array.isArray(lists) || j?.errors?.length || lists.some(l => !Array.isArray(l?.entries))) {
+              warnings.push((mediaType === 'ANIME' ? 'Аниме' : 'Манга') + ' — AniList не вернул полный список. Число пропусков неизвестно.');
+            }
+            if (!Array.isArray(lists)) continue;
+            const entries = lists.flatMap(l => Array.isArray(l?.entries) ? l.entries : []);
+            total += entries.length;
+            const mals = [...new Set(entries.map(e => e?.media?.idMal).filter(Boolean))];
             const ruMap = {};
             for (let i = 0; i < mals.length; i += 50) {
+              if (!current()) return;
               try { Object.assign(ruMap, await ruTitles(mediaType === 'ANIME' ? 'animes' : 'mangas', mals.slice(i, i + 50))); } catch (e) {}
             }
             entries.forEach(e => {
-              const m = e.media; if (!m) return;
-              const enTitle = m.title?.english || m.title?.romaji || 'Тайтл';
+              const m = e?.media; if (!m) return;
+              const enTitle = m.title?.english || m.title?.romaji || '';
               const ruTitle = ruMap[m.idMal] || enTitle;
+              if (!ruTitle.trim()) return;
               const catName = mediaType === 'ANIME' ? 'Аниме' : (m.format === 'NOVEL' ? 'Ранобэ' : 'Манга');
               const subK = catName === 'Манга' ? ({KR: 'Манхва', CN: 'Маньхуа', TW: 'Маньхуа', JP: 'Манга'}[m.countryOfOrigin] || 'Манга') : '';
               const knownSt = ST_MAP[e.status] || '';
@@ -9696,46 +9777,23 @@ if ($('shikiImportBtn')) {
               }));
             });
           }
-          await previewAndExecuteImport(candidates, `AniList (${res.n})`, `anilist_${res.n}_${candidates.length}`, false, null);
+          if (candidates.length < total) warnings.push('AniList не вернул карточку или название для части записей.');
+          await preview(candidates, 'AniList', 'anilist');
         } else {
           const uInfo = await shiki(`/api/users/${encodeURIComponent(res.n)}?is_nickname=1`);
           if (!uInfo || !uInfo.id) throw new Error('пользователь Shikimori не найден');
           const ST_SHIKI = { completed: 'Просмотрено/Прочитано', watching: 'Смотрю/Читаю', planned: 'В планах', dropped: 'Брошено', on_hold: 'Отложено', rewatching: 'Пересматриваю' };
-          for (const [targetType, apiKind, catName] of [['Anime', 'animes', 'Аниме'], ['Manga', 'mangas', 'Манга']]) {
-            let rates = [];
-            for (let page = 1; page <= 10; page++) {
-              const pageRates = await shiki(`/api/v2/user_rates?user_id=${uInfo.id}&target_type=${targetType}&limit=1000&page=${page}`);
-              if (!Array.isArray(pageRates) || !pageRates.length) break;
-              rates = rates.concat(pageRates);
-              if (pageRates.length < 1000) break;
-            }
-            const mals = [...new Set(rates.map(r => r.target_id).filter(Boolean))];
-            const detMap = new Map();
+          for (const [targetType, catName] of [['Anime', 'Аниме'], ['Manga', 'Манга']]) {
+            if (!current()) return;
+            const result = await readShikimoriList(uInfo.id, targetType, current);
+            if (!current() || !result) return;
             const isAn = targetType === 'Anime';
-            const extraGql = isAn ? 'episodes duration' : 'chapters volumes';
-            const gqlDet = `query($ids:String,$limit:PositiveInt){${apiKind}(ids:$ids,limit:$limit){id malId name russian english kind status score airedOn{year} releasedOn{year} genres{name russian} poster{originalUrl mainUrl} ${extraGql}}}`;
-            for (let i = 0; i < mals.length; i += 50) {
-              const slice = mals.slice(i, i + 50);
-              let gotGql = false;
-              try {
-                const gRes = await shikiGraphQL(gqlDet, { ids: slice.join(','), limit: slice.length });
-                const list = gRes?.[apiKind] || [];
-                if (list.length) {
-                  gotGql = true;
-                  list.forEach(x => {
-                    const mid = Number(x.malId || x.id);
-                    if (mid) detMap.set(mid, x);
-                  });
-                }
-              } catch (e) {}
-              if (!gotGql) {
-                const chunk = await shiki(`/api/${apiKind}?ids=${slice.join(',')}&limit=50`).catch(() => []);
-                (chunk || []).forEach(x => { if (x?.id) detMap.set(Number(x.id), x); });
-              }
-            }
-            rates.forEach(r => {
-              const d = detMap.get(Number(r.target_id)); if (!d) return;
-              const title = d.russian || d.english || d.name;
+            total += result.rates.length;
+            warnings.push(...result.warnings);
+            result.rates.forEach(r => {
+              const d = result.details.get(Number(r?.target_id));
+              if (!d) return;
+              const title = d.title;
               const resolvedCat = (catName === 'Манга' && (d.kind === 'light_novel' || d.kind === 'novel')) ? 'Ранобэ' : catName;
               const subK = resolvedCat === 'Манга' ? (d.kind === 'manhwa' ? 'Манхва' : d.kind === 'manhua' ? 'Маньхуа' : 'Манга') : '';
               const knownSt = ST_SHIKI[r.status] || '';
@@ -9748,6 +9806,8 @@ if ($('shikiImportBtn')) {
               const yearVal = d.airedOn?.year || d.releasedOn?.year || (d.aired_on || '').slice(0, 4) || '';
               candidates.push(prepareImportItem({
                 mal: Number(d.malId || d.id),
+                shikiId: Number(r.target_id),
+                format: String(d.kind || '').toUpperCase(),
                 title,
                 titleEn: d.english || d.name || '',
                 romaji: d.name || '',
@@ -9760,10 +9820,10 @@ if ($('shikiImportBtn')) {
                 extSrc: 'Shikimori',
                 poster: posterUrl,
                 year: yearVal ? String(yearVal) : '',
-                eps: (isAn ? Number(d.episodes || 0) : Number(d.chapters || 0)) || 0,
+                eps: (isAn ? d.episodes : d.chapters) ?? 0,
                 watchedEps: (isAn ? r.episodes : r.chapters) ?? 0,
-                vols: Number(d.volumes || r.volumes || 0) || 0,
-                dur: Number(d.duration) || 0,
+                vols: d.volumes ?? r.volumes ?? 0,
+                dur: d.duration ?? 0,
                 rewatchCount: r.rewatches || 0,
                 completedAt: compTs,
                 myNote: String(r.text || '').trim(),
@@ -9771,9 +9831,10 @@ if ($('shikiImportBtn')) {
               }));
             });
           }
-          await previewAndExecuteImport(candidates, `Shikimori (${res.n})`, `shiki_${res.n}_${candidates.length}`, false, null);
+          await preview(candidates, 'Shikimori', 'shiki');
         }
       } catch (err) {
+        if (!current()) return;
         toast('Онлайн-запрос не удался (' + err.message + '). Если Shikimori недоступен без VPN — используй кнопку загрузки XML/JSON файла.', true);
       }
     });
@@ -10151,7 +10212,7 @@ function homeTab() {
     history.replaceState({ tab: t, fullPage: false, session: navigationSession }, '');
   } catch (e) {}
   if (savedTitleSnap) {
-    const liveMatch = items.find(i => (savedTitleSnap.id != null && String(i.id) === String(savedTitleSnap.id)) || same(i, savedTitleSnap));
+    const liveMatch = findInCollectionWithIndex(savedTitleSnap, getCatalogLookupIndex());
     openFullTitlePage(liveMatch || savedTitleSnap, false, { instantScroll: true });
   }
 }
@@ -10601,7 +10662,8 @@ if ($('restoreSafetyBackupBtn')) {
     if (!Array.isArray(pool) || !pool.length) {
       return toast('В локальном кэше этого браузера резервных записей не найдено', true);
     }
-    await previewAndExecuteImport(pool.map(fix), 'Страховочная копия браузера', '', false, null);
+    const candidates = KirokuEngine.buildFullBackupPayload({ items: pool }).items.map(prepareImportItem);
+    await previewAndExecuteImport(candidates, 'Страховочная копия браузера', '', false, null, { cache: true, total: pool.length });
   };
 }
 

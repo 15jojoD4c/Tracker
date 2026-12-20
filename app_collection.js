@@ -199,12 +199,8 @@ function createExternalMatchIndex() {
         buckets.get(key).push(item);
       }
     },
-    find(item) {
-      for (const key of keys(item)) {
-        const match = buckets.get(key)?.find(candidate => same(candidate, item));
-        if (match) return match;
-      }
-      return null;
+    findAll(item) {
+      return keys(item).flatMap(key => buckets.get(key) || []);
     }
   };
 }
@@ -237,31 +233,19 @@ function createFastDuplicateIndex(pool = []) {
   pool.forEach(add);
   return {
     add,
+    findAll(cand) {
+      if (!cand) return [];
+      const hits = new Set(external.findAll(cand));
+      for (const name of getCachedItemNormMeta(cand).all) {
+        for (const it of byTitle.get(name) || []) hits.add(it);
+      }
+      for (const it of byCjk.get(getCjkKey(cand)) || []) hits.add(it);
+      return KirokuEngine.selectDuplicateCandidates(cand,
+        [...hits].filter(it => it !== cand && same(it, cand)));
+    },
     find(cand) {
-      if (!cand) return null;
-      const hit = external.find(cand);
-      if (hit) return hit;
-      const checked = new Set();
-      const metaCand = getCachedItemNormMeta(cand);
-      const candNames = [...new Set([...(metaCand.primary || []), ...(metaCand.all || [])])];
-      for (const nt of candNames) {
-        const bucket = byTitle.get(nt);
-        if (!bucket) continue;
-        for (const ex of bucket) {
-          if (ex === cand || checked.has(ex)) continue;
-          checked.add(ex);
-          if (same(ex, cand)) return ex;
-        }
-      }
-      const cjk = getCjkKey(cand);
-      if (cjk && byCjk.has(cjk)) {
-        for (const ex of byCjk.get(cjk)) {
-          if (ex === cand || checked.has(ex)) continue;
-          checked.add(ex);
-          if (same(ex, cand)) return ex;
-        }
-      }
-      return null;
+      const matches = this.findAll(cand);
+      return matches.length === 1 ? matches[0] : null;
     }
   };
 }
@@ -269,11 +253,12 @@ function createFastDuplicateIndex(pool = []) {
 const findDuplicateMatch = (candidate, pool = items, prebuiltIndex = null) => {
   if (!candidate) return null;
   if (prebuiltIndex) return prebuiltIndex.find(candidate);
-  return (pool || []).find(existing => {
+  const matches = KirokuEngine.selectDuplicateCandidates(candidate, (pool || []).filter(existing => {
     if (!existing || existing === candidate) return false;
-    if (existing.id && candidate.id && existing.id === candidate.id && pool === items) return false;
+    if (existing.id && candidate.id && existing.id === candidate.id && typeof items !== 'undefined' && pool === items) return false;
     return same(existing, candidate);
-  }) || null;
+  }));
+  return matches.length === 1 ? matches[0] : null;
 };
 
 function getVisibleItems() {

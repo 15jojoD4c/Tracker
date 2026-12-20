@@ -7154,6 +7154,7 @@
         && markerOk
         && yearCompatible
         && !origContradiction
+        && !catalogIdentityConflict(it, cand)
       );
 
       if (canAutoLink) {
@@ -7184,6 +7185,7 @@
         && yearExact
         && !origContradiction
         && categoryCompatible
+        && !catalogIdentityConflict(it, cand)
         && (candFmtNorm === 'MOVIE' || cCat === 'Фильм')
         && candPrimaryNames.some(cn => {
           if (!cn) return false;
@@ -7237,7 +7239,10 @@
     const second = scored[1];
     // Защита от двусмысленности: если два разных кандидата оба проходят auto-link и имеют почти одинаковый балл,
     // причём нет точного совпадения по оригиналу или точному году у лидера — отдаём пользователю на выбор!
-    const ambiguousTie = Boolean(
+    const ambiguousTitle = top && !top.yearExact && !haveSharedExternalCatalogId(it, top.cand) &&
+      scored.slice(1).some(other => other.canAutoLink && !haveSharedExternalCatalogId(top.cand, other.cand) &&
+        ((top.primaryExact && other.primaryExact) || (top.origExact && other.origExact)));
+    const ambiguousTie = ambiguousTitle || Boolean(
       top && top.canAutoLink
       && second && second.canAutoLink
       && Math.abs(top.score - second.score) <= 10
@@ -7261,7 +7266,7 @@
     }
 
     // Уникальное совпадение для нумерованных фильмов франшизы по точному году + формату MOVIE (напр. «Наруто 6» 2009 -> единственный фильм Наруто 2009 года)
-    if (numberedMovieInfo) {
+    if (numberedMovieInfo && !ambiguousTie) {
       const uniqueMovieHits = scored.filter(s => s.isNumberedMovieYearHit);
       if (uniqueMovieHits.length === 1) {
         return {
@@ -7318,8 +7323,8 @@
     if (!item || typeof item !== 'object') return item;
     const ts = Math.max(Number(item.updatedAt || 0) + 1, Number(nowTs) || Date.now());
     const target = opts.mutate ? item : { ...item };
+    // Отказ от поиска не подтверждает неизвестный статус из файла.
     target.skipAutoMatch = true;
-    target.needsReview = false;
     target.updatedAt = ts;
     return target;
   }
@@ -7530,20 +7535,53 @@
     return passed;
   }
 
-  function _itemsShareSameExternalId(a, b) {
-    if (!a || !b) return false;
-    if (a.tmdb && b.tmdb && String(a.tmdb).toLowerCase() === String(b.tmdb).toLowerCase()) return true;
-    if (Number(a.aniId) > 0 && Number(b.aniId) > 0 && Number(a.aniId) === Number(b.aniId)) {
-      return areCategoriesCompatibleForExternalId(a.category, b.category);
+  // Общий ID надёжнее названия. Без него не смешиваем даже соседние годы выхода.
+  function selectDuplicateCandidates(item, matches) {
+    const compatible = matches.filter(x => !catalogIdentityConflict(item, x));
+    const exact = compatible.filter(x => haveSharedExternalCatalogId(item, x));
+    if (exact.length) return exact;
+    const year = Number(item.year);
+    if (!year) return compatible;
+    const dated = compatible.filter(x => Number(x.year) === year);
+    return dated.length ? dated : compatible.filter(x => !Number(x.year));
+  }
+
+  function duplicatePersonalConflicts(a, b) {
+    const conflicts = [];
+    if (Number(a.rating) && Number(b.rating) && Number(a.rating) !== Number(b.rating)) conflicts.push('оценка');
+    if (a.completedAt && b.completedAt && a.completedAt !== b.completedAt) conflicts.push('дата');
+    if (Object.keys(a.criteria || {}).some(k => b.criteria?.[k] != null && a.criteria[k] !== b.criteria[k])) conflicts.push('критерии');
+    return conflicts;
+  }
+
+  function mergeDuplicatePersonalFields(base, incoming, preferIncoming = false) {
+    const out = { ...base };
+    const [first, second] = preferIncoming ? [incoming, base] : [base, incoming];
+    if (Number(first.rating) || Number(second.rating)) out.rating = Number(first.rating) ? first.rating : second.rating;
+    if (first.criteria || second.criteria) out.criteria = { ...second.criteria, ...first.criteria };
+    if (first.completedAt || second.completedAt) out.completedAt = first.completedAt || second.completedAt;
+    out.fav = Boolean(base.fav || incoming.fav);
+    out.pin = Boolean(base.pin || incoming.pin);
+    out.rewatchCount = Math.max(Number(base.rewatchCount) || 0, Number(incoming.rewatchCount) || 0);
+    // Завершение прошлого прохода не означает, что повтор дошёл до последней серии.
+    const repeats = [base, incoming].filter(x => x.status === 'Пересматриваю');
+    out.status = repeats.length ? 'Пересматриваю' : pickHigherPriorityMergedStatus(base.status, incoming.status);
+    const progress = repeats.length ? repeats : [base, incoming];
+    out.watchedEps = Math.max(...progress.map(x => Number(x.watchedEps) || 0));
+    if (base.volsCleared || incoming.volsCleared) {
+      out.volsCleared = true;
+      out.vols = 0;
     }
-    const malA = Number(a.mal) || Number(a.shikiId) || 0;
-    const malB = Number(b.mal) || Number(b.shikiId) || 0;
-    if (malA > 0 && malB > 0 && malA === malB) {
-      return areCategoriesCompatibleForExternalId(a.category, b.category);
+    const note = String(incoming.myNote || '');
+    const current = String(base.myNote || '');
+    if (note && !('\n' + current + '\n').includes('\n' + note + '\n')) {
+      out.myNote = current ? current + '\n' + note : note;
     }
-    if (a.mdId && b.mdId && String(a.mdId) === String(b.mdId)) return true;
-    if (a.imdbId && b.imdbId && String(a.imdbId).toLowerCase() === String(b.imdbId).toLowerCase()) return true;
-    return false;
+    const variants = [...new Set([...(base._noteVariants || []), ...(incoming._noteVariants || [])])];
+    if (variants.length) out._noteVariants = variants;
+    out.lists = [...new Set([...(base.lists || []), ...(incoming.lists || [])])];
+    out.tags = [...new Set([...(base.tags || []), ...(incoming.tags || [])])];
+    return out;
   }
 
   function _defaultApplyCatalogMetaToClone(baseItem, catalogMatch, forceManual = true) {
@@ -7589,35 +7627,6 @@
     return out;
   }
 
-  function _defaultMergeManualIntoOfficial(official, manual, profObj) {
-    const merged = { ...official };
-    if (!Number(merged.rating || 0) && Number(manual.rating || 0) > 0) {
-      merged.rating = manual.rating;
-    }
-    if (!merged.criteria && manual.criteria) merged.criteria = manual.criteria;
-    if (merged.status === 'В планах' && manual.status && manual.status !== 'В планах') {
-      merged.status = manual.status;
-    }
-    if (!merged.completedAt && manual.completedAt) merged.completedAt = manual.completedAt;
-    if (Number(manual.addedAt || 0) > 0 && (!Number(merged.addedAt || 0) || Number(manual.addedAt) < Number(merged.addedAt))) {
-      merged.addedAt = manual.addedAt;
-    }
-    merged.fav = Boolean(merged.fav || manual.fav);
-    merged.pin = Boolean(merged.pin || manual.pin);
-    merged.rewatchCount = Math.max(Number(merged.rewatchCount || 0), Number(manual.rewatchCount || 0));
-    merged.watchedEps = Math.max(Math.floor(Number(merged.watchedEps || 0)), Math.floor(Number(manual.watchedEps || 0)));
-    if (manual.myNote && !merged.myNote) merged.myNote = manual.myNote;
-    else if (manual.myNote && merged.myNote && !String(merged.myNote).includes(String(manual.myNote))) {
-      merged.myNote = merged.myNote + '\n' + manual.myNote;
-    }
-    const cleanMergedLists = stripSystemManualListFromUserLists(
-      [...(merged.lists || []), ...(manual.lists || [])],
-      profObj
-    );
-    merged.lists = [...new Set(cleanMergedLists)];
-    return merged;
-  }
-
   // Единый планировщик привязки ручной карточки к официальной базе:
   // - Case A ('merge'): если официальный тайтл уже есть в коллекции -> переносит статус/дату/оценку/подборки из ручной записи в официальную и удаляет ручной дубль.
   // - Case B ('upgrade'): если в коллекции ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
@@ -7641,7 +7650,7 @@
     const applyMatchFn = typeof opts.applyMatchFn === 'function' ? opts.applyMatchFn : null;
     const mergeFn = typeof opts.mergeFn === 'function' ? opts.mergeFn : null;
 
-    const previewUpgraded = { ...manualItem };
+    const previewUpgraded = { ...manualItem, tags: [...(manualItem.tags || [])] };
     if (applyMatchFn) {
       applyMatchFn(previewUpgraded, catalogMatch, true, true);
     } else {
@@ -7651,29 +7660,21 @@
     const isSameRecordRef = x => x === manualItem || (manualItem.id != null && x && String(x.id) === String(manualItem.id));
 
     // Ищем, есть ли уже официальная запись в коллекции, совпадающая с выбранным тайтлом из базы
-    const existingCandidates = list.filter(x => {
-      if (!x || isSameRecordRef(x)) return false;
-      if (_itemsShareSameExternalId(x, previewUpgraded) || _itemsShareSameExternalId(x, catalogMatch)) return true;
-      if (sameFn && sameFn(x, previewUpgraded)) return true;
-      return false;
-    });
-
-    const existingOfficial = existingCandidates.sort((a, b) => {
-      const aId = hasExternalCatalogIdPure(a) ? 1 : 0;
-      const bId = hasExternalCatalogIdPure(b) ? 1 : 0;
-      if (aId !== bId) return bId - aId;
-      const aScore = (a.poster ? 2 : 0) + (a.description ? 2 : 0) + (Number(a.rating || 0) > 0 ? 1 : 0);
-      const bScore = (b.poster ? 2 : 0) + (b.description ? 2 : 0) + (Number(b.rating || 0) > 0 ? 1 : 0);
-      return bScore - aScore;
-    })[0] || null;
+    const existingCandidates = selectDuplicateCandidates(previewUpgraded, list.filter(x =>
+      x && !isSameRecordRef(x) && (haveSharedExternalCatalogId(x, previewUpgraded) ||
+        (sameFn && sameFn(x, previewUpgraded)))));
+    const existingOfficial = existingCandidates.length === 1 ? existingCandidates[0]
+      : existingCandidates.find(x => String(x.id) === opts.targetId);
+    if (existingCandidates.length && !existingOfficial) {
+      return { action: 'choose', candidates: existingCandidates, nextItems: list.slice(),
+        targetItem: null, removedItem: null, removedDocIds: [], removedRawIds: [] };
+    }
 
     if (existingOfficial) {
+      // При перепривязке прежние внешние ID не должны попасть в выбранную карточку.
       let merged = mergeFn
-        ? mergeFn(existingOfficial, manualItem)
-        : _defaultMergeManualIntoOfficial(existingOfficial, manualItem, profObj);
-      // Гарантируем перенос даты добавления, оценки и статуса при ручной привязке, даже если mergeFn был более консервативным
-      if (!Number(merged.rating || 0) && Number(manualItem.rating || 0) > 0) merged.rating = manualItem.rating;
-      if (!merged.completedAt && manualItem.completedAt) merged.completedAt = manualItem.completedAt;
+        ? mergeFn(existingOfficial, previewUpgraded, opts.preferIncoming)
+        : mergeDuplicatePersonalFields(existingOfficial, previewUpgraded, opts.preferIncoming);
       if (Number(manualItem.addedAt || 0) > 0 && (!Number(merged.addedAt || 0) || Number(manualItem.addedAt) < Number(merged.addedAt))) {
         merged.addedAt = manualItem.addedAt;
       }
@@ -7687,7 +7688,7 @@
         merged = _defaultApplyCatalogMetaToClone(merged, catalogMatch, false);
       }
       merged.isManual = false;
-      merged.needsReview = false;
+      merged.needsReview = Boolean(existingOfficial.needsReview || manualItem.needsReview);
       delete merged.skipAutoMatch;
       merged.lists = [...new Set(stripSystemManualListFromUserLists(merged.lists || [], profObj))];
       merged.updatedAt = Math.max(Number(merged.updatedAt || 0) + 1, nowTs);
@@ -7729,7 +7730,7 @@
 
     // Case B: официального тайтла ещё нет в коллекции -> апгрейдим ручную карточку до полноценной и убираем метку «Добавлено вручную»
     previewUpgraded.isManual = false;
-    previewUpgraded.needsReview = false;
+    previewUpgraded.needsReview = Boolean(manualItem.needsReview);
     delete previewUpgraded.skipAutoMatch;
     previewUpgraded.lists = [...new Set(stripSystemManualListFromUserLists(previewUpgraded.lists || [], profObj))];
     previewUpgraded.updatedAt = Math.max(Number(previewUpgraded.updatedAt || 0) + 1, nowTs);
@@ -7828,6 +7829,11 @@
   // обогащения из разных баз. Явный формат важнее такого совпадения.
   function catalogIdentityConflict(a, b) {
     if (_itemsHaveConflictingExternalIds(a, b)) return true;
+    const marker = x => [x.title, x.titleEn || x.en, x.romaji, x.titleOrig || x.orig]
+      .map(extractSeasonPartMarker).find(Boolean) || '';
+    const ma = marker(a), mb = marker(b);
+    if (ma !== mb && (/(?:^|_)[sp]\d+/.test(ma + '_' + mb) ||
+        /спешл|ova/.test(ma + mb) && (!a.format || !b.format))) return true;
     if (!a.format || !b.format) return false;
     const fa = normalizeContentTypeBucket(a);
     const fb = normalizeContentTypeBucket(b);
@@ -7842,6 +7848,13 @@
     if (idA.tmdb && idB.tmdb && idA.tmdb !== idB.tmdb) return true;
     if (idA.imdb && idB.imdb && idA.imdb !== idB.imdb) return true;
     if (idA.ns === idB.ns) {
+      // Для старых записей допустим общий номер MAL/Shikimori. Если
+      // известны оба номера, каждый должен совпадать в своей базе.
+      const malA = Number(a.mal || a.malId || a.mal_id || a.idMal);
+      const malB = Number(b.mal || b.malId || b.mal_id || b.idMal);
+      const shikiA = Number(a.shikiId || a.shiki_id), shikiB = Number(b.shikiId || b.shiki_id);
+      if (malA > 0 && malB > 0 && malA !== malB) return true;
+      if (shikiA > 0 && shikiB > 0 && shikiA !== shikiB) return true;
       if (idA.ani > 0 && idB.ani > 0 && idA.ani !== idB.ani) return true;
       if (idA.mals.size > 0 && idB.mals.size > 0 && !_setsIntersect(idA.mals, idB.mals)) return true;
       if (idA.md && idB.md && idA.md !== idB.md) return true;
@@ -8082,7 +8095,7 @@
           // Проверяем совместимость со ВСЕМИ уже вошедшими в группу элементами (защита от транзитивного моста между разными сезонами)
           for (const gIdx of groupIndices) {
             const member = list[gIdx];
-            if (catalogIdentityConflict(member, cand)) return;
+            if (!selectDuplicateCandidates(member, [cand]).length) return;
             // Общий внешний ID (mal_id / shikiId / aniId / tmdb / imdbId / mdId) или точное совпадение (оригинал + год + тип)
             // считаются авторитетным совпадением и не должны отбрасываться из-за различий SPECIAL vs MOVIE между базами
             const exactMem = isExactCrossSourceDuplicate(member, cand);
@@ -8120,7 +8133,7 @@
   }
 
   // Делит найденные группы дубликатов на:
-  // - autoGroups: точные дубликаты (общий ID либо точное совпадение оригинала/названия + года + типа) — склеиваются автоматически без участия пользователя
+  // - autoGroups: точные дубликаты без конфликтов, заранее отмеченные в диалоге
   // - manualGroups: нечёткие / спорные совпадения — требуют подтверждения пользователем
   function splitDuplicateGroupsByAutoEligibility(groups) {
     const autoGroups = [];
@@ -8131,7 +8144,8 @@
       let hasConflict = false;
       for (let i = 0; i < grp.length && !hasConflict; i++) {
         for (let j = i + 1; j < grp.length; j++) {
-          if (_itemsHaveConflictingExternalIds(grp[i], grp[j])) {
+          if (catalogIdentityConflict(grp[i], grp[j]) || duplicatePersonalConflicts(grp[i], grp[j]).length ||
+              grp[i].needsReview || grp[j].needsReview || grp[i]._noteVariants?.length || grp[j]._noteVariants?.length) {
             hasConflict = true;
             break;
           }
@@ -10806,8 +10820,8 @@
   }
 
   /** Опознаём формат по специфичным полям до проверки общей категории. */
-  function inspectImportJson(data, fileName = '') {
-    const rows = Array.isArray(data) ? data : [data?.items, data?.bookmarks, data?.releases].find(Array.isArray);
+  function inspectImportJson(data) {
+    const rows = Array.isArray(data) ? data : [data?.items, data?.bookmarks, data?.releases, data?.movies, data?.data].find(Array.isArray);
     if (!rows) throw new Error('В JSON не найден список записей.');
     const has = keys => rows.some(x => x && typeof x === 'object' && keys.some(k => Object.hasOwn(x, k)));
     const fromBackup = Array.isArray(data.items) && (data.version != null || data.profile != null);
@@ -10818,12 +10832,13 @@
       (x.extSrc != null || x.titleEn != null || x.myNote != null ||
        (['Фильм', 'Кино', 'Аниме', 'Сериал', 'Манга', 'Ранобэ', 'Манхва', 'Маньхуа', 'Мультфильм', 'Додзинси'].includes(x.category) &&
         (x.status != null || x.id != null))))) kind = 'backup';
-    else if (/anix/i.test(fileName)) kind = 'anixart';
     if (kind === 'backup' && data.version != null &&
         (!Number.isInteger(Number(data.version)) || Number(data.version) < 1 || Number(data.version) > 4)) {
       throw new Error('Неизвестная версия резервной копии. Поддерживаются версии с 1 по 4.');
     }
-    return { kind, rows };
+    const ambiguous = kind === 'backup' && !fromBackup &&
+      !has(['extSrc', 'titleEn', 'myNote', 'addedAt', 'volsCleared', 'needsReview', 'rewatchCount', 'watchedEps', 'lists']);
+    return { kind, rows, ambiguous };
   }
 
   /**
@@ -11139,9 +11154,12 @@
    *   currentItems?: any[];
    *   replaceAll?: boolean;
    *   preserveEntries?: boolean;
+   *   copyConflicts?: boolean;
    *   createFastDuplicateIndexFn?: (pool: any[]) => any;
    *   findDuplicateMatchFn?: (cand: any, pool: any[], index: any) => any;
-   *   mergeTwoDuplicateItemsFn?: (base: any, incoming: any) => any;
+   *   mergeTwoDuplicateItemsFn?: (base: any, incoming: any, preferIncoming?: boolean) => any;
+   *   choices?: Map<number, string>;
+   *   preferences?: Map<number, string>;
    * }} [params]
    */
   function computeImportDiffSummary(params = {}) {
@@ -11169,41 +11187,85 @@
     const batchDupIndex = createIdx([]);
     const toAdd = [];
     const duplicates = [];
-    const enrichedExisting = [];
-
-    for (const input of rawCandidates) {
+    const decisions = [];
+    const originals = new Map(basePool.map((x, i) => [x, currentItems[i]]));
+    const rows = new Map();
+    const used = new Set();
+    const lookup = (cand, pool, index) => {
+      if (index.findAll) return index.findAll(cand);
+      const hit = findMatch(cand, pool, index);
+      return hit ? [hit] : [];
+    };
+    // Сначала учитываем записи с ID и годом, чтобы строка без года не стала
+    // первой встреченной версией фильма только из-за порядка строк файла.
+    const inputs = rawCandidates.map((input, index) => ({ input, index }));
+    // Обратный случай — одна запись без года в коллекции и несколько
+    // одноимённых изданий в файле. Первая строка не должна занять её сама.
+    const uncertain = new Set();
+    if (colDupIndex.findAll && inputs.length > 1 && basePool.some(it => !it.year)) {
+      const dated = rawCandidates.filter(it => it?.year && it.title);
+      if (dated.length > 1) {
+        const datedIndex = createIdx(dated);
+        for (const it of basePool) {
+          if (it.year) continue;
+          const versions = datedIndex.findAll(it);
+          if (new Set(versions.map(x => Number(x.year))).size > 1) uncertain.add(it);
+        }
+      }
+    }
+    const rank = x => (hasExternalCatalogIdPure(x) ? 2 : 0) + (x?.year ? 1 : 0);
+    if (!params.preserveEntries) inputs.sort((a, b) => rank(b.input) - rank(a.input));
+    for (const { input, index } of inputs) {
       if (!input || typeof input.title !== 'string' || !input.title.trim()) continue;
       const cand = { ...input, tags: Array.isArray(input.tags) ? [...input.tags] : [], lists: Array.isArray(input.lists) ? [...input.lists] : [] };
-      const dupInCol = findMatch(cand, basePool, colDupIndex);
-      const dupInBatch = params.preserveEntries ? null : findMatch(cand, toAdd, batchDupIndex);
-      if (dupInCol) {
-        const beforeJson = JSON.stringify(dupInCol);
-        const merged = mergeTwo(dupInCol, cand);
-        Object.assign(dupInCol, merged);
-        colDupIndex.add(dupInCol);
-        if (JSON.stringify(dupInCol) !== beforeJson && !enrichedExisting.includes(dupInCol)) {
-          enrichedExisting.push(dupInCol);
+      const matches = selectDuplicateCandidates(cand, [
+        ...lookup(cand, basePool, colDupIndex),
+        ...(params.preserveEntries ? [] : lookup(cand, toAdd, batchDupIndex))
+      ]);
+      const key = x => originals.has(x) ? 'item:' + x.id : 'row:' + rows.get(x);
+      const choice = params.choices?.get(index) ?? (params.copyConflicts ? 'add' : '');
+      let existing = matches[0];
+      const multipleYears = uncertain.has(existing) && !existing.year && !haveSharedExternalCatalogId(cand, existing);
+      if (matches.length > 1 || multipleYears || (params.preserveEntries && used.has(existing))) {
+        decisions.push({ index, cand, options: matches.map(it => ({ key: key(it), it })), choice });
+        existing = matches.find(it => key(it) === choice);
+        if (!existing && choice !== 'add') continue;
+      }
+      if (existing) {
+        const batch = !originals.has(existing);
+        const conflicts = duplicatePersonalConflicts(existing, cand);
+        const preference = params.preferences?.get(index) || ((batch || params.copyConflicts) && conflicts.length ? 'add' : 'keep');
+        if (conflicts.length) decisions.push({ index, cand, conflicts, before: { ...existing }, batch, preference });
+        if (!conflicts.length || preference !== 'add') {
+          const invalid = existing._invalidNumbers || cand._invalidNumbers;
+          const merged = mergeTwo(existing, cand, preference === 'incoming');
+          Object.assign(existing, merged);
+          if (batch) {
+            if (invalid) existing._invalidNumbers = true;
+            batchDupIndex.add(existing);
+          } else {
+            used.add(existing);
+            colDupIndex.add(existing);
+          }
+          duplicates.push({ cand, existing, batch });
+          continue;
         }
-        duplicates.push({ cand, existing: dupInCol });
-        continue;
       }
-      if (dupInBatch) {
-        const mergedBatch = mergeTwo(dupInBatch, cand);
-        Object.assign(dupInBatch, mergedBatch);
-        batchDupIndex.add(dupInBatch);
-        duplicates.push({ cand, existing: dupInBatch });
-        continue;
-      }
+      rows.set(cand, index);
       toAdd.push(cand);
       batchDupIndex.add(cand);
     }
-
+    toAdd.sort((a, b) => rows.get(a) - rows.get(b));
+    const enrichedExisting = [...used].filter(it => changedItemFields(it, originals.get(it)).length);
+    const skippedMatches = rawCandidates.length - toAdd.length - duplicates.length;
     const reviewList = toAdd.filter(x => Boolean(x.needsReview));
     return {
       replaceAll,
       toAdd,
       duplicates,
       enrichedExisting,
+      decisions,
+      skippedMatches,
       reviewList
     };
   }
@@ -12831,6 +12893,9 @@
     isBackupReminderBannerDismissed,
     formatSnapshotByteSizeRu,
     buildPreOpSnapshotDescriptor,
+    selectDuplicateCandidates,
+    duplicatePersonalConflicts,
+    mergeDuplicatePersonalFields,
     computeImportDiffSummary,
     matchesCollectionProgressFilter,
     collectReplacedItemDeleteIds,

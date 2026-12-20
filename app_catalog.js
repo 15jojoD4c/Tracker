@@ -2995,7 +2995,7 @@ const cg = {
 let _cgLookupIdx = null;
 let _cgLookupCount = -1;
 function getCatalogLookupIndex(forceRebuild = false) {
-  if (forceRebuild || !_cgLookupIdx || _cgLookupCount !== items.length) {
+  if (forceRebuild || _cgLookupIdx?.pool !== items || _cgLookupCount !== items.length) {
     _cgLookupIdx = buildCollectionLookupIndex(items);
     _cgLookupCount = items.length;
   }
@@ -4108,15 +4108,15 @@ function enrichCatalogCardInPlace(target, src) {
 
 function findCatalogDedupHit(r, keyMap, fallbackList) {
   const keys = getCatalogItemDedupKeys(r);
-  for (const k of keys) {
-    if (!keyMap.has(k)) continue;
-    const candidate = keyMap.get(k);
-    if (!candidate) continue;
-    if (same(candidate, r)) {
+  // Быстрый ответ возможен по общему внешнему номеру. Для одноимённых
+  // изданий проверяем весь набор, иначе исход зависит от порядка выдачи.
+  for (const key of keys) {
+    const candidate = keyMap.get(key);
+    if (candidate === r || (candidate && KirokuEngine.haveSharedExternalCatalogId(candidate, r) && same(candidate, r))) {
       return { existing: candidate, keys };
     }
   }
-  const bySame = Array.isArray(fallbackList) ? (fallbackList.find(ex => same(ex, r)) || null) : null;
+  const bySame = Array.isArray(fallbackList) ? findDuplicateMatch(r, fallbackList) : null;
   return { existing: bySame, keys };
 }
 
@@ -5346,65 +5346,17 @@ const SHORT_ST_ICON = {
 
 // Быстрый и строгий индекс по внешним ID и основным названиям (без коротких alt-синонимов, чтобы чужие тайтлы не помечались как добавленные)
 function buildCollectionLookupIndex(pool = items) {
-  const external = createExternalMatchIndex();
-  const byId = new Map(), byNormTitle = new Map(), byCjk = new Map();
-  const cjkFn = (typeof KirokuEngine !== 'undefined' && KirokuEngine.extractCjkCore) ? KirokuEngine.extractCjkCore : (() => '');
-  (pool || []).forEach(it => {
-    if (!it) return;
-    if (it.id != null) byId.set(String(it.id), it);
-    external.add(it);
-    const meta = getCachedItemNormMeta(it);
-    const allNames = [...new Set([...(meta.primary || []), ...(meta.all || [])])].filter(x => x && x.length >= 2);
-    allNames.forEach(nt => {
-      let arr = byNormTitle.get(nt);
-      if (!arr) { arr = []; byNormTitle.set(nt, arr); }
-      arr.push(it);
-    });
-    const cjkCore = cjkFn(it.titleOrig || it.orig || it.title || '');
-    if (cjkCore && cjkCore.length >= 2) {
-      let arr = byCjk.get(cjkCore);
-      if (!arr) { arr = []; byCjk.set(cjkCore, arr); }
-      arr.push(it);
-    }
-  });
-  return { byId, external, byNormTitle, byCjk };
+  const byId = new Map();
+  for (const it of pool) if (it?.id != null) byId.set(String(it.id), it);
+  return { pool, byId, duplicates: createFastDuplicateIndex(pool) };
 }
 
 function findInCollectionWithIndex(r, idx) {
   if (!r || !idx) return null;
-  // Внешний каталог может использовать тот же номер для другого произведения.
-  const local = r.id != null && idx.byId?.get(String(r.id));
+  const local = r.id != null && idx.byId.get(String(r.id));
   if (local && (local === r || (r._docId && r._docId === local._docId) ||
-      (!r._docId && r.kind === 'title') || same(local, r))) return local;
-  const hit = idx.external.find(r);
-  if (hit) return hit;
-  const metaR = getCachedItemNormMeta(r);
-  const namesR = [...new Set([...(metaR.primary || []), ...(metaR.all || [])])].filter(x => x && x.length >= 2);
-  const checked = new Set();
-  for (const nt of namesR) {
-    const bucket = idx.byNormTitle.get(nt);
-    if (!bucket) continue;
-    for (const cand of bucket) {
-      if (checked.has(cand)) continue;
-      checked.add(cand);
-      if (same(cand, r)) return cand;
-    }
-  }
-  // Кросс-поиск по оригинальному японскому названию (CJK), например «Наруто» (TMDB: ナルト) <-> «Naruto» (AniList: NARUTO -ナルト-)
-  if (idx.byCjk && idx.byCjk.size && typeof KirokuEngine !== 'undefined' && KirokuEngine.extractCjkCore) {
-    const cjkR = KirokuEngine.extractCjkCore(r.orig || r.titleOrig || r.title || '');
-    if (cjkR && cjkR.length >= 2) {
-      const bucket = idx.byCjk.get(cjkR);
-      if (bucket) {
-        for (const cand of bucket) {
-          if (checked.has(cand)) continue;
-          checked.add(cand);
-          if (same(cand, r)) return cand;
-        }
-      }
-    }
-  }
-  return null;
+      (!r._docId && r.kind === 'title' && !KirokuEngine.catalogIdentityConflict(local, r)))) return local;
+  return idx.duplicates.find(r);
 }
 
 async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
@@ -5516,7 +5468,7 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
     }
     if (!loaded || session !== _cloudSessionToken) return;
     KirokuEngine.applyCollectionStatus(it, resolvedSt, { previousStatus: 'В планах', nowMs: addedNow });
-    if (has(r)) { cgMarks(); return items.find(i => same(i, r)); }
+    if (has(r)) { cgMarks(); return findInCollectionWithIndex(r, getCatalogLookupIndex()); }
     it.lastActionAt = Date.now();
     it.updatedAt = it.lastActionAt;
     items.push(it); refresh(); cloudSave(it); profCloud(true);

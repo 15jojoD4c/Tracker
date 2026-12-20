@@ -1961,7 +1961,7 @@ async function checkMigrateLocalItemsToCloud(manual = false) {
       return row;
     });
     const diff = KirokuEngine.computeImportDiffSummary({
-      rawCandidates: candidates, currentItems: items, preserveEntries: true,
+      rawCandidates: candidates, currentItems: items, preserveEntries: true, copyConflicts: true,
       createFastDuplicateIndexFn: createFastDuplicateIndex, findDuplicateMatchFn: findDuplicateMatch,
       mergeTwoDuplicateItemsFn: mergeTwoDuplicateItems
     });
@@ -1983,7 +1983,8 @@ async function checkMigrateLocalItemsToCloud(manual = false) {
     const action = await dlgOpen(() => {
       $('dlgTitle').textContent = 'Локальная коллекция на этом устройстве';
       $('dlgText').textContent = 'Новых записей — ' + diff.toAdd.length + '. Дополнится — ' + toMerge.length +
-        '.\nПри объединении могут измениться заметки, оценки, списки и прогресс. Исходная коллекция останется в локальном режиме.';
+        '.' + (diff.decisions.length ? '\nСпорные записи будут добавлены отдельно — ' + diff.decisions.length + '.' : '') +
+        '\nПри объединении могут измениться заметки, оценки, списки и прогресс. Исходная коллекция останется в локальном режиме.';
       choice = el('select', 'migration-choice');
       choice.setAttribute('aria-label', 'Действие с локальной коллекцией');
       choice.add(new Option('Перенести и объединить с облаком', 'migrate'));

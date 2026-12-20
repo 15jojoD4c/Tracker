@@ -563,7 +563,7 @@ async function importHarness() {
   const elements: any[] = [];
   function el(tag: string, cls = '', textContent = '') {
     const node: any = {
-      tag, cls, textContent, style: {}, children: [], classList: { toggle() {}, add() {} },
+      tag, cls, textContent, style: {}, children: [], classList: { toggle() {}, add() {}, remove() {} },
       setAttribute() {}, add() {}, append(...args: any[]) { this.children.push(...args); },
       replaceChildren() { this.children = []; }
     };
@@ -616,7 +616,14 @@ async function importHarness() {
     input.onchange();
   }
   const replace = () => elements.find(node => node.className === 'import-mode-switch').children[1].onclick();
-  return {s, get, data, db, messages, check, replace};
+  const control = (id: string) => [...elements].reverse().find(node => node.id === id);
+  const select = (id: string, value: string) => {
+    const node = control(id);
+    assert.ok(node, id);
+    node.value = value;
+    node.onchange();
+  };
+  return {s, get, data, db, messages, check, replace, select, control, load};
 }
 
 test('Табличный импорт различает повтор, первый просмотр, чтение и планы', async () => {
@@ -757,7 +764,8 @@ test('Пустой и частично прочитанный JSON никогд�
   s.items = [series];
   await s.previewAndExecuteImport([], 'JSON-бэкап', '', true);
   s.onPreview = replace;
-  for (const bad of [null, {}, {title: ' '}, {...film, deleted:true}, {...film, title:'Повтор номера'}]) {
+  for (const bad of [null, {}, {title: ' '}, {...film, deleted:true}, {...film, title:'Повтор номера'},
+    {...film, id:111, fav:'нет'}, {...film, id:112, mal:-4}, {...film, id:113, lists:'Ошибка'}]) {
     await s.previewJsonBackup({version:4, items:[film, bad]}, '');
     assert.equal(get('dlgOk').disabled, true);
     assert.match(get('dlgText').textContent, /Не прочитано — 1/);
@@ -1408,10 +1416,12 @@ test('Давний импорт не получает дату правки ил
   s.previewAndExecuteImport = (rows: any[]) => results.push(...rows);
   vm.runInContext(ui.slice(ui.indexOf('async function previewShikimoriJson('), ui.indexOf('function parseKinopoiskDate(')), s);
   await s.previewShikimoriJson([
-    { target_id: 1, title: 'Проверка', status: 'completed', episodes: 12, updated_at: '2021-08-03' },
+    { target_id: 1, mal_id: 101, title: 'Проверка', status: 'completed', episodes: 12, updated_at: '2021-08-03' },
     { target_id: 2, title: 'Повтор', status: 'rewatching', episodes: 3, completed_at: '2024-02-29' }
   ], '');
   assert.equal(results[0].completedAt, 0);
+  assert.equal(results[0].shikiId, 1);
+  assert.equal(results[0].mal, 101);
   assert.equal(results[0].watchedEps, 12);
   assert.equal(results[1].eps, 0);
   assert.equal(results[1].watchedEps, 3);
@@ -1431,4 +1441,346 @@ test('Давний импорт не получает дату правки ил
   assert.equal(results[2].watchedEps, 3);
   assert.equal(results[2].vols, 4);
   assert.equal(results[2].completedAt, 0);
+});
+
+test('Оценка без года не меняет ни одну «Дюну» до выбора версии и разрешения обновления', async () => {
+  for (const years of [[1984, 2021], [2021, 1984]]) {
+    const {s, get, check, select, control} = await importHarness();
+    s.items = years.map(year => ({ ...film, id: year, title: 'Дюна', year, tmdb: 'movie/' + year }));
+    const rows = s.parseKinopoiskContent('Название;Моя оценка\nДюна;7');
+    const run = () => s.previewAndExecuteImport(rows, 'Кинопоиск', 'fp');
+    await run();
+    assert.ok(control('importMatch0'));
+    assert.equal(get('dlgOk').disabled, true);
+    assert.ok(s.items.every((it: any) => !it.rating));
+    s.onPreview = () => {
+      select('importMatch0', 'item:2021');
+      assert.equal(get('dlgOk').disabled, true);
+      check('importUpdateMatches');
+    };
+    await run();
+    assert.equal(s.items.find((it: any) => it.year === 2021).rating, '7');
+    assert.equal(s.items.find((it: any) => it.year === 1984).status, 'В планах');
+    assert.equal(s.items.length, 2);
+    assert.equal(rows[0].year, '');
+  }
+});
+
+test('Выбор категории, заголовков и шкалы обратим, повторный импорт не удваивает баллы', async () => {
+  const {s, get, select, check, control} = await importHarness();
+  const text = 'Годзилла;Godzilla;2014;4\nТвоё имя / Your Name;Kimi;2016;2';
+  const table = {text};
+  s.setTimeout = () => {};
+  s.onPreview = () => {
+    assert.equal(control('importHasHeader').checked, false);
+    check('importHasHeader');
+    assert.match(get('dlgText').textContent, /Всего записей — 1/);
+    const header = control('importHasHeader');
+    header.checked = false;
+    header.onchange();
+    select('importCategory', 'Манга');
+    select('importCategory', '');
+    for (const scale of ['5','10','5']) select('importRatingScale', scale);
+  };
+  const run = () => s.previewAndExecuteImport(s.parseKinopoiskContent(text, table), 'Таблица', 'fp', false, null, {table});
+  await run();
+  assert.deepEqual(Array.from(s.items, (x: any) => [x.title, x.category, x.rating, x.year]), [
+    ['Годзилла', 'Фильм', '8', '2014'], ['Твоё имя / Your Name', 'Фильм', '4', '2016']
+  ]);
+  s.onPreview = null;
+  await run();
+  assert.equal(get('dlgOk').disabled, true);
+  assert.match(get('dlgText').textContent, /уже загружался/);
+  assert.equal(s.items.length, 2);
+});
+
+test('Тип каждой строки и оценки одинаковы в CSV и TSV при смене имени файла', async () => {
+  const {s, load} = await importHarness();
+  load('app.js', 'window.handleUniversalFileImport = async', 'function itemCompletenessScore(');
+  s.sha256Hex = async () => 'fp';
+  s.FileReader = class {
+    result = '';
+    onload = () => {};
+    readAsText(file: {text: string}) { this.result = file.text; this.onload(); }
+  };
+  const readRows = async (name: string, text: string) => {
+    let output: any[] = [];
+    s.previewAndExecuteImport = (rows: any[]) => { output = rows; };
+    await s.handleUniversalFileImport({target: {files: [{name, text}]}});
+    return Array.from(output, (x: any) => [x.title, x.category, x.rating]);
+  };
+  for (const name of ['copy.csv', 'anixart.csv', 'anime.tsv']) {
+    const sample = 'Название;Тип;Статус;Избранное;Оценка\nОдин;Фильм;В планах;Да;2\nДва;Сериал;Смотрю;;1\nТри;Аниме;Просмотрено;;4';
+    const rows = await readRows(name, name.endsWith('tsv') ? sample.replaceAll(';', '\t') : sample);
+    assert.deepEqual(rows, [['Один','Фильм','2'], ['Два','Сериал','1'], ['Три','Аниме','4']]);
+  }
+});
+
+test('Повреждённые JSON и XML останавливаются до предпросмотра, без перехода к простому списку', async () => {
+  const {s, messages, load} = await importHarness();
+  s.items = [film];
+  load('app.js', 'window.handleUniversalFileImport = async', 'function itemCompletenessScore(');
+  load('app.js', 'async function previewShikimoriJson(', 'function splitCsvRow(');
+  s.FileReader = class {
+    result = '';
+    onload = () => {};
+    readAsText(file: {text: string}) { this.result = file.text; this.onload(); }
+  };
+  s.DOMParser = class { parseFromString() { return {querySelector: () => ({})}; } };
+  s.sha256Hex = async () => 'fp';
+  s.previewAndExecuteImport = () => assert.fail('Не должно быть предпросмотра');
+  for (const [name,text] of [['copy.json','{\n"items":[\n{"title":"Test"}'], ['mal.xml','<myanimelist>']]) {
+    await s.handleUniversalFileImport({target: {files: [{name, text}]}});
+    assert.match(messages.at(-1)!, /повреждён/);
+    assert.deepEqual(s.items, [film]);
+  }
+});
+
+test('В одном файле отличающиеся оценки сохраняются отдельно до выбора, одинаковые строки объединяются', async () => {
+  const {s, select, get} = await importHarness();
+  const rows = [
+    { ...film, rating: '6', myNote: 'Слева', lists: ['А'] },
+    { ...film, rating: '8', myNote: 'Справа', lists: ['Б'] },
+    { ...film, rating: '8', myNote: 'Справа', lists: ['Б'] }
+  ];
+  s.onPreview = () => {
+    assert.match(get('dlgText').textContent, /Добавится — 2/);
+    select('importValues1', 'incoming');
+    assert.match(get('dlgText').textContent, /Добавится — 1/);
+  };
+  await s.previewAndExecuteImport(rows, 'Таблица');
+  assert.equal(s.items.length, 1);
+  assert.equal(s.items[0].rating, '8');
+  assert.equal(s.items[0].myNote, 'Слева\nСправа');
+  assert.deepEqual([...s.items[0].lists], ['А','Б']);
+  assert.equal(rows[0].myNote, 'Слева');
+});
+
+test('Shikimori запрашивает только отсутствующие номера, учитывает повторы, посторонние и пустые карточки', async () => {
+  const {s, load, get} = await importHarness();
+  load('app.js', 'async function readShikimoriList(', '// ---------- Навигация и поддержка кнопки');
+  const pages = Array.from({length:50}, (_,i) => ({target_id:i + 1, status:'watching', episodes:3, score:7}));
+  let fallback = '';
+  s.shiki = async (url: string) => {
+    if (url.includes('/users/')) return {id: 20};
+    if (url.includes('user_rates')) return url.includes('Anime') && url.endsWith('page=1') ? pages : [];
+    fallback = url;
+    return [{id:2, name:'Вторая'}, {id:3, name:'Третья'}];
+  };
+  s.shikiGraphQL = async () => ({animes:[{id:'1', malId:'222', name:'Первая'}, {id:2}, {id:999, name:'Мимо'}]});
+  const result = await s.readShikimoriList(20, 'Anime', () => true);
+  assert.equal(result.rates.length, 50);
+  assert.equal(result.details.size, 3);
+  assert.equal(result.details.get(1).malId, '222');
+  assert.equal(fallback, '/api/animes?ids=' + pages.slice(1).map(x => x.target_id).join(',') + '&limit=49');
+  assert.match(result.warnings[0], /47/);
+  const dlg = s.dlgOpen;
+  s.dlgOpen = async () => {
+    s.dlgOpen = dlg;
+    return {p:'shiki', n:'Тест'};
+  };
+  await get('shikiImportBtn').onclick();
+  assert.match(get('dlgText').textContent, /Получено — 50. Распознано — 3. Не загружено — 47/);
+  assert.equal(s.items[0].rating, '7');
+  assert.equal(s.items[0].watchedEps, 3);
+});
+
+test('Shikimori читает одиннадцатую страницу, останавливается при повторе или ошибке и предупреждает', async () => {
+  const {s, load} = await importHarness();
+  load('app.js', 'async function readShikimoriList(', "if ($('shikiImportBtn'))");
+  const rate = (target_id: number) => ({ target_id });
+  s.shiki = async (url: string) => {
+    const page = Number(url.split('page=')[1]);
+    return page <= 10 ? Array.from({length:1000}, (_,i) => rate((page-1)*1000+i+1)) : page === 11 ? [rate(10001)] : [];
+  };
+  s.shikiGraphQL = async (_q: string, {ids}: {ids:string}) => ({mangas:ids.split(',').map(id => ({id, name:'Том ' + id}))});
+  const readList = () => s.readShikimoriList(1, 'Manga', () => true);
+  const result = await readList();
+  assert.equal(result.details.size, 10001);
+  assert.equal(result.warnings.length, 0);
+  s.shiki = async () => [rate(2)];
+  assert.match((await readList()).warnings[0], /нет новых номеров/);
+  s.shiki = async () => { throw new Error('offline'); };
+  assert.match((await readList()).warnings[0], /не получена страница/);
+});
+
+test('AniList сохраняет дату и прогресс повтора, запоздалый ответ обоих сервисов не открывает чужой импорт', async () => {
+  const {s, load, get} = await importHarness();
+  load('app.js', 'async function readShikimoriList(', '// ---------- Навигация и поддержка кнопки');
+  let platform = 'anilist';
+  s.dlgOpen = async () => ({p:platform, n:'Тест'});
+  const calls: any[] = [];
+  s.previewAndExecuteImport = (...args: any[]) => calls.push(args);
+  const entry = { media:{ id:10, episodes:12, title:{romaji:'Тест'} }, progress:2, score:8, repeat:3,
+    notes:'Личная заметка', status:'REPEATING', completedAt:{year:2024,month:3,day:1} };
+  s.fetchAniListGraphQL = async (_q:string, {t}:any) => ({data:{MediaListCollection:{lists:[{entries:t === 'ANIME' ? [entry, {}] : []}]}}});
+  await get('shikiImportBtn').onclick();
+  assert.equal(calls.length, 1);
+  const [rows,,,,,info] = calls[0];
+  assert.equal(rows.length, 1);
+  assert.equal(info.total, 2);
+  assert.match(info.incomplete, /название/);
+  assert.deepEqual([rows[0].rewatchCount, rows[0].watchedEps, rows[0].myNote], [3,2,'Личная заметка']);
+  assert.equal(s.KirokuEngine.formatCollectionDateInput(rows[0].completedAt), '2024-03-01');
+  s.fetchAniListGraphQL = s.shiki = async () => { s._cloudSessionToken++; return {id:1}; };
+  await get('shikiImportBtn').onclick();
+  platform = 'shiki';
+  await get('shikiImportBtn').onclick();
+  assert.equal(calls.length, 1);
+});
+
+async function linkHarness() {
+  const harness = await importHarness();
+  const {s, load, messages} = harness;
+  Object.assign(s, {
+    fix:vm.runInContext('fix',s), _cloudSaveTimers:new Map(), uncertainMatchesQueue:[], structuredClone, cleanYoutubeId:() => '',
+    updateSingleItemCardInDOM() {}, getCloudDocId:(it:any) => 'local_user_' + it.id,
+    batchSaveItems:async () => ({synced:true,localSaved:true}),
+    toast:(msg:string, _bad:boolean, action:any) => {
+      messages.push(msg);
+      if (action?.label.includes('Отменить')) s.undo = action.fn;
+    }
+  });
+  load('app.js', 'function itemCompletenessScore(', 'function mergeTwoDuplicateItems(');
+  load('app.js', 'function detectCollectionDuplicateGroups(', 'function hasExternalCatalogId(');
+  load('app.js', 'function getLinkAttemptsMap(', 'function dedupImportCandidatesList(');
+  load('app.js', 'function updateCatalogLinkProgressUI(', 'async function runAutoBindForManualCollection(');
+  return harness;
+}
+
+test('Снимок перед объединением и отмена касаются только выбранных записей и того же профиля', async () => {
+  for (const change of ['соседняя запись', 'объединённая запись', 'профиль']) {
+    const {s, db} = await linkHarness();
+    const a = s.fix({...film, id:1, rating:'5', myNote:'А'});
+    const b = s.fix({...film, id:2, rating:'9', myNote:'Б'});
+    const other = s.fix({...film, id:3, title:'Ещё один фильм'});
+    s.items = [a,b,other];
+    const result = await s.commitDuplicateGroupsMerge([[a,b]], {preferred:new Set([b])});
+    assert.equal(result.ok, true);
+    assert.ok(db.get('weeklyAutoBackups_local_user')?.length);
+    assert.ok(s._recentlyDeletedIds.has('1'));
+    const winner = s.items.find((x:any) => x.id === 2);
+    assert.equal(winner.myNote, 'Б\nА');
+    assert.equal(winner.rating, '9');
+    other.myNote = 'Свежая правка';
+    if (change === 'профиль') s._cloudSessionToken++;
+    if (change === 'объединённая запись') winner.myNote = 'Новая заметка';
+    await s.undo();
+    assert.equal(other.myNote, 'Свежая правка');
+    assert.equal(s.items.length, change === 'соседняя запись' ? 3 : 2);
+    if (change === 'соседняя запись') {
+      assert.equal(s.items.find((it:any) => it.id === 1).myNote, 'А');
+      assert.equal(s.items.find((it:any) => it.id === 2).myNote, 'Б');
+      assert.ok(!s._recentlyDeletedIds.has('1'));
+    } else assert.ok(s.items.includes(winner));
+  }
+});
+
+test('Поиск в фоне не удаляет повторы и не меняет записи после сбоя, редактирования или смены профиля', async () => {
+  for (const mode of ['нет сети','смена профиля','правка','дубль','одна запись','нет номера']) {
+    const {s, messages} = await linkHarness();
+    const item = s.fix({id:1, title:'Проверка', category:'Аниме', eps:12, watchedEps:3, status:'Пересматриваю',
+      rating:'9', rewatchCount:2, needsReview:true, myNote:'А', lists:['Б']});
+    s.items = [item];
+    const match = {aniId:mode === 'нет номера' ? 0 : 33, title:'Проверка', category:'Аниме', format:'TV', eps:12};
+    if (mode === 'дубль') s.items.push(s.fix({...match, id:2}));
+    s.findCatalogMatchForItem = async () => {
+      if (mode === 'нет сети') throw Error('offline');
+      if (mode === 'смена профиля') {
+        s._cloudSessionToken++;
+        s.items = [{...item, title:'Другой профиль'}];
+      }
+      if (mode === 'правка') item.myNote = 'Правка';
+      return {confident:true, match, candidates:[match]};
+    };
+    await s.startCatalogLinkingForList([item], true);
+    const it = s.items[0];
+    assert.equal(it.aniId || 0, mode === 'одна запись' ? 33 : 0, mode + ' ' + messages.join());
+    assert.equal(it.needsReview, true);
+    assert.equal(it.myNote, mode === 'правка' ? 'Правка':'А');
+    assert.equal(it.watchedEps, 3);
+    assert.equal(it.rewatchCount, 2);
+    assert.equal(it.rating, '9');
+    assert.deepEqual([...it.lists], ['Б']);
+    if (mode === 'нет сети' || mode === 'нет номера') assert.match(messages.at(-1)!, /Привязано — 0/);
+    if (mode === 'нет сети' || mode === 'смена профиля') assert.equal(s.getItemLastLinkAttempt(item), 0);
+    if (mode === 'смена профиля') assert.equal(it.title, 'Другой профиль');
+    if (mode === 'дубль') {
+      assert.equal(s.items.length, 2);
+      assert.equal(s.uncertainMatchesQueue.length, 1);
+    }
+  }
+});
+
+test('Две версии в файле и одна запись без года не связываются по порядку строк', async () => {
+  const {s, get, control} = await importHarness();
+  const unknown = {title:'Дюна', category:'Фильм', status:'В планах'};
+  const dated = [1984,2021].map(year => ({...unknown, year:String(year), tmdb:'movie/' + year}));
+  for (const versions of [dated,[...dated].reverse()]) {
+    s.items = [{...unknown, id:1}];
+    await s.previewAndExecuteImport(versions, 'Таблица');
+    assert.ok(control('importMatch0') && control('importMatch1'));
+    assert.equal(get('dlgOk').disabled, true);
+    assert.deepEqual(s.items, [{...unknown, id:1}]);
+    s.items = [];
+    await s.previewAndExecuteImport([{...unknown, rating:'7'}, ...versions], 'Таблица');
+    assert.ok(control('importMatch0'));
+    assert.equal(s.items.length, 2);
+    assert.ok(s.items.every((it:any) => !it.rating));
+  }
+});
+
+test('Для неоднозначного JSON можно выбрать формат до предпросмотра, отмена сохраняет коллекцию', async () => {
+  const {s,load,control} = await importHarness();
+  load('app.js', 'window.handleUniversalFileImport = async', 'function itemCompletenessScore(');
+  s.items = [film];
+  s.sha256Hex = async () => 'fp';
+  s.FileReader = class {
+    result = JSON.stringify([{title:'Проверка',category:'Фильм',id:10,status:'В планах'}]);
+    onload = () => {};
+    readAsText() { this.onload(); }
+  };
+  const previews: string[] = [];
+  s.previewAndExecuteImport = (_rows:any[],source:string) => previews.push(source);
+  const run = () => s.handleUniversalFileImport({target:{files:[{name:'list.json'}]}});
+  for (const format of ['','table','backup']) {
+    s.onPreview = () => { control('importJsonFormat').value = format; };
+    await run();
+  }
+  assert.deepEqual(previews, ['JSON файл', 'JSON-бэкап']);
+  assert.deepEqual(s.items, [film]);
+});
+
+test('Поиск и отказ от привязки оставляют неизвестный статус на разбор и не скрывают спецвыпуск', async () => {
+  const {s, load} = await linkHarness();
+  load('app.js', 'function dedupImportCandidatesList(', 'async function findCatalogMatchForItem(');
+  const title = {aniId:12, title:'Пример', category:'Аниме', format:'TV'};
+  const special = {...title, format:'SPECIAL'};
+  const candidates = s.dedupImportCandidatesList([[title],[special,{...title}]]);
+  assert.deepEqual([...candidates], [title, special]);
+  const item = {id:123, title:'Пример', needsReview:true, skipAutoMatch:false};
+  s.items = [item];
+  await s.markItemAsSkippedForAutoMatch(item);
+  assert.equal(item.needsReview, true);
+  assert.equal(item.skipAutoMatch, true);
+});
+
+test('Пакетная привязка учитывает разные номера Shikimori и MAL и не берёт последний из двух вариантов', async () => {
+  const {s} = await linkHarness();
+  const item = {id:34, title:'Два варианта', category:'Аниме', mal:200, shikiId:9,
+    status:'Смотрю/Читаю', watchedEps:3, poster:'обложка'};
+  s.items = [item];
+  s.isAniListBlockedNow = () => false;
+  s._anilistRaw = async () => [11,12].map(aniId => ({...item,aniId}));
+  let requested = '';
+  s.shikiGraphQL = async (_query: string, vars: any) => {
+    requested = vars.ids;
+    return {animes:[{id:200,malId:200,description:'Чужое'}, {id:9,malId:200,description:'Своё'}]};
+  };
+  s.mapShikimoriGraphQLNode = (node:any) => ({category:'Аниме',mal:node.malId,shikiId:node.id,desc:node.description});
+  await s.startCatalogLinkingForList([item],true);
+  assert.equal(requested, '9');
+  assert.equal(s.items[0].description, 'Своё');
+  assert.equal(s.items[0].aniId, undefined);
+  assert.equal(s.items[0].watchedEps, 3);
 });

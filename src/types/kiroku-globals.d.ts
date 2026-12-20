@@ -272,6 +272,8 @@ declare function getActiveTmdbKey(): string;
 declare function hideModalElement(el: HTMLElement | null, fromPopState?: boolean): void;
 declare function hasExternalCatalogId(item: any): boolean;
 declare function same(a: any, b: any): boolean;
+declare function getCatalogLookupIndex(forceRebuild?: boolean): unknown;
+declare function findInCollectionWithIndex(item: any, index: unknown): any;
 declare function toast(msg: string, isErr?: boolean, act?: { label: string; fn: () => void } | null): void;
 declare function quickAdd(item: any, status?: string): Promise<any>;
 declare function cloudSave(item: any, opts?: any): void;

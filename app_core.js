@@ -784,17 +784,7 @@ function getAllUserCollectionNames() {
 
 async function openAddToCollectionModal(targetItem, /** @type {((colItem: any) => void) | null} */ onUpdated = null) {
   if (!targetItem) return;
-  const resolveColItem = () => {
-    if (targetItem.id != null) {
-      const byId = items.find(x => String(x.id) === String(targetItem.id));
-      if (byId) return byId;
-    }
-    if (typeof same === 'function') {
-      const bySame = items.find(x => same(x, targetItem));
-      if (bySame) return bySame;
-    }
-    return null;
-  };
+  const resolveColItem = () => findInCollectionWithIndex(targetItem, getCatalogLookupIndex());
 
   let searchInput = /** @type {HTMLInputElement | null} */ (null);
   let listBox = /** @type {HTMLDivElement | null} */ (null);

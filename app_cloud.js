@@ -715,25 +715,49 @@ async function resetFirestoreNetworkTransport() {
 
 let _firestorePreferFastRest = false;
 
-async function _firestoreRestFetch(url, method, body, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '', _retriedAuth = false, extraHeaders = null) {
+// Общий предел охватывает получение токенов, повтор после 401 и чтение тела.
+async function firebaseRestRequest(url, method, body, timeoutMs, extraHeaders, storage, cachedToken = '') {
   if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || !auth?.currentUser || typeof fetch !== 'function') return null;
-  let token = String(cachedToken || '');
-  if (!token) {
-    try { token = await withCloudTimeout(auth.currentUser.getIdToken(_retriedAuth), 6000); } catch (e) { return null; }
-  }
-  if (!token) return null;
+  const session = _cloudSessionToken, owner = auth.currentUser;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
-  try {
-    const headers = Object.assign({ Authorization: 'Bearer ' + token }, extraHeaders || {});
-    const res = await fetch(url, { method, headers, body, signal: ctrl ? ctrl.signal : undefined });
-    if (res.status === 401 && !_retriedAuth) {
-      return await _firestoreRestFetch(url, method, body, timeoutMs, '', true, extraHeaders);
+  let active = true;
+  const current = () => active && session === _cloudSessionToken && owner === auth.currentUser;
+  const send = async () => {
+    for (const refresh of [false, true]) {
+      if (!current()) return null;
+      let token = refresh ? '' : cachedToken;
+      try {
+        if (!token) token = await withCloudTimeout(owner.getIdToken(refresh), 6000);
+      } catch (e) { token = ''; }
+      if (!current()) return null;
+      if (!token) return storage ? { status: 0, noToken: true } : null;
+      const headers = { ...extraHeaders, Authorization: (storage ? 'Firebase ' : 'Bearer ') + token };
+      try {
+        if (window.__appCheckReady) await withCloudTimeout(window.__appCheckReady, 1500);
+        if (!current()) return null;
+        if (window.__getAppCheckToken) {
+          const ac = await withCloudTimeout(window.__getAppCheckToken(refresh), 1500);
+          if (ac?.token) headers['X-Firebase-AppCheck'] = ac.token;
+        }
+      } catch (e) { /* Без обязательной проверки сервер может принять токен пользователя. */ }
+      if (!current()) return null;
+      const res = await fetch(url, { method, headers, body, signal: ctrl?.signal });
+      if (!current()) return null;
+      if (res.status === 401 && !refresh) {
+        res.body?.cancel().catch(() => {});
+        continue;
+      }
+      if (!res.ok || method === 'DELETE') return res;
+      const data = await res.json();
+      return current() ? { ok: true, status: res.status, data } : null;
     }
-    return res;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  };
+  try { return await withCloudTimeout(send(), timeoutMs); }
+  finally { active = false; ctrl?.abort(); }
+}
+
+function _firestoreRestFetch(url, method, body, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '', extraHeaders = null) {
+  return firebaseRestRequest(url, method, body, timeoutMs, extraHeaders, false, cachedToken);
 }
 
 async function readDocViaRestFallback(docId, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '') {
@@ -747,7 +771,7 @@ async function readDocViaRestFallback(docId, timeoutMs = CLOUD_REST_TIMEOUT_MS, 
     if (res.status === 429) { const e = new Error('Firestore quota exceeded'); e.code = 'resource-exhausted'; throw e; }
     if (res.status === 403) { const e = new Error('Firestore permission denied'); e.code = 'permission-denied'; throw e; }
     if (!res.ok) return null;
-    const raw = await res.json();
+    const raw = res.data;
     const decoded = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.decodeFirestoreRestDocument === 'function')
       ? KirokuEngine.decodeFirestoreRestDocument(raw) : {};
     return { id: String(docId), exists: () => true, data: () => decoded, metadata: { fromCache: false } };
@@ -768,12 +792,12 @@ async function readDocsViaRestQuery(uid, timeoutMs = CLOUD_REST_TIMEOUT_MS, cach
     }
   });
   try {
-    const res = await _firestoreRestFetch(url, 'POST', body, timeoutMs, cachedToken, false, { 'Content-Type': 'application/json' });
+    const res = await _firestoreRestFetch(url, 'POST', body, timeoutMs, cachedToken, { 'Content-Type': 'application/json' });
     if (!res) return null;
     if (res.status === 429) { const e = new Error('Firestore quota exceeded'); e.code = 'resource-exhausted'; throw e; }
     if (res.status === 403) { const e = new Error('Firestore permission denied'); e.code = 'permission-denied'; throw e; }
     if (!res.ok) return null;
-    const rows = await res.json();
+    const rows = res.data;
     const docs = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.decodeFirestoreRestQueryResponse === 'function')
       ? KirokuEngine.decodeFirestoreRestQueryResponse(rows) : [];
     return { docs, metadata: { fromCache: false } };
@@ -805,42 +829,8 @@ function isStorageUploadBlocked() {
   return Date.now() < _storageUploadBlockedUntil;
 }
 
-async function _getStorageAuthHeaders(forceRefreshToken = false) {
-  if (!auth || !auth.currentUser || typeof auth.currentUser.getIdToken !== 'function') return null;
-  let token = '';
-  try { token = await withCloudTimeout(auth.currentUser.getIdToken(Boolean(forceRefreshToken)), 6000); } catch (e) { return null; }
-  if (!token) return null;
-  const headers = { Authorization: 'Firebase ' + token };
-  try {
-    const appCheckInst = typeof window !== 'undefined' ? window.__FIREBASE_APP_CHECK_INSTANCE__ : null;
-    if (appCheckInst && typeof appCheckInst.getToken === 'function') {
-      const ac = await withCloudTimeout(appCheckInst.getToken(false), 1500);
-      if (ac && ac.token) headers['X-Firebase-AppCheck'] = ac.token;
-    }
-  } catch (e) {}
-  return headers;
-}
-
-async function _storageFetch(url, method, body, extraHeaders, timeoutMs = CLOUD_REST_TIMEOUT_MS, _retriedAuth = false) {
-  if (!navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK || typeof fetch !== 'function') return null;
-  const session = _cloudSessionToken;
-  const owner = auth.currentUser;
-  const authHeaders = await _getStorageAuthHeaders(_retriedAuth);
-  if (session !== _cloudSessionToken || owner !== auth.currentUser) return null;
-  if (!authHeaders) return { status: 0, noToken: true };
-  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
-  try {
-    const headers = Object.assign(authHeaders, extraHeaders || {});
-    const res = await fetch(url, { method, headers, body, signal: ctrl ? ctrl.signal : undefined });
-    if (session !== _cloudSessionToken || owner !== auth.currentUser) return null;
-    if (res.status === 401 && !_retriedAuth) {
-      return await _storageFetch(url, method, body, extraHeaders, timeoutMs, true);
-    }
-    return res;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+function _storageFetch(url, method, body, extraHeaders, timeoutMs = CLOUD_REST_TIMEOUT_MS) {
+  return firebaseRestRequest(url, method, body, timeoutMs, extraHeaders, true);
 }
 
 async function uploadDataUrlToFirebaseStorage(uid, dataUrl, opts = {}) {
@@ -880,7 +870,7 @@ async function uploadDataUrlToFirebaseStorage(uid, dataUrl, opts = {}) {
       return { ok: false, url: '', reason: 'quota', transient: true };
     }
     if (!res.ok) return { ok: false, url: '', reason: 'http-' + res.status, transient: true };
-    const meta = await res.json().catch(() => ({}));
+    const meta = res.data;
     if (!current()) return { ok: false, url: '', reason: 'session', transient: false };
     const finalUrl = KirokuEngine.extractStorageDownloadUrlFromMeta(meta, bucket, objectPath);
     if (!finalUrl) return { ok: false, url: '', reason: 'empty-url', transient: true };
@@ -927,7 +917,7 @@ async function listOwnedFirebaseStoragePathsViaRest(uid) {
     assertStorageSession(uid);
     const res = await _storageFetch(base + (token ? '&pageToken=' + encodeURIComponent(token) : ''), 'GET');
     if (!res?.ok || res.noToken) throw new Error('Не удалось получить список файлов.');
-    const page = await withCloudTimeout(res.json(), CLOUD_REST_TIMEOUT_MS);
+    const page = res.data;
     assertStorageSession(uid);
     return page;
   });
@@ -1876,7 +1866,7 @@ async function startLocalMode(msg) {
   if (window.isCurrentStorageSession?.() === false) return window.expireClearedSession?.();
   startTabCollection('local_user', local, localRead);
   items = local; loaded = true; setSync(); refresh(); profPaint();
-  if (!cgGrid.children.length) cgLoad(true); homeTab();
+  homeTab();
   if (typeof window.scheduleWeeklyBackupCheck === 'function') {
     window.scheduleWeeklyBackupCheck(600);
   }
@@ -2811,11 +2801,6 @@ async function hydrateLocalSessionView(uObj) {
     profPaint();
     refresh();
     homeTab();
-    // При пустой облачной коллекции на вкладке «Моя коллекция»/«Профиль» не конкурируем с приоритетной загрузкой из Firebase
-    const activeStartTab = document.body.dataset.pview || 'catalog';
-    if (!cgGrid.children.length && (activeStartTab === 'catalog' || items.length > 0 || uObj.isLocal)) {
-      cgLoad(true);
-    }
   })();
   _hydrateLocalPromise = runHydrate;
   try {

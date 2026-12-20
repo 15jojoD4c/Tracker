@@ -39,9 +39,9 @@ function findCachedEnForRuQuery(qStr, type) {
   return '';
 }
 
-async function ruToEnTranslate(qStr) {
+async function ruToEnTranslate(qStr, signal) {
   try {
-    const j = await ruJson('https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=en&dt=t&q=' + encodeURIComponent(qStr), 5000);
+    const j = await ruJson('https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=en&dt=t&q=' + encodeURIComponent(qStr), 5000, signal);
     const t = (j[0] || []).map(x => x[0]).join('').trim();
     if (t && !hasRu(t)) return t;
   } catch (e) {}
@@ -157,12 +157,13 @@ async function resolveRuSearchPlan(qStr, type, o = {}, extSignal = null) {
   let wikiEn = '';
   if ((!hasStrongRuMatch || !shikiEnQueries.length) && !(extSignal && extSignal.aborted)) {
     const [wdRes, trRes] = await Promise.all([
-      ruToEn(rawQ, isAnime ? 'ANIME' : (isNovel ? 'Ранобэ' : 'MANGA')).catch(() => ''),
-      ruToEnTranslate(rawQ).catch(() => '')
+      ruToEn(rawQ, isAnime ? 'ANIME' : (isNovel ? 'Ранобэ' : 'MANGA'), extSignal).catch(() => ''),
+      ruToEnTranslate(rawQ, extSignal).catch(() => '')
     ]);
     if (wdRes && !hasRu(wdRes)) wikiEn = wdRes.trim();
     if (trRes && !hasRu(trRes)) googleEn = trRes.trim();
   }
+  extSignal?.throwIfAborted();
   const translatedEn = googleEn || wikiEn || '';
 
   const finalMalIds = [];
@@ -283,48 +284,7 @@ function resetAniListBlockCooldown() {
 }
 window.resetAniListBlockCooldown = resetAniListBlockCooldown;
 
-const _anilistQueue = [];
-let _anilistActiveCount = 0;
-let _anilistLastStartAt = 0;
-const ANILIST_MAX_CONCURRENCY = 2;
-const ANILIST_MIN_INTERVAL_MS = 260;
-
-function _drainAnilistQueue() {
-  while (_anilistActiveCount < ANILIST_MAX_CONCURRENCY && _anilistQueue.length) {
-    const now = Date.now();
-    const waitMs = Math.max(0, ANILIST_MIN_INTERVAL_MS - (now - _anilistLastStartAt));
-    if (waitMs > 0) {
-      setTimeout(_drainAnilistQueue, waitMs);
-      return;
-    }
-    const job = _anilistQueue.shift();
-    if (!job) break;
-    if (job.extSignal && job.extSignal.aborted) {
-      const ab = new Error('Aborted');
-      ab.name = 'AbortError';
-      job.reject(ab);
-      continue;
-    }
-    _anilistActiveCount++;
-    _anilistLastStartAt = Date.now();
-    Promise.resolve()
-      .then(job.fn)
-      .then(job.resolve, job.reject)
-      .finally(() => {
-        _anilistActiveCount = Math.max(0, _anilistActiveCount - 1);
-        _drainAnilistQueue();
-      });
-  }
-}
-
-function _enqueueAnilist(fn, extSignal = null, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const job = { fn, resolve, reject, extSignal };
-    if (opts && opts.priority === 'high') _anilistQueue.unshift(job);
-    else _anilistQueue.push(job);
-    _drainAnilistQueue();
-  });
-}
+const enqueueAniList = createCatalogQueue(2, 260);
 
 async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extSignal = null, opts = {}) {
   if (extSignal && extSignal.aborted) {
@@ -342,7 +302,8 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
     throw err;
   }
 
-  return _enqueueAnilist(async () => {
+  return enqueueAniList(async () => {
+    const deadline = Date.now() + timeoutMs;
     const execOnce = async () => {
       if (extSignal && extSignal.aborted) {
         const ab = new Error('Aborted');
@@ -352,8 +313,8 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
       const ctrl = new AbortController();
       const onExtAbort = () => ctrl.abort();
       if (extSignal) extSignal.addEventListener('abort', onExtAbort, { once: true });
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      let r;
+      const timer = setTimeout(() => ctrl.abort(), Math.max(0, deadline - Date.now()));
+      let r, j;
       try {
         r = await fetch('https://graphql.anilist.co', {
           method: 'POST',
@@ -361,6 +322,7 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({ query, variables })
         });
+        if (r.ok) j = await waitForCatalogRequest(r.json(), ctrl.signal);
       } catch (netErr) {
         if (extSignal && extSignal.aborted) {
           const ab = new Error('Aborted');
@@ -390,7 +352,6 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
         if (r.status >= 500 || r.status === 403) _anilistDirectBlockedUntil = Date.now() + 90 * 1000;
         throw new Error('HTTP ' + r.status);
       }
-      const j = await r.json();
       if (j.errors) throw new Error(j.errors[0].message);
       _anilistConsecutiveTimeouts = 0;
       _anilistDirectBlockedUntil = 0;
@@ -401,7 +362,11 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
       return await execOnce();
     } catch (e) {
       if (e && e.isRateLimit && !(extSignal && extSignal.aborted)) {
-        await new Promise(res => setTimeout(res, 1200));
+        if (deadline - Date.now() <= 1200) {
+          _anilistRateLimitUntil = Date.now() + 30000;
+          throw e;
+        }
+        await waitForCatalogRequest(ruWait(1200), extSignal);
         try {
           return await execOnce();
         } catch (retryErr) {
@@ -413,7 +378,7 @@ async function fetchAniListGraphQL(query, variables = {}, timeoutMs = 2600, extS
       }
       throw e;
     }
-  }, extSignal, opts);
+  }, { ...opts, signal: extSignal });
 }
 
 const SHIKI_ANIME_GENRE_IDS = {
@@ -698,7 +663,7 @@ async function resolveSuspiciousShikiMangaGenres(cards, extSignal = null) {
     let genres = _shikiRestGenresCache.get(key);
     if (!genres) {
       try {
-        const rest = await shiki(`/api/${ep}/${c.mal}`);
+        const rest = await shiki(`/api/${ep}/${c.mal}`, { signal: extSignal });
         if (Array.isArray(rest?.genres) && rest.genres.length) {
           genres = rest.genres;
           _shikiRestGenresCache.set(key, genres);
@@ -841,7 +806,7 @@ async function _jikanCatalogRaw(search, type, o = {}) {
     p.set('sort', sortVal === 'POPULARITY_DESC' ? 'asc' : 'desc');
   }
 
-  const jResp = await _jikanJson(`https://api.jikan.moe/v4/${jEp}?${p.toString()}`, 6000, { priority: search ? 'high' : 'normal' });
+  const jResp = await _jikanJson(`https://api.jikan.moe/v4/${jEp}?${p.toString()}`, 6000, { priority: search ? 'high' : 'normal', signal: o.signal });
   let mapped = (Array.isArray(jResp?.data) ? jResp.data : []).map(x => mapJikanNode(x, isAnime, isNovel));
   if (isNovel) mapped = mapped.filter(x => x.category === 'Ранобэ');
   else if (!isAnime && o.fn === 'NOVEL') mapped = mapped.filter(x => x.category === 'Манга');
@@ -978,7 +943,7 @@ async function _mangadexCatalogRaw(search, o = {}) {
   else if (sortVal === 'START_DATE_DESC') p.set('order[year]', 'desc');
   else p.set('order[followedCount]', 'desc');
 
-  const jResp = await _mangadexJson(`https://api.mangadex.org/manga?${p.toString()}`, 6500, { priority: search ? 'high' : 'normal' });
+  const jResp = await _mangadexJson(`https://api.mangadex.org/manga?${p.toString()}`, 6500, { priority: search ? 'high' : 'normal', signal: o.signal });
   let mapped = (Array.isArray(jResp?.data) ? jResp.data : []).map(d => mapMangaDexNode(d, isNovel));
   if (yrFrom) mapped = mapped.filter(x => !x.year || parseInt(x.year) >= yrFrom);
   if (yrTo) mapped = mapped.filter(x => !x.year || parseInt(x.year) <= yrTo);
@@ -1673,7 +1638,9 @@ window.probeTmdbMirrorsHealth = async (opts = {}) => {
   };
 };
 
-async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = false) {
+async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = false, signal = null,
+    deadline = Date.now() + Math.max(3000, Number(timeoutMs) || 4500) * 2) {
+  signal?.throwIfAborted();
   const storedPersonalKey = getPersonalTmdbKey();
   const proxyOrigin = getConfiguredTmdbProxyOrigin();
   const urlApiKey = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractTmdbApiKeyFromUrl === 'function')
@@ -1710,26 +1677,21 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
     ? KirokuEngine.validateTmdbApiPayload(data)
     : { ok: Boolean(data && typeof data === 'object' && data.success !== false), isInvalidKey: Number(data?.status_code) === 7 };
 
-  const reqTimeout = Math.max(3000, Number(timeoutMs) || 4500);
   const controllers = new Set();
-  const abortAllExcept = winnerCtrl => {
-    controllers.forEach(c => {
-      if (c !== winnerCtrl) {
-        try { c.abort(); } catch (e) {}
-      }
-    });
-    controllers.clear();
-  };
-
   const tryCandidate = async cand => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('Время ожидания TMDB истекло');
+    const reqTimeout = Math.min(remaining, Math.max(1500, Math.floor(timeoutMs * 0.65)));
     const reqStartedAt = Date.now();
     const ctrl = new AbortController();
     controllers.add(ctrl);
-    const timer = setTimeout(() => ctrl.abort(), reqTimeout);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, reqTimeout);
     try {
       const r = await fetch(cand.url, { signal: ctrl.signal });
       let data = null;
-      try { data = await r.json(); } catch (parseErr) {}
+      try { data = await waitForCatalogRequest(r.json(), ctrl.signal); } catch (parseErr) {}
+      ctrl.signal.throwIfAborted();
       const check = validatePayload(data);
       if (r.status === 401 && check.isInvalidKey) {
         const outcome = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.evaluateTmdbInvalidKeyOutcome === 'function')
@@ -1764,14 +1726,13 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
         throw err;
       }
       if (!r.ok || !check.ok) {
-        _markTmdbRouteFailed(cand.id, 'HTTP ' + r.status);
         throw new Error('HTTP ' + r.status);
       }
       _saveStickyTmdbRoute(cand.id, Math.max(1, Date.now() - reqStartedAt));
-      abortAllExcept(ctrl);
       return data;
     } catch (e) {
-      if (!e?.isInvalidTmdbKey && e?.name !== 'AbortError') {
+      if (timedOut) _markTmdbRouteFailed(cand.id, 'таймаут');
+      else if (!e?.isInvalidTmdbKey && !ctrl.signal.aborted) {
         _markTmdbRouteFailed(cand.id, e?.message || 'ошибка сети');
       }
       throw e;
@@ -1781,75 +1742,48 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
     }
   };
 
-  const primary = candidates[0];
-  const backups = candidates.slice(1);
-  if (!primary) throw new Error('TMDB URL missing');
-
+  if (!candidates.length) throw new Error('TMDB URL missing');
   let invalidPersonalKeySeen = false;
-  let result;
   try {
-    if (!backups.length) {
-      result = await tryCandidate(primary);
-    } else {
-      // На холодном старте (или когда прямой домен виснет из-за TSPU) запускаем зеркала через 400 мс или сразу при ошибке
-      const hedgeDelayMs = _tmdbRouteConfirmed ? 1800 : 400;
-      result = await new Promise((resolve, reject) => {
-        let settled = false;
-        let backupsStarted = false;
-        let pending = 1;
-        let lastErr = null;
-        let hedgeTimer = null;
-
-        const finishOk = val => {
+    // Второй адрес подключается при задержке. Остальные занимают освободившиеся места.
+    const result = await new Promise((resolve, reject) => {
+      let next = 0, pending = 0, settled = false, timer;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        controllers.forEach(ctrl => ctrl.abort());
+        fn(value);
+      };
+      const cancel = () => finish(reject, signal.reason);
+      const launch = () => {
+        if (settled || pending >= 2 || next >= candidates.length) return;
+        pending++;
+        tryCandidate(candidates[next++]).then(data => finish(resolve, data), err => {
           if (settled) return;
-          settled = true;
-          clearTimeout(hedgeTimer);
-          resolve(val);
-        };
-
-        const onOneFail = err => {
-          if (settled) return;
-          if (err?.isInvalidTmdbKey && err?.wasPersonalKey) {
-            invalidPersonalKeySeen = true;
-          }
-          lastErr = err;
           pending--;
-          if (!backupsStarted) {
-            startBackups();
-            return;
-          }
-          if (pending <= 0) {
-            settled = true;
-            clearTimeout(hedgeTimer);
-            reject(lastErr || new Error('TMDB недоступен'));
-          }
-        };
-
-        const startBackups = () => {
-          if (settled || backupsStarted) return;
-          backupsStarted = true;
-          clearTimeout(hedgeTimer);
-          pending += backups.length;
-          backups.forEach(c => {
-            tryCandidate(c).then(finishOk, onOneFail);
-          });
-        };
-
-        hedgeTimer = setTimeout(startBackups, hedgeDelayMs);
-        tryCandidate(primary).then(finishOk, onOneFail);
-      });
-    }
+          if (err?.wasPersonalKey) invalidPersonalKeySeen = true;
+          if (next < candidates.length) launch();
+          else if (!pending) finish(reject, err);
+        });
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      launch();
+      if (candidates.length > 1) timer = setTimeout(launch, _tmdbRouteConfirmed ? 1200 : 400);
+    });
     if (invalidPersonalKeySeen) {
       _warnInvalidPersonalTmdbKey(directKeyForAttempt, true);
     }
     return result;
   } catch (e) {
+    signal?.throwIfAborted();
     const personalRejected = invalidPersonalKeySeen || Boolean(e?.isInvalidTmdbKey && e?.wasPersonalKey);
     if (personalRejected && !_retriedDefaultKey) {
       // Личный ключ НЕ удаляем из localStorage — предупреждаем пользователя и повторяем через общий ключ
       _warnInvalidPersonalTmdbKey(directKeyForAttempt, false);
       const fallbackUrl = sanitizeMirrorFallbackUrl(targetUrl);
-      return await fetchTmdbJson(fallbackUrl, timeoutMs, true);
+      return await fetchTmdbJson(fallbackUrl, timeoutMs, true, signal, deadline);
     }
     if (e?.isInvalidTmdbKey && !e?.wasPersonalKey) {
       _warnDefaultTmdbKeyUnavailable();
@@ -1858,13 +1792,13 @@ async function fetchTmdbJson(targetUrl, timeoutMs = 4500, _retriedDefaultKey = f
   }
 }
 
-async function _tmdbRaw(search, path, media, page = 1) {
+async function _tmdbRaw(search, path, media, page = 1, signal = null) {
   const k = getActiveTmdbKey();
   const includeAdultTmdb = ($('cgAge')?.value || '') !== 'no';
   const targetUrl = path
     ? `https://api.themoviedb.org/3${path}${path.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(k)}&language=ru-RU&page=${page}`
     : `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(k)}&language=ru-RU&include_adult=${includeAdultTmdb ? 'true' : 'false'}&query=${encodeURIComponent(search)}&page=${page}`;
-  const j = await fetchTmdbJson(targetUrl);
+  const j = await fetchTmdbJson(targetUrl, 4500, false, signal);
   const nowMs = Date.now();
   const isReturningFilter = Boolean(path && path.includes('with_status=0'));
   return (j.results || []).map(x => ({...x, media_type: x.media_type || media})).filter(x => x.media_type === 'movie' || x.media_type === 'tv').slice(0, path ? 20 : 12).map(x => {
@@ -3804,47 +3738,80 @@ function verifyCatalogItemMatchesFilters(r) {
 
 // Аварийный резерв фильмов/сериалов (TVMaze + iTunes RU) на случай полной недоступности всех зеркал TMDB
 let _itunesRuMoviesCache = null;
-async function _fetchVideoEmergencyFallback(m, page, q, yrFrom, yrTo) {
-  try {
-    if (m === 'tv') {
-      if (q) {
-        if (page > 1) return [];
-        const raw = await ruJson('https://api.tvmaze.com/search/shows?q=' + encodeURIComponent(q), 5500);
-        return (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeTvmazeShowsToCatalogItems === 'function')
-          ? KirokuEngine.normalizeTvmazeShowsToCatalogItems(raw, 20)
-          : [];
+const videoFallbackState = new WeakMap();
+let tvFeed = null;
+async function _fetchVideoEmergencyFallback(m, page, q, yrFrom, yrTo, signal = null, status = {}) {
+  const offset = (page - 1) * 20;
+  const end = offset + 20;
+  let items;
+  if (m === 'tv' && q) {
+    const raw = await ruJson('https://api.tvmaze.com/search/shows?q=' + encodeURIComponent(q), 5500, signal);
+    if (!Array.isArray(raw)) throw new Error('TVMaze не вернул список');
+    items = KirokuEngine.normalizeTvmazeShowsToCatalogItems(raw, raw.length);
+  } else if (m === 'tv') {
+    // Размер страницы TVMaze меняется. Храним границы страниц и только последние ответы.
+    if (!tvFeed || Date.now() - tvFeed.t > 6e5) tvFeed = { t: Date.now(), starts: [0], pages: new Map() };
+    const { starts, pages } = tvFeed;
+    let n = starts.findLastIndex(start => start <= offset);
+    items = [];
+    while (starts[n] < end) {
+      let batch = pages.get(n);
+      if (!batch) {
+        const raw = await ruJson('https://api.tvmaze.com/shows?page=' + n, 5500, signal)
+          .catch(e => { if (n && e.status === 404) return []; throw e; });
+        if (!Array.isArray(raw)) throw new Error('TVMaze не вернул список');
+        batch = KirokuEngine.normalizeTvmazeShowsToCatalogItems(raw, raw.length);
+        pages.set(n, batch);
+        if (pages.size > 4) pages.delete(pages.keys().next().value);
       }
-      const tvPage = Math.max(0, Math.floor((page - 1) / 5));
-      const sliceOffset = ((page - 1) % 5) * 20;
-      const raw = await ruJson(`https://api.tvmaze.com/shows?page=${tvPage}`, 5500);
-      const list = Array.isArray(raw) ? raw.slice(sliceOffset, sliceOffset + 20) : [];
-      return (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeTvmazeShowsToCatalogItems === 'function')
-        ? KirokuEngine.normalizeTvmazeShowsToCatalogItems(list, 20)
-        : [];
+      if (!batch.length) break;
+      items.push(...batch.slice(Math.max(0, offset - starts[n]), end - starts[n]));
+      starts[n + 1] = starts[n] + batch.length;
+      n++;
     }
-    if (page > 2) return [];
-    if (!_itunesRuMoviesCache || (Date.now() - _itunesRuMoviesCache.t) > 6e5) {
-      const feed = await ruJson('https://itunes.apple.com/ru/rss/topmovies/limit=50/json', 5500);
+    status.more = items.length === 20;
+    return items;
+  } else {
+    if (!_itunesRuMoviesCache || Date.now() - _itunesRuMoviesCache.t > 6e5) {
+      const feed = await ruJson('https://itunes.apple.com/ru/rss/topmovies/limit=50/json', 5500, signal);
+      if (!Array.isArray(feed?.feed?.entry)) throw new Error('iTunes не вернул список');
       _itunesRuMoviesCache = { t: Date.now(), feed };
     }
-    const items = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeItunesRuMoviesToCatalogItems === 'function')
-      ? KirokuEngine.normalizeItunesRuMoviesToCatalogItems(_itunesRuMoviesCache.feed, { query: q, yrFrom, yrTo, limit: 50 })
-      : [];
-    const offset = (page - 1) * 20;
-    return items.slice(offset, offset + 20);
-  } catch (e) {
-    return [];
+    items = KirokuEngine.normalizeItunesRuMoviesToCatalogItems(_itunesRuMoviesCache.feed, { query: q, yrFrom, yrTo, limit: 50 });
+  }
+  status.more = items.length > end;
+  return items.slice(offset, end);
+}
+
+async function _tmdbOrVideoFallback(path, m, page, q, yrFrom, yrTo, signal, fallbackPage) {
+  try {
+    return await tmdb(null, path, m, page, signal);
+  } catch (err) {
+    signal?.throwIfAborted();
+    const status = {};
+    if (signal) {
+      if (!videoFallbackState.has(signal)) videoFallbackState.set(signal, {});
+      videoFallbackState.get(signal)[m] = status;
+    }
+    try {
+      return await _fetchVideoEmergencyFallback(m, fallbackPage, q, yrFrom, yrTo, signal, status);
+    } catch (e) {
+      signal?.throwIfAborted();
+      status.failed = true;
+      return [];
+    }
   }
 }
 
-async function _tmdbOrVideoFallback(path, m, page, q, yrFrom, yrTo) {
-  try {
-    return await tmdb(null, path, m, page);
-  } catch (err) {
-    const fb = await _fetchVideoEmergencyFallback(m, page, q, yrFrom, yrTo);
-    if (fb.length) return fb;
-    throw err;
-  }
+function showVideoSourceNotice(signal) {
+  const notice = $('cgSourceNotice');
+  const state = videoFallbackState.get(signal);
+  const parts = [];
+  if (state?.movie) parts.push(state.movie.failed ? 'iTunes тоже не отвечает.' : 'Фильмы ищем только среди 50 популярных в iTunes Россия.');
+  if (state?.tv) parts.push(state.tv.failed ? 'TVMaze тоже не отвечает.' : 'Сериалы берём из TVMaze. Поиск по русским названиям ограничен.');
+  notice.hidden = !parts.length;
+  notice.textContent = parts.length ? 'Не удалось получить данные TMDB. ' + parts.join(' ') : '';
+  return state;
 }
 
 // В /search нет статуса сериала, а для фильмов часто нет длительности и страны.
@@ -3867,7 +3834,7 @@ async function fillTmdbFilterDetails(rows, country, len, checkStatus, signal) {
       let meta = _tmdbDetailCache.get(r.tmdb) || tmdbFilterCache.get(r.tmdb)?.[0];
       if (!meta) {
         try {
-          const d = await fetchTmdbJson(`https://api.themoviedb.org/3/${r.tmdb}?api_key=${encodeURIComponent(getActiveTmdbKey())}&language=ru-RU`, 3000);
+          const d = await fetchTmdbJson(`https://api.themoviedb.org/3/${r.tmdb}?api_key=${encodeURIComponent(getActiveTmdbKey())}&language=ru-RU`, 3000, false, signal);
           if (String(d?.id) !== r.tmdb.split('/')[1]) continue;
           meta = KirokuEngine.normalizeTmdbSeriesMetadata(d, r.tmdb.split('/')[0]);
           tmdbFilterCache.set(r.tmdb, [meta]);
@@ -3887,7 +3854,7 @@ async function fillTmdbFilterDetails(rows, country, len, checkStatus, signal) {
 }
 
 // Запрос фильмов/сериалов TMDB с маппингом жанров Movie <-> TV и поддержкой рейтинга/годов/онгоингов
-async function cgFetchSingleVideo(m, page, q, mode, signal = null) {
+async function cgFetchSingleVideo(m, page, q, mode, signal = null, fallbackPage = page) {
   const { incVid, excVid } = getActiveCatalogTagLists();
   const mappedInc = [...new Set(incVid.map(id => mapTmdbGenreIdForMedia(id, m)))];
   const mappedExc = [...new Set(excVid.map(id => mapTmdbGenreIdForMedia(id, m)))];
@@ -3926,15 +3893,15 @@ async function cgFetchSingleVideo(m, page, q, mode, signal = null) {
   if (q) {
     const checkStatus = !mv && (cg.ongOnly || cg.finOnly);
     path = `/search/${m}?query=${encodeURIComponent(q)}&include_adult=${age !== 'no'}${(yrFrom && yrTo && yrFrom === yrTo) ? '&' + (mv ? 'year' : yk) + '=' + yrFrom : ''}`;
-    const rows = await _tmdbOrVideoFallback(path, m, page, q, yrFrom, yrTo);
+    const rows = await _tmdbOrVideoFallback(path, m, page, q, yrFrom, yrTo, signal, fallbackPage);
     if (cty || len || checkStatus) await fillTmdbFilterDetails(rows, cty, len, checkStatus, signal);
     return rows;
   }
   if ((mode === 'actual' || !mode) && !hasNarrowVideoFilters) {
-    return _tmdbOrVideoFallback(`/trending/${m}/week`, m, page, '', yrFrom, yrTo);
+    return _tmdbOrVideoFallback(`/trending/${m}/week`, m, page, '', yrFrom, yrTo, signal, fallbackPage);
   }
   if (mode === 'trend' && !hasNarrowVideoFilters) {
-    return _tmdbOrVideoFallback(`/trending/${m}/week`, m, page, '', yrFrom, yrTo);
+    return _tmdbOrVideoFallback(`/trending/${m}/week`, m, page, '', yrFrom, yrTo, signal, fallbackPage);
   }
   if (hasNarrowVideoFilters || EX[mode] || mode === 'soon' || mode === 'trend' || mode === 'actual') {
     const baseDiscover = EX[mode]
@@ -3952,7 +3919,7 @@ async function cgFetchSingleVideo(m, page, q, mode, signal = null) {
   } else {
     path = mode === 'top' ? `/${m}/top_rated` : mode === 'new' ? (mv ? '/movie/now_playing' : '/tv/on_the_air') : `/${m}/popular`;
   }
-  const rows = await _tmdbOrVideoFallback(path, m, page, q, yrFrom, yrTo);
+  const rows = await _tmdbOrVideoFallback(path, m, page, q, yrFrom, yrTo, signal, fallbackPage);
   // /discover проверяет ограничения на сервере, но в самой карточке полей может не быть.
   for (const r of rows) {
     if (r.src !== 'TMDB') continue;
@@ -4213,7 +4180,7 @@ const CURATED_COMICS_DB = [
   { title: 'Маус', en: 'Maus', author: 'Арт Шпигельман', studio: 'Pantheon Books', year: '1980', ext: '9.2', eps: 12, vols: 2, tags: ['Историческое', 'Драма', 'Военное'], poster: 'https://upload.wikimedia.org/wikipedia/en/7/7d/Maus_%28volume_1%29_cover.jpg', desc: 'Единственный графический роман, удостоенный Пулитцеровской премии: биографическая история отца автора, пережившего Холокост.' }
 ];
 
-async function fetchCatalogComics(page, q, mode) {
+async function fetchCatalogComics(page, q, mode, signal = null) {
   const ql = (q || '').toLowerCase().trim();
   const baseCurated = CURATED_COMICS_DB.map((c, idx) => ({
     id: 900000 + idx,
@@ -4258,7 +4225,7 @@ async function fetchCatalogComics(page, q, mode) {
     const gbQuery = ql ? `${q} subject:comics` : 'subject:comics';
     const order = mode === 'new' || mode === 'date' ? '&orderBy=newest' : '';
     const gbUrl = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(gbQuery)}&printType=books&maxResults=20&startIndex=${startIdx}${order}`;
-    const gbJson = await ruJson(gbUrl, 4500).catch(() => null);
+    const gbJson = await ruJson(gbUrl, 4500, signal).catch(() => null);
     if (gbJson && Array.isArray(gbJson.items)) {
       apiComics = gbJson.items.map(it => {
         const info = it.volumeInfo || {};
@@ -4356,7 +4323,7 @@ async function fetchCatalogByDirectId(idInfo, g, signal = null) {
   if (idInfo.source === 'mangadex' && idInfo.mdId) {
     if (allowManga) {
       tasks.push(
-        _mangadexJson(`https://api.mangadex.org/manga/${encodeURIComponent(idInfo.mdId)}?includes[]=cover_art&includes[]=author&includes[]=artist`, 5500)
+        _mangadexJson(`https://api.mangadex.org/manga/${encodeURIComponent(idInfo.mdId)}?includes[]=cover_art&includes[]=author&includes[]=artist`, 5500, { signal })
           .then(j => (j?.data ? [mapMangaDexNode(j.data, g === 'Ранобэ')] : []))
           .catch(() => [])
       );
@@ -4365,7 +4332,7 @@ async function fetchCatalogByDirectId(idInfo, g, signal = null) {
     if (allowMovie || allowTv) {
       const k = getActiveTmdbKey();
       tasks.push(
-        fetchTmdbJson(`https://api.themoviedb.org/3/find/${encodeURIComponent(idInfo.imdbId)}?api_key=${encodeURIComponent(k)}&language=ru-RU&external_source=imdb_id`, 5500)
+        fetchTmdbJson(`https://api.themoviedb.org/3/find/${encodeURIComponent(idInfo.imdbId)}?api_key=${encodeURIComponent(k)}&language=ru-RU&external_source=imdb_id`, 5500, false, signal)
           .then(j => {
             const out = [];
             if (allowMovie && Array.isArray(j?.movie_results)) j.movie_results.forEach(x => { const m = mapTmdbSingle(x, 'movie'); if (m) { m.imdbId = idInfo.imdbId; out.push(m); } });
@@ -4401,14 +4368,14 @@ async function fetchCatalogByDirectId(idInfo, g, signal = null) {
       const wantTv = allowTv && (!idInfo.tmdbType || idInfo.tmdbType === 'tv');
       if (wantMovie) {
         tasks.push(
-          fetchTmdbJson(`https://api.themoviedb.org/3/movie/${n}?api_key=${encodeURIComponent(k)}&language=ru-RU`, 4500)
+          fetchTmdbJson(`https://api.themoviedb.org/3/movie/${n}?api_key=${encodeURIComponent(k)}&language=ru-RU`, 4500, false, signal)
             .then(d => { const m = mapTmdbSingle(d, 'movie'); return m ? [m] : []; })
             .catch(() => [])
         );
       }
       if (wantTv) {
         tasks.push(
-          fetchTmdbJson(`https://api.themoviedb.org/3/tv/${n}?api_key=${encodeURIComponent(k)}&language=ru-RU`, 4500)
+          fetchTmdbJson(`https://api.themoviedb.org/3/tv/${n}?api_key=${encodeURIComponent(k)}&language=ru-RU`, 4500, false, signal)
             .then(d => { const m = mapTmdbSingle(d, 'tv'); return m ? [m] : []; })
             .catch(() => [])
         );
@@ -4463,8 +4430,8 @@ async function searchCatalogCreators(q, g, signal = null) {
       try {
         const out = [];
         const [pRes, stRes] = await Promise.all([
-          shiki(`/api/people/search?search=${encodeURIComponent(cleanQ)}`, { priority: 'high' }).catch(() => []),
-          shiki(`/api/studios?search=${encodeURIComponent(cleanQ)}`, { priority: 'high' }).catch(() => [])
+          shiki(`/api/people/search?search=${encodeURIComponent(cleanQ)}`, { priority: 'high', signal }).catch(() => []),
+          shiki(`/api/studios?search=${encodeURIComponent(cleanQ)}`, { priority: 'high', signal }).catch(() => [])
         ]);
         if (Array.isArray(pRes)) {
           pRes.slice(0, 3).forEach(p => {
@@ -4494,8 +4461,8 @@ async function searchCatalogCreators(q, g, signal = null) {
     tasks.push((async () => {
       try {
         const [pj, cj] = await Promise.all([
-          fetchTmdbJson(`https://api.themoviedb.org/3/search/person?api_key=${encodeURIComponent(k)}&language=ru-RU&query=${encodeURIComponent(cleanQ)}`, 3600).catch(() => null),
-          fetchTmdbJson(`https://api.themoviedb.org/3/search/company?api_key=${encodeURIComponent(k)}&query=${encodeURIComponent(cleanQ)}`, 3600).catch(() => null)
+          fetchTmdbJson(`https://api.themoviedb.org/3/search/person?api_key=${encodeURIComponent(k)}&language=ru-RU&query=${encodeURIComponent(cleanQ)}`, 3600, false, signal).catch(() => null),
+          fetchTmdbJson(`https://api.themoviedb.org/3/search/company?api_key=${encodeURIComponent(k)}&query=${encodeURIComponent(cleanQ)}`, 3600, false, signal).catch(() => null)
         ]);
         const out = [];
         (pj?.results || []).slice(0, 3).forEach(p => {
@@ -4860,7 +4827,7 @@ async function searchFuzzyTitleFallbacks(q, g, signal = null) {
     const endpoints = vk === 'tv' ? ['tv'] : vk === 'movie' ? ['movie'] : ['movie', 'tv'];
     await Promise.all(endpoints.map(async ep => {
       try {
-        const j = await fetchTmdbJson(`https://api.themoviedb.org/3/search/${ep}?api_key=${encodeURIComponent(k)}&language=ru-RU&query=${encodeURIComponent(titleTerms[0])}`, 3500);
+        const j = await fetchTmdbJson(`https://api.themoviedb.org/3/search/${ep}?api_key=${encodeURIComponent(k)}&language=ru-RU&query=${encodeURIComponent(titleTerms[0])}`, 3500, false, signal);
         (j?.results || []).slice(0, 6).forEach(x => {
           const card = mapTmdbSingle(x, ep);
           if (card && verifyCatalogItemMatchesFilters(card) && cgPass(card)) pushTitleCand(card);
@@ -4968,7 +4935,16 @@ function renderCatalogDidYouMean(suggestions) {
   bar.style.display = 'flex';
 }
 
-async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
+async function cgFetch(page, per, q, mode, optsOverride = null, signal = null, onResults = null) {
+  const reported = new WeakSet();
+  const report = rows => {
+    if (q && onResults && !signal?.aborted && rows.length && !reported.has(rows)) {
+      reported.add(rows);
+      onResults(rows);
+    }
+    return rows;
+  };
+  const gather = tasks => Promise.all(tasks.map(task => task.then(report)));
   const g = cg.g;
   const effPage = (!q && page === 1 && cg.feedSeedPage > 1) ? cg.feedSeedPage : ((page > 1 && cg.feedSeedPage > 1) ? page + cg.feedSeedPage - 1 : page);
   const directId = (q && !optsOverride && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseDirectIdQuery === 'function')
@@ -5007,8 +4983,10 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     if (hit && hit.length) return hit.map(x => ({ ...x }));
   }
 
+  report(cachedHits);
   const saveCache = list => {
-    if (!signal?.aborted && cacheKey && _cgPageCache && Array.isArray(list) && list.length) {
+    if (!signal?.aborted && cacheKey && _cgPageCache && Array.isArray(list) && list.length &&
+        !list.some(r => r.src === 'TVMaze' || r.src === 'iTunes') && !(signal && videoFallbackState.has(signal))) {
       _cgPageCache.set(cacheKey, list.map(x => ({ ...x })));
     }
     return list;
@@ -5023,9 +5001,14 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     const hasYrs = Boolean(yrFrom || yrTo);
     const allSort = q ? 'SEARCH_MATCH' : (hasYrs ? 'POPULARITY_DESC' : 'TRENDING_DESC');
     const allBase = {
-      page: effPage, per: 10, sort: [allSort], status: allStatus, ad: resolvedAdFlag,
+      signal, page: effPage, per: 10, sort: [allSort], status: allStatus, ad: resolvedAdFlag,
       yrFrom: yrFrom || undefined, yrTo: yrTo || undefined, sg: yrBounds.sg, sl: yrBounds.sl
     };
+    const movieTask = cgFetchSingleVideo('movie', effPage, q, mode, signal, page).catch(() => []).then(report);
+    const tvTask = cgFetchSingleVideo('tv', effPage, q, mode, signal, page).catch(() => []).then(report);
+    const directShiki = type => q && (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow())
+      ? _shikiDirectOnly(q, type, allBase, signal).catch(() => []).then(report) : null;
+    const shikiTasks = { ANIME: directShiki('ANIME'), MANGA: directShiki('MANGA') };
     const [ruPlanAnime, ruPlanManga] = (q && hasRu(q))
       ? await Promise.all([
           resolveRuSearchPlan(q, 'ANIME', allBase, signal).catch(() => null),
@@ -5038,16 +5021,14 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
         if (!isAniListBlockedNow()) {
           qTasks.push(_anilistDirectOnly(q, mType, { ...allBase, _ruPlan: ruPlan }, signal).catch(() => []));
         }
-        if (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) {
-          qTasks.push(_shikiDirectOnly(q, mType, allBase, signal).catch(() => []));
-        }
+        if (shikiTasks[mType]) qTasks.push(shikiTasks[mType]);
         if (mType === 'MANGA') {
           qTasks.push(_mangadexCatalogRaw(ruPlan?.bestEnQuery || q, allBase).catch(() => []));
         }
-        let mergedQ = interleaveAndDedupCatalogLists(await Promise.all(qTasks)).filter(verifyCatalogItemMatchesFilters);
+        let mergedQ = interleaveAndDedupCatalogLists(await gather(qTasks)).filter(verifyCatalogItemMatchesFilters);
         if (mergedQ.length < 4 && !(signal && signal.aborted)) {
           const enQ = (hasRu(q) ? ruPlan?.bestEnQuery : q) || '';
-          const fbQ = await Promise.all([
+          const fbQ = await gather([
             enQ ? _jikanCatalogRaw(enQ, mType, allBase).catch(() => []) : Promise.resolve([]),
             enQ ? _kitsuCatalogRaw(enQ, mType, allBase, signal).catch(() => []) : Promise.resolve([])
           ]);
@@ -5075,13 +5056,13 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
         allSources.push({
           name: 'MangaDex',
           timeoutMs: 2800,
-          run: () => _mangadexCatalogRaw('', allBase)
+          run: sig => _mangadexCatalogRaw('', { ...allBase, signal: sig })
         });
       }
       allSources.push({
         name: 'Jikan',
         timeoutMs: 2800,
-        run: () => _jikanCatalogRaw('', mType, allBase)
+        run: sig => _jikanCatalogRaw('', mType, { ...allBase, signal: sig })
       });
       allSources.push({
         name: 'Kitsu',
@@ -5113,10 +5094,9 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     const [aRes, mRes, fRes, sRes] = await Promise.all([
       fetchAllCategoryMedia('ANIME', ruPlanAnime).catch(() => []),
       fetchAllCategoryMedia('MANGA', ruPlanManga).catch(() => []),
-      cgFetchSingleVideo('movie', effPage, q, mode, signal).catch(() => []),
-      cgFetchSingleVideo('tv', effPage, q, mode, signal).catch(() => [])
+      movieTask, tvTask
     ]);
-    let allMerged = interleaveAndDedupCatalogLists([cachedHits, aRes, mRes, fRes.slice(0, 8), sRes.slice(0, 8)]).filter(verifyCatalogItemMatchesFilters);
+    let allMerged = interleaveAndDedupCatalogLists([cachedHits, aRes, mRes, fRes, sRes]).filter(verifyCatalogItemMatchesFilters);
     if (q && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.rankCatalogSearchResults === 'function') {
       const combinedPlan = {
         malIds: [...(ruPlanAnime?.malIds || []), ...(ruPlanManga?.malIds || [])],
@@ -5132,18 +5112,18 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
   if (g === 'Кино и сериалы' || g === 'Фильм' || g === 'Сериал') {
     const vk = g === 'Фильм' ? 'movie' : g === 'Сериал' ? 'tv' : ($('cgVideoKind')?.value || 'all');
     if (vk === 'movie' || vk === 'tv') {
-      return saveCache((await cgFetchSingleVideo(vk, effPage, q, mode, signal)).filter(verifyCatalogItemMatchesFilters));
+      return saveCache((await cgFetchSingleVideo(vk, effPage, q, mode, signal, page)).filter(verifyCatalogItemMatchesFilters));
     }
-    const [r1, r2] = await Promise.all([
-      cgFetchSingleVideo('movie', effPage, q, mode, signal).catch(() => []),
-      cgFetchSingleVideo('tv', effPage, q, mode, signal).catch(() => [])
+    const [r1, r2] = await gather([
+      cgFetchSingleVideo('movie', effPage, q, mode, signal, page).catch(() => []),
+      cgFetchSingleVideo('tv', effPage, q, mode, signal, page).catch(() => [])
     ]);
     return saveCache(interleaveAndDedupCatalogLists([r1, r2]).filter(verifyCatalogItemMatchesFilters));
   }
 
   const iso = d => d.toISOString().slice(0, 10), today = iso(new Date()), ago = n => iso(new Date(Date.now() - n * 864e5)), num8 = t => Number(t.replace(/-/g, ''));
   const SO = {actual: 'TRENDING_DESC', top: 'SCORE_DESC', trend: 'TRENDING_DESC', date: 'START_DATE_DESC', votes: 'FAVOURITES_DESC', hidden: 'SCORE_DESC', classic: 'SCORE_DESC', rare: 'SCORE_DESC'};
-  const baseOpts = {page: effPage, per: Math.max(per || 24, 24), ad: resolvedAdFlag};
+  const baseOpts = {signal, page: effPage, per: Math.max(per || 24, 24), ad: resolvedAdFlag};
   if (cg.ongOnly) baseOpts.status = 'RELEASING';
   else if (cg.finOnly) baseOpts.status = 'FINISHED';
   if (incG.length) baseOpts.genre = incG;
@@ -5166,7 +5146,7 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     baseOpts.fn = 'NOVEL';
     const mk = $('cgKind')?.value || '';
     if (mk === 'COMIC') {
-      return saveCache(await fetchCatalogComics(effPage, q, mode));
+      return saveCache(await fetchCatalogComics(effPage, q, mode, signal));
     }
     if (mk === 'DOUJIN') baseOpts.doujin = true;
     else if (mk === 'JP' || mk === 'KR' || mk === 'CN') baseOpts.country = mk;
@@ -5195,14 +5175,14 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
 
   // Выделенный режим «Додзинси»: AniList почти не индексирует додзинси, поэтому напрямую опрашиваем Shikimori + MangaDex + Jikan/MAL
   if (o.doujin && !optsOverride) {
-    const doujinRuPlan = (q && hasRu(q)) ? await resolveRuSearchPlan(q, 'MANGA', o, signal).catch(() => null) : null;
-    const doujinEnQ = (q && hasRu(q)) ? (doujinRuPlan?.bestEnQuery || '') : (q || '');
     const doujinTasks = [];
     if (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) {
-      doujinTasks.push(_shikiDirectOnly(q || '', 'MANGA', o, signal).catch(() => []));
+      doujinTasks.push(_shikiDirectOnly(q || '', 'MANGA', o, signal).catch(() => []).then(report));
     }
+    const doujinRuPlan = (q && hasRu(q)) ? await resolveRuSearchPlan(q, 'MANGA', o, signal).catch(() => null) : null;
+    const doujinEnQ = (q && hasRu(q)) ? (doujinRuPlan?.bestEnQuery || '') : (q || '');
     doujinTasks.push(_mangadexCatalogRaw(doujinEnQ || q || '', { ...o, per: Math.min(20, o.per || 20) }).catch(() => []));
-    const baseDoujin = await Promise.all(doujinTasks);
+    const baseDoujin = await gather(doujinTasks);
     let mergedDoujin = interleaveAndDedupCatalogLists([cachedHits, ...baseDoujin]).filter(verifyCatalogItemMatchesFilters);
     if (mergedDoujin.length < 10 && !(signal && signal.aborted) && (!q || doujinEnQ)) {
       const jikanDoujin = await _jikanCatalogRaw(doujinEnQ, 'MANGA', { ...o, per: Math.min(20, o.per || 20) }).catch(() => []);
@@ -5217,6 +5197,8 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
   // При явном текстовом поиске (q) на 1-й странице опрашиваем AniList + Shikimori (+ MangaDex для манги) параллельно,
   // а для кириллицы предварительно строим план (RUC + Shikimori + Wikidata/Translate), чтобы находить мангу и на русском, и на английском.
   if (q && page === 1 && !optsOverride) {
+    const shikiTask = (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow())
+      ? _shikiDirectOnly(q, mType, o, signal).catch(() => []).then(report) : null;
     const ruPlan = hasRu(q) ? await resolveRuSearchPlan(q, mType, o, signal).catch(() => null) : null;
     if (signal && signal.aborted) return [];
     const resolvedEnQ = hasRu(q) ? (ruPlan?.bestEnQuery || '') : q;
@@ -5224,8 +5206,8 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     if (!isAniListBlockedNow()) {
       searchTasks.push(_anilistDirectOnly(q, mType, { ...o, _ruPlan: ruPlan }, signal).catch(() => []));
     }
-    if (typeof isShikiGraphQLBlockedNow !== 'function' || !isShikiGraphQLBlockedNow()) {
-      searchTasks.push(_shikiDirectOnly(q, mType, o, signal).catch(() => []));
+    if (shikiTask) {
+      searchTasks.push(shikiTask);
       // Если пользователь ввёл русское название, которого нет в Shikimori под этой формулировкой (напр. «Сделано в Бездне» вместо «Созданный в Бездне»),
       // дополнительный поиск по переведённому EN названию подтянет его и с Shikimori!
       if (hasRu(q) && ruPlan && !ruPlan.hasStrongRuMatch && ruPlan.translatedEn && !hasRu(ruPlan.translatedEn)) {
@@ -5235,10 +5217,10 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
     if (mType === 'MANGA') {
       searchTasks.push(_mangadexCatalogRaw(resolvedEnQ || q, { ...o, per: Math.min(18, o.per || 18) }).catch(() => []));
     }
-    const baseLists = await Promise.all(searchTasks);
+    const baseLists = await gather(searchTasks);
     let mergedSearch = interleaveAndDedupCatalogLists([cachedHits, ...baseLists]).filter(verifyCatalogItemMatchesFilters);
     if (mergedSearch.length < 8 && !(signal && signal.aborted) && resolvedEnQ) {
-      const fbSearchLists = await Promise.all([
+      const fbSearchLists = await gather([
         _jikanCatalogRaw(resolvedEnQ, mType, { ...o, per: Math.min(16, o.per || 16) }).catch(() => []),
         _kitsuCatalogRaw(resolvedEnQ, mType, { ...o, per: Math.min(16, o.per || 16) }, signal).catch(() => [])
       ]);
@@ -5272,13 +5254,13 @@ async function cgFetch(page, per, q, mode, optsOverride = null, signal = null) {
       sources.push({
         name: 'MangaDex',
         timeoutMs: 2800,
-        run: () => _mangadexCatalogRaw(q || '', { ...o, per: Math.min(20, o.per || 20) })
+        run: sig => _mangadexCatalogRaw(q || '', { ...o, signal: sig, per: Math.min(20, o.per || 20) })
       });
     }
     sources.push({
       name: 'Jikan',
       timeoutMs: 2800,
-      run: () => _jikanCatalogRaw(q || '', mType, { ...o, per: Math.min(20, o.per || 20) })
+      run: sig => _jikanCatalogRaw(q || '', mType, { ...o, signal: sig, per: Math.min(20, o.per || 20) })
     });
     sources.push({
       name: 'Kitsu',
@@ -6149,6 +6131,7 @@ async function cgLoad(reset) {
   let charSearchPromise = null;
   if (reset) {
     cg.page = 1;
+    showVideoSourceNotice(signal);
     cgSeenKeys.clear();
     cgSeenItems = [];
     _cgExpandedShikiKeys = new Set();
@@ -6172,9 +6155,9 @@ async function cgLoad(reset) {
   }
   try {
     let firstBatchVis = [];
-    for (let tries = 0; tries < 2; tries++) {
-      const res = await cgFetch(cg.page, 24, cg.q, $('cgMode').value, null, signal);
-      if (t !== cg.t || signal.aborted) return;
+    const append = res => {
+      if (t !== cg.t || signal.aborted || window._cgInCreatorView) return;
+      showVideoSourceNotice(signal);
       const vis = res.filter(r => {
         if (!verifyCatalogItemMatchesFilters(r) || !cgPass(r)) return false;
         const { existing, keys } = findCatalogDedupHit(r, cgSeenKeys, cgSeenItems);
@@ -6193,7 +6176,19 @@ async function cgLoad(reset) {
       } else {
         vis.forEach(cgCard);
       }
-      shown += vis.length; cg.page++; more = res.length > 0;
+      shown += vis.length;
+    };
+    for (let tries = 0; tries < 2; tries++) {
+      const partial = reset && cg.q && !cg.groupFranchises ? append : null;
+      const res = await cgFetch(cg.page, 24, cg.q, $('cgMode').value, null, signal, partial);
+      if (t !== cg.t || signal.aborted) return;
+      append(res);
+      cg.page++;
+      const fallback = videoFallbackState.get(signal);
+      more = res.length > 0 || Boolean(fallback?.movie?.more || fallback?.tv?.more);
+      if (fallback && res.every(r => r.src === 'iTunes' || r.src === 'TVMaze')) {
+        more = Boolean(fallback.movie?.more || fallback.tv?.more);
+      }
       if (!more || shown >= 8 || !(cg.hide || cg.min)) break;
     }
 
@@ -6209,7 +6204,7 @@ async function cgLoad(reset) {
       )
     );
     let fuzzyTitleHits = [];
-    if (reset && (shown === 0 || (shown <= 3 && !hasStrongTitleHit)) && cg.q && cg.q.length >= 3 && !isDirectIdQ) {
+    if (reset && !videoFallbackState.has(signal) && (shown === 0 || (shown <= 3 && !hasStrongTitleHit)) && cg.q && cg.q.length >= 3 && !isDirectIdQ) {
       fuzzyTitleHits = await searchFuzzyTitleFallbacks(cg.q, cg.g, signal).catch(() => []);
       if (t !== cg.t || signal.aborted) return;
       const addedFuzzy = [];
@@ -6293,7 +6288,12 @@ async function cgLoad(reset) {
           cgGrid.append(hintBox);
         } else {
           const emptyMsg = el('div', 'msg col-empty-filtered');
-          emptyMsg.append(el('div', null, more ? 'Под выбранные фильтры тут ничего не подошло — нажми «Показать ещё» или смени фильтры.' : 'Ничего не найдено по выбранным фильтрам.'));
+          if (videoFallbackState.has(signal)) {
+            const retry = el('button', 'btn btn-s', 'Повторить поиск');
+            retry.type = 'button';
+            retry.onclick = () => cgLoad(true);
+            emptyMsg.append(el('div', null, 'В доступной части каталога совпадений нет. Попробуй снова позже.'), retry);
+          } else emptyMsg.append(el('div', null, more ? 'Под выбранные фильтры тут ничего не подошло — нажми «Показать ещё» или смени фильтры.' : 'Ничего не найдено по выбранным фильтрам.'));
           const hasCgFilters = Boolean(
             cg.q || cg.ongOnly || cg.finOnly || cg.hide || cg.min > 0 || cgTagState.size > 0
             || $('cgYear')?.value || $('cgYear2')?.value || $('cgLen')?.value || $('cgCountry')?.value || $('cgAge')?.value
@@ -6340,7 +6340,7 @@ $('cgAge').onchange = () => {
 };
 
 let cgT; const cgGo = () => { clearTimeout(cgT); cg.q = $('cgSearch').value.trim(); cg.feedSeedPage = 1; cgLoad(true); };
-$('cgSearch').oninput = () => { $('cgClear').style.display = $('cgSearch').value ? 'grid' : 'none'; clearTimeout(cgT); cgT = setTimeout(cgGo, 450); };
+$('cgSearch').oninput = () => { _cgAbortCtrl?.abort(); $('cgClear').style.display = $('cgSearch').value ? 'grid' : 'none'; clearTimeout(cgT); cgT = setTimeout(cgGo, 450); };
 $('cgSearch').onkeydown = e => { if (e.key === 'Enter') cgGo(); };
 if ($('cgOngBtn')) {
   $('cgOngBtn').onclick = e => {

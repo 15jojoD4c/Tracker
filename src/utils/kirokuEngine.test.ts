@@ -4274,3 +4274,144 @@ test('Фоновый поиск различает ремейки с разно�
   assert.equal(KirokuEngine.catalogIdentityConflict({mal:222,shikiId:1},{mal:1}), true);
   assert.equal(KirokuEngine.catalogIdentityConflict({mal:222,shikiId:1},{mal:222}), false);
 });
+
+test('Резервная выдача iTunes и TVMaze не теряет хвост и не перескакивает через границу страниц', async () => {
+  const shows = Array.from({length: 63}, (_, i) => ({id:i+1, name:'Сериал ' + i}));
+  const entry = shows.slice(0, 50).map((_, i) => ({'im:name': {label:'Фильм ' + i}}));
+  const scope = browserSection('app_catalog.js', 'let _itunesRuMoviesCache', 'const tmdbFilterCache', {
+    KirokuEngine,
+    ruJson: async (url: string) => {
+      if (url.includes('itunes')) return {feed:{entry}};
+      if (url.includes('/search/')) return shows;
+      const n = Number(new URL(url).searchParams.get('page'));
+      return shows.slice(n*31, n*31+31);
+    }
+  });
+  for (const [kind, query, count] of [['movie','',50],['tv','Сериал',63],['tv','',63]] as const) {
+    const titles: string[] = [];
+    const status = {more:true};
+    for (let page=1; page<=5 && status.more; page++) {
+      const rows = await scope._fetchVideoEmergencyFallback(kind, page, query, 0, 0, null, status);
+      titles.push(...rows.map((r:any) => r.title));
+    }
+    assert.equal(titles.length, count);
+    assert.equal(new Set(titles).size, count);
+    assert.equal(status.more, false);
+  }
+});
+
+function catalogQueueScope() {
+  return browserSection('app_modals.js', 'function waitForCatalogRequest(', 'const _shikiGqlBlockedHosts', {
+    SHD: ['shikimori.io','shikimori.one']
+  });
+}
+
+test('Смена поиска сразу убирает ожидающее задание и не запускает его после завершения первого', async () => {
+  const queue = catalogQueueScope().createCatalogQueue(1, 0);
+  let release!: () => void;
+  const first = queue(() => new Promise<void>(resolve => { release = resolve; }));
+  const ctrl = new AbortController();
+  let called = false;
+  const stale = queue(() => { called = true; }, {signal:ctrl.signal, priority:'high'});
+  ctrl.abort();
+  await assert.rejects(stale, {name:'AbortError'});
+  release();
+  await first;
+  assert.equal(await queue(() => 123), 123);
+  assert.equal(called, false);
+});
+
+test('При отказе прямых адресов Shikimori имя и номер пользователя не уходят через прокси', async () => {
+  const s = catalogQueueScope();
+  const hosts: string[] = [];
+  let proxies = 0;
+  s.ruJson = async (url:string) => { hosts.push(new URL(url).hostname); throw new Error('offline'); };
+  s.fetchPublicJson = async () => { proxies++; return []; };
+  for (const url of ['/api/users/test?is_nickname=1','/api/v2/user_rates?user_id=12']) {
+    await assert.rejects(s.shiki(url), /прямого соединения/);
+  }
+  assert.equal(proxies, 0);
+  assert.deepEqual(hosts, ['shikimori.io','shikimori.one','shikimori.io','shikimori.one']);
+  await s.shiki('/api/animes/12');
+  assert.equal(proxies, 1);
+});
+
+test('AniList прерывает зависшее тело ответа и не повторяет 429 за пределами бюджета', async () => {
+  const helpers = catalogQueueScope();
+  let count = 0;
+  let signal!: AbortSignal;
+  const s = browserSection('app_catalog.js','let _anilistDirectBlockedUntil', 'const SHIKI_ANIME_GENRE_IDS', {
+    window:{}, createCatalogQueue:helpers.createCatalogQueue, waitForCatalogRequest:helpers.waitForCatalogRequest,
+    fetch: async (_url:string, opts:any) => {
+      count++;
+      signal = opts.signal;
+      return count === 1 ? {ok:true, json:()=>new Promise(()=>{})} : {ok:false, status:429};
+    }
+  });
+  await assert.rejects(s.fetchAniListGraphQL('query', {}, 40), {name:'AbortError'});
+  assert.equal(signal.aborted, true);
+  s.resetAniListBlockCooldown();
+  await assert.rejects(s.fetchAniListGraphQL('query', {}, 40), {status:429});
+  assert.equal(count, 2);
+});
+
+test('TMDB ограничивает число одновременных запросов, доходит до последнего зеркала и отменяет остальные', async () => {
+  const urls: URL[] = [];
+  const signals: AbortSignal[] = [];
+  let max = 0;
+  const s = browserSection('app_catalog.js','async function fetchTmdbJson(', 'async function _tmdbRaw(', {
+    KirokuEngine, waitForCatalogRequest:catalogQueueScope().waitForCatalogRequest,
+    _tmdbStickyRoute:'', _tmdbRouteBlockedUntil:{}, _tmdbRouteConfirmed:false,
+    getPersonalTmdbKey:()=>'personal', DEFAULT_TMDB_KEY:'common', getConfiguredTmdbProxyOrigin:()=>'',
+    _markTmdbRouteFailed:()=>{}, _saveStickyTmdbRoute:()=>{},
+    fetch: async (url:string, {signal}:{signal:AbortSignal}) => {
+      urls.push(new URL(url));
+      signals.push(signal);
+      max = Math.max(max, signals.filter(s=>!s.aborted).length);
+      if (urls.length===1) return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)));
+      if (urls.length<5) {
+        signals.pop();
+        throw new Error('offline');
+      }
+      return {ok:true,status:200,json:async()=>({results:[1]})};
+    }
+  });
+  const result = await s.fetchTmdbJson('https://api.themoviedb.org/3/movie/1?api_key=personal');
+  assert.equal(result.results[0],1);
+  assert.equal(max,2);
+  assert.equal(signals[0].aborted,true);
+  assert.equal(urls.length,5);
+  for (const u of urls) assert.equal(u.searchParams.get('api_key'), u.hostname==='api.themoviedb.org'?'personal':'common');
+});
+
+test('Firestore и Storage передают App Check, обновляют токены один раз и прерывают чтение после таймаута', async () => {
+  const src = fs.readFileSync(new URL('../../app_cloud.js',import.meta.url),'utf8');
+  const scope = browserSection('app_cloud.js','const withCloudTimeout =','let _firestoreResetInFlight', {
+    navigator:{onLine:true}, _cloudSessionToken:1,
+    auth:{currentUser:{getIdToken:async (refresh:boolean)=>refresh?'new':'old'}},
+    window:{__appCheckReady:Promise.resolve(), __getAppCheckToken:async (refresh:boolean)=>({token:refresh?'B':'A'})}
+  });
+  vm.runInContext(src.slice(src.indexOf('async function firebaseRestRequest('),src.indexOf('async function readDocViaRestFallback(')),scope);
+  for (const storage of [false,true]) {
+    const sent:string[] = [];
+    const run = (ms:number) => scope.firebaseRestRequest('test','GET',undefined,ms,null,storage);
+    scope.fetch = async (_url:string,{headers}:any) => {
+      sent.push(headers.Authorization+'/'+headers['X-Firebase-AppCheck']);
+      return sent.length===1 ? {status:401} : {status:200,ok:true,json:async()=>[7]};
+    };
+    assert.equal((await run(500)).data[0],7);
+    const prefix = storage?'Firebase ':'Bearer ';
+    assert.deepEqual(sent,[prefix+'old/A',prefix+'new/B']);
+    let signal!: AbortSignal;
+    scope.fetch = async (_url:string,opts:any) => {
+      signal = opts.signal;
+      return {ok:true,status:200,json:()=>new Promise(()=>{})};
+    };
+    await assert.rejects(run(40),{code:'deadline-exceeded'});
+    assert.equal(signal.aborted,true);
+    let count = 0;
+    scope.fetch = async () => { count++; scope._cloudSessionToken++; return {status:401}; };
+    assert.equal(await run(500),null);
+    assert.equal(count,1);
+  }
+});

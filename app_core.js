@@ -560,7 +560,7 @@ if (!firebaseConfig || !firebaseConfig.projectId) {
 }
 const app = initializeApp(firebaseConfig);
 if (typeof window !== 'undefined' && typeof window.__initFirebaseAppCheck === 'function' && !window.__FIREBASE_OFFLINE_FALLBACK) {
-  Promise.resolve(window.__initFirebaseAppCheck(app)).catch(() => {});
+  window.__appCheckReady = Promise.resolve(window.__initFirebaseAppCheck(app)).catch(() => null);
 }
 const auth = getAuth(app);
 const db = (() => {

@@ -9707,10 +9707,10 @@ if ($('shikiImportBtn')) {
     let iNick, iPlatform;
     return dlgOpen(() => {
       $('dlgTitle').textContent = '🌐 Импорт по никнейму (AniList / Shikimori)';
-      $('dlgText').textContent = 'Сначала покажем список аниме и манги для проверки. При недоступности Shikimori запрос с никнеймом или номером пользователя может пройти через публичный прокси.';
+      $('dlgText').textContent = 'Ник и номер пользователя отправляются только выбранному сайту. Для загрузки общедоступных описаний возможны публичные прокси. До импорта покажем список для проверки.';
       const sel = el('select');
-      sel.add(new Option('🅰 AniList — Аниме + Манга (по никнейму, работает без VPN)', 'anilist'));
-      sel.add(new Option('🌸 Shikimori — Аниме + Манга (по никнейму)', 'shiki'));
+      sel.add(new Option('🅰 AniList — Аниме и манга', 'anilist'));
+      sel.add(new Option('🌸 Shikimori — Аниме и манга', 'shiki'));
       const inp = el('input'); inp.placeholder = 'Твой никнейм на выбранном сайте';
       const fileBtn = el('button', 'btn btn-s', '📂 Или выбрать XML / JSON файл экспорта (MAL / Shikimori)');
       fileBtn.type = 'button';

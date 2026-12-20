@@ -205,6 +205,11 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 .chip{background:var(--inp);border:1px solid var(--bd);color:#d1d5db;border-radius:var(--radius-pill);padding:4px 9px;font-size:12px;cursor:pointer;transition:.15s}
 .chip:hover{border-color:var(--ac);color:#fff}
 .af{background:var(--inp);border:1px dashed var(--bd);border-radius:var(--radius-md);padding:12px;display:flex;flex-direction:column;gap:8px}
+.review-actions{margin:10px 0}
+#reviewItemsBox :is(button,select){max-width:100%;white-space:normal;height:auto;min-height:36px}
+#reviewItemsBox .u-res-row>div{min-width:0;overflow-wrap:anywhere}
+#reviewItemsBox .u-res-row input{flex-shrink:0;cursor:pointer}
+#reviewItemsBox :disabled{opacity:.55;cursor:default}
 .u-res-row{display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--inp)}
 .u-res-row img{width:44px;height:62px;object-fit:cover;border-radius:var(--radius-md);background:#1c2029;flex-shrink:0;display:block}
 .cand-preview-poster-btn{background:none;border:0;padding:0;margin:0;cursor:pointer;flex-shrink:0;border-radius:var(--radius-md);overflow:hidden;position:relative;transition:transform .14s ease,box-shadow .14s ease}
@@ -386,7 +391,7 @@ body.cs-minimal .ci .tg,body.cs-minimal .ci .cm{display:none}
 .status-summary-banner{background:var(--card);border:1px solid var(--bd);border-radius:var(--radius-md);padding:9px 12px;margin:8px 0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
 .status-summary-metrics{display:flex;flex-wrap:wrap;gap:6px 10px}
 .status-metric-pill{background:var(--inp);border:1px solid var(--bd);border-radius:var(--radius-pill);padding:3px 8px}
-.status-metric-pill b{color:#fff}
+.status-metric-pill b{color:var(--tx)}
 
 .mini,.cg-hero-card{transition:transform .24s cubic-bezier(.22,.61,.36,1),border-color .2s ease,box-shadow .24s ease}
 .mini:hover,.cg-hero-card:hover{transform:translateY(-3px)}
@@ -2261,6 +2266,8 @@ html[data-theme=white] .sk {
   color: #fbbf24;
   opacity: 1;
 }
+#addModal .fld input[aria-invalid=true] { border-color:#fbbf24 }
+html[data-theme=white] #addModal .fld input[aria-invalid=true] { border-color:#b45309 }
 .pf-toggle-box {
   display: flex;
   align-items: flex-start;

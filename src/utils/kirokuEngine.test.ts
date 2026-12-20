@@ -237,6 +237,80 @@ test('catalog cache stores, clones, expires by TTL, and mobile grid size cycles 
   assert.equal(KirokuEngine.getGridSizeMobileMeta(150).cols, 3);
 });
 
+test('Каталог соблюдает включительные границы длины и проверяет страну вместе с длительностью', () => {
+  const match = KirokuEngine.matchesCatalogDimensions;
+  for (const [group, field, s, m, l] of [
+    ['Аниме', 'eps', 13, 26, 50], ['Манга', 'eps', 30, 100, 200],
+    ['Кино и сериалы', 'dur', 100, 130, 150]
+  ] as const) {
+    for (const [key, border] of [['s', s], ['m', m], ['l', l]] as const) {
+      assert.equal(match({ [field]: border }, group, key, ''), true);
+      assert.equal(match({ [field]: border + (key === 'l' ? -1 : 1) }, group, key, ''), false);
+      assert.equal(match({ [field]: 0 }, group, key, ''), false);
+    }
+  }
+  const film = { originCountry: ['RU', 'US'], dur: 100 };
+  assert.equal(match(film, 'Фильм', 's', 'RU'), true);
+  assert.equal(match(film, 'Фильм', 's', 'JP'), false);
+  assert.equal(match({ ...film, dur: 160 }, 'Фильм', 's', 'RU'), false);
+  assert.equal(match({}, 'Фильм', '', 'RU'), false);
+  assert.equal(match({}, 'Все', '', 'RU'), true);
+  const [tv] = KirokuEngine.normalizeTvmazeShowsToCatalogItems([{ name: 'Шоу', averageRuntime: 140 }]);
+  assert.equal(match(tv, 'Сериал', 'm', ''), false);
+});
+
+test('Поиск сериала сохраняет запрос, уточняет статус, учитывает 18+ и разделяет кэш по рейтингу', async () => {
+  const src = fs.readFileSync(new URL('../../app_catalog.js', import.meta.url), 'utf8');
+  const values: Record<string, string> = {cgVideoKind:'tv', cgAge:'no', cgLen:'s', cgCountry:'RU'};
+  const paths: string[] = [];
+  const details: number[] = [];
+  const cg = { g:'Кино и сериалы', ongOnly:true, finOnly:false, min:0 };
+  const api = vm.runInNewContext([
+    src.match(/function isCatalogItemFinished\([\s\S]*?\n}/)![0],
+    src.slice(src.indexOf('function getActiveCatalogTagLists('), src.indexOf('let _itunesRuMoviesCache')),
+    src.slice(src.indexOf('const tmdbFilterCache'), src.indexOf('function getCatalogItemDedupKeys(')),
+    src.match(/async function cgFetch\([\s\S]*?\n}/)![0],
+    'cgFetch'
+  ].join('\n'), {
+    cg, KirokuEngine, window: {KirokuEngine}, cgTagState:new Map(),
+    _cgPageCache: KirokuEngine.createCatalogCache(), _tmdbDetailCache: new Map(),
+    $: (id:string) => ({value:values[id] || ''}), getCachedCatalogMatchesForRuQuery:()=>[], getActiveTmdbKey:()=>'',
+    _tmdbOrVideoFallback:async (path:string) => {
+      paths.push(path);
+      return [1,2,3,4,5].map(id=>({
+        title:'Сериал ' + id, category:'Сериал', tmdb:'tv/' + id, src:'TMDB',
+        isAdult:id===3, originCountry:[id===4 ? 'US' : 'RU'], dur:id===5 ? 102 : 0
+      }));
+    },
+    fetchTmdbJson:async (url:string) => {
+      const id = Number(url.match(/tv\/(\d+)/)?.[1]);
+      details.push(id);
+      return {id, status:id===2 ? 'Ended' : 'Returning Series', episode_run_time:[45]};
+    }
+  });
+  const query = 'Искомый сериал';
+  const titles = async () => (await api(1, 24, query, 'actual')).map((r:any)=>r.title).join(',');
+  assert.equal(await titles(), 'Сериал 1');
+  assert.equal(paths[0], '/search/tv?query=' + encodeURIComponent(query) + '&include_adult=false');
+  values.cgAge = 'only';
+  assert.equal(await titles(), 'Сериал 3');
+  values.cgAge = '';
+  cg.ongOnly = false;
+  cg.finOnly = true;
+  assert.equal(await titles(), 'Сериал 2');
+  assert.deepEqual(details.sort(), [1,2,3]);
+  values.cgLen = values.cgCountry = '';
+  cg.finOnly = false;
+  paths.length = 0;
+  for (const page of [1,2]) {
+    for (const min of page === 1 ? [8,0,8] : [0,8,0]) {
+      cg.min = min;
+      await api(page, 24, '', 'actual');
+    }
+  }
+  assert.deepEqual(paths.map(p=>p.includes('vote_average.gte=8')), [true,false,false,true]);
+});
+
 test('isManualTitleItem returns true only for manually added titles without external catalog links', () => {
   assert.equal(KirokuEngine.isManualTitleItem({ id: 1, title: 'Мой фильм', category: 'Фильм' }), true);
   assert.equal(KirokuEngine.isManualTitleItem({ id: 2, title: 'Из импорта без ID', extSrc: 'Anixart' }), true);
@@ -873,6 +947,71 @@ test('groupItemsByFranchise isolates unrelated Судьба/Fate titles, separat
     assert.ok(grp, `Expected group for item ${isolatedId}`);
     assert.equal(grp.items.length, 1, `Item ${isolatedId} should not merge into another franchise`);
   }
+});
+
+test('Франшиза завершается только после всех частей из коллекции, одиночный фильм не считается', () => {
+  const done = 'Просмотрено/Прочитано';
+  const parts = [
+    { id: 1, title: 'Океан', tmdb: 'movie/11', tmdbCollectionId: '23', category: 'Фильм', status: done },
+    { id: 2, title: 'Лагуна', tmdb: 'movie/22', tmdbCollectionId: '23', category: 'Фильм', status: 'В планах' },
+    { id: 3, title: 'Пальма', tmdb: 'movie/33', category: 'Фильм', status: done }
+  ];
+  const mixed = KirokuEngine.computeFranchiseStats(parts);
+  assert.equal(mixed.totalFranchises, 1);
+  assert.equal(mixed.completedFranchises, 0);
+  assert.equal(mixed.plannedFranchises, 1);
+  assert.equal(mixed.completedItems, 2);
+  assert.equal(KirokuEngine.computeFranchiseStats(parts.slice(0, 1)).totalFranchises, 0);
+  parts[1].status = 'Пересматриваю';
+  const completed = KirokuEngine.computeFranchiseStats(parts);
+  assert.equal(completed.completedItems, 3);
+  assert.equal(completed.completedFranchises, 1);
+  assert.equal(completed.watchingFranchises, 1);
+  assert.equal(completed.plannedFranchises, 0);
+  assert.equal(KirokuEngine.groupItemsByFranchise(parts).groups[0].completedCount, 2);
+});
+
+test('Время просмотра включает текущие серии, а длительность списка учитывает каждую работу один раз', () => {
+  const series = { category: 'Сериал', eps: 12, dur: 40, status: 'Смотрю/Читаю', watchedEps: 3 };
+  const film = { category: 'Фильм', status: 'В планах', dur: 100 };
+  const stats = KirokuEngine.computeMediaStats([series, film]);
+  assert.equal(stats.watchedMinutes, 120);
+  assert.equal(stats.episodes, 3);
+  assert.equal(stats.lengthMinutes, 580);
+  assert.equal(stats.missingWatchTime, 0);
+  const rewatch = { ...series, status: 'Пересматриваю', rewatchCount: 1 };
+  const active = KirokuEngine.computeMediaStats([rewatch]);
+  assert.equal(active.episodes, 27);
+  assert.equal(active.watchedMinutes, 27 * 40);
+  assert.equal(active.rewatchMinutes, 15 * 40);
+  assert.equal(active.lengthMinutes, 480);
+  const done = 'Просмотрено/Прочитано';
+  const finished = KirokuEngine.computeMediaStats([
+    { ...rewatch, status: done, watchedEps: 12 },
+    { ...film, category: 'Аниме', format: 'MOVIE', status: done }
+  ]);
+  assert.equal(finished.episodes, 24);
+  assert.equal(finished.watchedMinutes, 24 * 40 + 100);
+  assert.equal(finished.rewatchMinutes, 480);
+});
+
+test('Статистика не придумывает серии и минуты при неполных данных, книги не добавляют видео', () => {
+  const done = 'Просмотрено/Прочитано';
+  const stats = KirokuEngine.computeMediaStats([
+    { category: 'Сериал', status: done },
+    { category: 'Сериал', status: 'Отложено', dur: 30, watchedEps: 3 },
+    { category: 'Аниме', status: 'Смотрю/Читаю', eps: 10, watchedEps: 5 },
+    { category: 'Фильм', status: 'В планах' },
+    { category: 'Ранобэ', status: 'Смотрю/Читаю', watchedEps: 4, dur: 99, eps: 30, vols: 3 },
+    { category: 'Манга', status: done, watchedEps: 10, eps: 10, vols: 2, dur: 5 }
+  ]);
+  assert.equal(stats.episodes, 8);
+  assert.equal(stats.chapters, 14);
+  assert.equal(stats.volumes, 2);
+  assert.equal(stats.watchedMinutes, 90);
+  assert.equal(stats.lengthMinutes, 0);
+  assert.equal(stats.missingLength, 4);
+  assert.equal(stats.missingWatchTime, 2);
 });
 
 test('computeCategoryStatusCounts counts only favorited titles in Любимое across categories', () => {
@@ -3790,6 +3929,7 @@ test('Скажи, что любишь меня — сериал и отдель�
     assert.equal(findMatch(card, [tv]), null);
     assert.equal(scope.createFastDuplicateIndex([tv]).find(card), null);
     assert.equal(scope.findInCollectionWithIndex(card, scope.buildCollectionLookupIndex([tv])), null);
+    assert.equal(scope.findInCollectionWithIndex({ ...card, id: tv.id }, scope.buildCollectionLookupIndex([tv])), null);
     assert.equal(KirokuEngine.isExactCrossSourceDuplicate(tv, { ...card, mal: tv.mal }).isDuplicate, false);
     assert.equal(KirokuEngine.clusterDuplicateItemGroups([tv, extra], () => false).length, 0);
     for (const pool of [[tv, extra], [extra, tv]]) {
@@ -4014,4 +4154,54 @@ test('До выбора заметки сохраняются все верси�
     assert.deepEqual([items[0].myNote, ...items[0]._noteVariants], ['А','Б','В']);
     assert.equal(items[0].dirty, true);
   }
+});
+
+test('Завершение, повторное чтение и отмена согласуют прогресс, дату и число повторов', () => {
+  const done = 'Просмотрено/Прочитано';
+  const item = { category: 'Манга', eps: 12, watchedEps: 3, status: 'Смотрю/Читаю', completedAt: 0, rewatchCount: 0 };
+  const time = new Date(2024, 6, 14, 17).getTime();
+  KirokuEngine.applyCollectionStatus(item, 'Отложено');
+  assert.equal(item.watchedEps, 3);
+  KirokuEngine.applyCollectionStatus(item, done, { nowMs: time });
+  assert.equal(item.completedAt, time);
+  assert.equal(item.watchedEps, 12);
+  KirokuEngine.applyCollectionStatus(item, 'Пересматриваю');
+  assert.equal(item.watchedEps, 0);
+  assert.equal(item.completedAt, time);
+  item.watchedEps = 8;
+  const before = { ...item };
+  const result = KirokuEngine.completeItemFromProgress(item);
+  assert.equal(item.rewatchCount, 1);
+  assert.equal(item.watchedEps, 12);
+  assert.equal(KirokuEngine.computeMediaStats([item]).chapters, 24);
+  KirokuEngine.applyCollectionStatus(item, done);
+  assert.equal(item.rewatchCount, 1);
+  KirokuEngine.restoreItemProgressSnapshot(item, result.snapshot);
+  assert.deepEqual(item, before);
+  KirokuEngine.applyCollectionStatus(item, 'В планах');
+  assert.equal(item.completedAt, 0);
+  KirokuEngine.applyCollectionStatus(item, done, { dateUnknown: true });
+  assert.equal(item.watchedEps, 12);
+  KirokuEngine.applyCollectionStatus(item, done);
+  assert.equal(item.completedAt, 0);
+  item.watchedEps = 2;
+  KirokuEngine.applyCollectionStatus(item, 'Пересматриваю', { progressEdited: true });
+  assert.equal(item.watchedEps, 2);
+});
+
+test('Даты из файлов сохраняют местный день, неполные и невозможные даты остаются пустыми', () => {
+  const parse = KirokuEngine.parseCollectionDate;
+  const format = KirokuEngine.formatCollectionDateInput;
+  for (const date of ['29.02.2024', '2024-02-29', '2024-2-29', '29/02/2024 11:17']) {
+    assert.equal(parse(date), new Date(2024, 1, 29, 12).getTime());
+    assert.equal(format(parse(date)), '2024-02-29');
+  }
+  for (const date of ['31.02.2024', '2023-02-29', '2023-02-29T12:00:00Z', '2023-00-15', '2023-04', 2024, null, '', 0, Infinity]) {
+    assert.equal(parse(date), 0);
+    assert.equal(format(date), '');
+  }
+  const instant = '2024-02-29T23:57:10+03:00';
+  assert.equal(parse(instant), Date.parse(instant));
+  assert.equal(parse(Date.parse(instant) / 1000), Date.parse(instant));
+  assert.equal(format(new Date(2024, 11, 31, 23, 55).getTime()), '2024-12-31');
 });

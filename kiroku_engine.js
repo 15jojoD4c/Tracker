@@ -358,6 +358,7 @@
       p.age || '',
       p.len || '',
       p.country || '',
+      Number(p.min) || 0,
       Number(p.yrFrom) || 0,
       Number(p.yrTo) || 0,
       Boolean(p.ongOnly),
@@ -1881,6 +1882,7 @@
   }
 
   function getProgressUnit(item) {
+    if (item?.subKind === 'Комикс') return 'вып.';
     const catName = String(item?.category || '').trim();
     return (catName === 'Манга' || catName === 'Ранобэ') ? 'гл.' : 'эп.';
   }
@@ -1898,14 +1900,57 @@
   }
 
   function normalizeItemProgress(item) {
-    if (!item || typeof item !== 'object') return 0;
-    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
-    let cur = clampWatchedEps(item.watchedEps, total);
-    if (item.status === 'Просмотрено/Прочитано' && total > 0 && cur < total) {
-      cur = total;
+    return applyStatusProgressTransition(item, item?.status);
+  }
+
+  // Дату без времени храним в местном полдне. Не достраиваем месяц или день
+  // и не разрешаем Date переносить несуществующие дни на следующий месяц.
+  function parseCollectionDate(value) {
+    const s = String(value ?? '').trim();
+    if (/^\d{10,13}$/.test(s)) {
+      const ms = Number(value) * (s.length === 10 ? 1000 : 1);
+      return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? ms : 0;
     }
-    item.watchedEps = cur;
-    return cur;
+    const iso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})([T ]\d{2}:\d{2}.*)?$/);
+    const ru = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$/);
+    if (!iso && !ru) return 0;
+    const year = Number(iso ? iso[1] : ru?.[3]);
+    const month = Number(iso ? iso[2] : ru?.[2]);
+    const day = Number(iso ? iso[3] : ru?.[1]);
+    const date = new Date(year, month - 1, day, 12);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return 0;
+    const ts = iso?.[4] ? Date.parse(s) : date.getTime();
+    return ts > 0 ? ts : 0;
+  }
+
+  function formatCollectionDateInput(value) {
+    const ms = parseCollectionDate(value);
+    if (!ms) return '';
+    const date = new Date(ms);
+    return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+  }
+
+  // Применяется по явному действию пользователя. Загрузка коллекции не меняет историю.
+  function applyCollectionStatus(item, newStatus, {
+    previousStatus = item?.status, nowMs = Date.now(), dateUnknown = false,
+    progressEdited = false, repeatsEdited = false
+  } = {}) {
+    if (!item || typeof item !== 'object') return;
+    const done = 'Просмотрено/Прочитано';
+    const repeat = 'Пересматриваю';
+    if (newStatus === done && previousStatus !== done) {
+      if (!dateUnknown && !item.completedAt) item.completedAt = nowMs;
+      if (previousStatus === repeat && !repeatsEdited) {
+        const count = Math.max(0, Math.floor(Number(item.rewatchCount) || 0));
+        if (count < 100) item.rewatchCount = count + 1;
+      }
+    } else if (newStatus === repeat && previousStatus === done && !progressEdited && isTrackableProgressItem(item)) {
+      item.watchedEps = 0;
+    } else if (newStatus !== done && newStatus !== repeat && (previousStatus !== newStatus || newStatus === 'В планах')) {
+      item.completedAt = 0;
+    }
+    item.status = newStatus;
+    applyStatusProgressTransition(item, newStatus);
   }
 
   function applyStatusProgressTransition(item, newStatus) {
@@ -2023,29 +2068,23 @@
     if (!item || typeof item !== 'object') {
       return { changed: false, snapshot: null };
     }
-    const total = Math.max(0, Math.floor(Number(item.eps) || 0));
     const prevStatus = item.status || 'В планах';
+    const prevRewatchCount = item.rewatchCount;
     const prevCompletedAt = item.completedAt || null;
     const prevWatchedEps = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
-    if (prevStatus === 'Просмотрено/Прочитано') {
-      return {
-        changed: false,
-        snapshot: { prevStatus, prevCompletedAt, prevWatchedEps }
-      };
-    }
-    const ts = Number(nowMs) || Date.now();
-    item.status = 'Просмотрено/Прочитано';
-    if (!item.completedAt) item.completedAt = ts;
-    if (total > 0) item.watchedEps = total;
-    return {
-      changed: true,
-      snapshot: { prevStatus, prevCompletedAt, prevWatchedEps }
-    };
+    const snapshot = { prevStatus, prevCompletedAt, prevWatchedEps, prevRewatchCount };
+    if (prevStatus === 'Просмотрено/Прочитано') return { changed: false, snapshot };
+    applyCollectionStatus(item, 'Просмотрено/Прочитано', { nowMs: Number(nowMs) || Date.now() });
+    return { changed: true, snapshot };
   }
 
   function restoreItemProgressSnapshot(item, snapshot) {
     if (!item || typeof item !== 'object' || !snapshot || typeof snapshot !== 'object') return false;
     if (typeof snapshot.prevStatus === 'string') item.status = snapshot.prevStatus;
+    if ('prevRewatchCount' in snapshot) {
+      if (snapshot.prevRewatchCount == null) delete item.rewatchCount;
+      else item.rewatchCount = snapshot.prevRewatchCount;
+    }
     if ('prevCompletedAt' in snapshot) {
       if (snapshot.prevCompletedAt) item.completedAt = snapshot.prevCompletedAt;
       else delete item.completedAt;
@@ -2454,6 +2493,74 @@
     return true;
   }
 
+  // Границы включительные. Для сериала сравнивается длительность одной серии.
+  function matchesCatalogDimensions(item, group, length, country) {
+    const video = ['Кино и сериалы', 'Фильм', 'Сериал'].includes(group);
+    if (video && country) {
+      const codes = Array.isArray(item.originCountry) ? item.originCountry : [item.originCountry];
+      const known = codes.filter(Boolean).map(code => String(code).toUpperCase());
+      if (known.length ? !known.includes(country) : item.tmdbFilteredCountry !== country) return false;
+    }
+    if (!length) return true;
+    const bounds = video ? [100, 130, 150]
+      : group === 'Аниме' ? [13, 26, 50]
+      : group === 'Манга' ? [30, 100, 200] : null;
+    if (!bounds) return true;
+    const value = Number(video ? item.dur : item.eps);
+    if (!Number.isFinite(value) || value <= 0) return video && item.tmdbFilteredLength === length;
+    if (length === 's') return value <= bounds[0];
+    if (length === 'm') return value <= bounds[1];
+    if (length === 'l') return value >= bounds[2];
+    return true;
+  }
+
+  // При пересмотре первый проход уже завершён, а watchedEps относится к текущему.
+  function hasCompletedItem(item) {
+    return item?.status === 'Просмотрено/Прочитано' || item?.status === 'Пересматриваю';
+  }
+
+  function computeMediaStats(itemsList) {
+    const stats = {
+      completedItems: 0, episodes: 0, chapters: 0, volumes: 0,
+      totalChapters: 0, totalVolumes: 0,
+      watchedMinutes: 0, rewatchMinutes: 0, rewatches: 0, lengthMinutes: 0,
+      missingWatchTime: 0, missingLength: 0
+    };
+    const count = v => Number.isSafeInteger(Number(v)) && Number(v) > 0 ? Number(v) : 0;
+    for (const item of itemsList) {
+      if (!item) continue;
+      const read = item.category === 'Манга' || item.category === 'Ранобэ';
+      if (!read && !['Аниме', 'Сериал', 'Фильм', 'Мультфильм'].includes(item.category)) continue;
+      const done = hasCompletedItem(item);
+      if (done) stats.completedItems++;
+      const repeats = count(item.rewatchCount);
+      const passes = (done ? 1 : 0) + repeats;
+      const movie = !read && !isTrackableProgressItem(item);
+      const total = movie ? 1 : count(item.eps);
+      const progress = movie ? 0 : clampWatchedEps(count(item.watchedEps), total);
+      // Если итог известен, последняя серия завершённого тайтла уже вошла в полный проход.
+      const current = item.status === 'Просмотрено/Прочитано' && total ? 0 : progress;
+      const watched = passes * total + current;
+      if (read) {
+        stats.totalChapters += total;
+        stats.totalVolumes += count(item.vols);
+        stats.chapters += watched;
+        stats.volumes += passes * count(item.vols);
+        continue;
+      }
+
+      const minutes = count(item.dur);
+      if (!movie) stats.episodes += watched;
+      stats.rewatches += repeats;
+      stats.watchedMinutes += watched * minutes;
+      stats.rewatchMinutes += (repeats * total + (item.status === 'Пересматриваю' ? current : 0)) * minutes;
+      stats.lengthMinutes += total * minutes;
+      if (!total || !minutes) stats.missingLength++;
+      if ((passes && !total) || (watched && !minutes)) stats.missingWatchTime++;
+    }
+    return stats;
+  }
+
   // --- Расчёт времени просмотра/чтения (включая онгоинги: на момент последней вышедшей серии/главы + запланированный итог) ---
   function formatDurationMinsRu(totalMins) {
     const mins = Math.max(0, Math.round(Number(totalMins) || 0));
@@ -2489,7 +2596,7 @@
     if (isRead) {
       const airedCh = Math.max(0, Math.floor(Number(meta.releasedChapters || meta.chaptersAired || it.airedEps) || 0));
       const rawTotalCh = Math.max(0, Math.floor(Number(meta.chapters || it.eps) || 0));
-      const vols = Math.max(0, Math.floor(Number(meta.volumes || it.vols) || 0));
+      const vols = it.volsCleared ? 0 : Math.max(0, Math.floor(Number(it.vols || meta.volumes) || 0));
       const plannedCh = rawTotalCh > 0 ? rawTotalCh : 0;
 
       let airedCount = airedCh;
@@ -3222,6 +3329,35 @@
     };
   }
 
+  // Проверяем исходный ввод до округления, подстановки нуля и ограничения прогресса.
+  function validateEditorNumbers(values) {
+    const errors = {};
+    function check(key, min, max, digits, message) {
+      const raw = values[key];
+      if (raw == null) return 0;
+      const str = typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim().replace(',', '.') : '?';
+      if (!str) return 0;
+      const n = Number(str);
+      const fraction = (str.split('.')[1] || '').replace(/0+$/, '');
+      if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(str) || n < min || n > max || fraction.length > digits) {
+        errors[key] = message;
+        return 0;
+      }
+      return n;
+    }
+    check('year', 1900, 2100, 0, 'Укажите целый год от 1900 до 2100.');
+    check('rating', 1, 10, 1, 'Оценка от 1 до 10, до одной цифры после запятой.');
+    check('extRating', 0, 10, 2, 'Рейтинг от 0 до 10, до двух цифр после запятой.');
+    const whole = 'Укажите целое число от 0.';
+    const total = check('eps', 0, Number.MAX_SAFE_INTEGER, 0, whole);
+    const progress = check('watchedEps', 0, Number.MAX_SAFE_INTEGER, 0, whole);
+    if (total && progress > total) errors.watchedEps = 'Прогресс выше общего количества. Проверьте оба поля.';
+    check('vols', 0, Number.MAX_SAFE_INTEGER, 0, whole);
+    check('dur', 0, Number.MAX_SAFE_INTEGER, 0, whole);
+    check('rewatchCount', 0, 100, 0, 'Укажите целое число от 0 до 100.');
+    return errors;
+  }
+
   function normalizeExternalRatingInput(rawRating, rawSource) {
     const srcRaw = String(rawSource || '').trim();
     const cleanSrc = srcRaw === '__custom__' ? '' : srcRaw;
@@ -3380,6 +3516,9 @@
       status: String(src.status || 'Все'),
       cat: String(src.cat || 'Всё'),
       kind: String(src.kind || 'Все'),
+      animeSubKind: String(src.animeSubKind || 'Все'),
+      videoSubKind: String(src.videoSubKind || 'Все'),
+      progFilter: ['in_progress', 'unfinished'].includes(src.progFilter) ? src.progFilter : 'all',
       ongOnly: Boolean(src.ongOnly),
       finOnly: Boolean(src.finOnly)
     };
@@ -4956,6 +5095,7 @@
         ongoing: sh.status === 'Running' || sh.status === 'In Development',
         upcoming: sh.status === 'In Development' || sh.status === 'To Be Determined',
         releaseStatus: sh.status || '',
+        dur: Number(sh.runtime) || Number(sh.averageRuntime) || 0,
         year,
         ext: rating,
         tags,
@@ -7431,7 +7571,7 @@
       out.description = catalogMatch.desc || catalogMatch.description;
     }
     if (Number(catalogMatch.eps) > 0 && (forceManual || !Number(out.eps))) out.eps = Number(catalogMatch.eps);
-    if (Number(catalogMatch.vols) > 0 && (forceManual || !Number(out.vols))) out.vols = Number(catalogMatch.vols);
+    if (!out.volsCleared && Number(catalogMatch.vols) > 0 && (forceManual || !Number(out.vols))) out.vols = Number(catalogMatch.vols);
     if (Number(catalogMatch.dur) > 0 && (forceManual || !Number(out.dur))) out.dur = Number(catalogMatch.dur);
     if (Number(catalogMatch.seasons) > 0 && (forceManual || !Number(out.seasons))) out.seasons = Number(catalogMatch.seasons);
     if (catalogMatch.ext && (forceManual || !out.extRating)) {
@@ -9245,8 +9385,8 @@
       const tagSet = new Set();
 
       for (const p of parts) {
-        if (p.status === 'Просмотрено/Прочитано') statusCounts.completed++;
-        else if (p.status === 'Смотрю/Читаю' || p.status === 'Пересматриваю') statusCounts.watching++;
+        if (hasCompletedItem(p)) statusCounts.completed++;
+        if (p.status === 'Смотрю/Читаю' || p.status === 'Пересматриваю') statusCounts.watching++;
         else if (p.status === 'В планах') statusCounts.planned++;
         else if (p.status === 'Отложено') statusCounts.onHold++;
         else if (p.status === 'Брошено') statusCounts.dropped++;
@@ -9271,15 +9411,11 @@
       }
 
       const avgMyRating = myRatingCnt > 0 ? Math.round((myRatingSum / myRatingCnt) * 10) / 10 : 0;
-      const dominantStatus = statusCounts.watching > 0
-        ? 'Смотрю/Читаю'
-        : (statusCounts.completed === parts.length && parts.length > 0
-            ? 'Просмотрено/Прочитано'
-            : (statusCounts.completed > 0
-                ? 'Просмотрено/Прочитано'
-                : (statusCounts.planned > 0
-                    ? 'В планах'
-                    : (statusCounts.onHold > 0 ? 'Отложено' : (statusCounts.dropped > 0 ? 'Брошено' : String(parts[0].status || ''))))));
+      const dominantStatus = statusCounts.completed === parts.length ? 'Просмотрено/Прочитано'
+        : statusCounts.watching ? 'Смотрю/Читаю'
+        : statusCounts.planned ? 'В планах'
+        : statusCounts.onHold ? 'Отложено'
+        : statusCounts.dropped ? 'Брошено' : String(parts[0].status || '');
 
       const groupKey = 'fr_' + _normFranchiseKey(title) + '_' + (partInfos[0]?.mediaFamily || 'anime') + '_' + String(rep.id || rep.aniId || rep.tmdbId || rep.shikiId || indices[0]);
       const tmdbColId = String(parts.find(p => p.tmdbCollectionId)?.tmdbCollectionId || '').trim();
@@ -9290,6 +9426,8 @@
         key: groupKey,
         title,
         items: parts,
+        // Массовое действие должно охватывать исходные записи в выборке, включая объединённые дубли.
+        partIds: opts?.includePartIds ? rawParts.map(p => p.id) : undefined,
         count: parts.length,
         isFranchise,
         poster: rep.poster || '',
@@ -9334,24 +9472,21 @@
 
   function computeFranchiseStats(itemsList, opts = null) {
     const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
-    const allGrouped = groupItemsByFranchise(list, opts);
-    const completedList = list.filter(i => i.status === 'Просмотрено/Прочитано');
-    const watchingList = list.filter(i => i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю');
-    const plannedList = list.filter(i => i.status === 'В планах');
-    const favList = list.filter(i => Boolean(i.fav));
-
+    // Сначала группируем всю коллекцию. Фильтрация по статусу до группировки
+    // скрыла бы незавершённые части и разорвала связи между частями.
+    const groups = groupItemsByFranchise(list, opts).groups.filter(g => g.isFranchise);
     return {
       totalItems: list.length,
-      totalFranchises: allGrouped.totalFranchises,
-      multiPartFranchises: allGrouped.multiPartCount,
-      completedItems: completedList.length,
-      completedFranchises: groupItemsByFranchise(completedList, opts).totalFranchises,
-      watchingItems: watchingList.length,
-      watchingFranchises: groupItemsByFranchise(watchingList, opts).totalFranchises,
-      plannedItems: plannedList.length,
-      plannedFranchises: groupItemsByFranchise(plannedList, opts).totalFranchises,
-      favItems: favList.length,
-      favFranchises: groupItemsByFranchise(favList, opts).totalFranchises
+      totalFranchises: groups.length,
+      multiPartFranchises: groups.length,
+      completedItems: list.filter(hasCompletedItem).length,
+      completedFranchises: groups.filter(g => g.completedCount === g.count).length,
+      watchingItems: list.filter(i => i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю').length,
+      watchingFranchises: groups.filter(g => g.watchingCount > 0).length,
+      plannedItems: list.filter(i => i.status === 'В планах').length,
+      plannedFranchises: groups.filter(g => g.plannedCount > 0).length,
+      favItems: list.filter(i => i.fav).length,
+      favFranchises: groups.filter(g => g.favCount > 0).length
     };
   }
 
@@ -12519,6 +12654,9 @@
     isProgressLocked,
     clampWatchedEps,
     normalizeItemProgress,
+    parseCollectionDate,
+    formatCollectionDateInput,
+    applyCollectionStatus,
     applyStatusProgressTransition,
     setWatchedEps,
     stepWatchedEps,
@@ -12542,6 +12680,9 @@
     resolveDisplayFormatLabel,
     resolveAdultFilterFlag,
     matchesAdultFilter,
+    matchesCatalogDimensions,
+    hasCompletedItem,
+    computeMediaStats,
     formatDurationMinsRu,
     formatOngoingDurationSummary,
     extractMissingSequels,
@@ -12563,6 +12704,7 @@
     isReadCategory,
     getStatusLabelForCategory,
     getCollectionStatusLabels,
+    validateEditorNumbers,
     normalizeExternalRatingInput,
     hydrateStrippedBase64FromIdb,
     preserveLocalUploadedPostersOnCloudMerge,

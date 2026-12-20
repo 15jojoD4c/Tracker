@@ -48,6 +48,101 @@ test('Боковое меню открывает все фильтры, вклю
   }
 });
 
+test('Прогресс одинаково фильтрует сетку, счётчики, обновление карточки и выбор всех частей', async () => {
+  const {createRequire} = await import('node:module');
+  const engine = createRequire(import.meta.url)('../../kiroku_engine.js');
+  const source = read('app_collection.js'), catalog = read('app_catalog.js');
+  const fields: Record<string, any> = {
+    searchInput: {value:''}, statusFilter:{value:'Все'}, tagFilter:{value:'Все'}, listFilter:{value:'Все'},
+    sortSelect:{value:'titleAsc'}, collectionTotal:{}, countInfo:{}, selAllBtn:{}, selN:{}
+  };
+  const make = (id:number, status:string, watchedEps = 0, category = 'Сериал') => ({
+    id, title:'Сезон ' + id, category, eps:12, watchedEps, status, franchiseKey:'saga',
+    year:2000+id, fav:id === 1, needsReview:id === 5
+  });
+  const items = [make(1,'Смотрю/Читаю',3), make(2,'Пересматриваю'), make(3,'Брошено',1),
+    make(4,'В планах'), make(5,'Просмотрено/Прочитано',12), make(6,'Отложено',2,'Манга')];
+  let counts:Record<string,number> = {}, review = 0, categories:number[] = [];
+  const groupSizes:number[] = [];
+  const ctx = vm.createContext({
+    items, loaded:true, view:'grid', cat:'Кино и сериалы', kind:'Все', progFilter:'in_progress',
+    KINO:['Сериал','Фильм'], animeSubKind:'Все', videoSubKind:'Сериал', getMangaSubKind(){}, getAnimeSubKind(){},
+    ongOnly:false, finOnly:false, xf:null, prof:{}, colGroupFranchises:true, selMode:true, selSet:new Set([5]),
+    KirokuEngine:{...engine, groupItemsByFranchise(list:object[], opts:object) {
+      groupSizes.push(list.length);
+      return engine.groupItemsByFranchise(list, opts);
+    }},
+    $: (id:string) => fields[id], document:{querySelectorAll:()=>[]},
+    grid:{children:[],replaceChildren(){}, append(){}}, el:()=>({append(){}}),
+    updateSideStatuses(c:Record<string,number>, _:string, r:number){ counts=c; review=r; },
+    catCounts(list:{id:number}[]){ categories=Array.from(list,i=>i.id); },
+    getActiveRenderPageSize:()=>48, appendCollectionPage(){}, syncColFranchiseBtnUI(){}, renderChips(){},
+    setTimeout(){}, pluralRu(){}, renderStatusAndCategoryBanner(){}
+  });
+  for (const name of ['getVisibleItems','matchesSelectedCategory','matchesReleaseFilter','readCollectionFilters',
+      'selectCollectionItems','itemMatchesCurrentCollectionFilter','syncHybridStatusTabsUI','syncProgFilterBtns']) {
+    vm.runInContext(source.match(new RegExp('function ' + name + '\\([\\s\\S]*?\\n}'))![0], ctx);
+  }
+  vm.runInContext(source.slice(source.indexOf('const collectionGroupingCache ='), source.indexOf('function appendCollectionPage(')), ctx);
+  vm.runInContext(catalog.slice(catalog.indexOf('function selHas('), catalog.indexOf('function selToggle('))
+    +catalog.slice(catalog.indexOf("if ($('selAllBtn')) {"),catalog.indexOf("if ($('selClearBtn')) {")),ctx);
+  const ids = () => Array.from(ctx.lastList, (i:any)=>i.id);
+  ctx.render();
+  assert.deepEqual(ids(),[1,2]);
+  assert.deepEqual(categories,[1,2,6]);
+  assert.equal(counts['Смотрю/Читаю'],2);
+  assert.equal(counts['Любимое'],1);
+  assert.equal(counts['В планах'],0);
+  assert.equal(review,1);
+  assert.equal(ctx.collectionPage.renderEntries.length,1);
+  assert.deepEqual([...ctx.collectionPage.renderEntries[0].partIds],[1,2]);
+  ctx.selPaint();
+  assert.equal(fields.selN.textContent, 'Выбрано: 1 · Скрыто фильтрами: 1');
+  fields.selAllBtn.onclick();
+  assert.deepEqual([...ctx.selSet],[1,2]);
+  assert.equal(fields.selN.textContent, 'Выбрано: 2');
+  ctx.progFilter = 'unfinished';
+  ctx.render();
+  assert.deepEqual(ids(),[1,2,3]);
+  fields.statusFilter.value = 'Брошено';
+  ctx.render();
+  assert.deepEqual(ids(),[3]);
+  assert.equal(ctx.hiddenSelectionCount(), 2);
+  assert.equal(counts['Все'],3);
+  assert.deepEqual(categories,[3]);
+  items[2].watchedEps = 0;
+  assert.equal(ctx.itemMatchesCurrentCollectionFilter(items[2]),false);
+  ctx.render();
+  assert.deepEqual(ids(),[]);
+  fields.statusFilter.value = 'Все';
+  ctx.colGroupFranchises = false;
+  ctx.progFilter = 'all';
+  ctx.render();
+  ctx.render();
+  fields.searchInput.value = 'нет совпадений';
+  ctx.render();
+  assert.deepEqual(ids(),[]);
+  assert.deepEqual(groupSizes,[2,3,1,5]);
+});
+
+test('Прямая привязка карточки к другой франшизе сбрасывает сохранённую группировку', () => {
+  const source = read('app_collection.js');
+  const items = [{id:1, franchiseKey:'saga'}, {id:2, franchiseKey:'saga'}];
+  const ctx = vm.createContext({
+    items, colGroupFranchises:true, refreshOpenFranchiseModal() {},
+    KirokuEngine:{ groupItemsByFranchise(list:typeof items) {
+      return {groups:[...new Set(list.map(item => item.franchiseKey))]};
+    }},
+    render() { ctx.groups = ctx.getCollectionGrouping(items,items,true).groups; }
+  });
+  vm.runInContext(source.slice(source.indexOf('function updateSingleItemCardInDOM('), source.indexOf('function render(appendMore =')),ctx);
+  ctx.render();
+  assert.deepEqual(ctx.groups,['saga']);
+  items[1].franchiseKey = 'other';
+  ctx.updateSingleItemCardInDOM(2);
+  assert.deepEqual(ctx.groups,['saga','other']);
+});
+
 test('Состояние группы списков совпадает с видимостью и подсказкой для экранного диктора', () => {
   const panel = {hidden:true};
   const tab = {setAttribute(name:string, value:string) { assert.equal(name,'aria-expanded'); expanded=value; }};
@@ -245,6 +340,46 @@ test('Без общего футера доступны оба входа в «�
   assert.match(about, /href="https:\/\/t.me\/Ueste"/);
 });
 
+test('Случайный подбор сохраняет ограничения, исключает повторы и сообщает фактическое число вариантов', async () => {
+  const src = read('app_catalog.js');
+  const controls = new Map<string, any>();
+  const control = (key:string) => {
+    if (!controls.has(key)) controls.set(key, { value:'actual', style:{}, classList:{remove(){}} });
+    return controls.get(key);
+  };
+  const chosen: string[] = [], notices: string[] = [];
+  const rows = [
+    {title:'Низкая оценка', ext:'3'}, {title:'Уже в коллекции', ext:'9'},
+    {title:'Не тот жанр', ext:'9'}, {title:'Уже показан', ext:'9'}
+  ];
+  const history = new Set(['Уже показан']);
+  const noop = () => {};
+  const context = vm.createContext({
+    $: control, user:{}, _cloudSessionToken:1, isCurrentStorageSession:()=>true, _cgAbortCtrl:null,
+    cg:{q:'Запрос', t:0}, cgFetch:async()=>rows, readRandomHistory:()=>history,
+    has:(r:any)=>r.title === 'Уже в коллекции', cgKey:(r:any)=>r.title, cgPass:(r:any)=>Number(r.ext)>=8,
+    verifyCatalogItemMatchesFilters:(r:any)=>r.title !== 'Не тот жанр', getCatalogLookupIndex:noop,
+    openFullTitlePage:(r:any)=>chosen.push(r.title), toast:(s:string)=>notices.push(s),
+    localStorage:{setItem:noop}, getUidStorageKey:()=>'', cgSeenKeys:new Map(), resetRuCards:noop,
+    registerCatalogDedupKeys:noop, getCatalogItemDedupKeys:noop, renderCatalogHeroSlider:noop, ruCards:noop,
+    renderCatalogCreatorMatches:noop, renderCatalogCharacterMatches:noop, renderCatalogDidYouMean:noop,
+    rerenderCatalogGridFromSeen:noop
+  });
+  vm.runInContext(src.slice(src.indexOf('async function pickRandomCatalogItems('), src.indexOf("$('cgThree').onclick")), context);
+  await context.cgRandom();
+  assert.deepEqual(chosen, []);
+  assert.match(notices[0], /измени фильтры/);
+  rows.push({title:'Подходит', ext:'8'});
+  await context.cgThree();
+  assert.equal(notices.at(-1), '1 случайный вариант');
+  assert.equal(context.cgSeenItems.length, 1);
+  assert.equal(context.cgSeenItems[0].title, 'Подходит');
+  rows.push({title:'Другой', ext:'9'});
+  await context.cgRandom();
+  assert.deepEqual(chosen, ['Другой']);
+  assert.equal(control('cgRand').disabled, false);
+});
+
 test('Все сценарии тайтла обходятся без двух старых окон', () => {
   const sources = [html, ...['app_core.js', 'app_catalog.js', 'app_modals.js', 'app_collection.js', 'app.js', 'style.css', 'mobile.css'].map(read)];
   for (const source of sources) {
@@ -254,20 +389,33 @@ test('Все сценарии тайтла обходятся без двух с
   assert.match(read('app_catalog.js'), /openFullTitlePage\(pick, false, \{ random: true \}\)/);
 });
 
-test('Возврат в коллекцию восстанавливает фильтры и вторую порцию до прокрутки', () => {
-  const code = read('app.js').match(/function restoreCollectionHistorySnapshot\([\s\S]*?\n}/)![0];
+test('Возврат в коллекцию восстанавливает фильтры и вторую порцию до прокрутки', async () => {
+  const {createRequire} = await import('node:module');
+  const KirokuEngine = createRequire(import.meta.url)('../../kiroku_engine.js');
+  const app = read('app.js');
+  const code = app.slice(app.indexOf('function captureCollectionHistorySnapshot('),app.indexOf('function syncCurrentHistoryStateSnapshot('));
   const fields: Record<string, any> = {
     searchInput: {}, statusFilter: { options: [{value: 'Отложено'}] }
   };
   const ctx = vm.createContext({
-    currentRenderLimit: 48, $: (id: string) => fields[id],
+    KirokuEngine, currentRenderLimit: 48, $: (id: string) => fields[id],
+    xf:null, progFilter:'unfinished', animeSubKind:'Фильм', videoSubKind:'Все',
     render(append: boolean, keep: boolean) { assert.equal(append, false); assert.equal(keep, true); }
   });
   vm.runInContext(code, ctx);
-  ctx.restoreCollectionHistorySnapshot({q:'История', status:'Отложено'}, 96);
+  const snap = ctx.captureCollectionHistorySnapshot();
+  ctx.progFilter = 'all';
+  ctx.animeSubKind = 'Все';
+  ctx.restoreCollectionHistorySnapshot({...snap, q:'История', status:'Отложено'}, 96);
+  assert.equal(ctx.progFilter,'unfinished');
+  assert.equal(ctx.animeSubKind,'Фильм');
   assert.equal(fields.searchInput.value, 'История');
   assert.equal(fields.statusFilter.value, 'Отложено');
   assert.equal(ctx.currentRenderLimit, 96);
+  ctx.restoreCollectionHistorySnapshot({videoSubKind:'Сериал'},96);
+  assert.equal(ctx.progFilter,'all');
+  assert.equal(ctx.animeSubKind,'Все');
+  assert.equal(ctx.videoSubKind,'Сериал');
 });
 
 test('Три размера доступны в каталоге и коллекции, скрыты в профиле и тайтле', () => {
@@ -459,6 +607,7 @@ async function importHarness() {
   load('app.js', 'function getBackupScopeUid()', 'function triggerJsonDownload');
   load('app.js', 'function currentBackupParams()', 'async function maybeRunWeeklyAutoBackup');
   load('app.js', 'window.exportData = () =>', 'async function previewShikimoriJson');
+  load('app.js', 'function splitCsvRow(', 'function runParserSelfTests(');
   load('app.js', 'function mergeTwoDuplicateItems', 'function detectCollectionDuplicateGroups');
   load('app.js', 'function hasExternalCatalogId(', 'function getLinkAttemptsMap');
   function check(id: string) {
@@ -469,6 +618,117 @@ async function importHarness() {
   const replace = () => elements.find(node => node.className === 'import-mode-switch').children[1].onclick();
   return {s, get, data, db, messages, check, replace};
 }
+
+test('Табличный импорт различает повтор, первый просмотр, чтение и планы', async () => {
+  const {s} = await importHarness();
+  const values = [
+    ['rewatching', 'Пересматриваю'], ['re_reading', 'Пересматриваю'],
+    ['ПЕРЕЧИТЫВАЮ', 'Пересматриваю'], ['повторный просмотр', 'Пересматриваю'],
+    ['Смотрю / Читаю', 'Смотрю/Читаю'], ['watching', 'Смотрю/Читаю'],
+    ['plan-to-read', 'В планах'], ['on_hold', 'Отложено'],
+    ['1', 'Смотрю/Читаю'], ['2', 'В планах'], ['3', 'Просмотрено/Прочитано'],
+    ['4', 'Отложено'], ['5', 'Брошено']
+  ];
+  const rows = s.parseKinopoiskContent(['Название;Статус;Просмотрено;Всего серий;Избранное',
+    ...values.map(([value], i) => 'Тест ' + i + ';' + value + ';3;12;Не добавлено')].join('\n'));
+  assert.equal(rows.length, values.length);
+  values.forEach(([value, expected], index) => {
+    const row = rows[index];
+    assert.equal(row.status, expected, value);
+    assert.equal(row.needsReview, false, value);
+    assert.equal(row.fav, false, value);
+    assert.equal(row.watchedEps, expected === 'Просмотрено/Прочитано' ? 12 : 3, value);
+  });
+});
+
+test('Нераспознанный статус требует проверки даже при наличии оценки и IMDb ID', async () => {
+  const {s} = await importHarness();
+  for (const status of ['Не в избранном', 'не любимое', 'не просмотрено', 'not watching', 'смотрю и бросил', 'unplanned', 0]) {
+    const row = s.buildKinopoiskCandidateFromRecord({
+      title: 'Тест', status, rating: 9, imdbId: 'tt1234567', date: '20.08.2022', eps: 12, watchedEps: 3
+    });
+    assert.equal(row.needsReview, true, String(status));
+    assert.equal(row.fav, false, String(status));
+    assert.equal(row.status, 'В планах');
+    assert.equal(row.watchedEps, 3);
+    assert.equal(row.completedAt, 0);
+    assert.equal(row.rating, '9');
+  }
+  const favorite = s.buildKinopoiskCandidateFromRecord({ title: 'Тест', status: 'Любимое' });
+  assert.equal(favorite.fav, true);
+  assert.equal(favorite.status, 'В планах');
+  assert.equal(favorite.needsReview, true);
+});
+
+test('CSV проверяет исходные числа до округления, ограничения прогресса и назначения статуса', async () => {
+  const {s} = await importHarness();
+  const [invalid, conflict, valid] = s.parseKinopoiskContent([
+    'Название;Моя оценка;Просмотрено;Всего серий;Томов;Пересмотров;Длительность;Рейтинг',
+    'Ошибки;17;-2;12,5;2,1;-1;-5 мин;11',
+    'Нужно уточнить;8;13;12;;;;',
+    'Норма;8,5;3 из 12;;4;2;25 мин;7,42'
+  ].join('\n'));
+  assert.equal(invalid._invalidNumbers, true);
+  assert.equal(invalid.needsReview, true);
+  assert.equal(invalid.status, 'В планах');
+  assert.equal(invalid.rating, '');
+  assert.equal(invalid.extRating, '');
+  for (const key of ['watchedEps', 'eps', 'vols', 'rewatchCount', 'dur']) assert.equal(invalid[key], 0, key);
+  assert.equal(conflict.needsReview, true);
+  assert.equal(conflict.eps, 0);
+  assert.equal(conflict.watchedEps, 13);
+  assert.equal(valid.needsReview, false);
+  assert.deepEqual([valid.rating, valid.extRating, valid.eps, valid.vols, valid.rewatchCount, valid.dur],
+    ['8.5', '7.42', 12, 4, 2, 25]);
+  const [unrated] = s.parseKinopoiskContent('Название;Оценка;Статус;Просмотрено\nТест;—;Смотрю;3/12');
+  assert.deepEqual([unrated.rating, unrated.watchedEps, unrated.eps, unrated.needsReview], ['', 3, 12, false]);
+});
+
+test('Загрузка файла Anixart переводит баллы один раз, сохраняет тома, повторы и неизвестный статус 0', async () => {
+  const {s, messages} = await importHarness();
+  const app = read('app.js');
+  vm.runInContext(app.slice(app.indexOf('window.handleUniversalFileImport = async'), app.indexOf('function itemCompletenessScore(')), s);
+  let rows: any[] = [];
+  s.FileReader = class {
+    result = '';
+    onload = () => {};
+    readAsText(file: {text: string}) { this.result = file.text; this.onload(); }
+  };
+  s.sha256Hex = async () => 'fp';
+  s.previewAndExecuteImport = (input: any[]) => { rows = input; };
+  const load = (name: string, text: string) => s.handleUniversalFileImport({target: {files: [{name, text}]}});
+  await load('Anixart.csv', 'Название;Статус;Оценка;Просмотрено\nТест;Смотрю;1;2/10');
+  assert.deepEqual(messages, []);
+  assert.deepEqual([rows[0].rating, rows[0].eps, rows[0].watchedEps], ['2', 10, 2]);
+  await load('Anixart.json', JSON.stringify([{title_ru: 'Тест JSON', my_vote: 2, profile_list_status: 0, rewatches: 3, volumes: 7}]));
+  assert.deepEqual(messages, []);
+  const [json] = rows;
+  assert.deepEqual([json.title, json.rating, json.rewatchCount, json.vols, json.needsReview, json.status],
+    ['Тест JSON', '4', 3, 7, true, 'В планах']);
+});
+
+test('Строки Anixart без заголовка сохраняют первую запись, повтор и отдельное избранное', async () => {
+  const {s} = await importHarness();
+  const rows = s.parseKinopoiskContent('1 / Один / One / — / Rewatching / В избранном / 9\n' +
+    '2 / Два / Two / — / Не знаю / Не в избранном / 7');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].status, 'Пересматриваю');
+  assert.equal(rows[0].fav, true);
+  assert.equal(rows[0].rating, '9');
+  assert.equal(rows[1].fav, false);
+  assert.equal(rows[1].needsReview, true);
+  assert.equal(rows[1].status, 'В планах');
+});
+
+test('Список оценок без статуса сохраняет завершение, дата правки не подменяет дату просмотра', async () => {
+  const {s} = await importHarness();
+  const [rated] = s.parseKinopoiskContent('Название\tМоя оценка\tДата\nТест\t8\t15.11.2023');
+  assert.equal(rated.status, 'Просмотрено/Прочитано');
+  assert.equal(rated.needsReview, false);
+  assert.equal(new Date(rated.completedAt).getFullYear(), 2023);
+  const [noDate] = s.parseKinopoiskContent('Название;Моя оценка;updated_at\nТест;8;2023-10-11');
+  assert.equal(noDate.completedAt, 0);
+});
 
 const series = { id: 11, title: 'Сериал', tmdb: 'tv/11', category: 'Сериал', status: 'Смотрю/Читаю', watchedEps: 1, eps: 10 };
 const film = { id: 12, title: 'Кино', tmdb: 'movie/12', category: 'Фильм', status: 'В планах' };
@@ -613,6 +873,26 @@ test('Незнакомый статус и ошибочный прогресс �
   s.onPreview = null;
   await s.previewJsonBackup({version:4, items:[{...film,status:'Неизвестно'}]}, '');
   assert.equal(s.items[1].needsReview, true);
+});
+
+test('Некорректные числа в копии не допускают замены, добавление сохраняет личный прогресс', async () => {
+  const {s, get, replace} = await importHarness();
+  s.items = [film];
+  const raw = { version: 4, items: [{ ...series, watchedEps: 17, rating: 12, dur: -3, rewatchCount: -1, vols: 1.5, extRating: '8,75' }] };
+  s.onPreview = replace;
+  await s.previewJsonBackup(raw, '');
+  assert.equal(get('dlgOk').disabled, true);
+  assert.equal(s.items.length, 1);
+  s.onPreview = null;
+  await s.previewJsonBackup(raw, '');
+  const row = s.items.find((i: any) => i.id === series.id);
+  assert.equal(row.needsReview, true);
+  assert.equal(row.watchedEps, 17);
+  assert.equal(row.eps, 0);
+  assert.equal(row.rating, '');
+  assert.equal(row.extRating, '8.75');
+  assert.equal(row.dur + row.vols + row.rewatchCount, 0);
+  assert.equal('_invalidNumbers' in row, false);
 });
 
 test('Копию одного профиля можно проверить, но для новой коллекции нужна отдельная копия', async () => {
@@ -818,8 +1098,9 @@ test('Черновик и открытый тайтл не переходят в
     user: { uid: 'a' }, loaded: true, sessionStorage: storage, localStorage: storage,
     getUidStorageKey: (name: string) => name + '_' + s.user.uid,
     KirokuEngine: { serializeTitlePageSnapshot: JSON.stringify, parseTitlePageSnapshot: JSON.parse },
+    _addModalSessionState: {}, _cloudSessionToken: 1,
     DF: ['inputTitle'], $: (id: string) => id === 'inputTitle' ? input : { value: '' },
-    posterValue: '', syncExtSrcSelectFromValue() {}, starPaint() {}, catFields() {}, pvDraw() {}, toast() {}
+    posterValue: '', syncExtSrcSelectFromValue() {}, afHint() {}, starPaint() {}, catFields() {}, pvDraw() {}, toast() {}
   });
   const core = read('app_core.js'), ui = read('app.js'), modals = read('app_modals.js');
   vm.runInContext(core.slice(core.indexOf('let browserSession ='), core.indexOf('const idbVault =')), s);
@@ -847,8 +1128,8 @@ test('Черновик и открытый тайтл не переходят в
   assert.equal(s.readOpenTitlePageSession(), null);
 });
 
-test('Открытая форма меняет только отредактированные поля и не возвращает удалённый тайтл', async () => {
-  const {s, get, messages} = await importHarness();
+async function editorHarness() {
+  const {s, get, data, messages} = await importHarness();
   const ui = read('app_modals.js');
   const noop = () => {};
   let saves = 0;
@@ -859,12 +1140,27 @@ test('Открытая форма меняет только отредактир
     parseTags: (text: string) => text.split(',').filter(Boolean),
     stripSystemManualFromLists: (values: string[]) => values, isManualItemEditable: () => false,
     isCurrentStorageSession: () => true, isAccountDeletionInProgress: () => false,
-    syncItemProgressOnStatusChange: s.KirokuEngine.applyStatusProgressTransition,
-    num: Number, closeAll: noop, draftClear: noop, cloudSave: () => { saves++; },
+    num: Number, closeAll: noop, cloudSave: () => { saves++; },
   });
+  s.setPoster = (value: string) => { s.posterValue = value || ''; };
   get('addSysTagsBtn').classList.remove = noop;
-  vm.runInContext(ui.slice(ui.indexOf('let exTok ='), ui.indexOf('const DF =')) +
+  for (const [, id] of html.matchAll(/type="number" id="(input\w+)"/g)) {
+    const node = get(id);
+    node.focus = () => { s.focused = id; };
+    node.scrollIntoView = noop;
+    node.after = (hint: any) => { node.error = hint.textContent; get(hint.id).remove = () => { delete node.error; }; };
+    node.getAttribute = (key: string) => node[key];
+    node.setAttribute = (key: string, value: string) => { node[key] = value; };
+    node.removeAttribute = (key: string) => { delete node[key]; };
+  }
+  vm.runInContext(ui.slice(ui.indexOf('const LBL ='), ui.indexOf('Object.entries(LBL)')) +
+    ui.slice(ui.indexOf('let exTok ='), ui.indexOf("$('addModal').addEventListener('input', draftSave)")) +
     ui.slice(ui.indexOf('let saving = false'), ui.indexOf('const toList =')), s);
+  return {s, get, messages, data, countSaves: () => saves};
+}
+
+test('Открытая форма меняет только отредактированные поля и не возвращает удалённый тайтл', async () => {
+  const {s, get, messages, countSaves} = await editorHarness();
   const initial = { ...series, rating: '7', fav: false, myNote: 'Текст', lists: [] };
   s.items = [initial];
   s.openAdd(initial);
@@ -883,6 +1179,256 @@ test('Открытая форма меняет только отредактир
   get('inputRating').value = '5';
   await get('saveItemBtn').onclick();
   assert.equal(s.items.length, 0);
-  assert.equal(saves, 1);
+  assert.equal(countSaves(), 1);
   assert.match(messages.at(-1) || '', /удалена/);
+});
+
+test('Редактор проверяет числа до округления, показывает ошибку у поля и не сохраняет неверные данные', async () => {
+  const {s, get, countSaves} = await editorHarness();
+  s.items = [{ ...series }];
+  for (const [id, value] of [
+    ['inputYear', '1899'], ['inputYear', '2000.5'], ['inputRating', '0'], ['inputRating', '17'],
+    ['inputRating', '7.56'], ['inputExtRating', '9.999'], ['inputEps', '-3'], ['inputWatchedEps', '1.5'],
+    ['inputWatchedEps', '11'], ['inputVols', '2.1'], ['inputDur', '-5'], ['inputDur', ''],
+    ['inputRewatchCount', '-1'], ['inputRewatchCount', '101']
+  ]) {
+    s.openAdd(s.items[0]);
+    s.focused = '';
+    const input = get(id);
+    input.value = value;
+    input.validity = { badInput: !value };
+    await get('saveItemBtn').onclick();
+    assert.equal(s.focused, id, id + ' ' + value);
+    assert.equal(input['aria-invalid'], 'true');
+    assert.ok(input.error);
+    assert.equal(countSaves(), 0);
+    input.validity = {};
+  }
+  get('inputRewatchCount').value = '100';
+  get('inputRating').value = '9.9';
+  get('inputExtRating').value = '8.99';
+  await get('saveItemBtn').onclick();
+  assert.equal(get('inputRewatchCount').error, undefined);
+  assert.equal(countSaves(), 1);
+  assert.equal(s.items[0].rewatchCount, 100);
+  assert.equal(s.items[0].rating, '9.9');
+  assert.equal(s.items[0].extRating, '8.99');
+  const validate = s.KirokuEngine.validateEditorNumbers;
+  assert.deepEqual(validate({rating: '1,5', eps: 0, watchedEps: 25, dur: null, year: ''}), {});
+  assert.deepEqual(Object.keys(validate({rating: [7], extRating: true, eps: '1e100', vols: 'NaN', dur: Infinity})),
+    ['rating', 'extRating', 'eps', 'vols', 'dur']);
+});
+
+test('Число томов можно очистить, обнулить или заменить. Чужая правка не теряется', async () => {
+  const {s, get} = await editorHarness();
+  const manga = { id: 22, title: 'Манга', category: 'Манга', vols: 6, status: 'В планах' };
+  for (const value of ['', '0', '3', '6']) {
+    s.items = [{ ...manga }];
+    s.openAdd(s.items[0]);
+    if (value === '6') s.items[0].vols = 12;
+    get('inputVols').value = value;
+    await get('saveItemBtn').onclick();
+    assert.equal(s.items[0].vols, value === '6' ? 12 : Number(value));
+  }
+});
+
+test('Черновик хранит галочки и ссылку, исключает файл и остаётся при правке другой записи', async () => {
+  const {s, get, data, messages} = await editorHarness();
+  s.openAdd(null);
+  get('inputTitle').value = 'Новая манга';
+  get('inputCategory').value = 'Манга';
+  get('inputKind').value = 'Манхва';
+  get('inputFavHeart').checked = true;
+  get('inputOngoing').checked = true;
+  s.posterValue = get('inputPoster').value = 'data:image/png;base64,private';
+  s.draftSave();
+  const draft = data.get('draft_local_user')!;
+  assert.ok(draft && !draft.includes('private'));
+  s.items = [{ ...series }];
+  s.openAdd(s.items[0]);
+  await get('saveItemBtn').onclick();
+  assert.equal(data.get('draft_local_user'), draft);
+  s.openAdd(null);
+  s.draftRestore();
+  assert.equal(get('inputFavHeart').checked, true);
+  assert.equal(get('inputOngoing').checked, true);
+  assert.equal(get('inputKind').value, 'Манхва');
+  assert.equal(s.posterValue, '');
+  assert.match(messages.at(-1)!, /постер заново/);
+  s.posterValue = 'https://example.org/poster.jpg';
+  get('inputOngoing').checked = false;
+  s.draftSave();
+  s.openAdd(null);
+  s.draftRestore();
+  assert.equal(s.posterValue, 'https://example.org/poster.jpg');
+  assert.equal(get('inputOngoing').checked, false);
+});
+
+test('После очистки тома не возвращаются из каталога, облачной упаковки и резервной копии', async () => {
+  const {s, get} = await editorHarness();
+  const app = read('app.js');
+  s.cleanYoutubeId = () => '';
+  vm.runInContext(app.slice(app.indexOf('function applyCatalogMatchToItem('), app.indexOf('function dedupImportCandidatesList(')), s);
+  const manga = { id: 22, title: 'Манга', category: 'Манга', mal: 222, status: 'В планах' };
+  const match = { ...manga, vols: 6 };
+  const legacy = { ...manga, vols: 0 };
+  s.applyCatalogMatchToItem(legacy, match);
+  assert.equal(legacy.vols, 6);
+  s.items = [legacy];
+  s.openAdd(legacy);
+  get('inputVols').value = '';
+  await get('saveItemBtn').onclick();
+  const packed = s.KirokuEngine.sanitizeItemForChunk(s.items[0]);
+  assert.equal(packed.vols, undefined);
+  assert.equal(packed.volsCleared, true);
+  const backup = s.KirokuEngine.buildFullBackupPayload({ items: [packed] });
+  s.items = [];
+  await s.previewJsonBackup(backup, '');
+  const restored = s.items[0];
+  assert.equal(restored.volsCleared, true);
+  s.applyCatalogMatchToItem(restored, match);
+  assert.equal(restored.vols, 0);
+  const label = () => s.KirokuEngine.formatOngoingDurationSummary(s.items[0], { volumes: 6 }).episodesLabel;
+  assert.match(label(), /\? т\./);
+  s.openAdd(restored);
+  get('inputVols').value = '3';
+  await get('saveItemBtn').onclick();
+  assert.equal(s.items[0].volsCleared, undefined);
+  assert.match(label(), /3 т\./);
+});
+
+test('Сердечко и отмена не меняют прогресс, новый комикс сохраняет выпуски и тома', async () => {
+  const {s} = await importHarness();
+  const catalog = read('app_catalog.js');
+  const first = { ...series, kind: 'title', watchedEps: 3, needsReview: true, fav: false };
+  Object.assign(s, {
+    items: [first], adding: new Set(), getCatalogLookupIndex: () => ({}), has: () => false,
+    findInCollectionWithIndex: (input: any) => s.items.find((row: any) => row.title === input.title),
+    getStatusLabelForCategory: (status: string) => status, cloudSave() {},
+    toast(_message: string, _err: boolean, action: any) { s.undo = action?.fn; }
+  });
+  vm.runInContext(catalog.slice(catalog.indexOf('async function quickAdd('), catalog.indexOf('let _qaMenuHideTimer')), s);
+  await s.quickAdd({ ...series, eps: 20 }, 'Любимое');
+  assert.equal(first.status, series.status);
+  assert.equal(first.watchedEps, 3);
+  assert.equal(first.eps, 10);
+  assert.equal(first.needsReview, true);
+  assert.equal(first.fav, true);
+  s.items[0] = { ...first, watchedEps: 4 };
+  s.undo();
+  assert.equal(s.items[0].fav, false);
+  assert.equal(s.items[0].watchedEps, 4);
+  const added = await s.quickAdd({ title: 'Хранители', category: 'Манга', subKind: 'Комикс', src: 'Комиксы', eps: 12, vols: 1 }, 'Любимое');
+  assert.equal(added.status, 'В планах');
+  assert.equal(added.fav, true);
+  assert.equal(added.completedAt, 0);
+  assert.equal(added.watchedEps, 0);
+  assert.equal(added.eps, 12);
+  assert.equal(added.vols, 1);
+  await s.quickAdd(added, 'Любимое');
+  assert.equal(added.fav, false);
+  s._cloudSessionToken++;
+  s.undo();
+  assert.equal(added.fav, false);
+});
+
+test('«Разобрать» требует явного выбора, учитывает отмену и не ставит дату старым записям', async () => {
+  const {s, get} = await importHarness();
+  const ui = read('app.js');
+  const first = { ...series, needsReview: true };
+  const second = { ...film, needsReview: true };
+  const selection = new Set([99]);
+  Object.assign(s, {
+    items: [first, second], reviewSelSet: selection, safePosterUrl: () => '', catLabel: () => '',
+    batchSaveItems: async () => ({ localSaved: true, synced: true }), uiConfirm: async () => false,
+    startCatalogLinkingForList() { assert.fail('Связывание без выбора'); }
+  });
+  vm.runInContext(ui.slice(ui.indexOf('function renderReviewItemsTab('), ui.indexOf('function renderStatusAndCategoryBanner(')), s);
+  s.renderReviewItemsTab();
+  const [, bar, , list] = get('reviewItemsBox').children;
+  const [all, none, status, link, approve, remove] = bar.children;
+  assert.equal(selection.size, 0);
+  assert.ok([none, status, link, approve, remove].every(node => node.disabled));
+  await link.onclick();
+  await approve.onclick();
+  assert.ok(first.needsReview && second.needsReview);
+  all.onclick();
+  await approve.onclick();
+  assert.ok(first.needsReview && second.needsReview);
+  none.onclick();
+  const box = list.children[0].children[0];
+  box.checked = true;
+  box.onchange();
+  status.value = 'Просмотрено/Прочитано';
+  await status.onchange();
+  assert.equal(first.needsReview, false);
+  assert.equal(first.watchedEps, first.eps);
+  assert.ok(!s.items[0].completedAt);
+  assert.equal(second.needsReview, true);
+});
+
+test('График завершений не подменяет неизвестную дату временем добавления или изменения', async () => {
+  const {s} = await importHarness();
+  const catalog = read('app_catalog.js');
+  vm.runInContext(catalog.slice(catalog.indexOf('function isCompletedItem('), catalog.indexOf('function buildProgressChartNode(')), s);
+  const now = new Date(2026, 4, 1, 21).getTime();
+  const record = { ...film, status: 'Просмотрено/Прочитано', updatedAt: now, addedAt: now };
+  const chart = s.computeProgressChartData([record, { ...record, completedAt: now }], now);
+  assert.equal(chart.totalDone, 2);
+  assert.equal(chart.months.at(-1).added, 2);
+  assert.equal(chart.months.at(-1).completed, 1);
+});
+
+test('В новинки комиксов попадают только два последних календарных года, страницы не превращаются в выпуски', async () => {
+  const {s} = await importHarness();
+  const catalog = read('app_catalog.js');
+  const year = new Date().getFullYear();
+  Object.assign(s, {
+    CURATED_COMICS_DB: [{ title: 'Старый', year: String(year - 3) }],
+    interleaveAndDedupCatalogLists: (lists: any[][]) => lists.flat(),
+    verifyCatalogItemMatchesFilters: () => true,
+    ruJson: async (url: string) => {
+      s.url = url;
+      return { items: [year - 1, year - 2, year, year + 1, ''].map(publishedDate => ({
+        volumeInfo: { title: 'Книга ' + publishedDate, publishedDate, pageCount: 280, imageLinks: {thumbnail: 'https://example.org/a.jpg'} }
+      })) };
+    }
+  });
+  vm.runInContext(catalog.slice(catalog.indexOf('async function fetchCatalogComics('), catalog.indexOf('function mapTmdbSingle(')), s);
+  const result = await s.fetchCatalogComics(1, '', 'new');
+  assert.deepEqual(Array.from(result, (x: any) => Number(x.year)), [year, year - 1]);
+  assert.ok(result.every((item: any) => !item.eps && !item.vols));
+  assert.match(s.url, /orderBy=newest/);
+});
+
+test('Давний импорт не получает дату правки или выдуманные итоги при повторе', async () => {
+  const {s} = await importHarness();
+  const ui = read('app.js');
+  const results: any[] = [];
+  s.previewAndExecuteImport = (rows: any[]) => results.push(...rows);
+  vm.runInContext(ui.slice(ui.indexOf('async function previewShikimoriJson('), ui.indexOf('function parseKinopoiskDate(')), s);
+  await s.previewShikimoriJson([
+    { target_id: 1, title: 'Проверка', status: 'completed', episodes: 12, updated_at: '2021-08-03' },
+    { target_id: 2, title: 'Повтор', status: 'rewatching', episodes: 3, completed_at: '2024-02-29' }
+  ], '');
+  assert.equal(results[0].completedAt, 0);
+  assert.equal(results[0].watchedEps, 12);
+  assert.equal(results[1].eps, 0);
+  assert.equal(results[1].watchedEps, 3);
+  assert.equal(s.KirokuEngine.formatCollectionDateInput(results[1].completedAt), '2024-02-29');
+  const manga: Record<string, string> = {
+    manga_title: 'Книга', manga_mangadb_id: '13', my_status: 'Completed', my_rereading: '1',
+    manga_volumes: '0', my_read_volumes: '4', manga_chapters: '25', my_read_chapters: '3', my_finish_date: '2023-02-29'
+  };
+  s.DOMParser = class {
+    parseFromString() {
+      const row = { querySelector: (key: string) => ({textContent: manga[key]}) };
+      return {querySelector: () => null, querySelectorAll: (key: string) => key === 'manga' ? [row] : []};
+    }
+  };
+  await s.previewMalXml('', '');
+  assert.equal(results[2].status, 'Пересматриваю');
+  assert.equal(results[2].watchedEps, 3);
+  assert.equal(results[2].vols, 4);
+  assert.equal(results[2].completedAt, 0);
 });

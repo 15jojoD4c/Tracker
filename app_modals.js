@@ -258,9 +258,11 @@ $('inputPoster').oninput = () => { posterValue = $('inputPoster').value.trim(); 
 $('clearPoster').onclick = () => { setPoster(''); draftSave(); };
 $('inputPosterFile').onchange = e => {
   const f = e.target.files[0]; if (!f) return;
+  const form = _addModalSessionState, session = _cloudSessionToken;
   const img = new Image(), url = URL.createObjectURL(f);
   img.onload = () => {
     try {
+      if (form !== _addModalSessionState || session !== _cloudSessionToken) return;
       const dataUrl = compressPosterImageToDataUrl(img, 360, 540, 95000);
       setPoster(dataUrl);
       draftSave();
@@ -944,7 +946,7 @@ function ruFull(r) {
             r.dur = shDurNum;
           }
           if (Number(x.episodes || x.chapters) > 0 && !r.eps) r.eps = Number(x.episodes || x.chapters);
-          if (Number(x.volumes) > 0 && !r.vols) r.vols = Number(x.volumes);
+          if (Number(x.volumes) > 0 && !r.vols && !r.volsCleared) r.vols = Number(x.volumes);
           if (ru && !r.titleRu) r.titleRu = ru;
           if (x.name && !r.romaji) r.romaji = String(x.name).trim();
           const xEnVal = Array.isArray(x.english) ? (x.english.find(Boolean) || '') : (x.english || '');
@@ -2228,7 +2230,14 @@ function renderMyListsFolderBlock() {
 
 // ---- Подписи полей формы (без поля inputRecBy и inputMyNote)
 const LBL = {inputCategory: 'Категория', inputStatus: 'Статус просмотра', inputTitle: 'Название (русское) *', inputTitleEn: 'Английское название', inputRomaji: 'Романдзи (латиница)', inputTitleOrig: 'Оригинальное название', inputAlt: 'Синонимы (через запятую)', inputPoster: 'Ссылка на постер (URL)', inputYear: 'Год выхода', inputRating: 'Моя личная оценка (1–10, необязательно)', inputCompletedAt: 'Дата просмотра / завершения', inputRewatchCount: 'Счётчик пересмотров (раз)', inputExtRating: 'Сторонний рейтинг (0–10)', inputExtSrcSelect: 'Источник рейтинга', inputExtSrc: 'Своя площадка (вручную)', inputAuthor: 'Автор / режиссёр', inputStudio: 'Студия', inputSource: 'Первоисточник', inputTags: 'Жанры и теги (через запятую)', inputLists: 'Подборки (через запятую)', inputEps: 'Серий или глав', inputWatchedEps: 'Просмотрено серий / прочитано глав', inputVols: 'Томов (для манги и ранобэ)', inputDur: 'Минут на серию или фильм', inputDescription: 'Синопсис / описание'};
-Object.entries(LBL).forEach(([id, t]) => { const e = $(id); if (!e) return; const w = el('div', 'fld'); e.replaceWith(w); w.append(el('label', null, t), e); });
+Object.entries(LBL).forEach(([id, t]) => {
+  const e = $(id);
+  if (!e) return;
+  const w = el('div', 'fld'), label = el('label', null, t);
+  label.htmlFor = id;
+  e.replaceWith(w);
+  w.append(label, e);
+});
 
 function syncExtSrcSelectFromValue(rawVal) {
   const sel = $('inputExtSrcSelect');
@@ -2443,7 +2452,7 @@ function syncWatchedEpsFieldInAddModal() {
   const isMovie = c === 'Фильм';
   const isRead = isReadCategory(c);
   const fld = wInp.closest('.fld');
-  if (fld) fld.style.display = isMovie ? 'none' : '';
+  if (fld) fld.style.display = isMovie && !wInp.value && !wInp.validity.badInput ? 'none' : '';
   if (st === 'Просмотрено/Прочитано' && tot > 0) {
     wInp.value = String(tot);
     wInp.disabled = true;
@@ -2466,15 +2475,32 @@ function catFields() {
   setFldLbl('inputStatus', isRead ? 'Статус чтения' : 'Статус просмотра');
   setFldLbl('inputCompletedAt', isRead ? 'Дата прочтения / завершения' : 'Дата просмотра / завершения');
   setFldLbl('inputRewatchCount', isRead ? 'Счётчик перечитываний (раз)' : 'Счётчик пересмотров (раз)');
-  setFldLbl('inputEps', isRead ? 'Всего глав' : (c === 'Фильм' ? 'Частей / серий' : 'Всего серий'));
-  setFldLbl('inputWatchedEps', isRead ? 'Прочитано глав' : 'Просмотрено серий');
+  const comic = c === 'Манга' && $('inputKind').value === 'Комикс';
+  setFldLbl('inputEps', comic ? 'Всего выпусков' : isRead ? 'Всего глав' : (c === 'Фильм' ? 'Частей / серий' : 'Всего серий'));
+  setFldLbl('inputWatchedEps', comic ? 'Прочитано выпусков' : isRead ? 'Прочитано глав' : 'Просмотрено серий');
   const o = $('inputOngoing').parentElement; if (o) o.style.display = c === 'Фильм' ? 'none' : '';
   syncInputStatusOptionsForCategory(c);
   syncWatchedEpsFieldInAddModal();
   if ($('addSysTagsPicker') && $('addSysTagsPicker').style.display !== 'none') renderAddSysTagsPicker();
 }
 $('inputCategory').addEventListener('change', catFields);
-$('inputStatus')?.addEventListener('change', syncWatchedEpsFieldInAddModal);
+$('inputKind')?.addEventListener('change', catFields);
+$('inputStatus')?.addEventListener('change', () => {
+  const form = _addModalSessionState;
+  const status = $('inputStatus').value;
+  const progress = $('inputWatchedEps');
+  // Меняя выбор в выпадающем списке, можно вернуться к прежнему прогрессу.
+  if (status === 'Просмотрено/Прочитано') {
+    form.progressBeforeCompletion = progress.value;
+  } else if (form.progressBeforeCompletion != null) {
+    progress.value = form.progressBeforeCompletion;
+    delete form.progressBeforeCompletion;
+  } else if (status === 'Пересматриваю' && form.initialFields?.status === 'Просмотрено/Прочитано' &&
+             Number(progress.value) === form.initialFields.watchedEps) {
+    progress.value = '0';
+  }
+  syncWatchedEpsFieldInAddModal();
+});
 $('inputEps')?.addEventListener('input', syncWatchedEpsFieldInAddModal);
 
 // Сворачивание блока «Мои подборки» (экономит высоту в «Моей коллекции» на мобильных)
@@ -2521,6 +2547,11 @@ function pvDraw() {
   b.append(pc, info);
 }
 $('addModal').addEventListener('input', pvDraw); $('addModal').addEventListener('change', pvDraw); $('posterPreview').addEventListener('load', pvDraw);
+function recheckEditorNumbers() {
+  if (_addModalSessionState.invalidNumbers) validateAddFormNumbers();
+}
+$('addModal').addEventListener('input', recheckEditorNumbers);
+stars.addEventListener('click', recheckEditorNumbers);
 
 let exTok = 0, exP = Promise.resolve();
 let _addModalSessionState = { initialFields: null, afPickedMeta: null };
@@ -2529,6 +2560,43 @@ function resetAddModalSessionState() {
 }
 function setAddModalPickedMeta(meta) {
   _addModalSessionState.afPickedMeta = meta || null;
+}
+
+const editorNumberIds = {
+  year: 'inputYear', rating: 'inputRating', extRating: 'inputExtRating',
+  eps: 'inputEps', watchedEps: 'inputWatchedEps', vols: 'inputVols', dur: 'inputDur',
+  rewatchCount: 'inputRewatchCount'
+};
+
+function showEditorNumberErrors(errors) {
+  let first = null;
+  for (const [key, id] of Object.entries(editorNumberIds)) {
+    const input = $(id);
+    if (input.getAttribute('aria-invalid') === 'true') {
+      input.removeAttribute('aria-invalid');
+      input.removeAttribute('aria-describedby');
+      $(id + 'Error')?.remove();
+    }
+    if (!errors[key]) continue;
+    const hint = el('span', 'fld-hint warn', errors[key]);
+    hint.id = id + 'Error';
+    input.after(hint);
+    input.setAttribute('aria-invalid', 'true');
+    input.setAttribute('aria-describedby', hint.id);
+    first ||= input;
+  }
+  _addModalSessionState.invalidNumbers = !!first;
+  return first;
+}
+
+function validateAddFormNumbers() {
+  const raw = {};
+  for (const [key, id] of Object.entries(editorNumberIds)) {
+    const input = $(id);
+    // У незаконченного числа браузер тоже возвращает пустую строку.
+    raw[key] = input.validity?.badInput ? NaN : input.value;
+  }
+  return showEditorNumberErrors(KirokuEngine.validateEditorNumbers(raw));
 }
 
 // В открытом редакторе значения дат и чисел могут отличаться от исходного
@@ -2547,7 +2615,7 @@ function readAddFormFields() {
     poster: finalPoster,
     year: $('inputYear').value,
     rating: $('inputRating').value,
-    completedAt: date ? new Date(date + 'T12:00:00').getTime() : 0,
+    completedAt: KirokuEngine.parseCollectionDate(date),
     rewatchCount: +$('inputRewatchCount').value || 0,
     extRating: extNorm.rating,
     extSrc: extNorm.source,
@@ -2563,7 +2631,7 @@ function readAddFormFields() {
     tags: parseTags($('inputTags').value),
     lists: stripSystemManualFromLists(parseTags($('inputLists').value)),
     eps: +$('inputEps').value || 0,
-    watchedEps: Math.max(0, Math.floor(+$('inputWatchedEps')?.value || 0)),
+    watchedEps: +$('inputWatchedEps').value || 0,
     vols: +$('inputVols').value || 0,
     dur: +$('inputDur').value || 0,
     criteria: criteriaActiveInForm ? {
@@ -2573,18 +2641,21 @@ function readAddFormFields() {
       music: num($('critMusic').value)
     } : null
   };
-  return { fields, valid: extNorm.valid };
+  return { fields };
 }
 
 function openAdd(item) {
   exTok++; exP = Promise.resolve();
   $('formTitle').textContent = item ? 'Редактировать тайтл' : 'Добавить тайтл';
   $('saveNextBtn').style.display = item ? 'none' : '';
+  $('draftPosterHint').hidden = !!item;
   const i = item || {id: '', title: '', category: 'Фильм', status: 'В планах', fav: false, year: '', rating: '', extRating: '', extSrc: '', description: '', titleEn: '', romaji: '', titleOrig: '', alt: '', tags: [], lists: [], author: '', studio: '', source: '', ongoing: false, eps: '', vols: '', dur: '', myNote: '', rewatchCount: 0, completedAt: 0};
   _addModalSessionState = {
     initialFields: null,
+    volsCleared: i.volsCleared === true,
     afPickedMeta: null
   };
+  showEditorNumberErrors({});
   $('editId').value = i.id;
   $('inputTitle').value = i.title;
   $('inputCategory').value = i.category;
@@ -2592,7 +2663,7 @@ function openAdd(item) {
   $('inputFavHeart').checked = !!i.fav;
   $('inputYear').value = i.year || '';
   $('inputRating').value = i.rating || '';
-  $('inputCompletedAt').value = i.completedAt ? new Date(i.completedAt).toISOString().slice(0, 10) : '';
+  $('inputCompletedAt').value = KirokuEngine.formatCollectionDateInput(i.completedAt);
   $('inputRewatchCount').value = num(i.rewatchCount) || '';
   $('inputExtRating').value = i.extRating || '';
   $('inputExtSrc').value = i.extSrc || '';
@@ -2643,19 +2714,30 @@ function openAdd(item) {
   $('addModal').style.display = 'flex';
 }
 
-// ИСПРАВЛЕНИЕ ОШИБКИ №4: Черновик теперь сохраняет и восстанавливает ссылку на постер (posterValue)!
-const DF = Object.keys(LBL).concat('inputExtSrc');
+const DF = Object.keys(LBL).filter(k => k !== 'inputPoster' && k !== 'inputExtSrcSelect').concat('inputKind');
 function draftClear() {
   if (!user || !isCurrentStorageSession()) return;
   try { localStorage.removeItem(getUidStorageKey('draft')); } catch (e) {}
 }
 function draftSave() {
   if (!user || !loaded || !isCurrentStorageSession() || $('editId').value) return;
-  const d = {};
-  DF.forEach(k => { if ($(k)) { const v = $(k).value; if (v && v.length < 3000) d[k] = v; } });
-  if (posterValue && !posterValue.startsWith('data:') && posterValue.length < 4000) d._posterValue = posterValue;
+  const d = { inputFavHeart: $('inputFavHeart').checked, inputOngoing: $('inputOngoing').checked };
+  for (const k of DF) {
+    const v = $(k)?.value;
+    if (!v) continue;
+    if (v.length < 3000) d[k] = v;
+    else d._longFieldsSkipped = true;
+  }
+  if (posterValue) {
+    if (/^\s*(?:data|blob):/i.test(posterValue) || posterValue.length >= 4000) d._posterSkipped = true;
+    else d._posterValue = posterValue;
+  }
   if (!d.inputTitle) return;
-  try { localStorage.setItem(getUidStorageKey('draft'), JSON.stringify(d)); } catch (e) {}
+  try { localStorage.setItem(getUidStorageKey('draft'), JSON.stringify(d)); }
+  catch (e) {
+    if (!_addModalSessionState.draftFailed) toast('Не удалось сохранить черновик на устройстве.', true);
+    _addModalSessionState.draftFailed = true;
+  }
 }
 function draftRestore() {
   if (!user || !isCurrentStorageSession()) return;
@@ -2674,15 +2756,27 @@ function draftRestore() {
     }
   } catch (e) {}
   if (!d || !d.inputTitle) return;
-  DF.forEach(k => { if (k !== 'inputExtSrcSelect' && d[k] != null && $(k)) $(k).value = d[k]; });
+  DF.forEach(k => { if (d[k] != null && $(k)) $(k).value = d[k]; });
+  $('inputFavHeart').checked = d.inputFavHeart === true;
+  $('inputOngoing').checked = d.inputOngoing === true;
   syncExtSrcSelectFromValue($('inputExtSrc')?.value || '');
-  if (d._posterValue) setPoster(d._posterValue);
-  starPaint(); catFields(); pvDraw();
-  toast(d._posterValue ? 'Черновик и ссылка на постер восстановлены' : 'Черновик восстановлен', false, {label: 'Очистить', fn: () => { draftClear(); openAdd(null); }});
+  const link = d._posterValue || d.inputPoster;
+  if (typeof link === 'string' && !/^\s*(?:data|blob):/i.test(link)) setPoster(link);
+  else if (link) d._posterSkipped = true;
+  afHint(); starPaint(); catFields(); pvDraw();
+  let message = 'Черновик восстановлен.';
+  if (d._posterSkipped) message += ' Выберите постер заново.';
+  if (d._longFieldsSkipped) message += ' Поля от 3000 символов не сохранились.';
+  const form = _addModalSessionState, session = _cloudSessionToken;
+  toast(message, false, {label: 'Очистить', fn: () => {
+    if (form !== _addModalSessionState || session !== _cloudSessionToken || !isCurrentStorageSession()) return;
+    draftClear();
+    openAdd(null);
+  }});
 }
 $('addModal').addEventListener('input', draftSave);
 $('addModal').addEventListener('change', draftSave);
-$('closeAddBtn').addEventListener('click', draftClear);
+$('closeAddBtn').addEventListener('click', () => { if (!$('editId').value) draftClear(); });
 $('openModalBtn').onclick = () => { openAdd(null); draftRestore(); };
 
 function setAddFormManualMode() {
@@ -2694,6 +2788,7 @@ function setAddFormManualMode() {
   e.preventDefault(); if (ev !== 'drop') return;
   const f = e.dataTransfer && e.dataTransfer.files[0];
   if (!f || !f.type.startsWith('image/')) return toast('Перетащи сюда картинку (jpg, png, webp)', true);
+  const form = _addModalSessionState, session = _cloudSessionToken;
   try {
     const d = await new Promise((ok, no) => {
       const im = new Image(), url = URL.createObjectURL(f);
@@ -2701,6 +2796,7 @@ function setAddFormManualMode() {
       im.onerror = err => { URL.revokeObjectURL(url); no(err); };
       im.src = url;
     });
+    if (form !== _addModalSessionState || session !== _cloudSessionToken) return;
     setPoster(d); draftSave();
     toast(`Обложка загружена (${Math.max(1, Math.round(d.length * 0.75 / 1024))} КБ)`);
   } catch (e2) { toast('Не удалось прочитать картинку', true); }
@@ -2718,12 +2814,16 @@ $('saveItemBtn').onclick = async () => {
   try {
     await Promise.race([exP.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
     if (!current()) return;
-    const { fields, valid } = readAddFormFields();
-    const { title, year } = fields;
+    const invalid = validateAddFormNumbers();
+    if (invalid) {
+      invalid.focus();
+      invalid.scrollIntoView({ block: 'center' });
+      return;
+    }
+    const { fields } = readAddFormFields();
+    const { title } = fields;
     const editId = $('editId').value;
     if (!title) return toast('Название обязательно!');
-    if (year && (year < 1900 || year > 2100)) return toast('Год должен быть между 1900 и 2100');
-    if (!valid) return toast('Сторонний рейтинг должен быть числом от 0 до 10', true);
     const picked = form.afPickedMeta || {};
     if (!editId) {
       const dupHit = findDuplicateMatch({ ...fields, aniId: picked.aniId || 0, mal: picked.mal || 0, tmdb: picked.tmdb || '' }, items);
@@ -2756,15 +2856,22 @@ $('saveItemBtn').onclick = async () => {
       isAdult: Boolean(picked.isAdult),
       isManual: !picked.aniId && !picked.mal && !picked.shikiId && !picked.mdId && !(picked.tmdb && String(picked.tmdb).includes('/')) && !picked.imdbId && (!oldRec || isManualItemEditable(oldRec))
     };
-    if (!it.completedAt && (it.status === 'Просмотрено/Прочитано' || it.status === 'Пересматриваю')) {
-      it.completedAt = nowActionTs;
-    }
-    syncItemProgressOnStatusChange(it, it.status);
+    const initial = form.initialFields;
+    // В облаке нулевые значения не хранятся. Отличаем явную очистку от неизвестного числа томов.
+    if (it.vols) delete it.volsCleared;
+    else if (initial?.vols || picked.vols || oldRec?.volsCleared) it.volsCleared = true;
+    KirokuEngine.applyCollectionStatus(it, it.status, {
+      previousStatus: oldRec?.status || 'В планах',
+      nowMs: nowActionTs,
+      dateUnknown: Boolean(initial?.completedAt && !fields.completedAt),
+      progressEdited: fields.watchedEps !== initial?.watchedEps,
+      repeatsEdited: fields.rewatchCount !== initial?.rewatchCount
+    });
 
     if (picked.trailerId) it.trailerId = picked.trailerId;
     const old = oldRec || items.find(x => String(x.id) === String(it.id));
     if (old) {
-      ['myNote', '_noteVariants', '_syncBase', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'vols', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
+      ['myNote', '_noteVariants', '_syncBase', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
         if (old[k] && !it[k]) it[k] = old[k];
       });
       if (it.aniId || it.mal || it.shikiId || it.mdId || (it.tmdb && String(it.tmdb).includes('/')) || it.imdbId) {
@@ -2785,12 +2892,13 @@ $('saveItemBtn').onclick = async () => {
       refresh();
       closeAll(again ? true : false);
     }
-    cloudSave(it); flushLocalItemsNow(false); profCloud(true); draftClear();
+    cloudSave(it); flushLocalItemsNow(false); profCloud(true);
+    if (!editId) draftClear();
     if (again && !editId) { toast('Добавлено: ' + it.title); openAdd(null); }
   } finally { saving = false; again = false; }
 };
 
-// ИСПРАВЛЕНИЕ ОШИБКИ №2: Итоги года и Капсула времени используют дату просмотра completedAt, если она есть, иначе дату добавления
+// В старых записях время добавления можно извлечь из локального номера.
 const born = i => { const v = Number(i.id); return v > 1e14 ? v / 1000 : v > 1e11 && v < 1e13 ? v : 0; };
 const toList = () => {
   if (document.body.dataset.pview !== 'collection' && typeof applyMainTabView === 'function') {

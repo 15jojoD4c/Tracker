@@ -944,6 +944,33 @@ window.addEventListener('storage', event => {
   }
 });
 
+// Проверяем исходные значения до fix(), пока видны дроби, отрицательные
+// числа и противоречия между прогрессом пользователя и данными источника.
+function prepareImportItem(candidate) {
+  const x = { ...candidate };
+  if (x.rating === 0 || x.rating === '0') x.rating = '';
+  if (x.year === 0 || x.year === '0') x.year = '';
+  const errors = KirokuEngine.validateEditorNumbers(x);
+  if (errors.watchedEps && !errors.eps && !KirokuEngine.validateEditorNumbers({ watchedEps: x.watchedEps }).watchedEps) {
+    // При расхождении оставляем реальный прогресс, общее число нужно уточнить.
+    delete errors.watchedEps;
+    errors.eps = 'Проверь общее количество.';
+  }
+  for (const key of ['year', 'rating', 'extRating']) {
+    if (errors[key]) x[key] = '';
+    else if (x[key] != null) x[key] = String(x[key]).trim().replace(',', '.');
+  }
+  for (const key of ['eps', 'watchedEps', 'vols', 'dur', 'rewatchCount']) {
+    if (errors[key]) x[key] = 0;
+    else if (x[key] != null) x[key] = Number(String(x[key]).replace(',', '.'));
+  }
+  if (Object.keys(errors).length || x._invalidNumbers) {
+    x._invalidNumbers = true;
+    x.needsReview = true;
+  }
+  return fix(x);
+}
+
 async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprint = '', replaceAll = false, profBackup = null, info = {}) {
   if (importInProgress) return toast('Дождись завершения предыдущего импорта.', true);
   if (!loaded || !user) return toast('Дождись загрузки коллекции.', true);
@@ -953,6 +980,8 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   const sameSession = () => loaded && uid === getBackupScopeUid() && session === _cloudSessionToken;
   const total = Math.max(Number(info.total) || 0, rawCandidates?.length || 0);
   const valid = Array.isArray(rawCandidates) ? rawCandidates.filter(x => x && !x.deleted && typeof x.title === 'string' && x.title.trim()) : [];
+  const invalidNumbers = valid.filter(x => x._invalidNumbers).length;
+  const unsafeFields = info.invalidFields > 0 || invalidNumbers > 0;
   const skipped = total - valid.length;
   const profileOnly = !total && info.backup && profBackup && !replaceAll &&
     Object.keys(KirokuEngine.buildBackupProfilePatch(prof, profBackup, true)).length > 0;
@@ -1039,7 +1068,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       diff = runDiffForMode(effectiveReplaceAll);
       const massStatus = effectiveReplaceAll ? getMassReplaceAvailability() : { available: true };
       const massBlocked = effectiveReplaceAll && !massStatus.available;
-      const unsafe = effectiveReplaceAll && (skipped > 0 || info.invalidFields > 0 || !diff.toAdd.length || diff.toAdd.length !== total);
+      const unsafe = effectiveReplaceAll && (skipped > 0 || unsafeFields || !diff.toAdd.length || diff.toAdd.length !== total);
       const changeCount = !effectiveReplaceAll && updateMatches ? diff.enrichedExisting.length : 0;
       const noChanges = !diff.toAdd.length && !changeCount && !restoreProfile;
       updateRow.style.display = !effectiveReplaceAll && diff.enrichedExisting.length ? 'flex' : 'none';
@@ -1047,7 +1076,8 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       const lines = [
         effectiveReplaceAll ? `⚠ Сейчас в коллекции ${items.length}. После замены останется ${diff.toAdd.length}.` : sameFileWarn,
         profileOnly ? 'В файле есть только профиль. Текущие записи сохранятся.' : 'Всего записей — ' + total,
-        info.invalidFields ? 'В некоторых записях не распознаны категория, статус или прогресс. Проверь их перед добавлением.' : '',
+        info.invalidFields ? 'В некоторых записях не распознаны категория, статус или дата. Проверь их перед добавлением.' : '',
+        invalidNumbers ? `Некорректные числа в записях (${invalidNumbers}) пропущены. Проверь эти записи в разделе «Разобрать».` : '',
         skipped ? `Не прочитано — ${skipped}. ${(info.rejected || []).slice(0, 3).join(', ')}` : '',
         unsafe ? 'Замена заблокирована. Можно только добавить прочитанные записи.' : '',
         !effectiveReplaceAll && !profileOnly ? `Добавится — ${diff.toAdd.length}. Обновится — ${changeCount}. Совпадений — ${diff.duplicates.length}.` : '',
@@ -1158,7 +1188,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   replaceAll = effectiveReplaceAll;
   const { toAdd, reviewList } = diff;
   const updates = !replaceAll && updateMatches ? diff.enrichedExisting : [];
-  if (replaceAll && (skipped || info.invalidFields || !toAdd.length || toAdd.length !== total)) {
+  if (replaceAll && (skipped || unsafeFields || !toAdd.length || toAdd.length !== total)) {
     return toast('Замена отменена. Для неё нужно прочитать файл целиком.', true);
   }
   if (!toAdd.length && !updates.length && !restoreProfile) return;
@@ -1174,6 +1204,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     for (const { cand, existing } of diff.duplicates) {
       if (cand.id && existing.id) itemIds.set(String(cand.id), String(existing.id));
     }
+    const manualReview = new Set();
     const finalAdd = toAdd.map(x => {
       let id = Number(x.id);
       if (!Number.isSafeInteger(id) || id <= 0) id = 0;
@@ -1184,6 +1215,8 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
         ...x, id, _docId: uid + '_' + id,
         importBatchId: batchId, importSource: sourceName
       });
+      if (x._knownStatusFromImport === false || x._invalidNumbers) manualReview.add(id);
+      delete cleaned._invalidNumbers;
       delete cleaned._knownStatusFromImport;
       return cleaned;
     });
@@ -1287,7 +1320,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     toast(message.filter(Boolean).join(' '));
 
     if (!isBackup) {
-      const unlinkedNew = finalAdd.filter(i => !hasExternalCatalogId(i));
+      const unlinkedNew = finalAdd.filter(i => !manualReview.has(i.id) && !hasExternalCatalogId(i));
       if (unlinkedNew.length) setTimeout(() => {
         if (sameSession()) startCatalogLinkingForList(unlinkedNew, false);
       }, 900);
@@ -1320,16 +1353,15 @@ async function previewJsonBackup(raw, fp) {
       ? (x.prevSt && STATS.includes(x.prevSt) ? x.prevSt : 'Просмотрено/Прочитано')
       : (STATS.includes(x.status) ? x.status : '');
     const unknownCategory = !CATS.includes(x.category) && !['Кино', 'Манхва', 'Маньхуа', 'Додзинси'].includes(x.category);
-    const badProgress = [x.eps, x.watchedEps].some(v => v != null && (!Number.isFinite(Number(v)) || Number(v) < 0));
-    const needsCheck = unknownCategory || !knownStatus || badProgress;
-    if (needsCheck) invalidFields++;
     const resolvedStatus = knownStatus || 'В планах';
-    const isDone = resolvedStatus === 'Просмотрено/Прочитано' || resolvedStatus === 'Пересматриваю';
-    const rawComp = Number(x.completedAt) || 0;
-    const compTs = isDone && rawComp > 0 ? rawComp : 0;
+    const isDone = KirokuEngine.hasCompletedItem({ status: resolvedStatus });
+    const compTs = isDone ? KirokuEngine.parseCollectionDate(x.completedAt) : 0;
+    const badDate = isDone && x.completedAt && x.completedAt !== '0' && !compTs;
+    const needsCheck = unknownCategory || !knownStatus || badDate;
+    if (needsCheck) invalidFields++;
     const catVal = x.category === 'Кино' ? 'Фильм' : x.category === 'Мультфильм' ? 'Мультфильм' : (x.category === 'Манхва' || x.category === 'Маньхуа' || x.category === 'Додзинси') ? 'Манга' : CATS.includes(x.category) ? x.category : 'Фильм';
     const subK = x.category === 'Манхва' ? 'Манхва' : x.category === 'Маньхуа' ? 'Маньхуа' : x.category === 'Додзинси' ? 'Додзинси' : (x.subKind || (MANGA_SUBKINDS.includes(x.kind) ? x.kind : (catVal === 'Манга' ? 'Манга' : '')));
-    return fix({
+    return prepareImportItem({
       id: Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0 ? Number(x.id) : 0,
       title: String(x.title || '').trim(),
       category: catVal,
@@ -1339,7 +1371,7 @@ async function previewJsonBackup(raw, fp) {
       fav: !!(x.fav || wasFavStatus),
       isAdult: Boolean(x.isAdult),
       completedAt: compTs,
-      rewatchCount: Number(x.rewatchCount) || 0,
+      rewatchCount: x.rewatchCount ?? 0,
       poster: x.poster || '',
       posterFallbacks: Array.isArray(x.posterFallbacks) ? x.posterFallbacks.filter(Boolean).slice(0, 6) : [],
       banner: x.banner || '',
@@ -1352,14 +1384,14 @@ async function previewJsonBackup(raw, fp) {
       ongoing: !!x.ongoing, upcoming: !!x.upcoming, releaseStatus: x.releaseStatus || '',
       tags: Array.isArray(x.tags) ? x.tags.filter(t => typeof t === 'string') : [], lists: Array.isArray(x.lists) ? x.lists.filter(t => typeof t === 'string') : [], recBy: x.recBy || '',
       pin: !!x.pin, archived: false, skipAutoMatch: !!x.skipAutoMatch, isManual: !!x.isManual,
-      eps: Number.isFinite(+x.eps) ? Math.max(0, +x.eps) : 0,
-      watchedEps: Number.isFinite(+x.watchedEps) ? Math.max(0, Math.floor(+x.watchedEps)) : 0, vols: +x.vols || 0,
+      eps: x.eps ?? 0, watchedEps: x.watchedEps ?? 0, vols: x.vols ?? 0,
+      ...(x.volsCleared === true && !Number(x.vols) ? { volsCleared: true } : {}),
       format: x.format || '', aniId: +x.aniId || 0, mal: +x.mal || 0, shikiId: +x.shikiId || 0,
       franchiseKey: typeof x.franchiseKey === 'string' ? x.franchiseKey : '',
       tmdbCollectionId: typeof x.tmdbCollectionId === 'string' || typeof x.tmdbCollectionId === 'number' ? String(x.tmdbCollectionId) : '',
       relatedIds: Array.isArray(x.relatedIds) ? x.relatedIds.filter(v => typeof v === 'string' || typeof v === 'number') : undefined,
       mdId: x.mdId || '', tmdb: x.tmdb || '', imdbId: x.imdbId || '',
-      dur: +x.dur || 0, seasons: +x.seasons || 0,
+      dur: x.dur ?? 0, seasons: +x.seasons || 0,
       seasonsMeta: Array.isArray(x.seasonsMeta) ? x.seasonsMeta : undefined,
       tmdbGenreIds: Array.isArray(x.tmdbGenreIds) ? x.tmdbGenreIds : undefined,
       origLang: x.origLang || '',
@@ -1388,16 +1420,17 @@ async function previewShikimoriJson(jsonArr, fp) {
     const knownSt = ST_SH[entry.status] || '';
     const status = knownSt || 'В планах';
     const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
-    const compTs = isDone && entry.updated_at ? new Date(entry.updated_at).getTime() : 0;
-    return fix({
+    const compTs = isDone ? KirokuEngine.parseCollectionDate(entry.completed_at || entry.finished_at) : 0;
+    const progress = catType === 'Манга' ? entry.chapters ?? entry.episodes : entry.episodes ?? entry.chapters;
+    return prepareImportItem({
       mal: malId, title, titleEn: title, category: catType, subKind: catType === 'Манга' ? 'Манга' : '',
       status,
-      needsReview: Boolean(!knownSt || !malId),
+      needsReview: Boolean(!knownSt || !malId), _knownStatusFromImport: Boolean(knownSt),
       rating: entry.score ? String(entry.score) : '',
-      eps: isDone ? (Number(entry.episodes || entry.chapters) || 0) : 0,
-      watchedEps: Math.max(0, Math.floor(Number(entry.episodes || entry.chapters) || 0)),
-      vols: Number(entry.volumes) || 0,
-      rewatchCount: Number(entry.rewatches) || 0,
+      eps: status === 'Просмотрено/Прочитано' ? progress || 0 : 0,
+      watchedEps: progress || 0,
+      vols: entry.volumes || 0,
+      rewatchCount: entry.rewatches || 0,
       completedAt: compTs || 0,
       myNote: String(entry.text || '').trim(),
       tags: []
@@ -1419,20 +1452,17 @@ async function previewMalXml(txt, fp) {
     const title = gTxt(n, 'series_title');
     if (!title) return;
     const mal = Number(gTxt(n, 'series_animedb_id')) || 0;
-    const knownSt = ST_MAL[gTxt(n, 'my_status')] || '';
+    const knownSt = gTxt(n, 'my_rewatching') === '1' ? 'Пересматриваю' : ST_MAL[gTxt(n, 'my_status')] || '';
     const st = knownSt || 'В планах';
     const isDone = st === 'Просмотрено/Прочитано' || st === 'Пересматриваю';
-    const score = Number(gTxt(n, 'my_score')) || 0;
-    const finDate = gTxt(n, 'my_finish_date');
-    const parsedDate = (finDate && finDate !== '0000-00-00') ? new Date(finDate).getTime() : 0;
-    const compTs = (isDone && parsedDate && !isNaN(parsedDate)) ? parsedDate : 0;
-    candidates.push(fix({
+    const compTs = isDone ? KirokuEngine.parseCollectionDate(gTxt(n, 'my_finish_date')) : 0;
+    candidates.push(prepareImportItem({
       mal, title, titleEn: title, category: 'Аниме', status: st,
-      needsReview: Boolean(!knownSt || !mal),
-      rating: score > 0 ? String(score) : '',
-      eps: Number(gTxt(n, 'series_episodes')) || 0,
-      watchedEps: Math.max(0, Math.floor(Number(gTxt(n, 'my_watched_episodes')) || 0)),
-      dur: 0, rewatchCount: Number(gTxt(n, 'my_times_watched')) || 0,
+      needsReview: Boolean(!knownSt || !mal), _knownStatusFromImport: Boolean(knownSt),
+      rating: gTxt(n, 'my_score'),
+      eps: gTxt(n, 'series_episodes') || 0,
+      watchedEps: gTxt(n, 'my_watched_episodes') || 0,
+      dur: 0, rewatchCount: gTxt(n, 'my_times_watched') || 0,
       completedAt: compTs,
       myNote: gTxt(n, 'my_comments'),
       tags: []
@@ -1443,21 +1473,19 @@ async function previewMalXml(txt, fp) {
     const title = gTxt(n, 'manga_title');
     if (!title) return;
     const mal = Number(gTxt(n, 'manga_mangadb_id')) || 0;
-    const knownSt = ST_MAL[gTxt(n, 'my_status')] || '';
+    const knownSt = gTxt(n, 'my_rereading') === '1' ? 'Пересматриваю' : ST_MAL[gTxt(n, 'my_status')] || '';
+    const volumes = gTxt(n, 'manga_volumes');
     const st = knownSt || 'В планах';
     const isDone = st === 'Просмотрено/Прочитано' || st === 'Пересматриваю';
-    const score = Number(gTxt(n, 'my_score')) || 0;
-    const finDate = gTxt(n, 'my_finish_date');
-    const parsedDate = (finDate && finDate !== '0000-00-00') ? new Date(finDate).getTime() : 0;
-    const compTs = (isDone && parsedDate && !isNaN(parsedDate)) ? parsedDate : 0;
-    candidates.push(fix({
+    const compTs = isDone ? KirokuEngine.parseCollectionDate(gTxt(n, 'my_finish_date')) : 0;
+    candidates.push(prepareImportItem({
       mal, title, titleEn: title, category: 'Манга', subKind: 'Манга', status: st,
-      needsReview: Boolean(!knownSt || !mal),
-      rating: score > 0 ? String(score) : '',
-      eps: Number(gTxt(n, 'manga_chapters')) || 0,
-      watchedEps: Math.max(0, Math.floor(Number(gTxt(n, 'my_read_chapters')) || 0)),
-      vols: Number(gTxt(n, 'manga_volumes')) || Number(gTxt(n, 'my_read_volumes')) || 0,
-      rewatchCount: Number(gTxt(n, 'my_times_read')) || 0,
+      needsReview: Boolean(!knownSt || !mal), _knownStatusFromImport: Boolean(knownSt),
+      rating: gTxt(n, 'my_score'),
+      eps: gTxt(n, 'manga_chapters') || 0,
+      watchedEps: gTxt(n, 'my_read_chapters') || 0,
+      vols: volumes && volumes !== '0' ? volumes : gTxt(n, 'my_read_volumes') || 0,
+      rewatchCount: gTxt(n, 'my_times_read') || 0,
       completedAt: compTs,
       myNote: gTxt(n, 'my_comments'),
       tags: []
@@ -1488,15 +1516,7 @@ function splitCsvRow(line, sep) {
 }
 
 function parseKinopoiskDate(str) {
-  if (!str) return 0;
-  const s = String(str).trim();
-  const mRu = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
-  if (mRu) {
-    const ts = new Date(Number(mRu[3]), Number(mRu[2]) - 1, Number(mRu[1]), 12, 0, 0).getTime();
-    return isNaN(ts) ? 0 : ts;
-  }
-  const ts = new Date(s).getTime();
-  return isNaN(ts) ? 0 : ts;
+  return KirokuEngine.parseCollectionDate(str);
 }
 
 function normalizeAnixartBatchRatings(candidates) {
@@ -1510,6 +1530,53 @@ function normalizeAnixartBatchRatings(candidates) {
     });
   }
   return candidates;
+}
+
+function normalizeTableToken(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/ё/g, 'е')
+    .replace(/([a-z])-(?=[a-z])/g, '$1 ').replace(/[\s_]+/g, ' ').replace(/\s*\/\s*/g, '/');
+}
+
+// Целое значение ячейки. Например, rewatching и «не смотрю» не означают watching.
+function tableImportStatus(token) {
+  if (/^(пересматриваю|перечитываю|пересматриваю\/перечитываю|повторный просмотр|повторное чтение|смотрю повторно|читаю повторно|re ?watch(ing)?|re ?read(ing)?|repeat(ing)?)$/.test(token)) return 'Пересматриваю';
+  if (/^(1|смотрю|читаю|смотрю\/читаю|в процессе|watching|reading|current|in progress)$/.test(token)) return 'Смотрю/Читаю';
+  if (/^(2|в планах|планы|планирую|запланировано|буду смотреть|буду читать|хочу посмотреть|хочу прочитать|watchlist|plan|planned|planning|plan to watch|plan to read)$/.test(token)) return 'В планах';
+  if (/^(3|просмотрено|прочитано|просмотрено\/прочитано|завершено|оценено|watched|read|completed|finished)$/.test(token)) return 'Просмотрено/Прочитано';
+  if (/^(4|отложено|на паузе|пауза|hold|on hold|paused)$/.test(token)) return 'Отложено';
+  if (/^(5|брошено|dropped)$/.test(token)) return 'Брошено';
+  return '';
+}
+
+const tableFavoriteToken = /^(★|❤️?|добавлено|добавлено в избранное|в избранном|избранное|любимое|fav|favou?rites?)$/;
+const tableNegativeFavoriteToken = /^(не в избранном|не добавлено|не добавлено в избранное|не избранное|не любимое|not (a )?favou?rite)$/;
+const tableDateHeader = /^(?:дата(?: (?:завершения|просмотра|прочтения|оценки))?|date|(?:voted|rated|completed|finished|watched)[_ ]?(?:at|date)|date[_ ]?(?:voted|rated|completed|finished|watched))(?:\s*\(.*\))?$/i;
+const tableStatusHeader = /статус|список|закладк|папка|status|(?:^|[\s_])list(?:$|[\s_])|bookmark|folder/i;
+const tableFavoriteHeader = /избранн|любим|favou?rite|is_fav|^fav$/i;
+
+function tableNumberText(value) {
+  const text = String(value ?? '').trim().replace('−', '-').replace(',', '.');
+  return /^(?:[-–—?]|n\/a|unknown|none|null|нет|не указано?|без оценки|не оценено)$/i.test(text) ? '' : text;
+}
+
+function tableRating(value, fiveStarScale, external = false) {
+  const text = tableNumberText(value);
+  if (!text || /^0+(?:\.0+)?$/.test(text)) return '';
+  if (!/^\d+(?:\.\d+)?$/.test(text)) return text;
+  const num = Number(text);
+  if (fiveStarScale && num <= 5) return String(num * 2);
+  // Внешние базы могут отдавать средний балл с тремя и более знаками.
+  if (external && num <= 10) return String(+num.toFixed(2));
+  return text;
+}
+
+function tableDuration(value) {
+  const text = tableNumberText(value);
+  if (!text) return 0;
+  // Не округляем дробные минуты и не теряем знак у «-5 мин» до проверки.
+  if (/^[\d.]+$|-\s*\d|\.\d*[1-9]\d*\s*(?:мин|m)|:\s*[6-9]\d/i.test(text)) return text;
+  const minutes = KirokuEngine.parseDurationToMinutes(text);
+  return minutes || (/^0+(:00){1,2}$/.test(text) ? 0 : text);
 }
 
 function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiveStarScale = false) {
@@ -1546,80 +1613,59 @@ function buildKinopoiskCandidateFromRecord(rec, defaultCat = 'Фильм', isFiv
   if (!titleRu && titleOrig) titleRu = titleOrig;
   if (!titleRu) return null;
 
-  let rawRateNum = parseFloat(String(rec.rating || rec.myRating || rec.vote || '').replace(',', '.')) || 0;
-  // В Anixart оценки выставляются по 5-звёздочной шкале (1–5) — конвертируем в 10-балльную (2–10)
-  if (rawRateNum > 10 && rawRateNum <= 100) rawRateNum = +(rawRateNum / 10).toFixed(1);
-  else if (isFiveStarScale && rawRateNum >= 1 && rawRateNum <= 5) rawRateNum = +(rawRateNum * 2).toFixed(1).replace(/\.0$/, '');
-  const myRating = (rawRateNum >= 1 && rawRateNum <= 10) ? String(rawRateNum) : '';
-  let extNum = parseFloat(String(rec.kpRating || rec.imdbRating || rec.extRating || '').replace(',', '.')) || 0;
-  if (isFiveStarScale && extNum > 0 && extNum <= 5) extNum = +(extNum * 2);
-  const extRating = (extNum > 0 && extNum <= 10) ? extNum.toFixed(1) : '';
+  const myRating = tableRating(rec.rating ?? rec.myRating ?? rec.vote, isFiveStarScale);
+  const extRating = tableRating(rec.kpRating ?? rec.imdbRating ?? rec.extRating, isFiveStarScale, true);
   const imdbMatch = String(rec.imdb || rec.imdbId || rec.url || '').match(/tt\d{5,10}/i);
   const imdbId = imdbMatch ? imdbMatch[0].toLowerCase() : '';
   const dateTs = parseKinopoiskDate(rec.date || rec.completedAt || '');
 
-  const rawSt = String(rec.status || rec.folder || rec.list || '').trim().toLowerCase();
-  const rawFav = String(rec.fav || rec.favorite || rec.isFavorite || '').trim().toLowerCase();
-  // ИСПРАВЛЕНИЕ БАГА №3: учитываем «Добавлено» (CSV Anixart) и «В избранном» (TXT Anixart), исключая «Не добавлено» / «Не в избранном»
-  let isFav = /^(да|yes|true|1|\+|★|❤|добавлено|в избранном|избранное|любимое)$/i.test(rawFav)
-    || ((/добавлен|в избранн|избранн|любим/i.test(rawFav)) && !/не\s+в|не\s+добав|^нет$|^no$|^false$|^0$/i.test(rawFav))
-    || /любим|избран|fav/i.test(rawSt);
+  const rawSt = normalizeTableToken(rec.status ?? rec.folder ?? rec.list);
+  const rawFav = normalizeTableToken(rec.fav ?? rec.favorite ?? rec.isFavorite);
+  const isFav = rawFav
+    ? tableFavoriteToken.test(rawFav) || /^(да|yes|true|1|\+)$/.test(rawFav)
+    : tableFavoriteToken.test(rawSt);
 
-  let status = '';
-  if (rawSt === '1' || /смотрю|читаю|watching|reading|current/i.test(rawSt)) status = 'Смотрю/Читаю';
-  else if (rawSt === '2' || /план|буду|запланир|watchlist|plan/i.test(rawSt)) status = 'В планах';
-  else if (rawSt === '3' || /просмотр|прочит|заверш|watched|completed|оценен/i.test(rawSt)) status = 'Просмотрено/Прочитано';
-  else if (rawSt === '4' || /отложен|пауз|hold|paused/i.test(rawSt)) status = 'Отложено';
-  else if (rawSt === '5' || /брош|dropped/i.test(rawSt)) status = 'Брошено';
-  else if (/пересматр|rewatch|repeat/i.test(rawSt)) status = 'Пересматриваю';
-  else if (isFav || myRating) status = 'Просмотрено/Прочитано';
-
-  const knownSt = Boolean(status);
-  if (!status) status = defaultCat === 'Аниме' ? 'В планах' : 'Просмотрено/Прочитано';
+  // В старых выгрузках оценок Кинопоиска столбца статуса нет. Явный незнакомый
+  // статус требует проверки даже при наличии оценки или IMDb ID.
+  const ratedOnly = !rawSt && myRating && !KirokuEngine.validateEditorNumbers({ rating: myRating }).rating;
+  const parsedStatus = tableImportStatus(rawSt) || (ratedOnly ? 'Просмотрено/Прочитано' : '');
+  const status = parsedStatus || 'В планах';
   const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
 
   const cat = isRanobeHint ? 'Ранобэ' : isMangaHint ? 'Манга' : isAnimeHint ? 'Аниме' : isSeriesHint ? 'Сериал' : defaultCat;
-  const rawEpsStr = String(rec.eps ?? rec.episodes ?? '').trim();
-  const rawWatchedStr = String(rec.watchedEpisodes ?? rec.watchedEps ?? '').trim();
-  const fracMatch = (rawWatchedStr || rawEpsStr).match(/^(\d+)\s*(?:\/|из)\s*(\d+)/i);
-  let epsVal = 0;
-  let watchedVal = 0;
-  if (fracMatch) {
-    watchedVal = parseInt(fracMatch[1], 10) || 0;
-    epsVal = parseInt(fracMatch[2], 10) || 0;
-  } else {
-    watchedVal = parseInt(rawWatchedStr, 10) || 0;
-    epsVal = parseInt(rawEpsStr, 10) || 0;
-  }
+  const countText = value => tableNumberText(value).replace(/\s*(?:эп\.?|серий|серии|глав|главы|episodes|chapters)$/i, '');
+  const rawEpsStr = countText(rec.eps ?? rec.episodes);
+  const rawWatchedStr = countText(rec.watchedEpisodes ?? rec.watchedEps);
+  const fracMatch = (rawWatchedStr || rawEpsStr).match(/^([+-]?[\d.]+)\s*(?:\/|из)\s*([+-]?[\d.]+|\?)$/i);
   const altClean = String(rec.alt || rec.altTitles || '').trim();
-  return fix({
+  return prepareImportItem({
     title: titleRu,
     titleEn: titleOrig,
     titleOrig,
     alt: altClean,
-    year: year.slice(0, 4),
+    year: tableNumberText(year).replace(/^(\d{4})(?:\s*[–—-]\s*\d{0,4}|-\d{2}-\d{2})$/, '$1'),
     category: cat,
     format: inferredFormat,
     status,
     fav: isFav,
-    needsReview: Boolean(!knownSt && !imdbId),
-    _knownStatusFromImport: knownSt,
+    needsReview: !parsedStatus,
+    _knownStatusFromImport: Boolean(parsedStatus),
     rating: myRating,
     extRating,
     extSrc: extRating ? (cat === 'Аниме' ? 'Anixart' : 'Кинопоиск') : '',
     imdbId,
-    eps: epsVal,
-    watchedEps: Math.max(0, watchedVal),
+    eps: fracMatch ? tableNumberText(fracMatch[2]) : rawEpsStr,
+    watchedEps: fracMatch ? fracMatch[1] : rawWatchedStr,
+    rewatchCount: tableNumberText(rec.rewatchCount),
+    vols: tableNumberText(rec.vols),
     completedAt: isDone && dateTs > 0 ? dateTs : 0,
-    dur: (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.parseDurationToMinutes === 'function')
-      ? KirokuEngine.parseDurationToMinutes(rec.dur || rec.runtime)
-      : (parseInt(rec.dur || rec.runtime) || 0),
+    dur: tableDuration(rec.dur ?? rec.runtime),
     myNote: String(rec.comment || rec.note || '').trim(),
     tags: rec.genre ? parseTags(String(rec.genre)) : []
   });
 }
 
-function parseKinopoiskContent(text) {
+function parseKinopoiskContent(text, animeFile = false) {
   const trimmed = (text || '').trim();
   if (!trimmed) return [];
 
@@ -1639,7 +1685,12 @@ function parseKinopoiskContent(text) {
         date: x.date || x.votedAt || x.completedAt || '',
         dur: x.filmLength || x.dur || '',
         genre: Array.isArray(x.genres) ? x.genres.map(g => g.genre || g).join(', ') : (x.genre || ''),
-        status: x.status || (x.userRate ? 'просмотрено' : '')
+        status: x.status ?? x.list ?? x.folder,
+        eps: x.episodes_total ?? x.episodes ?? x.eps,
+        watchedEpisodes: x.watched_episodes ?? x.watchedEps,
+        rewatchCount: x.rewatchCount ?? x.rewatches,
+        vols: x.vols ?? x.volumes,
+        fav: x.fav ?? x.favorite ?? x.is_favorite
       })).filter(Boolean);
     } catch (e) {}
   }
@@ -1655,7 +1706,9 @@ function parseKinopoiskContent(text) {
       const cOrig = findCol(/оригинальн|original|eng/i);
       const cYear = findCol(/год|year/i);
       const cRate = findCol(/моя оценка|оценка|rating|vote|балл/i);
-      const cDate = findCol(/дата|date|voted/i);
+      const cDate = findCol(tableDateHeader);
+      const cStatus = findCol(tableStatusHeader);
+      const cFav = findCol(tableFavoriteHeader);
       const cImdb = findCol(/imdb/i);
       const cKpRate = findCol(/кинопоиск|kp|рейтинг/i);
       const cGenre = findCol(/жанр|genre/i);
@@ -1667,7 +1720,9 @@ function parseKinopoiskContent(text) {
         if (cells.length < 2) continue;
         const rec = {
           titleRu: cRu >= 0 ? cells[cRu] : cells[1] || cells[0],
-          titleOrig: cOrig >= 0 ? cells[cOrig] : (cells[2] || ''),
+          titleOrig: cOrig >= 0 ? cells[cOrig] : '',
+          status: cStatus >= 0 ? cells[cStatus] : '',
+          fav: cFav >= 0 ? cells[cFav] : '',
           year: cYear >= 0 ? cells[cYear] : '',
           rating: cRate >= 0 ? cells[cRate] : '',
           date: cDate >= 0 ? cells[cDate] : '',
@@ -1738,16 +1793,21 @@ function parseKinopoiskContent(text) {
     return hdrCells.length >= 2 && hdrCells.some(h => /название|оригинальн|альтернативн|title|name|фильм|аниме|релиз|тайтл|год|year|оценка|rating|score|статус|status|список|закладк|избранн|imdb|тип|формат|type|format/i.test(h));
   })());
 
-  const isAnixartSlashTxt = !isExplicitCsvTsvHeader && lines.slice(0, Math.min(10, lines.length)).some(l => splitAnixartSlashRow(l).length >= 4 && (/^\d+\s+\/\s+/.test(l) || /смотрю|в планах|просмотрено|отложено|брошено|в избранном|название/i.test(l)));
+  const isAnixartSlashTxt = !isExplicitCsvTsvHeader && lines.slice(0, 10).some(line => {
+    const fields = splitAnixartSlashRow(line);
+    return fields.length >= 4 && (/^\d+$/.test(fields[0]) || fields.some(field =>
+      /название|^title$|^статус$|^status$/i.test(field) ||
+      (!/^\d+$/.test(field) && tableImportStatus(normalizeTableToken(field)))));
+  });
   if (isAnixartSlashTxt) {
     const firstCols = splitAnixartSlashRow(first).map(h => h.replace(/^[\uFEFF"'\s]+|["'\s]+$/g, '').toLowerCase());
-    const hasTxtHeader = firstCols.some(h => /название|оригинал|альтернатив|статус|список|избранн|оценка/i.test(h));
+    const hasTxtHeader = !/^\d+$/.test(firstCols[0]) && firstCols.some(h => /название|оригинал|альтернатив|статус|список|^избранное$|^оценка$|^title$|^status$/i.test(h));
     const findTxtCol = (re, ex = null) => firstCols.findIndex(h => re.test(h) && (!ex || !ex.test(h)));
     const tRu = findTxtCol(/русскоязычн|русское|^название$|^наименование$|название релиз|title_ru|^title$/i, /оригин|альтерн/i);
-    const tOrig = findTxtCol(/оригинальн|original|romaji|title_orig/i, /альтерн/i);
+    const tOrig = findTxtCol(/оригинал|original|romaji|title_orig/i, /альтерн/i);
     const tAlt = findTxtCol(/альтернативн|другие назван|синоним|alt/i);
-    const tStatus = findTxtCol(/статус|список|закладк|папка|status|list/i);
-    const tFav = findTxtCol(/избранн|любим|favorite|fav/i);
+    const tStatus = findTxtCol(tableStatusHeader);
+    const tFav = findTxtCol(tableFavoriteHeader);
     const tRate = findTxtCol(/оценка|балл|рейтинг|score|rating|vote/i);
 
     const outTxt = [];
@@ -1757,19 +1817,17 @@ function parseKinopoiskContent(text) {
       if (hasTxtHeader) {
         const cand = buildKinopoiskCandidateFromRecord({
           titleRu: tRu >= 0 ? rawCols[tRu] : (rawCols[1] || rawCols[0]),
-          titleOrig: tOrig >= 0 ? rawCols[tOrig] : (rawCols[2] || ''),
-          alt: tAlt >= 0 ? rawCols[tAlt] : (rawCols[3] || ''),
-          status: tStatus >= 0 ? rawCols[tStatus] : (rawCols[4] || ''),
-          fav: tFav >= 0 ? rawCols[tFav] : (rawCols[5] || ''),
-          rating: tRate >= 0 ? rawCols[tRate] : (rawCols[6] || '')
+          titleOrig: tOrig >= 0 ? rawCols[tOrig] : '',
+          alt: tAlt >= 0 ? rawCols[tAlt] : '',
+          status: tStatus >= 0 ? rawCols[tStatus] : '',
+          fav: tFav >= 0 ? rawCols[tFav] : '',
+          rating: tRate >= 0 ? rawCols[tRate] : ''
         }, 'Аниме');
         if (cand) outTxt.push(cand);
       } else {
         // Формат без заголовка: 1 / "Русское название" / "Оригинальное" / "Альтернативные" / Смотрю / В избранном / 10
         const cols = /^\d+$/.test(rawCols[0]) ? rawCols.slice(1) : rawCols;
         if (!cols.length) continue;
-        const isStToken = s => /^(смотрю|в планах|просмотрено|отложено|брошено|запланировано|пересматриваю|watching|planned|completed|on hold|dropped)$/i.test(String(s || '').trim());
-        const isFavToken = s => /^(в избранном|не в избранном|добавлено|не добавлено|избранное|любимое)$/i.test(String(s || '').trim());
         const isRateToken = s => /^(?:[1-9]|10)(?:[.,]\d)?$/.test(String(s || '').trim()) || /^оценка\s*[:\-]?\s*\d/i.test(String(s || '').trim());
 
         let titleRu = cols[0] || '';
@@ -1777,13 +1835,14 @@ function parseKinopoiskContent(text) {
         for (let k = 1; k < cols.length; k++) {
           const val = String(cols[k] || '').trim();
           if (!val || val === '-' || val === '—') continue;
-          if (!status && isStToken(val)) { status = val; continue; }
-          if (!fav && isFavToken(val)) { fav = val; continue; }
+          const token = normalizeTableToken(val);
+          // Отдельное число на конце строки без заголовка обычно означает оценку.
+          if (!status && tableImportStatus(token) && (!/^\d+$/.test(token) || (k === 3 && k < cols.length - 1))) { status = val; continue; }
+          if (!fav && (tableFavoriteToken.test(token) || tableNegativeFavoriteToken.test(token))) { fav = val; continue; }
           if (!rating && isRateToken(val)) { rating = val.replace(/[^0-9.,]/g, ''); continue; }
           if (!titleOrig && k === 1) titleOrig = val;
           else if (!alt && k === 2) alt = val;
-          else if (!status && /смотрю|план|просмотр|отлож|брош/i.test(val)) status = val;
-          else if (!fav && /избранн|добавлен|любим/i.test(val)) fav = val;
+          else if (!status && k === 3) status = val;
         }
         const cand = buildKinopoiskCandidateFromRecord({ titleRu, titleOrig, alt, status, fav, rating }, 'Аниме');
         if (cand) outTxt.push(cand);
@@ -1806,20 +1865,24 @@ function parseKinopoiskContent(text) {
     const cAlt = findCol(/альтернативн|другие назван|синоним|alt|synonyms/i);
     const cYear = findCol(/^год|год выход|year|released|aired/i);
     const cRate = findCol(/моя оценка|^оценка$|оценка пользовател|my_rating|user_rate|user_rating|^rating$|^score$|^vote$|балл/i);
-    const cDate = findCol(/дата|date|updated|completed/i);
+    const cDate = findCol(tableDateHeader);
     const cImdb = findCol(/imdb/i);
     const cType = findCol(/^тип$|^вид$|категор|формат|type|kind|category|media_type/i);
-    const cStatus = findCol(/статус|список|закладк|папка|status|list|bookmark|folder/i);
-    const cFav = findCol(/избранн|любим|favorite|is_fav|^fav$/i);
-    const cWatched = findCol(/просмотрено|прочитано|watched|progress/i);
-    const cEps = findCol(/всего серий|всего глав|серий|серии|эпизод|глав|episodes|eps|chapters/i, /просмотрено|прочитано|watched/i);
+    const cStatus = findCol(tableStatusHeader);
+    const cFav = findCol(tableFavoriteHeader);
+    const cWatched = findCol(/просмотрено|прочитано|watched|progress/i, /date|_at|rewatch/i);
+    const cEps = findCol(/всего серий|всего глав|серий|серии|эпизод|глав|episodes|eps|chapters/i, /просмотрено|прочитано|watched|минут|длительн|duration/i);
+    const cDur = findCol(/минут|длительн|runtime|хронометраж|duration|^dur$/i);
+    const cVols = findCol(/^(?:всего )?том(?:а|ов)?$|^vol(?:s|umes)$/i);
+    const cRepeats = findCol(/пересмотр|перечитыван|^повторы$|^rewatch(?:es|_?count)$/i);
+    const cKpRate = findCol(/кинопоиск|^рейтинг$|^(?:ext|kp)_?rating$/i);
     const cNote = findCol(/заметк|комментар|отзыв|note|comment/i);
     const cGenre = findCol(/жанр|тег|genre|tag/i);
 
     // Определяем, является ли CSV выгрузкой Anixart / аниме-списка
     const sampleText = lines.slice(0, Math.min(25, lines.length)).join(' ');
     const isAnixartOrAnimeCsv = (cEps >= 0 || cWatched >= 0 || cFav >= 0 || cAlt >= 0 || /anixart|аниме|anime|просмотрено серий|в планах|брошено|отложено|в избранном|добавлено|онгоинг|ova|ona|тв-1|тв-2|манга|ранобэ/i.test(sampleText)) && !/tt\d{6,}/i.test(sampleText);
-    const defaultCsvCat = isAnixartOrAnimeCsv ? 'Аниме' : 'Фильм';
+    const defaultCsvCat = animeFile || isAnixartOrAnimeCsv ? 'Аниме' : 'Фильм';
 
     const out = [];
     for (let i = hasHeader ? 1 : 0; i < lines.length; i++) {
@@ -1838,6 +1901,10 @@ function parseKinopoiskContent(text) {
         fav: cFav >= 0 ? (cols[cFav] || '') : '',
         eps: cEps >= 0 ? (cols[cEps] || '') : '',
         watchedEpisodes: cWatched >= 0 ? (cols[cWatched] || '') : '',
+        dur: cDur >= 0 ? cols[cDur] : '',
+        rewatchCount: cRepeats >= 0 ? cols[cRepeats] : '',
+        vols: cVols >= 0 ? cols[cVols] : '',
+        kpRating: cKpRate >= 0 && cKpRate !== cRate ? cols[cKpRate] : '',
         note: cNote >= 0 ? (cols[cNote] || '') : '',
         genre: cGenre >= 0 ? (cols[cGenre] || '') : ''
       } : {
@@ -1851,7 +1918,7 @@ function parseKinopoiskContent(text) {
       const cand = buildKinopoiskCandidateFromRecord(rec, defaultCsvCat);
       if (cand) out.push(cand);
     }
-    if (out.length) return isAnixartOrAnimeCsv ? normalizeAnixartBatchRatings(out) : out;
+    if (out.length) return animeFile || isAnixartOrAnimeCsv ? normalizeAnixartBatchRatings(out) : out;
   }
 
   // 4. Простой текстовый список (по одной записи на строке: «Название (2014) - 9»)
@@ -1958,14 +2025,16 @@ window.handleUniversalFileImport = async (e, expected = '') => {
         titleRu: x.title_ru || x.nameRu || x.titleRu || x.russian || x.title || x.name || '',
         titleOrig: x.title_original || x.nameEn || x.nameOriginal || x.titleOrig || x.originalTitle || '',
         year: x.year || x.releaseYear || '',
-        rating: x.my_vote || x.vote || x.userRate || x.myRating || x.rating || x.score || '',
+        rating: x.my_vote ?? x.vote ?? x.userRate ?? x.myRating ?? x.rating ?? x.score ?? '',
         kpRating: x.grade || x.ratingKinopoisk || x.kpRating || x.extRating || '',
         imdbId: x.imdbId || x.imdb_id || '',
         type: x.type || x.category?.name || x.category || '',
-        status: x.profile_list_status || x.status_name || x.list || x.bookmark || x.status || '',
-        fav: x.is_favorite || x.favorite || x.fav || '',
+        status: x.profile_list_status ?? x.status_name ?? x.list ?? x.bookmark ?? x.status ?? '',
+        fav: x.is_favorite ?? x.favorite ?? x.fav ?? '',
         eps: x.episodes_total || x.episodes_released || x.episodes || x.eps || '',
-        watchedEpisodes: x.watched_episodes || x.watchedEps || '',
+        watchedEpisodes: x.watched_episodes ?? x.watchedEps ?? '',
+        rewatchCount: x.rewatchCount ?? x.rewatches,
+        vols: x.vols ?? x.volumes,
         date: x.date || x.votedAt || x.completedAt || '',
         dur: x.duration || x.filmLength || x.dur || '',
         genre: Array.isArray(x.genres) ? x.genres.map(g => g?.genre || g?.name || g).join(', ') : (x.genres || x.genre || ''),
@@ -1975,12 +2044,12 @@ window.handleUniversalFileImport = async (e, expected = '') => {
       return await previewAndExecuteImport(jsonCandidates, isAnixJson ? 'Anixart JSON' : 'JSON файл', fp, false, null, { total: arr.length });
     }
 
-    const candidates = parseKinopoiskContent(trimmed);
+    const animeFile = /anix|anime|аниме/i.test(fName);
+    const candidates = parseKinopoiskContent(trimmed, animeFile);
     if (candidates.length) {
       const isAnixFile = /anix|anime|аниме|shiki|закладк/i.test(fName) || candidates.some(c => c.category === 'Аниме');
-      if (/anix|anime|аниме/i.test(fName)) {
+      if (animeFile) {
         candidates.forEach(c => { if (c.category === 'Фильм') c.category = 'Аниме'; });
-        normalizeAnixartBatchRatings(candidates);
       }
       const srcLabel = isAnixFile ? `Таблица Anixart / CSV (${f.name})` : `Таблица / Список (${f.name})`;
       await previewAndExecuteImport(candidates, srcLabel, fp, false, null);
@@ -2099,6 +2168,7 @@ function mergeTwoDuplicateItems(best, other) {
 
     const keysToFill = ['aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'poster', 'titleEn', 'romaji', 'titleOrig', 'alt', 'year', 'extRating', 'extSrc', 'description', 'author', 'studio', 'cast', 'source', 'eps', 'vols', 'dur', 'format', 'subKind', 'recBy', 'trailerId'];
     keysToFill.forEach(k => {
+      if (k === 'vols' && merged.volsCleared) return;
       if (mergedProtectedMeta && !otherHasId && (k === 'titleEn' || k === 'titleOrig' || k === 'format' || k === 'eps')) return;
       if (!merged[k] && other[k]) merged[k] = other[k];
     });
@@ -2131,6 +2201,7 @@ function mergeTwoDuplicateItems(best, other) {
     delete merged.skipAutoMatch;
   }
   merged.needsReview = Boolean(!hasExternalCatalogId(merged) && merged.needsReview && other.needsReview);
+  delete merged._invalidNumbers;
   delete merged._knownStatusFromImport;
   return fix(merged);
 }
@@ -2712,7 +2783,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
     KirokuEngine.reconcileTvSeriesItemMetadata(it, match, { mutate: true });
   } else {
     if (match.eps && (!num(it.eps) || forceManual)) it.eps = match.eps;
-    if (match.vols && (!num(it.vols) || forceManual)) it.vols = match.vols;
+    if (!it.volsCleared && match.vols && (!num(it.vols) || forceManual)) it.vols = match.vols;
     if (match.dur && ((typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.shouldReplaceItemDurationWithCatalog === 'function')
       ? KirokuEngine.shouldReplaceItemDurationWithCatalog(it, match.dur, { forceManual })
       : (!num(it.dur) || forceManual))) {
@@ -4016,73 +4087,131 @@ function renderReviewItemsTab() {
   if (!box) return;
   box.replaceChildren();
   const revList = items.filter(i => i.needsReview);
+  const reviewIds = new Set(revList.map(i => i.id));
+  for (const id of reviewSelSet) if (!reviewIds.has(id)) reviewSelSet.delete(id);
   if (!revList.length) {
-    box.append(el('div', 'msg', 'Во вкладке «📥 Разобрать» пусто — все записи проверены и связаны с каталогом!'));
+    box.append(el('div', 'msg', 'Нет записей на разбор.'));
     return;
   }
 
-  const hdr = el('div', 'row'); hdr.style.justifyContent = 'space-between'; hdr.style.marginBottom = '10px';
-  hdr.append(
-    el('h4', null, `📥 Записи на разбор (${revList.length}) — уточни статус или свяжи с каталогом`),
-    el('span', 'meta', `Выделено: ${reviewSelSet.size}`)
-  );
-
-  const bar = el('div', 'row'); bar.style.marginBottom = '12px'; bar.style.gap = '6px';
-  const btnAll = el('button', 'btn btn-s', `Выбрать все (${revList.length})`); btnAll.type = 'button';
-  btnAll.onclick = () => { revList.forEach(i => reviewSelSet.add(i.id)); renderReviewItemsTab(); };
-  const btnNone = el('button', 'btn btn-s', 'Снять выделение'); btnNone.type = 'button';
-  btnNone.onclick = () => { reviewSelSet.clear(); renderReviewItemsTab(); };
+  const session = _cloudSessionToken;
+  const hdr = el('div', 'row');
+  const count = el('span', 'meta');
+  count.setAttribute('aria-live', 'polite');
+  hdr.append(el('h4', null, `📥 Записи на разбор (${revList.length})`), count);
+  const bar = el('div', 'row review-actions');
+  const btnAll = el('button', 'btn btn-s', `Выбрать все (${revList.length})`);
+  const btnNone = el('button', 'btn btn-s', 'Снять выделение');
+  const btnLink = el('button', 'btn btn-s', '🔗 Связать выбранные с каталогом');
+  const btnApprove = el('button', 'btn btn-s', '✓ Убрать метку «На разбор»');
+  const btnDel = el('button', 'btn btn-d', '🗑 Удалить выбранные');
+  for (const btn of [btnAll, btnNone, btnLink, btnApprove, btnDel]) btn.type = 'button';
 
   const stSel = el('select');
-  stSel.replaceChildren(new Option('Задать статус выбранным…', ''), ...STATS.map(s => new Option(s, s)));
+  stSel.setAttribute('aria-label', 'Задать статус выбранным записям');
+  const done = 'Просмотрено/Прочитано';
+  const finishToday = 'finishToday';
+  stSel.add(new Option('Задать статус выбранным…', ''));
+  for (const status of STATS) {
+    stSel.add(new Option(status === done ? 'Завершено · сохранить дату' : status, status));
+    if (status === done) stSel.add(new Option('Завершено · указать сегодня', finishToday));
+  }
+  const boxes = new Map();
+  const updateControls = () => {
+    count.textContent = `Выделено: ${reviewSelSet.size}`;
+    btnAll.disabled = reviewSelSet.size === revList.length;
+    for (const control of [btnNone, stSel, btnLink, btnApprove, btnDel]) control.disabled = !reviewSelSet.size;
+  };
+  const selectAll = checked => {
+    reviewSelSet.clear();
+    boxes.forEach((cb, id) => {
+      cb.checked = checked;
+      if (checked) reviewSelSet.add(id);
+    });
+    updateControls();
+  };
+  btnAll.onclick = () => selectAll(true);
+  btnNone.onclick = () => selectAll(false);
+  updateControls();
+
+  // После диалога проверяем состав выборки, включая обновления из другой вкладки.
+  async function selectedFor(action, label, danger = false) {
+    const chosen = revList.filter(i => reviewSelSet.has(i.id));
+    if (!chosen.length || session !== _cloudSessionToken) return [];
+    if ((danger || chosen.length > 1) &&
+        !await uiConfirm(`${action} Количество записей — ${chosen.length}.`, label, danger)) return [];
+    if (session !== _cloudSessionToken) return [];
+    const current = new Set(items.filter(i => i.needsReview && reviewSelSet.has(i.id)));
+    if (chosen.length !== current.size || chosen.some(i => !current.has(i))) {
+      renderReviewItemsTab();
+      toast('Список изменился. Проверь выбор ещё раз.', true);
+      return [];
+    }
+    return chosen;
+  }
+
+  async function approve(hit, message) {
+    if (!hit.length || session !== _cloudSessionToken) return;
+    for (const it of hit) {
+      it.needsReview = false;
+      reviewSelSet.delete(it.id);
+    }
+    updateControls();
+    const result = await batchSaveItems(hit);
+    if (session !== _cloudSessionToken) return;
+    refresh();
+    renderReviewItemsTab();
+    if (!result.localSaved) return toast('Не удалось сохранить изменения в браузере. Скачай копию до закрытия вкладки.', true);
+    toast(message + (result.synced ? '' : ' Ожидается синхронизация.'));
+  }
+
   stSel.onchange = async () => {
-    const v = stSel.value; stSel.value = '';
-    if (!v || !reviewSelSet.size) return toast('Сначала отметь записи галочками', true);
-    const hit = revList.filter(i => reviewSelSet.has(i.id));
-    hit.forEach(i => { i.status = v; i.needsReview = false; });
-    reviewSelSet.clear();
-    await batchSaveItems(hit);
-    refresh();
-    renderReviewItemsTab();
-    toast(`Статус «${v}» назначен для ${hit.length} записей!`);
+    const value = stSel.value;
+    stSel.value = '';
+    if (!value) return;
+    const today = value === finishToday;
+    const status = today ? done : value;
+    const action = today ? 'Завершить выбранное сегодняшним числом?' : `Установить статус «${status}»?`;
+    const hit = await selectedFor(action, 'Изменить');
+    const nowMs = Date.now();
+    for (const it of hit) {
+      KirokuEngine.applyCollectionStatus(it, status, { dateUnknown: !today, repeatsEdited: true });
+      if (today) it.completedAt = nowMs;
+    }
+    await approve(hit, `Статус «${status}» установлен. Записей — ${hit.length}.`);
   };
-
-  const btnLink = el('button', 'btn btn-s', '🔗 Связать выбранные с каталогом'); btnLink.type = 'button';
   btnLink.onclick = async () => {
-    const hit = reviewSelSet.size ? revList.filter(i => reviewSelSet.has(i.id)) : revList;
+    const hit = await selectedFor('Связать выбранные записи с каталогом?', 'Связать');
+    if (!hit.length) return;
     await startCatalogLinkingForList(hit, true);
-    renderReviewItemsTab();
+    if (session === _cloudSessionToken) renderReviewItemsTab();
   };
-
-  const btnApprove = el('button', 'btn btn-s', '✓ Убрать метку «На разбор»'); btnApprove.type = 'button';
   btnApprove.onclick = async () => {
-    const hit = reviewSelSet.size ? revList.filter(i => reviewSelSet.has(i.id)) : revList;
-    hit.forEach(i => { i.needsReview = false; });
-    reviewSelSet.clear();
-    await batchSaveItems(hit);
-    refresh();
-    renderReviewItemsTab();
-    toast(`Подтверждено записей: ${hit.length}`);
+    const hit = await selectedFor('Убрать метку «На разбор» у выбранных записей?', 'Подтвердить');
+    await approve(hit, `Подтверждено записей — ${hit.length}.`);
   };
-
-  const btnDel = el('button', 'btn btn-d', '🗑 Удалить выбранные'); btnDel.type = 'button';
   btnDel.onclick = async () => {
-    if (!reviewSelSet.size) return toast('Сначала отметь записи для удаления', true);
-    const hit = revList.filter(i => reviewSelSet.has(i.id));
-    if (!(await uiConfirm(`Удалить выбранные записи (${hit.length} шт.)?`, 'Удалить', true))) return;
+    const hit = await selectedFor('Удалить выбранные записи из коллекции?', 'Удалить', true);
+    if (!hit.length) return;
     reviewSelSet.clear();
     await batchDeleteItemsWithUndo(hit, `Удалено из разбора: ${hit.length} шт.`);
-    renderReviewItemsTab();
+    if (session === _cloudSessionToken) renderReviewItemsTab();
   };
 
   bar.append(btnAll, btnNone, stSel, btnLink, btnApprove, btnDel);
-  box.append(hdr, bar);
+  box.append(hdr, bar, el('div', 'meta', '«Сохранить дату» оставит неизвестную дату пустой. «Указать сегодня» заменит дату у выбранных записей.'));
 
   const listWrap = el('div'); listWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow-y:auto';
   revList.forEach(it => {
     const row = el('div', 'u-res-row'); row.style.border = '1px solid var(--bd)';
     const cb = el('input'); cb.type = 'checkbox'; cb.checked = reviewSelSet.has(it.id); cb.style.width = '18px'; cb.style.height = '18px';
-    cb.onchange = () => { if (cb.checked) reviewSelSet.add(it.id); else reviewSelSet.delete(it.id); renderReviewItemsTab(); };
+    cb.setAttribute('aria-label', `Выбрать «${it.title}»`);
+    boxes.set(it.id, cb);
+    cb.onchange = () => {
+      if (cb.checked) reviewSelSet.add(it.id);
+      else reviewSelSet.delete(it.id);
+      updateControls();
+    };
     const im = el('img'); im.src = safePosterUrl(it.poster); im.style.borderRadius = 'var(--radius-md)';
     const inf = el('div'); inf.style.flex = '1';
     const linkedTxt = hasExternalCatalogId(it) ? '✓ ID привязан' : '⚠ Без ID каталога';
@@ -4097,7 +4226,13 @@ function renderReviewItemsTab() {
       openSingleItemMatchPickerModal(it, queued ? queued.candidates : null, () => renderReviewItemsTab());
     };
     const okB = el('button', 'btn', '✓ ОК'); okB.type = 'button';
-    okB.onclick = async () => { it.needsReview = false; await cloudSave(it); refresh(); renderReviewItemsTab(); };
+    okB.setAttribute('aria-label', `Подтвердить «${it.title}»`);
+    okB.onclick = () => {
+      if (session !== _cloudSessionToken || !items.includes(it) || !it.needsReview) return renderReviewItemsTab();
+      return approve([it], 'Запись подтверждена.');
+    };
+    im.alt = '';
+    im.loading = 'lazy';
     row.append(cb, im, inf, pickMatchB, okB);
     listWrap.append(row);
   });
@@ -4117,24 +4252,33 @@ function renderStatusAndCategoryBanner(knownFranchises) {
   banner.style.display = 'flex'; banner.replaceChildren();
   const left = el('div'), right = el('div', 'status-summary-metrics');
   const stDisp = st === 'Все' ? '' : getStatusLabelForCategory(st, cat);
-  const stLbl = st === 'Все' ? 'Вся активная коллекция' : `Список: «${stDisp}»`;
+  const stLbl = st === 'Все' ? 'Все статусы' : `Список «${stDisp}»`;
   const lLbl = lf !== 'Все' ? ` · Подборка «${($('listFilter').selectedOptions[0]?.textContent || '').replace(/^(📁|🔒)\s*/, '')}»` : '';
-  left.append(el('b', null, `📊 Статистика выборки (${stLbl}${lLbl})`), el('div', 'meta', 'Учитываются произведения внутри выбранного фильтра'));
+  left.append(el('b', null, `📊 Статистика выборки (${stLbl}${lLbl})`), el('div', 'meta', 'Время просмотра включает повторы. В длине списка каждый тайтл учтён один раз.'));
   const addP = (l, v) => { const p = el('span', 'status-metric-pill'); p.append(document.createTextNode(l + ': '), el('b', null, v)); right.append(p); };
   addP('Тайтлов', String(lastList.length));
   if (lastList.length > 0 && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.groupItemsByFranchise === 'function') {
-    const frCnt = knownFranchises ?? KirokuEngine.groupItemsByFranchise(lastList).totalFranchises;
-    if (frCnt > 0 && frCnt < lastList.length) addP('📚 Франшиз', String(frCnt));
+    const frCnt = knownFranchises ?? KirokuEngine.groupItemsByFranchise(lastList).multiPartCount;
+    if (frCnt > 0) addP('📚 Франшиз', String(frCnt));
   }
-  const an = lastList.filter(i => i.category === 'Аниме');
-  if (an.length) addP('🌸 Аниме', `${an.length} шт. · ${formatWatchTimeRu(an.reduce((s, i) => s + getItemMinutes(i), 0))}`);
-  const mg = lastList.filter(i => i.category === 'Манга');
-  if (mg.length) {
-    const ch = mg.reduce((s, i) => s + num(i.eps), 0), vl = mg.reduce((s, i) => s + num(i.vols), 0);
-    addP('📖 Манга', `${mg.length} шт. · ${ch} гл.${vl ? ' · ' + vl + ' т.' : ''}`);
+  const addVideo = (label, list) => {
+    if (!list.length) return;
+    const m = KirokuEngine.computeMediaStats(list);
+    const watched = !m.watchedMinutes && m.missingWatchTime ? 'время просмотра неизвестно'
+      : `просмотрено ${formatWatchTimeRu(m.watchedMinutes, m.missingWatchTime)}`;
+    const length = !m.lengthMinutes && m.missingLength ? 'длина списка неизвестна'
+      : `длина списка ${formatWatchTimeRu(m.lengthMinutes, m.missingLength)}`;
+    addP(label, `${list.length} шт. · ${watched} · ${length}`);
+  };
+  addVideo('🌸 Аниме', lastList.filter(i => i.category === 'Аниме'));
+  addVideo('🎬 Кино и сериалы', lastList.filter(i => KINO.includes(i.category)));
+  for (const category of ['Манга', 'Ранобэ']) {
+    const list = lastList.filter(i => i.category === category);
+    if (!list.length) continue;
+    const m = KirokuEngine.computeMediaStats(list);
+    const total = [m.totalChapters && `${m.totalChapters} гл.`, m.totalVolumes && `${m.totalVolumes} т.`].filter(Boolean).join(' · ');
+    addP(`📖 ${category}`, `${list.length} шт. · прочитано ${m.chapters} гл.${total ? ' · в списке ' + total : ''}`);
   }
-  const vd = lastList.filter(i => KINO.includes(i.category));
-  if (vd.length) addP('🎬 Кино и сериалы', `${vd.length} шт. · ${formatWatchTimeRu(vd.reduce((s, i) => s + getItemMinutes(i), 0))}`);
   if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) {
     const eligibleCnt = lastList.filter(i => !i.skipAutoMatch).length;
     const autoBindBtn = el('button', 'btn manual-banner-bind-btn', `🔎 Найти и привязать автоматически (${eligibleCnt})`);
@@ -4149,19 +4293,8 @@ function renderStatusAndCategoryBanner(knownFranchises) {
 // ---------- ОТРИСОВКА НОВОГО ГИБРИДНОГО ПРОФИЛЯ (Между Скриншотом 1 и Скриншотом 2) ----------
 function renderAnixartHeroAndCategoryCards() {
   const vis = getVisibleItems();
-  const completed = vis.filter(isCompletedItem);
-  const doneAnime = completed.filter(i => i.category === 'Аниме');
-  const doneVideoAll = completed.filter(i => KINO.includes(i.category));
-  const doneManga = completed.filter(i => i.category === 'Манга');
-  const doneRanobe = completed.filter(i => i.category === 'Ранобэ');
-
-  const animeMins = doneAnime.reduce((s, i) => s + getItemMinutes(i), 0);
-  const videoMinsAll = doneVideoAll.reduce((s, i) => s + getItemMinutes(i), 0);
-  const totalWatchMins = animeMins + videoMinsAll;
-  const rewatchExtraMins = completed.reduce((s, i) => s + getBaseItemMinutes(i) * Math.max(0, num(i.rewatchCount)), 0);
-  const totalEpisodes = completed.filter(i => i.category === 'Аниме' || i.category === 'Сериал').reduce((s, i) => s + getItemEpisodesCount(i), 0);
-  const totalChapters = [...doneManga, ...doneRanobe].reduce((s, i) => s + num(i.eps), 0);
-  const totalVolumes = [...doneManga, ...doneRanobe].reduce((s, i) => s + num(i.vols), 0);
+  const media = KirokuEngine.computeMediaStats(vis);
+  const { episodes: totalEpisodes, chapters: totalChapters, volumes: totalVolumes } = media;
   const favCount = vis.filter(i => i.fav).length;
   const ratedCount = vis.filter(i => num(i.rating) > 0).length;
 
@@ -4207,19 +4340,17 @@ function renderAnixartHeroAndCategoryCards() {
     }
   }
 
-  const regDate = new Date(prof.createdAt || Date.now());
-  const sinceStr = regDate.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }).replace(/^\d+\s+/, '');
   if ($('hybHeroTimeNum')) {
-    $('hybHeroTimeNum').textContent = formatWatchTimeRu(totalWatchMins);
+    $('hybHeroTimeNum').textContent = formatWatchTimeRu(media.watchedMinutes, media.missingWatchTime);
   }
   if ($('hybHeroTimeSub')) {
-    $('hybHeroTimeSub').textContent = `Общее время просмотра (фильмы, сериалы и аниме) с ${sinceStr}${rewatchExtraMins > 0 ? ' · вкл. пересмотры: ' + formatWatchTimeRu(rewatchExtraMins) : ''}`;
+    const details = ['Время просмотра по данным коллекции'];
+    if (media.rewatchMinutes) details.push(`из них на пересмотры ушло ${formatWatchTimeRu(media.rewatchMinutes)}`);
+    if (media.missingWatchTime) details.push('для части записей не хватает данных');
+    $('hybHeroTimeSub').textContent = details.join(' · ');
   }
 
-  const frStats = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeFranchiseStats === 'function')
-    ? KirokuEngine.computeFranchiseStats(vis)
-    : { totalFranchises: vis.length, completedFranchises: vis.filter(i => i.status === 'Просмотрено/Прочитано').length };
-
+  const frStats = KirokuEngine.computeFranchiseStats(vis);
   const qcBox = $('hybQuickCounters');
   if (qcBox) {
     qcBox.replaceChildren();
@@ -4295,13 +4426,7 @@ function renderAnixartHeroAndCategoryCards() {
       { st: 'Брошено', title: 'Брошено', dot: '#ef4444', flt: i => i.status === 'Брошено' }
     ];
     const curSt = $('statusFilter').value;
-    const formatCardCountText = (def, count) => {
-      const base = `${count} ${pluralRu(count, 'тайтл', 'тайтла', 'тайтлов')}`;
-      if (def.st === 'Просмотрено/Прочитано' && frStats.completedFranchises > 0 && frStats.completedFranchises < count) {
-        return `${base} · ${frStats.completedFranchises} фр.`;
-      }
-      return base;
-    };
+    const formatCardCountText = count => `${count} ${pluralRu(count, 'тайтл', 'тайтла', 'тайтлов')}`;
     const computedDefs = LIST_DEFS.map(def => {
       const matched = vis.filter(def.flt);
       const posterItems = matched.filter(x => isValidPosterUrl(x.poster)).slice(0, 3);
@@ -4314,7 +4439,7 @@ function renderAnixartHeroAndCategoryCards() {
         if (!card) return;
         card.classList.toggle('active', curSt === def.st);
         const cntEl = card.querySelector('.hyb-lcard-cnt');
-        if (cntEl) cntEl.textContent = formatCardCountText(def, count);
+        if (cntEl) cntEl.textContent = formatCardCountText(count);
       });
     } else {
       cardsRow.dataset.collageSig = collageSig;
@@ -4338,7 +4463,7 @@ function renderAnixartHeroAndCategoryCards() {
         const lbl = el('div', 'hyb-lcard-lbl');
         const dot = el('span'); dot.style.cssText = `width:8px;height:8px;border-radius:var(--radius-circle);background:${def.dot};display:inline-block`;
         lbl.append(dot, document.createTextNode(def.title));
-        const cnt = el('div', 'hyb-lcard-cnt', formatCardCountText(def, count));
+        const cnt = el('div', 'hyb-lcard-cnt', formatCardCountText(count));
         card.append(collage, lbl, cnt);
         card.onclick = () => {
           applyMainTabView('collection');
@@ -4373,7 +4498,15 @@ function updateProfileMetaAndPrivacyUI() {
   }
 }
 
-// Отрисовка блоков профиля по образцу Anixart (Скриншоты 4, 6, 7): Кольцевая диаграмма статусов + Жанры, История просмотра и Оценки
+// В профиле и на его экспортируемой карточке показываем один и тот же прогресс.
+function profileCategorySummary(list, isRead) {
+  const m = KirokuEngine.computeMediaStats(list);
+  const counts = isRead
+    ? [m.chapters && `${m.chapters.toLocaleString('ru-RU')} гл.`, m.volumes && `${m.volumes.toLocaleString('ru-RU')} т.`]
+    : [m.episodes && `${m.episodes.toLocaleString('ru-RU')} сер.`, (m.watchedMinutes || m.missingWatchTime) && formatWatchTimeRu(m.watchedMinutes, m.missingWatchTime)];
+  return [`Завершено ${m.completedItems}`, counts.filter(Boolean).join(' · ')];
+}
+
 function renderAnixartProfileExtras() {
   const vis = getVisibleItems();
   const typeGrid = $('anixTypeStatsGrid');
@@ -4387,20 +4520,11 @@ function renderAnixartProfileExtras() {
     ];
     TYPE_DEFS.forEach(([catKey, titleLbl, isRead]) => {
       const allOfType = vis.filter(i => catKey === 'Кино и сериалы' ? KINO.includes(i.category) : i.category === catKey);
-      const doneOfType = allOfType.filter(isCompletedItem);
       const card = el('button', 'anix-type-card');
       card.type = 'button';
       const top = el('b');
       top.append(document.createTextNode(titleLbl), el('span', 'chip', String(allOfType.length)));
-      let subTxt = '';
-      if (isRead) {
-        const ch = doneOfType.reduce((s, i) => s + num(i.eps), 0);
-        const vl = doneOfType.reduce((s, i) => s + num(i.vols), 0);
-        subTxt = `Прочитано: ${doneOfType.length}${ch ? ` · ${ch} гл.` : ''}${vl ? ` · ${vl} т.` : ''}`;
-      } else {
-        const mins = doneOfType.reduce((s, i) => s + getItemMinutes(i), 0);
-        subTxt = `Просмотрено: ${doneOfType.length}${mins > 0 ? ' · ' + formatWatchTimeRu(mins) : ''}`;
-      }
+      const subTxt = profileCategorySummary(allOfType, isRead).filter(Boolean).join(' · ');
       card.append(top, el('div', 'meta', subTxt));
       card.onclick = () => {
         applyMainTabView('collection');
@@ -6396,7 +6520,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     window.scrollTo({ top: 0, behavior: opts && opts.instantScroll ? 'auto' : 'smooth' });
   }
 
-  const inCol = items.find(i => (itemObj.id != null && String(i.id) === String(itemObj.id)) || same(i, itemObj));
+  const inCol = items.includes(itemObj) ? itemObj : findInCollectionWithIndex(itemObj, getCatalogLookupIndex(true));
   const activeItem = inCol || itemObj;
   const stateKey = String(activeItem.id || activeItem.aniId || activeItem.mal || activeItem.tmdb || activeItem.title);
   _fullPageHistoryItems.set(stateKey, activeItem);
@@ -6594,7 +6718,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const effDur = metaDur > 0 ? metaDur : curDur;
     const base = isMovTgt
       ? (effDur >= 60 ? `${effDur} мин (${formatWatchTimeRu(effDur)})` : `${effDur} мин`)
-      : `${effDur} мин. (${formatWatchTimeRu(getItemMinutes(target))} всего)`;
+      : num(target?.eps) > 0 ? `${effDur} мин. (${formatWatchTimeRu(num(target.eps) * effDur)} всего)` : `${effDur} мин.`;
     return base;
   };
   const formatFullPageEpisodes = (target, meta = latestMediaMeta) => {
@@ -6778,7 +6902,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     tools.append(pin, remove);
     notes.append(tools);
   };
-  let curMatch = items.find(x => (activeItem.id && String(x.id) === String(activeItem.id)) || same(x, activeItem));
+  let curMatch = inCol;
   {
     const fmtFullPageStatusBtn = obj => {
       if (!obj) return '＋ Выбрать статус ▾';
@@ -6793,6 +6917,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     stB.onclick = e => {
       e.stopPropagation();
       openQuickAddStatusMenu(stB, curMatch || activeItem, updated => {
+        if (!stB.isConnected) return;
         curMatch = updated || null;
         const edit = actRow.querySelector('#tpEditRating');
         if (edit) edit.style.display = curMatch ? '' : 'none';
@@ -7202,10 +7327,6 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         activeItem.eps = foundEps;
         if (inCol && !num(inCol.eps)) { inCol.eps = foundEps; metaPatchedLocal = true; }
       }
-      if (foundVols > 0 && !num(activeItem.vols)) {
-        activeItem.vols = foundVols;
-        if (inCol && !num(inCol.vols)) { inCol.vols = foundVols; metaPatchedLocal = true; }
-      }
       if (foundSeasons > 0 && !num(activeItem.seasons)) {
         activeItem.seasons = foundSeasons;
         if (inCol && !num(inCol.seasons)) { inCol.seasons = foundSeasons; metaPatchedLocal = true; }
@@ -7218,9 +7339,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         }
       }
     }
-    if (foundVols > 0 && !num(activeItem.vols)) {
+    if (foundVols > 0 && !activeItem.volsCleared && !num(activeItem.vols)) {
       activeItem.vols = foundVols;
-      if (inCol && !num(inCol.vols)) { inCol.vols = foundVols; metaPatchedLocal = true; }
+      if (inCol) metaPatchedLocal = true;
     }
     latestMediaMeta = mediaMeta || null;
     if (mediaMeta) {
@@ -8534,9 +8655,7 @@ async function downloadProfilePngBusinessCard() {
 
     // 4. Имя, дата и статистика времени
     const vis = getVisibleItems();
-    const completed = vis.filter(isCompletedItem);
-    const totalWatchMins = completed.filter(i => i.category === 'Аниме' || KINO.includes(i.category)).reduce((s, i) => s + getItemMinutes(i), 0);
-    const totalEps = completed.filter(i => i.category === 'Аниме' || i.category === 'Сериал').reduce((s, i) => s + getItemEpisodesCount(i), 0);
+    const media = KirokuEngine.computeMediaStats(vis);
     const favCount = vis.filter(i => i.fav).length;
     const ratedCount = vis.filter(i => num(i.rating) > 0).length;
 
@@ -8554,10 +8673,10 @@ async function downloadProfilePngBusinessCard() {
     ctx.textAlign = 'right';
     ctx.fillStyle = '#7c89e8';
     ctx.font = 'bold 36px system-ui, -apple-system, sans-serif';
-    ctx.fillText(formatWatchTimeRu(totalWatchMins), W - 54, 198);
+    ctx.fillText(formatWatchTimeRu(media.watchedMinutes, media.missingWatchTime), W - 54, 198, W * 0.42);
     ctx.fillStyle = '#9ca3af';
     ctx.font = '500 15px system-ui, -apple-system, sans-serif';
-    ctx.fillText(`${totalEps.toLocaleString('ru-RU')} серий  •  ❤ ${favCount} в любимом  •  ★ ${ratedCount} оценок`, W - 54, 226);
+    ctx.fillText(`${media.episodes.toLocaleString('ru-RU')} серий  •  ❤ ${favCount} в любимом  •  ★ ${ratedCount} оценок`, W - 54, 226);
     ctx.textAlign = 'left';
 
     // 5. Шесть карточек статусов
@@ -8606,7 +8725,6 @@ async function downloadProfilePngBusinessCard() {
     const catCardW = (W - 48 - 36) / 4;
     TYPE_DEFS.forEach(([catKey, titleLbl, isRead, accentCol], idx) => {
       const allOfType = vis.filter(i => catKey === 'Кино и сериалы' ? KINO.includes(i.category) : i.category === catKey);
-      const doneOfType = allOfType.filter(isCompletedItem);
       const cx = 24 + idx * (catCardW + 12), cy = 402;
       rRect(cx, cy, catCardW, 96, 12);
       ctx.fillStyle = '#161920';
@@ -8630,25 +8748,13 @@ async function downloadProfilePngBusinessCard() {
       ctx.fillText(badgeTxt, cx + catCardW - badgeW / 2 - 14, cy + 31);
       ctx.textAlign = 'left';
 
-      let line1 = '';
-      let line2 = '';
-      if (isRead) {
-        const ch = doneOfType.reduce((s, i) => s + num(i.eps), 0);
-        const vl = doneOfType.reduce((s, i) => s + num(i.vols), 0);
-        line1 = `Прочитано: ${doneOfType.length}`;
-        line2 = [ch ? `${ch.toLocaleString('ru-RU')} гл.` : '', vl ? `${vl.toLocaleString('ru-RU')} т.` : ''].filter(Boolean).join(' · ') || '—';
-      } else {
-        const eps = doneOfType.filter(i => i.category === 'Аниме' || i.category === 'Сериал').reduce((s, i) => s + getItemEpisodesCount(i), 0);
-        const mins = doneOfType.reduce((s, i) => s + getItemMinutes(i), 0);
-        line1 = `Просмотрено: ${doneOfType.length}`;
-        line2 = [eps ? `${eps.toLocaleString('ru-RU')} сер.` : '', mins > 0 ? formatWatchTimeRu(mins) : ''].filter(Boolean).join(' · ') || '—';
-      }
+      const [line1, line2] = profileCategorySummary(allOfType, isRead);
       ctx.fillStyle = '#9ca3af';
       ctx.font = '500 13.5px system-ui, -apple-system, sans-serif';
       ctx.fillText(line1, cx + 16, cy + 60);
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '600 13.5px system-ui, -apple-system, sans-serif';
-      ctx.fillText(line2, cx + 16, cy + 81);
+      ctx.fillText(line2 || '—', cx + 16, cy + 81, catCardW - 32);
     });
 
     // 6. Нижний ряд: Любимые жанры (слева) и Топ тайтлов коллекции (справа)
@@ -9571,8 +9677,10 @@ if ($('shikiImportBtn')) {
               const knownSt = ST_MAP[e.status] || '';
               const status = knownSt || 'В планах';
               const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
-              const compDate = isDone ? ((e.completedAt?.year) ? new Date(e.completedAt.year, (e.completedAt.month || 1) - 1, e.completedAt.day || 1).getTime() : 0) : 0;
-              candidates.push(fix({
+              const date = e.completedAt;
+              const compDate = isDone && date?.year && date.month && date.day
+                ? KirokuEngine.parseCollectionDate(`${date.year}-${date.month}-${date.day}`) : 0;
+              candidates.push(prepareImportItem({
                 aniId: m.id, mal: m.idMal || 0, isAdult: Boolean(m.isAdult),
                 title: ruTitle, titleEn: enTitle, romaji: m.title?.romaji || '', category: catName, subKind: subK,
                 format: m.format || '', status,
@@ -9580,7 +9688,7 @@ if ($('shikiImportBtn')) {
                 rating: e.score ? String(e.score) : '', extRating: m.averageScore ? (m.averageScore / 10).toFixed(1) : '',
                 extSrc: 'AniList', poster: isValidPosterUrl(m.coverImage?.large) ? m.coverImage.large : '', year: m.startDate?.year || '',
                 eps: (mediaType === 'ANIME' ? m.episodes : m.chapters) || 0,
-                watchedEps: Math.max(0, Math.floor(Number(e.progress) || 0)),
+                watchedEps: e.progress ?? 0,
                 vols: m.volumes || 0, dur: m.duration || 0,
                 rewatchCount: e.repeat || 0, completedAt: compDate,
                 myNote: String(e.notes || '').trim(),
@@ -9633,12 +9741,12 @@ if ($('shikiImportBtn')) {
               const knownSt = ST_SHIKI[r.status] || '';
               const status = knownSt || 'В планах';
               const isDone = status === 'Просмотрено/Прочитано' || status === 'Пересматриваю';
-              const compTs = (isDone && r.updated_at) ? new Date(r.updated_at).getTime() : 0;
+              const compTs = isDone ? KirokuEngine.parseCollectionDate(r.completed_at || r.finished_at) : 0;
               const posterUrl = d.poster
                 ? pickShikiGraphQLPoster(d.poster)
                 : (d.image?.original && isValidPosterUrl(d.image.original) ? 'https://shikimori.io' + d.image.original : '');
               const yearVal = d.airedOn?.year || d.releasedOn?.year || (d.aired_on || '').slice(0, 4) || '';
-              candidates.push(fix({
+              candidates.push(prepareImportItem({
                 mal: Number(d.malId || d.id),
                 title,
                 titleEn: d.english || d.name || '',
@@ -9653,7 +9761,7 @@ if ($('shikiImportBtn')) {
                 poster: posterUrl,
                 year: yearVal ? String(yearVal) : '',
                 eps: (isAn ? Number(d.episodes || 0) : Number(d.chapters || 0)) || 0,
-                watchedEps: Math.max(0, Math.floor(Number(isAn ? r.episodes : r.chapters) || 0)),
+                watchedEps: (isAn ? r.episodes : r.chapters) ?? 0,
                 vols: Number(d.volumes || r.volumes || 0) || 0,
                 dur: Number(d.duration) || 0,
                 rewatchCount: r.rewatches || 0,
@@ -9740,6 +9848,7 @@ function captureCollectionHistorySnapshot() {
     status: $('statusFilter')?.value || 'Все',
     cat: typeof cat !== 'undefined' ? cat : 'Всё',
     kind: typeof kind !== 'undefined' ? kind : 'Все',
+    animeSubKind, videoSubKind, progFilter,
     ongOnly: Boolean(typeof ongOnly !== 'undefined' && ongOnly),
     finOnly: Boolean(typeof finOnly !== 'undefined' && finOnly)
   };
@@ -9767,18 +9876,18 @@ function restoreCollectionHistorySnapshot(snap, limit = 0) {
     const hasSt = [...$('statusFilter').options].some(o => o.value === s.status);
     $('statusFilter').value = hasSt ? s.status : 'Все';
   }
-  if (typeof cat !== 'undefined' && s.cat) {
-    cat = s.cat;
-    document.querySelectorAll('#catFilters .fb').forEach(b => b.classList.toggle('on', b.dataset.c === cat));
-  }
+  if (typeof cat !== 'undefined' && s.cat) cat = s.cat;
   if (typeof kind !== 'undefined' && s.kind) kind = s.kind;
+  animeSubKind = s.animeSubKind || 'Все';
+  videoSubKind = s.videoSubKind || 'Все';
+  progFilter = s.progFilter || 'all';
+  if (typeof syncCollectionCategoryButtons === 'function') syncCollectionCategoryButtons();
   ongOnly = Boolean(s.ongOnly);
   finOnly = Boolean(s.finOnly);
   $('ongBtn')?.classList.toggle('on', ongOnly);
   $('finBtn')?.classList.toggle('on', finOnly);
   if (typeof syncListFilterActionButtons === 'function') syncListFilterActionButtons();
   if (typeof renderMyListsFolderBlock === 'function') renderMyListsFolderBlock();
-  if (typeof catCounts === 'function') catCounts();
   // Сначала возвращаем догруженные порции, иначе браузер обрежет scrollY.
   if (limit > 0) currentRenderLimit = limit;
   render(false, limit > 0);
@@ -10050,6 +10159,7 @@ function homeTab() {
 let _profileViewDirty = false;
 
 function refresh(opts = {}) {
+  collectionGroupingCache.delete(items);
   const pview = document.body.dataset.pview || '';
   if (opts && opts.itemId != null) {
     const curSort = $('sortSelect')?.value || 'dateDesc';
@@ -10063,10 +10173,9 @@ function refresh(opts = {}) {
       updateSingleItemCardInDOM(opts.itemId);
       if (previousPage === collectionPage) {
         syncHybridStatusTabsUI();
-        renderStatusAndCategoryBanner();
+        renderStatusAndCategoryBanner(getCollectionGrouping(getVisibleItems(), lastList, false).multiPartCount);
       }
     }
-    catCounts();
     refreshTags();
     refreshLists();
     if (pview === 'catalog') cgMarks();
@@ -10084,7 +10193,6 @@ function refresh(opts = {}) {
     refreshTags();
     refreshLists();
     render(false, true);
-    catCounts();
     if (pview === 'catalog') cgMarks();
     if (pview === 'profile') {
       _profileViewDirty = false;
@@ -10098,7 +10206,6 @@ function refresh(opts = {}) {
   }
   if (opts && opts.onlyList) {
     render(false);
-    catCounts();
     if (pview === 'catalog') cgMarks();
     if (pview === 'profile') {
       _profileViewDirty = false;
@@ -10112,7 +10219,6 @@ function refresh(opts = {}) {
   refreshTags();
   refreshLists(opts && opts.listFilterValue != null ? opts.listFilterValue : null);
   render(false);
-  catCounts();
   updateProfileMetaAndPrivacyUI();
   if (pview === 'catalog' || !pview) cgMarks();
   if (pview === 'profile' || !pview) {

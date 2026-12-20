@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261330" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261330" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261330">
-<link rel="stylesheet" href="./mobile.css?v=20261330" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261331" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261331" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261331">
+<link rel="stylesheet" href="./mobile.css?v=20261331" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -206,7 +206,7 @@ body:not(.auth-checking) #bootScreen{display:none}
             <button class="btn" id="cgPickMenuBtn" type="button">Подобрать ▾</button>
             <div class="pick-menu-pop" id="cgPickMenuPop">
               <button id="cgRand" type="button">Случайное</button>
-              <button id="cgThree" type="button">Три варианта</button>
+              <button id="cgThree" type="button">До трёх вариантов</button>
               <button id="cgRec" type="button">По твоим жанрам</button>
               <button id="cgPick" type="button">Из списка «В планах»</button>
             </div>
@@ -235,8 +235,8 @@ body:not(.auth-checking) #bootScreen{display:none}
                 <span class="meta" style="margin:0">—</span>
                 <input type="number" id="cgYear2" placeholder="Год до" aria-label="Год до" min="1900" max="2100" style="width:76px;padding:5px 6px;border:0;background:transparent">
               </div>
-              <select id="cgLen"></select>
-              <select id="cgAge" title="Возрастной контент"><option value="">Все (вкл. 18+)</option><option value="no">Без 18+</option><option value="only">Только 18+</option></select>
+              <select id="cgLen" aria-label="Длина" aria-describedby="cgFilterHint"></select>
+              <select id="cgAge" title="Возрастной контент" aria-describedby="cgFilterHint"><option value="">Все (вкл. 18+)</option><option value="no">Без 18+</option><option value="only">Только 18+</option></select>
               <select id="cgCountry"><option value="">Любая страна</option><option value="US">США</option><option value="RU">Россия</option><option value="GB">Великобритания</option><option value="FR">Франция</option><option value="DE">Германия</option><option value="JP">Япония</option><option value="KR">Южная Корея</option><option value="CN">Китай</option><option value="IN">Индия</option></select>
               <button class="tb" id="cgReset" type="button">Сбросить <span id="cgActiveFiltersBadge"></span></button>
             </div>
@@ -263,6 +263,7 @@ body:not(.auth-checking) #bootScreen{display:none}
       </div>
       <!-- Видимые чипы активных фильтров каталога (показываются даже если панель фильтров свёрнута на телефоне — Часть 1 п.5) -->
       <div id="cgActiveChipsBar" class="cg-active-chips" style="display:none"></div>
+      <div id="cgFilterHint" class="meta" hidden></div>
       <div id="cgDidYouMeanBar" class="cg-did-you-mean" style="display:none" role="region" aria-label="Похожие запросы"></div>
       <div id="cgCharacterMatchesBar" class="cg-chars-bar" style="display:none" role="region" aria-label="Найденные персонажи"></div>
       <div id="cgCreatorMatchesBar" class="cg-creators-bar" style="display:none"></div>
@@ -324,7 +325,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 
         <section class="profile-summary" aria-label="Статистика коллекции">
           <div class="hyb-hero-time-num" id="hybHeroTimeNum">0 часов</div>
-          <div class="hyb-hero-time-sub" id="hybHeroTimeSub">за просмотром завершённых тайтлов</div>
+          <div class="hyb-hero-time-sub" id="hybHeroTimeSub">Время просмотра по данным коллекции</div>
           <div class="hyb-quick-counters" id="hybQuickCounters"></div>
         </section>
 
@@ -571,9 +572,10 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div class="fs">Постер и год</div>
   <div class="row"><img id="posterPreview" alt="" referrerpolicy="no-referrer"><div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:8px">
     <input id="inputPoster" placeholder="Ссылка на постер (URL)">
-    <div class="row"><input type="file" id="inputPosterFile" aria-label="Загрузить постер" accept="image/*" style="flex:1;min-width:0"><button class="btn btn-s" id="clearPoster" type="button">Убрать</button></div>
+    <div class="row"><input type="file" id="inputPosterFile" aria-label="Загрузить постер" aria-describedby="draftPosterHint" accept="image/*" style="flex:1;min-width:0"><button class="btn btn-s" id="clearPoster" type="button">Убрать</button></div>
+    <p id="draftPosterHint" class="fld-hint">Черновик хранит ссылку на постер. Файл с устройства при восстановлении нужно выбрать заново.</p>
   </div></div>
-  <input type="number" id="inputYear" placeholder="Год выхода (напр. 2024)" min="1900" max="2100">
+  <input type="number" id="inputYear" step="1" placeholder="Год выхода (напр. 2024)" min="1900" max="2100">
 
   <div class="fs">Оценки</div>
   <div class="ratings-unified-box">
@@ -607,10 +609,10 @@ body:not(.auth-checking) #bootScreen{display:none}
     <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;padding-top:16px"><input type="checkbox" id="inputOngoing" style="flex:none;width:18px;height:18px;padding:0"> Онгоинг (выходит сейчас)</label>
   </div>
   <div class="row3">
-    <input type="number" id="inputEps" placeholder="Серий или глав" min="0">
-    <input type="number" id="inputWatchedEps" placeholder="Просмотрено / прочитано" min="0">
-    <input type="number" id="inputVols" placeholder="Томов (манга/ранобэ)" min="0">
-    <input type="number" id="inputDur" placeholder="Минут на серию/фильм" min="0">
+    <input type="number" id="inputEps" step="1" placeholder="Серий или глав" min="0">
+    <input type="number" id="inputWatchedEps" step="1" placeholder="Просмотрено / прочитано" min="0">
+    <input type="number" id="inputVols" step="1" placeholder="Томов (манга/ранобэ)" min="0">
+    <input type="number" id="inputDur" step="1" placeholder="Минут на серию/фильм" min="0">
   </div>
 
   <div class="fs">Жанры, подборки и описание</div>
@@ -625,7 +627,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div class="fs">Даты и пересмотры</div>
   <div class="row2">
     <input type="date" id="inputCompletedAt" title="Дата завершения просмотра/чтения">
-    <input type="number" id="inputRewatchCount" placeholder="Повторных просмотров (0+)" min="0" max="100">
+    <input type="number" id="inputRewatchCount" step="1" placeholder="Повторных просмотров (0+)" min="0" max="100">
   </div>
 
   <div class="fs">Как будет выглядеть</div><div id="pvCard" class="pv"></div>
@@ -980,7 +982,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261330";
+const APP_VER = "20261331";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

@@ -317,6 +317,9 @@ const publicProxyRoutes = {
 const recentProxy = new Map();
 
 async function fetchPublicJson(source, url, timeout, validate, signal = null) {
+  if (/\/(users|user_rates)(?:[/?]|$)|[?&](?:user_id|token|key|api_key|access_token)=/i.test(url)) {
+    throw new Error('Для этого адреса нужно прямое подключение.');
+  }
   const hosts = [source === 'themes' ? 'api.codetabs.com' : 'corsproxy.io', 'api.allorigins.win'];
   const available = hosts.filter(host => _hostCircuitBreaker.canTry(host));
   if (!available.length) throw new Error('Public proxies temporarily paused');
@@ -371,94 +374,80 @@ async function fetchPublicJson(source, url, timeout, validate, signal = null) {
 }
 
 // Троттлинг-очередь для Shikimori (макс. 2 одновременных запроса, интервал >= 260 мс, 1 авто-повтор при 429)
-const _shikiQueue = [];
-let _shikiActive = 0;
-let _shikiLastRunAt = 0;
-function _drainShikiQueue() {
-  while (_shikiActive < 2 && _shikiQueue.length > 0) {
-    const job = _shikiQueue.shift();
-    _shikiActive++;
-    (async () => {
-      try {
-        const now = Date.now();
-        const waitMs = Math.max(0, (_shikiLastRunAt + 260) - now);
-        _shikiLastRunAt = now + waitMs;
-        if (waitMs > 0) await ruWait(waitMs);
-        const res = await job.fn();
-        job.resolve(res);
-      } catch (err) {
-        job.reject(err);
-      } finally {
-        _shikiActive--;
-        _drainShikiQueue();
-      }
-    })();
-  }
-}
-function _enqueueShiki(fn, opts = {}) {
+// Ожидание лимита запросов тоже прерывается при вводе нового названия.
+function waitForCatalogRequest(promise, signal) {
+  if (!signal) return promise;
   return new Promise((resolve, reject) => {
-    const job = { fn, resolve, reject };
-    if (opts && opts.priority === 'high') _shikiQueue.unshift(job);
-    else _shikiQueue.push(job);
-    _drainShikiQueue();
+    const cancel = () => reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+    Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
   });
 }
 
-// Троттлинг-очередь и кэш для Jikan v4 (строго <= 3 запросов/сек: интервал >= 380 мс, авто-повтор при 429)
-const _jikanQueue = [];
-let _jikanActive = 0;
-let _jikanLastRunAt = 0;
-const _jikanRespCache = new Map();
-const _jikanInflight = new Map();
-function _drainJikanQueue() {
-  while (_jikanActive < 2 && _jikanQueue.length > 0) {
-    const job = _jikanQueue.shift();
-    _jikanActive++;
-    (async () => {
-      try {
-        const now = Date.now();
-        const waitMs = Math.max(0, (_jikanLastRunAt + 380) - now);
-        _jikanLastRunAt = now + waitMs;
-        if (waitMs > 0) await ruWait(waitMs);
-        const res = await job.fn();
-        job.resolve(res);
-      } catch (err) {
-        job.reject(err);
-      } finally {
-        _jikanActive--;
-        _drainJikanQueue();
-      }
-    })();
+// Интервал отсчитываем от реального старта. Отменённый поиск не резервирует время.
+function createCatalogQueue(limit, interval) {
+  const queue = [];
+  let active = 0, lastStart = 0, timer;
+  function drain() {
+    if (active >= limit || !queue.length || timer) return;
+    const wait = lastStart + interval - Date.now();
+    if (wait > 0) {
+      timer = setTimeout(() => { timer = null; drain(); }, wait);
+      return;
+    }
+    const job = queue.shift();
+    job.signal?.removeEventListener('abort', job.cancel);
+    active++;
+    lastStart = Date.now();
+    Promise.resolve().then(() => {
+      job.signal?.throwIfAborted();
+      return job.fn();
+    }).then(job.resolve, job.reject).finally(() => { active--; drain(); });
+    drain();
   }
-}
-function _enqueueJikan(fn, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const job = { fn, resolve, reject };
-    if (opts && opts.priority === 'high') _jikanQueue.unshift(job);
-    else _jikanQueue.push(job);
-    _drainJikanQueue();
+  return (fn, opts = {}) => new Promise((resolve, reject) => {
+    const signal = opts.signal;
+    signal?.throwIfAborted();
+    const job = { fn, signal, resolve, reject, cancel: () => {
+      const i = queue.indexOf(job);
+      if (i >= 0) queue.splice(i, 1);
+      reject(signal.reason);
+    } };
+    signal?.addEventListener('abort', job.cancel, { once: true });
+    if (opts.priority === 'high') queue.unshift(job);
+    else queue.push(job);
+    drain();
   });
 }
+
+const _enqueueShiki = createCatalogQueue(2, 260);
+const _enqueueJikan = createCatalogQueue(2, 380);
+const _enqueueMangaDex = createCatalogQueue(3, 240);
+const _jikanRespCache = new Map();
+const _jikanInflight = new Map();
 async function _jikanJson(url, ms = 5500, opts = {}) {
   const cached = _jikanRespCache.get(url);
   if (cached && (Date.now() - cached.t) < 300000) return cached.data;
   if (!_hostCircuitBreaker.canTry('api.jikan.moe')) {
     throw new Error('Jikan temporarily paused (cooldown)');
   }
-  if (_jikanInflight.has(url)) return _jikanInflight.get(url);
+  opts.signal?.throwIfAborted();
+  if (!opts.signal && _jikanInflight.has(url)) return _jikanInflight.get(url);
   const prom = _enqueueJikan(async () => {
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const data = await ruJson(url, ms);
+        const data = await ruJson(url, ms, opts.signal);
         _hostCircuitBreaker.recordSuccess('api.jikan.moe');
         _jikanRespCache.set(url, { t: Date.now(), data });
         if (_jikanRespCache.size > 150) _jikanRespCache.delete(_jikanRespCache.keys().next().value);
         return data;
       } catch (e) {
+        opts.signal?.throwIfAborted();
         lastErr = e;
         if (attempt === 0 && (e?.status === 429 || /429/.test(e?.message || ''))) {
-          await ruWait(1250);
+          await waitForCatalogRequest(ruWait(1250), opts.signal);
           continue;
         }
         if (!e?.status || e.status >= 500 || e.name === 'AbortError') {
@@ -469,64 +458,34 @@ async function _jikanJson(url, ms = 5500, opts = {}) {
     }
     throw lastErr || new Error('Jikan request failed');
   }, opts).finally(() => {
-    _jikanInflight.delete(url);
+    if (!opts.signal) _jikanInflight.delete(url);
   });
-  _jikanInflight.set(url, prom);
+  if (!opts.signal) _jikanInflight.set(url, prom);
   return prom;
 }
 
 // Троттлинг-очередь, кэш и прокси-фоллбэк для MangaDex API (работает без ключей и с обходом блокировок в РФ)
-const _mangadexQueue = [];
-let _mangadexActive = 0;
-let _mangadexLastRunAt = 0;
 const _mangadexRespCache = new Map();
 const _mangadexInflight = new Map();
 let _mangadexDirectBlockedUntil = 0;
-function _drainMangadexQueue() {
-  while (_mangadexActive < 3 && _mangadexQueue.length > 0) {
-    const job = _mangadexQueue.shift();
-    _mangadexActive++;
-    (async () => {
-      try {
-        const now = Date.now();
-        const waitMs = Math.max(0, (_mangadexLastRunAt + 240) - now);
-        _mangadexLastRunAt = now + waitMs;
-        if (waitMs > 0) await ruWait(waitMs);
-        const res = await job.fn();
-        job.resolve(res);
-      } catch (err) {
-        job.reject(err);
-      } finally {
-        _mangadexActive--;
-        _drainMangadexQueue();
-      }
-    })();
-  }
-}
-function _enqueueMangaDex(fn, opts) {
-  return new Promise((resolve, reject) => {
-    const job = { fn, resolve, reject };
-    if (opts.priority === 'high') _mangadexQueue.unshift(job);
-    else _mangadexQueue.push(job);
-    _drainMangadexQueue();
-  });
-}
 async function _mangadexJson(url, ms = 4200, opts = {}) {
   const cached = _mangadexRespCache.get(url);
   if (cached && (Date.now() - cached.t) < 300000) return cached.data;
-  if (_mangadexInflight.has(url)) return _mangadexInflight.get(url);
+  opts.signal?.throwIfAborted();
+  if (!opts.signal && _mangadexInflight.has(url)) return _mangadexInflight.get(url);
   const prom = _enqueueMangaDex(async () => {
     const tryProxy = () => fetchPublicJson('mangadex', url, 3200,
-      data => data?.result === 'ok' && data.data != null);
+      data => data?.result === 'ok' && data.data != null, opts.signal);
     let data = null;
     if (Date.now() >= _mangadexDirectBlockedUntil) {
       try {
-        data = await ruJson(url, ms);
+        data = await ruJson(url, ms, opts.signal);
       } catch (e) {
+        opts.signal?.throwIfAborted();
         if (e?.status === 429) {
-          await ruWait(1000);
+          await waitForCatalogRequest(ruWait(1000), opts.signal);
           try {
-            data = await ruJson(url, ms);
+            data = await ruJson(url, ms, opts.signal);
           } catch (retryErr) {
             data = await tryProxy();
           }
@@ -542,18 +501,20 @@ async function _mangadexJson(url, ms = 4200, opts = {}) {
     if (_mangadexRespCache.size > 120) _mangadexRespCache.delete(_mangadexRespCache.keys().next().value);
     return data;
   }, opts).finally(() => {
-    _mangadexInflight.delete(url);
+    if (!opts.signal) _mangadexInflight.delete(url);
   });
-  _mangadexInflight.set(url, prom);
+  if (!opts.signal) _mangadexInflight.set(url, prom);
   return prom;
 }
 
 let _shikiDirectBlockedUntil = 0;
 async function shiki(path, opts = {}) {
+  // Имя и номер владельца списка не передаются публичным посредникам.
+  const directOnly = opts.directOnly || /\/(users|user_rates)(?:[/?]|$)/i.test(path);
   return _enqueueShiki(async () => {
     opts.signal?.throwIfAborted();
     let lastErr = null;
-    if (Date.now() >= _shikiDirectBlockedUntil) {
+    if (directOnly || Date.now() >= _shikiDirectBlockedUntil) {
       for (let attempt = 0; attempt < 2; attempt++) {
         for (const d of SHD) {
           try {
@@ -568,12 +529,13 @@ async function shiki(path, opts = {}) {
         if (attempt === 0) {
           const is429 = lastErr?.status === 429 || /429/.test(lastErr?.message || '');
           if (!is429) break;
-          await ruWait(1200);
+          await waitForCatalogRequest(ruWait(1200), opts.signal);
         }
       }
     }
     const isDirectClientErr = lastErr?.status >= 400 && lastErr?.status < 500 && lastErr?.status !== 403 && lastErr?.status !== 429;
-    if (isDirectClientErr) throw lastErr;
+    if (directOnly && lastErr?.status !== 404) throw new Error('Нет прямого соединения с Shikimori. Повтори позже или загрузи файл списка.');
+    if (directOnly || isDirectClientErr) throw lastErr;
     // Если прямой доступ к Shikimori заблокирован в РФ без VPN — пробуем через CORS-прокси (с предохранителем от зависания)
     if (lastErr?.status !== 429) {
       const target = 'https://shikimori.one' + path;
@@ -677,7 +639,7 @@ async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs =
       // На холодном старте при 2 доступных зеркалах запускаем резервное через 450 мс, чтобы не ждать двойной таймаут при зависании одного домена
       if (attempt === 0 && endpoints.length >= 2 && !_preferredShikiGqlEp) {
         try {
-          return await new Promise((resolve, reject) => {
+          return await waitForCatalogRequest(new Promise((resolve, reject) => {
             let settled = false;
             let pending = 2;
             let err0 = null;
@@ -718,13 +680,13 @@ async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs =
             };
             runOne(0, 0);
             runOne(1, 450);
-          });
+          }), extSignal);
         } catch (hedgedErr) {
           lastErr = hedgedErr;
           if (extSignal && extSignal.aborted) throw hedgedErr;
           if (hedgedErr?.isQueryError) throw hedgedErr;
           if (hedgedErr?.status === 429 || hedgedErr?.isRateLimit) {
-            await ruWait(1200);
+            await waitForCatalogRequest(ruWait(1200), extSignal);
             continue;
           }
           break;
@@ -750,13 +712,13 @@ async function shikiGraphQL(query, variables = {}, extSignal = null, timeoutMs =
       }
       if (hit429 && attempt === 0) {
         if (extSignal && extSignal.aborted) throw new Error('Aborted');
-        await ruWait(1200);
+        await waitForCatalogRequest(ruWait(1200), extSignal);
         continue;
       }
       break;
     }
     throw lastErr || new Error('Shikimori GraphQL error');
-  }, opts);
+  }, { ...opts, signal: extSignal });
 }
 
 function pickShikiGraphQLPoster(p) {
@@ -848,8 +810,8 @@ async function wdBatch(mals, prop, signal = null) {
   j.results.bindings.forEach(b => { out[b.m.value] = {ru: b.l ? b.l.value : '', wiki: b.a ? decodeURIComponent(b.a.value.split('/wiki/')[1] || '') : ''}; }); return out;
 }
 const ruWikiDesc = async t => (await ruJson('https://ru.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(t), 6000)).extract || '';
-async function ruToEn(q, type = '') {
-  const s = await ruJson('https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*&language=ru&uselang=ru&type=item&limit=10&search=' + encodeURIComponent(q), 5500);
+async function ruToEn(q, type = '', signal = null) {
+  const s = await ruJson('https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*&language=ru&uselang=ru&type=item&limit=10&search=' + encodeURIComponent(q), 5500, signal);
   const hits = Array.isArray(s?.search) ? s.search : [];
   if (!hits.length) return '';
   const isAnime = type === 'ANIME' || type === 'Аниме';
@@ -863,7 +825,7 @@ async function ruToEn(q, type = '') {
     || hits.find(x => /серия|произведение|франшиз|роман|книг|сериал|фильм/i.test(x.description || ''))
     || hits[0];
   if (!c) return '';
-  const e = await ruJson('https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=labels&languages=en&ids=' + c.id, 5500);
+  const e = await ruJson('https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=labels&languages=en&ids=' + c.id, 5500, signal);
   return e.entities?.[c.id]?.labels?.en?.value || '';
 }
 async function ruTitles(kind, mals, signal = null) {
@@ -1480,6 +1442,31 @@ function pfDraw() {
 
 // ---------- ОБРАБОТЧИКИ АВТОРИЗАЦИИ ----------
 $('localModeBtn').onclick = () => startLocalMode('Включён локальный режим');
+
+function updateAuthAvailability() {
+  const offline = !navigator.onLine || window.__FIREBASE_OFFLINE_FALLBACK;
+  $('authUnavailable').hidden = !offline;
+  $('authRetry').hidden = !navigator.onLine;
+  $('authScreen').classList.toggle('auth-unavailable', Boolean(offline));
+  $('authUnavailableText').textContent = navigator.onLine
+    ? 'Служба входа сейчас недоступна. Можно повторить подключение или открыть локальную коллекцию.'
+    : 'Нет сети. Можно открыть локальную коллекцию на этом устройстве.';
+  for (const id of ['loginBtn', 'emailLoginBtn', 'emailRegBtn', 'emailResetBtn']) $(id).disabled = Boolean(offline);
+}
+window.addEventListener('online', updateAuthAvailability);
+window.addEventListener('offline', updateAuthAvailability);
+updateAuthAvailability();
+$('authRetry').onclick = async () => {
+  updateAuthAvailability();
+  if (!navigator.onLine || !window.__FIREBASE_OFFLINE_FALLBACK) return;
+  $('authRetry').disabled = true;
+  try {
+    if (!await window.retryFirebaseBootstrap(true)) {
+      $('authUnavailableText').textContent = 'Подключиться не удалось. Проверь сеть или открой локальную коллекцию.';
+    }
+  }
+  finally { $('authRetry').disabled = false; }
+};
 
 function canUseAccountService() {
   if (navigator.onLine && !window.__FIREBASE_OFFLINE_FALLBACK) return true;

@@ -236,6 +236,7 @@ interface Window {
     appId?: string;
   };
   __FIREBASE_OFFLINE_FALLBACK?: boolean;
+  __appCheckReady?: Promise<unknown>;
   __initFirebaseAppCheck?: (app: any) => Promise<any>;
   _hostCircuitBreaker?: any;
   KirokuEngine?: typeof KirokuEngine;

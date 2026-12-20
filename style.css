@@ -3944,3 +3944,9 @@ body.selmode .card.sel .pc::after { color:var(--on) }
 html[data-theme=white] .tp-rel-card.in-col .meta { color:var(--link)!important }
 .tp-fr-tabs:empty { display:none!important }
 .tp-media-panel .pb .row { overflow-wrap:anywhere }
+
+#authScreen.auth-unavailable > :is(#loginBtn, .auth-divider, .auth-box:not(#authUnavailable)),
+#authUnavailable[hidden], #cgSourceNotice[hidden] { display: none }
+#authUnavailable, .cg-source-notice { font-size: 14px; line-height: 1.45; color: var(--tx) }
+.cg-source-notice { padding: 12px; margin-bottom: 12px; background: var(--inp); border-radius: var(--radius-sm); border: 1px solid var(--bd) }
+#authScreen button:disabled { opacity: .6; cursor: default }

@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261332" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261332" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261332">
-<link rel="stylesheet" href="./mobile.css?v=20261332" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261333" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261333" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261333">
+<link rel="stylesheet" href="./mobile.css?v=20261333" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -116,7 +116,12 @@ body:not(.auth-checking) #bootScreen{display:none}
     <button class="btn btn-s" id="emailResetBtn" type="button" style="font-size:12px;padding:6px 10px;opacity:.85">Забыли пароль? Сбросить на почту</button>
   </div>
 
-  <button class="btn btn-s" id="localModeBtn" type="button" style="width:100%;font-size:13.5px;padding:10px 16px">💻 Открыть локально (без интернета и аккаунта)</button>
+  <div id="authUnavailable" class="auth-box" hidden>
+    <div role="status" id="authUnavailableText"></div>
+    <button class="btn btn-s" id="authRetry" type="button">Повторить подключение</button>
+  </div>
+  <button class="btn btn-s" id="localModeBtn" type="button" style="width:100%;font-size:13.5px;padding:10px 16px">💻 Открыть на этом устройстве</button>
+  <small style="color:var(--mu)">Без аккаунта. Данные останутся в этом браузере. Для повторной загрузки сайта может понадобиться интернет.</small>
 </div>
 
 <div id="appScreen">
@@ -267,6 +272,7 @@ body:not(.auth-checking) #bootScreen{display:none}
       <div id="cgDidYouMeanBar" class="cg-did-you-mean" style="display:none" role="region" aria-label="Похожие запросы"></div>
       <div id="cgCharacterMatchesBar" class="cg-chars-bar" style="display:none" role="region" aria-label="Найденные персонажи"></div>
       <div id="cgCreatorMatchesBar" class="cg-creators-bar" style="display:none"></div>
+      <div id="cgSourceNotice" class="cg-source-notice" role="status" hidden></div>
       <div class="grid" id="cgGrid"></div>
       <div style="text-align:center;margin:24px"><button class="btn btn-s" id="cgMore" type="button" style="display:none">Показать ещё</button></div>
     </div>
@@ -982,7 +988,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261332";
+const APP_VER = "20261333";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
@@ -1039,6 +1045,7 @@ window.__initFirebaseAppCheck = async fbAppInstance => {
       provider: new ProviderCtor(plan.siteKey),
       isTokenAutoRefreshEnabled: plan.isTokenAutoRefreshEnabled
     });
+    window.__getAppCheckToken = force => mod.getToken(window.__FIREBASE_APP_CHECK_INSTANCE__, force);
     return window.__FIREBASE_APP_CHECK_INSTANCE__;
   } catch (err) {
     return null;
@@ -1176,6 +1183,7 @@ const scheduleFirebaseFallbackRecovery = () => {
 
 window.retryFirebaseBootstrap = async function retryFirebaseBootstrap(manual = true) {
   if (!window.__FIREBASE_OFFLINE_FALLBACK) return true;
+  if (localStart && !manual) return false;
   if (!navigator.onLine) {
     if (manual && typeof window.toast === "function") {
       window.toast("Нет подключения к сети — работаем на локальном кэше.", true);
@@ -1204,7 +1212,7 @@ window.retryFirebaseBootstrap = async function retryFirebaseBootstrap(manual = t
       return performSafeFirebaseRecoveryReload(manual);
     } catch (err) {
       if (manual && typeof window.toast === "function") {
-        window.toast("Сервер Firebase по-прежнему недоступен. Данные сохранены локально.", true);
+        window.toast("Служба входа по-прежнему недоступна. Повтори попытку позже.", true);
       }
       return false;
     } finally {
@@ -1264,95 +1272,145 @@ const engineLoadPromise = loadScript("./kiroku_engine.js?v=" + APP_VER).catch(er
   boot.dispatchEvent(new Event("boot-failed"));
   return err;
 });
-
+let localStart = false;
 try {
-  const [fbApp, fbAuth, fbDb] = await Promise.all(
-    FIREBASE_SDK_URLS.map(url => importWithTimeout(url, 7000))
-  );
-  if (!fbApp?.initializeApp || !fbAuth?.getAuth || !fbDb?.getFirestore) {
-    throw new Error("Неполная загрузка модулей Firebase SDK");
-  }
-  window.__FIREBASE_OFFLINE_FALLBACK = false;
-  writeFbRecoveryReloadTimestamps([]);
-  Object.assign(window, fbApp, fbAuth, fbDb);
-} catch (e) {
-  console.warn("Firebase недоступен или медленный VPN (включён быстрый офлайн-фоллбэк):", e);
-  window.__FIREBASE_OFFLINE_FALLBACK = true;
-  const noop = () => Promise.resolve();
-  const offlineErr = () => Promise.reject(Object.assign(new Error("Firebase SDK недоступен (офлайн-режим)"), { code: "unavailable" }));
-  Object.assign(window, {
-    initializeApp: () => ({}),
-    getAuth: () => ({ currentUser: null }),
-    getFirestore: () => ({}),
-    initializeFirestore: () => ({}),
-    persistentLocalCache: () => ({}),
-    persistentMultipleTabManager: () => ({}),
-    persistentSingleTabManager: () => ({}),
-    memoryLocalCache: () => ({}),
-    GoogleAuthProvider: class { setCustomParameters() {} },
-    EmailAuthProvider: { credential: () => ({}) },
-    signInWithPopup: offlineErr, signInWithRedirect: offlineErr, getRedirectResult: () => Promise.resolve(null),
-    linkWithPopup: offlineErr, linkWithCredential: offlineErr, reauthenticateWithPopup: offlineErr, reauthenticateWithCredential: offlineErr,
-    updatePassword: offlineErr, verifyBeforeUpdateEmail: offlineErr, signOut: offlineErr,
-    onAuthStateChanged: (_a, cb) => {
-      let cachedUid = "";
-      try {
-        cachedUid = localStorage.getItem("lastCloudUid") || "";
-        if (cachedUid === localStorage.getItem("pendingFirebaseLogout") || localStorage.getItem("useLocalMode") === "1") cachedUid = "";
-      } catch (err) {}
-      if (cachedUid) {
-        setTimeout(() => cb({ uid: cachedUid, email: localStorage.getItem("lastCloudEmail") || "", displayName: localStorage.getItem("lastCloudName") || "Моя коллекция" }), 0);
-      } else {
-        setTimeout(() => cb(null), 0);
-      }
-      return () => {};
-    },
-    signInWithEmailAndPassword: offlineErr, createUserWithEmailAndPassword: offlineErr,
-    sendPasswordResetEmail: offlineErr, sendEmailVerification: offlineErr, deleteUser: offlineErr,
-    collection: () => ({}), doc: () => ({}), setDoc: offlineErr, deleteDoc: offlineErr,
-    getDoc: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
-    getDocFromCache: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
-    getDocFromServer: offlineErr,
-    getDocs: () => Promise.resolve({ docs: [], metadata: { fromCache: true } }),
-    getDocsFromCache: () => Promise.resolve({ docs: [], metadata: { fromCache: true } }),
-    getDocsFromServer: offlineErr,
-    query: () => ({}), where: () => ({}), orderBy: () => ({}), limit: () => ({}),
-    serverTimestamp: () => Date.now(), deleteField: () => undefined,
-    onSnapshot: () => () => {},
-    disableNetwork: noop, enableNetwork: noop,
-    writeBatch: () => ({ set() {}, delete() {}, commit: offlineErr })
-  });
-}
-
-const loadScriptOrdered = src => new Promise((resolve, reject) => {
-  const s = document.createElement("script");
-  s.src = src;
-  s.async = false;
-  s.onload = resolve;
-  s.onerror = () => {
-    reject(new Error("Не удалось загрузить " + src));
-  };
-  document.body.appendChild(s);
-});
-
-try {
-  const engineResult = await engineLoadPromise;
-  if (engineResult instanceof Error) throw engineResult;
-  await Promise.all([
-    loadScriptOrdered("./app_core.js?v=" + APP_VER),
-    loadScriptOrdered("./app_sync.js?v=" + APP_VER),
-    loadScriptOrdered("./app_cloud.js?v=" + APP_VER),
-    loadScriptOrdered("./app_collection.js?v=" + APP_VER),
-    loadScriptOrdered("./app_modals.js?v=" + APP_VER),
-    loadScriptOrdered("./app_catalog.js?v=" + APP_VER),
-    loadScriptOrdered("./app.js?v=" + APP_VER)
-  ]);
-  if (boot.dataset.failed || typeof window.startApp !== "function") throw new Error("Ошибка запуска Kirokucho");
-  window.startApp();
-  if (window.__FIREBASE_OFFLINE_FALLBACK) startFirebaseFallbackAutoRecovery();
+  localStart = localStorage.getItem('useLocalMode') === '1' && !localStorage.getItem('pendingFirebaseLogout');
 } catch (err) {
-  boot.dispatchEvent(new Event("boot-failed"));
-  console.error(err);
+  boot.dispatchEvent(new Event('boot-failed'));
+  const message = document.getElementById('bootMessage');
+  message.textContent = 'Браузер запретил доступ к данным сайта. Разреши хранение данных для этого сайта в настройках браузера. Не очищай данные сайта.';
+  boot.querySelector('button').textContent = 'Проверить доступ снова';
+  // Только локальный профиль. Данные облачных аккаунтов без авторизации не показываем.
+  const backup = document.createElement('button');
+  backup.className = 'btn btn-s';
+  backup.textContent = 'Скачать локальные записи из браузера';
+  backup.onclick = async () => {
+    let db;
+    try {
+      const records = await new Promise((resolve, reject) => {
+        const open = indexedDB.open('MediaTrackerVaultDB_v1');
+        open.onupgradeneeded = () => open.transaction.abort();
+        open.onerror = open.onblocked = reject;
+        open.onsuccess = () => {
+          db = open.result;
+          if (!db.objectStoreNames.contains('kv')) return reject();
+          const read = db.transaction('kv', 'readonly').objectStore('kv').get('items_local_user');
+          read.onerror = reject;
+          read.onsuccess = () => resolve(read.result);
+        };
+      });
+      if (!Array.isArray(records) || !records.length) throw new Error();
+      await engineLoadPromise;
+      const { version, exportedAt, items } = window.KirokuEngine.buildFullBackupPayload({ items: records });
+      if (!items.length) throw new Error();
+      const link = document.createElement('a');
+      link.download = 'Tracker-local-items.json';
+      link.href = URL.createObjectURL(new Blob([JSON.stringify({ version, exportedAt, items })], {type:'application/json'}));
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch (e) {
+      backup.textContent = 'Локальные записи недоступны. Проверь разрешения';
+    } finally { db?.close(); }
+  };
+  boot.append(backup);
+}
+if (!boot.dataset.failed) await bootstrapTracker();
+
+async function bootstrapTracker() {
+  window.__FIREBASE_OFFLINE_FALLBACK = localStart;
+  if (!localStart) {
+    try {
+      const [fbApp, fbAuth, fbDb] = await Promise.all(
+        FIREBASE_SDK_URLS.map(url => importWithTimeout(url, 7000))
+      );
+      if (!fbApp?.initializeApp || !fbAuth?.getAuth || !fbDb?.getFirestore) {
+        throw new Error("Неполная загрузка модулей Firebase SDK");
+      }
+      window.__FIREBASE_OFFLINE_FALLBACK = false;
+      writeFbRecoveryReloadTimestamps([]);
+      Object.assign(window, fbApp, fbAuth, fbDb);
+    } catch (e) {
+      console.warn("Не удалось загрузить Firebase", e);
+      window.__FIREBASE_OFFLINE_FALLBACK = true;
+    }
+  }
+  if (window.__FIREBASE_OFFLINE_FALLBACK) {
+    const noop = () => Promise.resolve();
+    const offlineErr = () => Promise.reject(Object.assign(new Error("Firebase SDK недоступен (офлайн-режим)"), { code: "unavailable" }));
+    Object.assign(window, {
+      initializeApp: () => ({}),
+      getAuth: () => ({ currentUser: null }),
+      getFirestore: () => ({}),
+      initializeFirestore: () => ({}),
+      persistentLocalCache: () => ({}),
+      persistentMultipleTabManager: () => ({}),
+      persistentSingleTabManager: () => ({}),
+      memoryLocalCache: () => ({}),
+      GoogleAuthProvider: class { setCustomParameters() {} },
+      EmailAuthProvider: { credential: () => ({}) },
+      signInWithPopup: offlineErr, signInWithRedirect: offlineErr, getRedirectResult: () => Promise.resolve(null),
+      linkWithPopup: offlineErr, linkWithCredential: offlineErr, reauthenticateWithPopup: offlineErr, reauthenticateWithCredential: offlineErr,
+      updatePassword: offlineErr, verifyBeforeUpdateEmail: offlineErr, signOut: offlineErr,
+      onAuthStateChanged: (_a, cb) => {
+        let cachedUid = "";
+        try {
+          cachedUid = localStorage.getItem("lastCloudUid") || "";
+          if (cachedUid === localStorage.getItem("pendingFirebaseLogout") || localStorage.getItem("useLocalMode") === "1") cachedUid = "";
+        } catch (err) {}
+        if (cachedUid) {
+          setTimeout(() => cb({ uid: cachedUid, email: localStorage.getItem("lastCloudEmail") || "", displayName: localStorage.getItem("lastCloudName") || "Моя коллекция" }), 0);
+        } else {
+          setTimeout(() => cb(null), 0);
+        }
+        return () => {};
+      },
+      signInWithEmailAndPassword: offlineErr, createUserWithEmailAndPassword: offlineErr,
+      sendPasswordResetEmail: offlineErr, sendEmailVerification: offlineErr, deleteUser: offlineErr,
+      collection: () => ({}), doc: () => ({}), setDoc: offlineErr, deleteDoc: offlineErr,
+      getDoc: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
+      getDocFromCache: () => Promise.resolve({ exists: () => false, metadata: { fromCache: true } }),
+      getDocFromServer: offlineErr,
+      getDocs: () => Promise.resolve({ docs: [], metadata: { fromCache: true } }),
+      getDocsFromCache: () => Promise.resolve({ docs: [], metadata: { fromCache: true } }),
+      getDocsFromServer: offlineErr,
+      query: () => ({}), where: () => ({}), orderBy: () => ({}), limit: () => ({}),
+      serverTimestamp: () => Date.now(), deleteField: () => undefined,
+      onSnapshot: () => () => {},
+      disableNetwork: noop, enableNetwork: noop,
+      writeBatch: () => ({ set() {}, delete() {}, commit: offlineErr })
+    });
+  }
+
+  const loadScriptOrdered = src => new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.async = false;
+    s.onload = resolve;
+    s.onerror = () => {
+      reject(new Error("Не удалось загрузить " + src));
+    };
+    document.body.appendChild(s);
+  });
+
+  try {
+    const engineResult = await engineLoadPromise;
+    if (engineResult instanceof Error) throw engineResult;
+    await Promise.all([
+      loadScriptOrdered("./app_core.js?v=" + APP_VER),
+      loadScriptOrdered("./app_sync.js?v=" + APP_VER),
+      loadScriptOrdered("./app_cloud.js?v=" + APP_VER),
+      loadScriptOrdered("./app_collection.js?v=" + APP_VER),
+      loadScriptOrdered("./app_modals.js?v=" + APP_VER),
+      loadScriptOrdered("./app_catalog.js?v=" + APP_VER),
+      loadScriptOrdered("./app.js?v=" + APP_VER)
+    ]);
+    if (boot.dataset.failed || typeof window.startApp !== "function") throw new Error("Ошибка запуска Kirokucho");
+    window.startApp();
+    if (!localStart && window.__FIREBASE_OFFLINE_FALLBACK) startFirebaseFallbackAutoRecovery();
+  } catch (err) {
+    boot.dispatchEvent(new Event("boot-failed"));
+    console.error(err);
+  }
 }
 </script>
 </body>

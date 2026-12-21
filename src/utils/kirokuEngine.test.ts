@@ -4472,3 +4472,22 @@ test('Ссылка на текущую версию работает на GitHub
   assert.equal(url({hostname:'15jojod4c.github.io',pathname:'/Tracker/'}),'https://github.com/15jojod4c/Tracker');
   assert.equal(url({hostname:'example.github.io',pathname:'/other/'}),'https://github.com/example/other');
 });
+
+test('Тёзки из разных каталогов и произведений сохраняются и удаляются отдельно', () => {
+  const { toggleFavoriteCharacter: toggle, buildBackupProfilePatch } = KirokuEngine;
+  const chars = [
+    { name:'Anna', aniCharId:1 }, { name:'Anna', aniCharId:2 },
+    { name:'Anna', malCharId:1 }, { name:'Anna', shikiCharId:1 },
+    { name:'Anna', tmdbPersonId:1 }, { name:'Anna', sourceTitle:'А' },
+    { name:'Anna', sourceTitle:'Б' }, { name:'Anna' }
+  ];
+  let list: any[] = [];
+  for (const ch of chars) list = toggle(list, ch).list;
+  assert.equal(list.length, chars.length);
+  const restored = buildBackupProfilePatch({}, {favChars:list}, true).favChars;
+  const result = toggle(restored, {name:'Анна', aniCharId:2});
+  assert.equal(result.added, false);
+  assert.equal(result.list.length, chars.length - 1);
+  assert.ok(result.list.some((x:any) => x.aniCharId === 1));
+  assert.ok(!result.list.some((x:any) => x.aniCharId === 2));
+});

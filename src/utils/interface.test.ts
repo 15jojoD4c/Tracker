@@ -826,12 +826,16 @@ test('Восстановление JSON версии 4 и откат из бра
   const old = [{...series, myNote:'Посмотреть', lists:['Советы']}];
   s.items = old;
   s.prof = {name:'Текущий', showMyNotes:true};
-  const items = [{...film, tmdbCollectionId:'123'}, {...film, id:15, title:'Другое название', tmdb:'movie/15', tmdbCollectionId:'123'}];
+  const badgeCharImg = 'data:image/png;base64,' + 'YWJj'.repeat(100);
+  const items = [{...film, badgeCharImg, badgeCharName:'Анна', tmdbCollectionId:'123'}, {...film, id:15, title:'Другое название', tmdb:'movie/15', tmdbCollectionId:'123'}];
   const payload = s.KirokuEngine.buildFullBackupPayload({ items, profile:{name:'Новый', showMyNotes:false} });
   s.onPreview = () => { replace(); check('importRestoreProfile'); };
   await s.previewJsonBackup(payload, '');
   assert.equal(s.items.length, 2);
   assert.equal(s.KirokuEngine.computeFranchiseStats(s.items).totalFranchises, 1);
+  const restored = s.items.find((row: any) => row.title === film.title);
+  assert.equal(restored.badgeCharImg, badgeCharImg);
+  assert.equal(restored.badgeCharName, 'Анна');
   assert.equal(s.prof.name, 'Новый');
   assert.equal(s.prof.showMyNotes, false);
   const oldJson = db.get('weeklyAutoBackups_local_user')[0].json;

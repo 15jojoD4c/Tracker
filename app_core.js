@@ -1146,6 +1146,17 @@ const idbVault = (() => {
     return dbProm;
   };
   return {
+    async localExitKeys() {
+      try {
+        const d = await open();
+        return await new Promise((resolve, reject) => {
+          const tx = d.transaction('kv', 'readonly');
+          const keys = tx.objectStore('kv').getAllKeys(IDBKeyRange.bound('localExit_', 'localExit_\uffff'));
+          tx.oncomplete = () => resolve(keys.result);
+          tx.onabort = () => reject(tx.error);
+        });
+      } catch (e) { return null; }
+    },
     async get(key, withMeta = false) {
       try {
         const d = await open();
@@ -1161,8 +1172,11 @@ const idbVault = (() => {
         });
       } catch (e) { return null; }
     },
-    /** @param {{ count: number, updatedAt: number, paired: boolean } | null} [meta] */
-    async set(key, val, meta = null) {
+    /**
+     * @param {{ count: number, updatedAt: number, paired: boolean } | null} [meta]
+     * @param {((value: any, meta: any) => {items: any, meta: any}) | null} [merge]
+     */
+    async set(key, val, meta = null, merge = null) {
       const session = browserSession;
       try {
         const d = await open();
@@ -1175,8 +1189,20 @@ const idbVault = (() => {
           // Запись и её дата должны либо сохраниться вместе, либо вместе откатиться.
           const store = tx.objectStore('kv');
           try {
-            store.put(val, key);
-            if (meta) store.put(meta, key + '_meta');
+            if (merge) {
+              // Чтение и изменение очереди идут в одной транзакции для всех вкладок.
+              const prior = store.get(key);
+              const version = store.get(key + '_meta');
+              version.onsuccess = () => {
+                if (session !== browserSession || !isCurrentStorageSession()) return tx.abort();
+                const next = merge(prior.result, version.result);
+                store.put(next.items, key);
+                store.put(next.meta, key + '_meta');
+              };
+            } else {
+              store.put(val, key);
+              if (meta) store.put(meta, key + '_meta');
+            }
           } catch (e) {
             try { tx.abort(); } catch (_) {}
             rej(e);

@@ -87,8 +87,57 @@ function hasQueuedLocalWrite() {
   return Boolean(tabCollection?.pending);
 }
 
-// При закрытии страницы быстрый кэш всё равно обновляется синхронно.
-// Если в нём только сокращённая копия, дожидаемся полных данных IndexedDB.
+// Навигация может прервать ожидание блокировки. Сразу ставим в IndexedDB
+// отдельную запись только с правками этой вкладки, не заменяя общий список.
+function stageLocalExit(tab) {
+  // Пустая замена требует отдельного подтверждения в writeLocalCollection.
+  if (!items.length) return;
+  const prior = new Map(tab.rows);
+  const rows = [];
+  for (const it of items) {
+    const id = String(it.id);
+    if (prior.has(id) && KirokuEngine.tabSnapshotMatches(it, prior.get(id))) prior.delete(id);
+    else rows.push(it);
+  }
+  if (!rows.length && !prior.size) return;
+  const key = 'localExit_' + SESSION_WRITER_ID;
+  idbVault.set(key, { epoch: readCacheEpoch(tab.uid), prior: [...prior], rows });
+  tab.exit = { key };
+}
+
+async function restoreLocalExits(session, details) {
+  const uid = 'local_user';
+  const current = () => session === _cloudSessionToken && user?.isLocal && isCurrentStorageSession();
+  return withCollectionLock(uid, async () => {
+    let list = await loadLocalItemsAsync(uid, details);
+    const keys = await idbVault.localExitKeys();
+    if (!keys?.length || !current()) return list;
+    const pending = await Promise.all(keys.map(key => idbVault.get(key)));
+    if (!current()) return list;
+    const consumed = [];
+    for (const [i, change] of pending.entries()) {
+      if (!change || change.epoch !== readCacheEpoch(uid) ||
+          !Array.isArray(change.prior) || !Array.isArray(change.rows)) continue;
+      list = KirokuEngine.mergeTabCollection(new Map(change.prior), change.rows, list);
+      consumed.push(keys[i]);
+    }
+    if (consumed.length) {
+      items = list;
+      if (await writeLocalCollection(false, false, details.updatedAt)) {
+        if (current()) {
+          details.updatedAt = _lastLocalItemsWrite;
+          await idbVault.del(consumed);
+        }
+      } else if (current()) {
+        toast('Восстановлены правки вкладки. Не удалось сохранить список. Скачай копию.', true);
+      }
+    }
+    return list;
+  });
+}
+
+// В локальном режиме даже при выходе сверяем обе копии под блокировкой.
+// При нехватке места метка в localStorage может отставать от IndexedDB.
 function coordinateLocalSave(write, closing) {
   const tab = tabCollection;
   if (!tab || tab.uid !== user?.uid) return write();
@@ -114,7 +163,8 @@ function coordinateLocalSave(write, closing) {
       return Boolean(ok);
     });
   };
-  if (closing) {
+  if (closing && user.isLocal && current()) stageLocalExit(tab);
+  if (closing && !user.isLocal) {
     const meta = readLocalCollectionMeta(uid);
     if (meta?.updatedAt === tab.stamp || (!meta && !tab.stamp)) return persist();
     const stored = loadLocalItems(uid);
@@ -126,7 +176,13 @@ function coordinateLocalSave(write, closing) {
   const save = async () => {
     if (!current()) return false;
     await readOtherTabCollection(tab, current);
-    return persist();
+    const exit = tab.exit;
+    const saved = await persist();
+    if (saved && exit && tab.exit === exit && current()) {
+      tab.exit = null;
+      await idbVault.del(exit.key);
+    }
+    return saved;
   };
   tab.pending++;
   const task = withCollectionLock(uid, save);

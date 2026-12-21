@@ -1496,6 +1496,10 @@ async function previewJsonBackup(raw, fp) {
       poster: x.poster || '',
       posterFallbacks: Array.isArray(x.posterFallbacks) ? x.posterFallbacks.filter(Boolean).slice(0, 6) : [],
       banner: x.banner || '',
+      ...(KirokuEngine.isRasterBase64DataUrl(x.badgeCharImg, 1) ? {
+        badgeCharImg: x.badgeCharImg,
+        badgeCharName: typeof x.badgeCharName === 'string' ? x.badgeCharName : ''
+      } : {}),
       year: x.year || '', endYear: x.endYear || '', endDate: x.endDate || '',
       rating: x.rating || '',
       extRating: x.extRating || '', extSrc: x.extSrc || '', description: x.description || '',
@@ -8466,6 +8470,11 @@ async function purgeUserLocalCaches(uid) {
     if (localStorage.getItem(keyEpoch) !== epoch) cleared = false;
   } catch (e) { cleared = false; }
   try {
+    if (uid === 'local_user') {
+      const exits = await idbVault.localExitKeys();
+      if (exits) plan.idbKeys.push(...exits);
+      else cleared = false;
+    }
     if (!await idbVault.del(plan.idbKeys)) cleared = false;
     const checks = await Promise.all(plan.idbKeys.map(key => idbVault.get(key)));
     return cleared && checks.every(x => x === undefined) &&
@@ -10569,7 +10578,7 @@ function flushOnPageExit(reason = 'hidden') {
   if (plan.markProfDirty && user && !user.isLocal) {
     try { localStorage.setItem('profDirty_' + user.uid, '1'); } catch (e) {}
   }
-  // 1. Всегда сначала синхронно сохраняем локальные коллекции и профиль (переживает мгновенное закрытие вкладки на ПК и мобильном!)
+  // 1. Запускаем локальное сохранение до отправки в облако.
   if (plan.flushLocalItems && typeof flushLocalItemsNow === 'function') {
     flushLocalItemsNow(false, true);
   }

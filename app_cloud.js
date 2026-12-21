@@ -124,12 +124,13 @@ function forgetRecentDeletes(ids, uid) {
   }
 }
 
-function setPendingDeletes(ids, forUid) {
+function setPendingDeletes(ids, forUid, changed = []) {
   const key = getPendingDeletesKey(forUid);
   if (deletionQueue?.key !== key) getPendingDeletes(forUid);
   const clean = [...new Set((ids || []).filter(Boolean).map(String))];
   const queue = deletionQueue;
-  const revision = Math.max(Date.now(), queue.revision + 1);
+  const baseRevision = queue.revision;
+  const revision = Math.max(Date.now(), baseRevision + 1);
   const cleanup = clean.filter(id => queue.cleanup.has(id));
   queue.cleanup = new Set(cleanup);
   const meta = { count: clean.length, updatedAt: revision, paired: true, cleanup };
@@ -143,8 +144,41 @@ function setPendingDeletes(ids, forUid) {
     queue.lastLocal = { ids: clean, revision, cleanup: new Set(cleanup) };
     saved = true;
   } catch (e) {}
-  idbVault.set(key, clean, meta).then(ok => {
-    if (ok === false && !saved && queue === deletionQueue && queue.revision === revision) {
+  // Применяем только явные операции этой вкладки. Простое объединение списков
+  // вернуло бы уже подтверждённые удаления или отменённые пользователем записи.
+  const touched = new Set(changed.map(String));
+  let committed = {items: clean, meta};
+  const merge = (stored, storedMeta) => {
+    const stamp = Number(storedMeta?.updatedAt || 0);
+    if (!Array.isArray(stored) || stamp < baseRevision || (!touched.size && stamp === baseRevision)) return committed;
+    const desired = new Set(clean);
+    const marked = new Set(cleanup);
+    const ids = new Set(stored);
+    const cleanupIds = new Set(storedMeta?.cleanup || []);
+    for (const id of touched) {
+      if (desired.has(id)) ids.add(id);
+      else ids.delete(id);
+      if (marked.has(id)) cleanupIds.add(id);
+      else cleanupIds.delete(id);
+    }
+    const items = [...ids];
+    // Когда место в localStorage освободилось, там может оказаться старый
+    // список с новой меткой. Итог сверки должен иметь более свежую версию.
+    const differs = ids.size !== desired.size ||
+      items.some(id => !desired.has(id) || marked.has(id) !== cleanupIds.has(id));
+    committed = { items, meta: { paired: true, count: items.length,
+      updatedAt: Math.max(revision + Number(differs), stamp + 1),
+      cleanup: items.filter(id => cleanupIds.has(id)) } };
+    return committed;
+  };
+  idbVault.set(key, clean, meta, merge).then(ok => {
+    if (queue !== deletionQueue || queue.revision !== revision) return;
+    if (ok) {
+      queue.ids = committed.items;
+      queue.revision = committed.meta.updatedAt;
+      queue.cleanup = new Set(committed.meta.cleanup);
+    }
+    if (ok === false && !saved) {
       toast('Не удалось сохранить очередь удалений. До закрытия вкладки сверь коллекцию с облаком или скачай копию.', true);
     }
   });
@@ -159,7 +193,7 @@ function addPendingDeletes(docIds, forUid, forCleanup = false) {
     else deletionQueue.cleanup.delete(String(id));
   }
   if (forCleanup) forgetRecentDeletes(docIds, forUid);
-  setPendingDeletes([...previous, ...docIds], forUid);
+  setPendingDeletes([...previous, ...docIds], forUid, docIds);
 }
 
 function removePendingDeletes(docIds, forUid) {
@@ -168,7 +202,7 @@ function removePendingDeletes(docIds, forUid) {
   const pending = getPendingDeletes(forUid);
   forgetRecentDeletes(rm, forUid);
   const next = pending.filter(id => !rm.has(id));
-  if (next.length !== pending.length) setPendingDeletes(next, forUid);
+  if (next.length !== pending.length) setPendingDeletes(next, forUid, docIds);
 }
 
 async function hydratePendingDeletesFromIdb(forUid) {
@@ -848,8 +882,12 @@ async function uploadDataUrlToFirebaseStorage(uid, dataUrl, opts = {}) {
 
   const fp = KirokuEngine.computeMediaFingerprintHex(dataUrl);
   const objectPath = KirokuEngine.buildFirebaseStorageMediaPath({ uid, kind: opts.kind || 'poster', itemId: opts.itemId ?? '', ext: parsed.ext, fingerprint: fp });
-  const cacheKey = objectPath;
-  if (_storageUrlByPath.has(cacheKey)) return { ok: true, url: _storageUrlByPath.get(cacheKey), cached: true };
+  // Обложку и аватар могло удалить другое устройство. При повторном выборе
+  // файла получаем свежую ссылку до замены прежнего изображения в профиле.
+  const cacheable = opts.kind !== 'profile_cover' && opts.kind !== 'profile_avatar';
+  if (cacheable && _storageUrlByPath.has(objectPath)) {
+    return { ok: true, url: _storageUrlByPath.get(objectPath), cached: true };
+  }
   if (!objectPath) return { ok: false, url: '', reason: 'bad-path', transient: false };
 
   let bytes;
@@ -877,7 +915,7 @@ async function uploadDataUrlToFirebaseStorage(uid, dataUrl, opts = {}) {
     _storageUploadBlockedUntil = 0;
     _storageUploadBlockedReason = '';
     if (_storageUrlByPath.size > 400) _storageUrlByPath.clear();
-    _storageUrlByPath.set(cacheKey, finalUrl);
+    if (cacheable) _storageUrlByPath.set(objectPath, finalUrl);
     return { ok: true, url: finalUrl, path: meta?.name || objectPath };
   } catch (err) {
     return { ok: false, url: '', reason: 'network', transient: true };
@@ -1725,12 +1763,18 @@ function cancelLegacySaveTimers() {
 }
 
 /** @returns {Promise<boolean | void>} */
-const cloudSave = it => {
+const cloudSave = (it, { flushLocal = false } = {}) => {
   if (!it || isAccountDeletionInProgress()) return Promise.resolve();
   it.updatedAt = Date.now();
   fix(it);
   if (!user || user.isLocal) {
     invalidateDirtyItemsCache();
+    if (flushLocal && user?.isLocal) {
+      return Promise.resolve(flushLocalItemsNow()).then(saved => {
+        setSync();
+        return saved;
+      });
+    }
     saveLocalItems();
     setSync();
     return Promise.resolve();
@@ -1863,7 +1907,7 @@ async function startLocalMode(msg) {
   showSessionScreen(true);
   $('hdrAvatar').src = user.photoURL || FALL; $('profName').textContent = user.displayName; $('avatar').src = user.photoURL || FALL;
   const localRead = {};
-  const local = await loadLocalItemsAsync('local_user', localRead);
+  const local = await restoreLocalExits(session, localRead);
   if (session !== _cloudSessionToken) return;
   if (window.isCurrentStorageSession?.() === false) return window.expireClearedSession?.();
   startTabCollection('local_user', local, localRead);
@@ -1902,6 +1946,9 @@ async function deleteLocalCollectionAfterConfirmation(before, current) {
     try {
       // Не позволяем уже открытой локальной вкладке записать старую коллекцию обратно.
       localStorage.setItem('cacheEpoch_local_user', Date.now() + '_' + Math.random());
+      const exits = await idbVault.localExitKeys();
+      if (!exits) throw new Error('Не удалось проверить отложенные изменения.');
+      keys.push(...exits);
       if (!await idbVault.del(keys)) throw new Error();
       keys.forEach(key => localStorage.removeItem(key));
       const copies = await Promise.all(keys.map(key => idbVault.get(key)));

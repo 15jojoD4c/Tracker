@@ -8771,9 +8771,22 @@
     return idB - idA;
   }
 
+  const characterIds = ['aniCharId', 'shikiCharId', 'malCharId', 'tmdbPersonId'];
+
   function getFavCharacterKey(ch) {
     if (!ch || typeof ch !== 'object') return '';
-    return String(ch.enName || ch.name || '').trim().toLowerCase();
+    for (const field of characterIds) {
+      const id = Number(ch[field]);
+      if (Number.isSafeInteger(id) && id > 0) return field + ':' + id;
+    }
+    // Для старых записей без номера персонажа учитываем произведение.
+    const name = String(ch.enName || ch.name || '').trim().toLowerCase();
+    if (!name) return '';
+    const source = ['sourceAniId', 'sourceShikiId', 'sourceMal', 'sourceTmdb', 'sourceMdId', 'sourceId']
+      .find(field => ch[field] && String(ch[field]).trim() !== '0');
+    const work = source ? [source, String(ch[source]).trim()] :
+      [String(ch.sourceTitleEn || ch.sourceTitle || '').trim().toLowerCase(), String(ch.sourceYear || '')];
+    return JSON.stringify([name, ...work]);
   }
 
   function normalizeFavCharacterEntry(ch) {
@@ -8790,6 +8803,10 @@
       vaImg: String(ch.vaImg || '').trim(),
       role: String(ch.role || 'MAIN').trim().toUpperCase() === 'SUPPORTING' ? 'SUPPORTING' : 'MAIN'
     };
+    for (const field of characterIds) {
+      const id = Number(ch[field]);
+      if (Number.isSafeInteger(id) && id > 0) entry[field] = id;
+    }
     if (ch.isLiveActor) entry.isLiveActor = true;
     const srcTitle = String(ch.sourceTitle || '').trim();
     if (srcTitle) entry.sourceTitle = srcTitle;

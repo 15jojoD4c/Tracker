@@ -5297,9 +5297,11 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
     const applied = Object.fromEntries(changed.map(key => [key, existing[key]]));
     existing.lastActionAt = Date.now();
     existing.updatedAt = existing.lastActionAt;
-    cloudSave(existing);
+    const saving = cloudSave(existing, { flushLocal: true });
     profCloud(true);
     refresh({ itemId: existing.id });
+    if (user.isLocal && await saving === false) return;
+    if (session !== _cloudSessionToken) return;
     const stLbl = getStatusLabelForCategory(existing.status, existing.category);
     toast(
       isFavPick
@@ -5386,7 +5388,12 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
     if (has(r)) { cgMarks(); return findInCollectionWithIndex(r, getCatalogLookupIndex()); }
     it.lastActionAt = Date.now();
     it.updatedAt = it.lastActionAt;
-    items.push(it); refresh(); cloudSave(it); profCloud(true);
+    items.push(it);
+    refresh();
+    const saving = cloudSave(it, { flushLocal: true });
+    profCloud(true);
+    if (user.isLocal && await saving === false) return;
+    if (session !== _cloudSessionToken) return;
     const addedStLbl = getStatusLabelForCategory(it.status, it.category);
     toast(`Добавлено (${isFavPick ? '❤ Любимое · ' + addedStLbl : addedStLbl}): ${it.title}`, false, {label: 'Отменить', fn: () => {
       if (session !== _cloudSessionToken || !items.includes(it)) return;

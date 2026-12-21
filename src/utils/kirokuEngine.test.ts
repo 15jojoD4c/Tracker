@@ -4491,3 +4491,28 @@ test('Тёзки из разных каталогов и произведени�
   assert.ok(result.list.some((x:any) => x.aniCharId === 1));
   assert.ok(!result.list.some((x:any) => x.aniCharId === 2));
 });
+
+test('Смешанный импорт сохраняет совместимые привязки и не меняет исходные строки', () => {
+  const rows = [
+    {category:'Сериал', tmdb:'tv/123', seasons:2, seasonsMeta:[{season:1}], imdbId:'tt123', rating:9},
+    {category:'Аниме', aniId:15, mal:125, shikiId:125, watchedEps:5},
+    {category:'Манга', subKind:'Манхва', mal:125, mdId:'book', volsCleared:true},
+    {category:'Фильм', tmdb:'movie/5', tmdbCollectionId:'10', myNote:'Пример'}
+  ];
+  const original = structuredClone(rows);
+  const books = KirokuEngine.planImportCategory(rows, 'Манга');
+  assert.equal(books.conflicts, 3);
+  assert.deepEqual(books.rows[2], original[2]);
+  assert.ok(!books.rows[0].tmdb && !books.rows[0].seasonsMeta && !books.rows[0].imdbId);
+  assert.equal(books.rows[0].rating, 9);
+  assert.equal(books.rows[1].watchedEps, 5);
+  assert.ok(!books.rows[1].mal && !books.rows[1].aniId && !books.rows[1].shikiId);
+  assert.ok(!books.rows[3].tmdbCollectionId && books.rows[3].needsReview);
+  assert.equal(books.rows[3].myNote, 'Пример');
+  const anime = KirokuEngine.planImportCategory(rows, 'Аниме');
+  assert.equal(anime.conflicts, 1);
+  assert.equal(anime.rows[0].tmdb, 'tv/123');
+  assert.equal(anime.rows[3].tmdb, 'movie/5');
+  assert.ok(!anime.rows[2].mdId && !anime.rows[2].mal && anime.rows[2].volsCleared);
+  assert.deepEqual(KirokuEngine.planImportCategory(rows, '').rows, original);
+});

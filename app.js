@@ -1019,11 +1019,10 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
   let restoreProfile = false;
   let effectiveReplaceAll = Boolean(replaceAll);
   const choices = new Map(), preferences = new Map();
+  let categoryPlan = KirokuEngine.planImportCategory(valid, overrideCategory);
   const runDiffForMode = isReplace => KirokuEngine.computeImportDiffSummary({
     choices, preferences,
-    rawCandidates: overrideCategory ? valid.map(x => ({
-      ...x, category: overrideCategory, subKind: overrideCategory === 'Манга' ? (x.subKind || 'Манга') : ''
-    })) : valid,
+    rawCandidates: categoryPlan.rows,
     currentItems: items,
     replaceAll: isReplace,
     preserveEntries: isBackup,
@@ -1055,7 +1054,16 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       ['Манга', 'Все записи → Манга'],
       ['Ранобэ', 'Все записи → Ранобэ']
     ].forEach(([val, txt]) => catSel.add(new Option(txt, val)));
+    const detachRow = el('label', 'data-auto-backup-opt');
+    const detachCheck = el('input');
+    detachCheck.type = 'checkbox';
+    detachCheck.id = 'importDetachCatalog';
+    const detachText = el('span');
+    detachRow.append(detachCheck, detachText);
+    detachCheck.onchange = () => paintImportPreviewState();
     const resetDecisions = () => {
+      categoryPlan = KirokuEngine.planImportCategory(valid, overrideCategory);
+      detachCheck.checked = false;
       choices.clear();
       preferences.clear();
       updateCheck.checked = updateMatches = false;
@@ -1150,7 +1158,13 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       $('dlgTitle').textContent = effectiveReplaceAll ? '⚠ Замена коллекции' : 'Импорт · ' + sourceName;
       $('dlgText').textContent = lines.filter(Boolean).join('\n');
       const okBtn = $('dlgOk');
-      okBtn.disabled = massBlocked || unsafe || noChanges;
+      const conflicts = categoryPlan.conflicts;
+      detachRow.style.display = conflicts ? 'flex' : 'none';
+      detachText.textContent = conflicts
+        ? 'Импортировать без несовместимых привязок к каталогу (записей — ' + conflicts +
+          '). Данные этих привязок, включая сведения о сезонах, не перенесутся. Чтобы их сохранить, выбери «Как в источнике».'
+        : '';
+      okBtn.disabled = massBlocked || unsafe || noChanges || Boolean(conflicts && !detachCheck.checked);
       okBtn.title = massBlocked ? massStatus.shortReason : '';
       okBtn.textContent = effectiveReplaceAll
         ? (okBtn.disabled ? 'Замена недоступна' : `Заменить ${items.length} на ${diff.toAdd.length}`)
@@ -1276,7 +1290,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
 
     body.append(massReplaceBlockSlot, snapshotSlot, updateRow);
     if (profBackup) body.append(profileRow);
-    if (!profileOnly) body.append(catRow, options, listWrap);
+    if (!profileOnly) body.append(catRow, detachRow, options, listWrap);
     paintImportPreviewState();
     onNetChangeHandler = () => paintImportPreviewState();
     window.addEventListener('online', onNetChangeHandler);
@@ -4175,7 +4189,7 @@ function renderReviewItemsTab() {
     const hit = await selectedFor(action, 'Изменить');
     const nowMs = Date.now();
     for (const it of hit) {
-      KirokuEngine.applyCollectionStatus(it, status, { dateUnknown: !today, repeatsEdited: true });
+      KirokuEngine.applyCollectionStatus(it, status, { nowMs, dateUnknown: !today });
       if (today) it.completedAt = nowMs;
     }
     await approve(hit, `Статус «${status}» установлен. Записей — ${hit.length}.`);

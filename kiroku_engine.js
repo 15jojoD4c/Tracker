@@ -11218,6 +11218,44 @@
     };
   }
 
+  // Подготовка идёт до поиска дублей. Исходные строки остаются доступными
+  // при возврате к «Как в источнике», включая все номера каталогов.
+  function planImportCategory(rows, category) {
+    if (!category) return { rows, conflicts: 0 };
+    const reading = cat => cat === 'Манга' || cat === 'Ранобэ';
+    let conflicts = 0;
+    const planned = rows.map(row => {
+      if (row.category === category) return row;
+      const item = { ...row, category, subKind: category === 'Манга' ? 'Манга' : '' };
+      const toBooks = reading(category);
+      const changeMedium = reading(row.category) !== toBooks;
+      const tmdb = String(row.tmdb || '');
+      const screenConflict = category !== 'Аниме' && (
+        (tmdb.startsWith('tv/') && category !== 'Сериал') ||
+        (tmdb.startsWith('movie/') && category !== 'Фильм') ||
+        (toBooks && (tmdb || row.imdbId || row.tmdbCollectionId))
+      );
+      // MAL и Shikimori используют отдельные номера для аниме и манги.
+      const animeConflict = changeMedium && (row.mal || row.shikiId || row.aniId || row.kitsuId);
+      const mangaConflict = row.mdId && !toBooks;
+      if (changeMedium || screenConflict) item.format = '';
+      if (!screenConflict && !animeConflict && !mangaConflict) return item;
+      if (screenConflict) {
+        for (const key of ['tmdb', 'imdbId', 'tmdbCollectionId', 'tmdbGenreIds', 'isTmdbAnime',
+          'isAnimatedSeries', 'seasons', 'seasonsMeta', 'trailerId']) delete item[key];
+      }
+      if (animeConflict) {
+        for (const key of ['mal', 'shikiId', 'aniId', 'kitsuId']) delete item[key];
+      }
+      if (mangaConflict) delete item.mdId;
+      if (!hasExternalCatalogIdPure(item) && !item.kitsuId) item.isManual = true;
+      item.needsReview = true;
+      conflicts++;
+      return item;
+    });
+    return { rows: planned, conflicts };
+  }
+
   /**
    * B8: Чистый расчёт разницы импорта (добавление vs полная замена)
    * @param {{
@@ -12970,6 +13008,7 @@
     selectDuplicateCandidates,
     duplicatePersonalConflicts,
     mergeDuplicatePersonalFields,
+    planImportCategory,
     computeImportDiffSummary,
     matchesCollectionProgressFilter,
     collectReplacedItemDeleteIds,

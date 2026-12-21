@@ -1122,7 +1122,8 @@ test('Черновик и открытый тайтл не переходят в
     getUidStorageKey: (name: string) => name + '_' + s.user.uid,
     KirokuEngine: { serializeTitlePageSnapshot: JSON.stringify, parseTitlePageSnapshot: JSON.parse },
     _addModalSessionState: {}, _cloudSessionToken: 1,
-    DF: ['inputTitle'], $: (id: string) => id === 'inputTitle' ? input : { value: '' },
+    criteriaActiveInForm: false, num: Number,
+    DF: ['inputTitle'], $: (id: string) => id === 'inputTitle' ? input : { value: '', style: {} },
     posterValue: '', syncExtSrcSelectFromValue() {}, afHint() {}, starPaint() {}, catFields() {}, pvDraw() {}, toast() {}
   });
   const core = read('app_core.js'), ui = read('app.js'), modals = read('app_modals.js');
@@ -1837,4 +1838,120 @@ test('Неизвестный прежний статус избранного н
     assert.equal(item.needsReview,true);
     assert.equal(item.watchedEps,3);
   }
+});
+
+test('Смена категории при импорте требует подтверждения разрыва связи и обратима', async () => {
+  const {s, get, check, select, control} = await importHarness();
+  const original = {...series, format:'TV', myNote:'Моя запись', rating:'7', lists:['Советы']};
+  const source = {version:4, items:[original]};
+  s.onPreview = () => {
+    select('importCategory', 'Манга');
+    assert.equal(get('dlgOk').disabled, true);
+  };
+  await s.previewJsonBackup(source, '');
+  assert.equal(s.items.length, 0);
+  s.onPreview = () => {
+    select('importCategory', 'Манга');
+    check('importDetachCatalog');
+    assert.equal(get('dlgOk').disabled, false);
+    select('importCategory', '');
+    assert.equal(control('importDetachCatalog').checked, false);
+    assert.equal(get('dlgOk').disabled, false);
+  };
+  await s.previewJsonBackup(source, '');
+  assert.equal(s.items[0].tmdb, 'tv/11');
+  assert.equal(s.items[0].category, 'Сериал');
+  s.onPreview = () => {
+    select('importCategory', 'Манга');
+    check('importDetachCatalog');
+  };
+  await s.previewJsonBackup(source, '');
+  assert.equal(s.items.length, 2);
+  assert.equal(s.items[0].tmdb, 'tv/11');
+  const added = vm.runInContext('fix', s)({...s.items[1]});
+  assert.equal(added.category, 'Манга');
+  assert.equal(added.subKind, 'Манга');
+  assert.ok(!added.tmdb && !added.format);
+  assert.equal(added.myNote, original.myNote);
+  assert.equal(added.rating, '7');
+  assert.equal(added.watchedEps, 1);
+  assert.deepEqual([...added.lists], original.lists);
+  assert.equal(original.tmdb, 'tv/11');
+});
+
+test('Черновик возвращает четыре оценки, их подписи и обычный режим после отключения', async () => {
+  const {s, get, data} = await editorHarness();
+  s.openAdd(null);
+  get('inputTitle').value = 'История';
+  s.criteriaActiveInForm = true;
+  const ids = ['critStory','critArt','critChars','critMusic'];
+  const values = [4,6,8,10];
+  ids.forEach((id,i) => { get(id).value = String(values[i]); });
+  get('inputRating').value = '7';
+  s.draftSave();
+  s.openAdd(null);
+  s.draftRestore();
+  assert.ok(s.criteriaActiveInForm);
+  assert.equal(get('criteriaSlidersGrid').style.display, 'grid');
+  assert.deepEqual(ids.map(id => +get(id).value), values);
+  assert.deepEqual(ids.map(id => +get(id + 'Val').textContent), values);
+  assert.equal(+get('inputRating').value, 7);
+  s.criteriaActiveInForm = false;
+  s.draftSave();
+  s.openAdd(null);
+  s.draftRestore();
+  assert.equal(s.criteriaActiveInForm, false);
+  assert.equal(+get('inputRating').value, 7);
+  data.set('draft_local_user', JSON.stringify({inputTitle:'Старый', inputRating:'5', criteria:{story:20}}));
+  s.openAdd(null);
+  s.draftRestore();
+  assert.equal(s.criteriaActiveInForm, false);
+  assert.equal(+get('inputRating').value, 5);
+});
+
+test('«Разобрать» учитывает повтор один раз и соблюдает выбор даты при массовом завершении', async () => {
+  for (const action of ['finishToday','Просмотрено/Прочитано']) {
+    const {s, get, load} = await importHarness();
+    const repeat = {...series, status:'Пересматриваю', needsReview:true, eps:12, watchedEps:11,
+      dur:40, rewatchCount:0, completedAt:1e12};
+    const book = {id:34, title:'Манга', category:'Манга', needsReview:true, status:'Пересматриваю',
+      eps:10, watchedEps:9, rewatchCount:1, completedAt:0};
+    const done = {...film, needsReview:true, status:'Просмотрено/Прочитано', rewatchCount:2};
+    Object.assign(s, {
+      items:[repeat, book, done], reviewSelSet:new Set(), safePosterUrl:() => '', catLabel:() => '',
+      batchSaveItems:async () => ({localSaved:true, synced:true}), uiConfirm:async () => true
+    });
+    load('app.js', 'function renderReviewItemsTab(', 'function renderStatusAndCategoryBanner(');
+    const stats = () => s.KirokuEngine.computeMediaStats([repeat,book]);
+    assert.equal(stats().watchedMinutes, 920);
+    s.renderReviewItemsTab();
+    const [all,,status] = get('reviewItemsBox').children[1].children;
+    all.onclick();
+    status.value = action;
+    const before = Date.now();
+    await status.onchange();
+    assert.equal(repeat.rewatchCount, 1);
+    assert.equal(book.rewatchCount, 2);
+    assert.equal(done.rewatchCount, 2);
+    assert.equal(stats().watchedMinutes, 960);
+    assert.equal(stats().chapters, 30);
+    if (action === 'finishToday') {
+      assert.ok(repeat.completedAt >= before);
+      assert.equal(book.completedAt, repeat.completedAt);
+    } else {
+      assert.equal(repeat.completedAt, 1e12);
+      assert.equal(book.completedAt, 0);
+    }
+  }
+});
+
+test('Введённый вручную счётчик повторов при завершении не увеличивается ещё раз', async () => {
+  const {s, get} = await editorHarness();
+  s.items = [{...series, status:'Пересматриваю', rewatchCount:1}];
+  s.openAdd(s.items[0]);
+  get('inputStatus').value = 'Просмотрено/Прочитано';
+  get('inputRewatchCount').value = '4';
+  await get('saveItemBtn').onclick();
+  assert.equal(s.items[0].rewatchCount, 4);
+  assert.equal(s.items[0].watchedEps, series.eps);
 });

@@ -2429,9 +2429,8 @@ let criteriaActiveInForm = false;
       item.append(top, rng); cGrid.append(item);
     });
     toggleBtn.onclick = () => {
-      criteriaActiveInForm = !criteriaActiveInForm;
-      cGrid.style.display = criteriaActiveInForm ? 'grid' : 'none';
-      toggleBtn.textContent = criteriaActiveInForm ? '✕ Убрать оценку по 4 критериям (оставить обычную)' : '🎛 Оценить по 4 критериям (Сюжет, Рисовка, Персонажи, Музыка)';
+      setCriteriaMode(!criteriaActiveInForm);
+      draftSave();
     };
     cBox.append(toggleBtn, cGrid); criteriaMount.append(cBox);
   }
@@ -2631,12 +2630,7 @@ function readAddFormFields() {
     watchedEps: +$('inputWatchedEps').value || 0,
     vols: +$('inputVols').value || 0,
     dur: +$('inputDur').value || 0,
-    criteria: criteriaActiveInForm ? {
-      story: num($('critStory').value),
-      art: num($('critArt').value),
-      chars: num($('critChars').value),
-      music: num($('critMusic').value)
-    } : null
+    criteria: readFormCriteria()
   };
   return { fields };
 }
@@ -2688,18 +2682,7 @@ function openAdd(item) {
   }
   setAddFormManualMode();
 
-  const c = i.criteria || null;
-  criteriaActiveInForm = !!c;
-  if ($('criteriaSlidersGrid')) {
-    $('criteriaSlidersGrid').style.display = criteriaActiveInForm ? 'grid' : 'none';
-    if ($('criteriaToggleBtn')) $('criteriaToggleBtn').textContent = criteriaActiveInForm ? '✕ Убрать оценку по 4 критериям (оставить обычную)' : '🎛 Оценить по 4 критериям (Сюжет, Рисовка, Персонажи, Музыка)';
-    [['critStory', 'story'], ['critArt', 'art'], ['critChars', 'chars'], ['critMusic', 'music']].forEach(([id, k]) => {
-      const v = (c && c[k]) || (num(i.rating) ? Math.round(num(i.rating)) : 8);
-      if ($(id)) $(id).value = v;
-      if ($(id + 'Val')) $(id + 'Val').textContent = v;
-    });
-  }
-
+  fillFormCriteria(i.criteria, i.rating);
   setPoster(i.poster);
   afHint();
   starPaint();
@@ -2714,9 +2697,35 @@ function draftClear() {
   if (!user || !isCurrentStorageSession()) return;
   try { localStorage.removeItem(getUidStorageKey('draft')); } catch (e) {}
 }
+const criteriaFields = [['critStory', 'story'], ['critArt', 'art'], ['critChars', 'chars'], ['critMusic', 'music']];
+
+function setCriteriaMode(enabled) {
+  criteriaActiveInForm = enabled;
+  if ($('criteriaSlidersGrid')) $('criteriaSlidersGrid').style.display = enabled ? 'grid' : 'none';
+  if ($('criteriaToggleBtn')) $('criteriaToggleBtn').textContent = enabled
+    ? '✕ Убрать оценку по 4 критериям (оставить обычную)'
+    : '🎛 Оценить по 4 критериям (Сюжет, Рисовка, Персонажи, Музыка)';
+}
+
+function readFormCriteria() {
+  return criteriaActiveInForm
+    ? Object.fromEntries(criteriaFields.map(([id, key]) => [key, num($(id).value)]))
+    : null;
+}
+
+function fillFormCriteria(criteria, rating) {
+  setCriteriaMode(Boolean(criteria));
+  for (const [id, key] of criteriaFields) {
+    const value = criteria?.[key] || Math.round(num(rating)) || 8;
+    if ($(id)) $(id).value = value;
+    if ($(id + 'Val')) $(id + 'Val').textContent = value;
+  }
+}
+
 function draftSave() {
   if (!user || !loaded || !isCurrentStorageSession() || $('editId').value) return;
-  const d = { inputFavHeart: $('inputFavHeart').checked, inputOngoing: $('inputOngoing').checked };
+  const d = { inputFavHeart: $('inputFavHeart').checked, inputOngoing: $('inputOngoing').checked,
+    criteria: readFormCriteria() };
   for (const k of DF) {
     const v = $(k)?.value;
     if (!v) continue;
@@ -2754,12 +2763,18 @@ function draftRestore() {
   DF.forEach(k => { if (d[k] != null && $(k)) $(k).value = d[k]; });
   $('inputFavHeart').checked = d.inputFavHeart === true;
   $('inputOngoing').checked = d.inputOngoing === true;
+  const validCriteria = d.criteria && criteriaFields.every(([, key]) => {
+    const value = d.criteria[key];
+    return Number.isInteger(value) && value >= 1 && value <= 10;
+  });
+  fillFormCriteria(validCriteria ? d.criteria : null, d.inputRating);
   syncExtSrcSelectFromValue($('inputExtSrc')?.value || '');
   const link = d._posterValue || d.inputPoster;
   if (typeof link === 'string' && !/^\s*(?:data|blob):/i.test(link)) setPoster(link);
   else if (link) d._posterSkipped = true;
   afHint(); starPaint(); catFields(); pvDraw();
   let message = 'Черновик восстановлен.';
+  if (d.criteria && !validCriteria) message += ' Проверь оценку. Не удалось прочитать все четыре критерия.';
   if (d._posterSkipped) message += ' Выберите постер заново.';
   if (d._longFieldsSkipped) message += ' Поля от 3000 символов не сохранились.';
   const form = _addModalSessionState, session = _cloudSessionToken;

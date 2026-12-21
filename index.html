@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261334" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261334" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261334">
-<link rel="stylesheet" href="./mobile.css?v=20261334" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261335" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261335" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261335">
+<link rel="stylesheet" href="./mobile.css?v=20261335" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -920,15 +920,21 @@ body:not(.auth-checking) #bootScreen{display:none}
   </div>
   <div class="about-card">
     <div class="about-card-title">Исходный код на GitHub</div>
-    <p class="about-card-sub">Исходники сайта открыты — можно посмотреть файлы проекта, скачать себе локальную копию или предложить доработки:</p>
+    <p class="about-card-sub">Здесь можно посмотреть код Tracker, скачать копию или предложить улучшение.</p>
     <div class="about-row">
       <div class="about-row-info">
-        <span class="about-row-lbl">Репозиторий</span>
-        <a class="about-link" id="aboutGithubLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">github.com/Ueste/Kirokucho ↗</a>
+        <span class="about-row-lbl">Текущая версия Tracker</span>
+        <a class="about-link" id="aboutGithubLink" href="https://github.com/15jojoD4c/Tracker" target="_blank" rel="noopener noreferrer">github.com/15jojoD4c/Tracker ↗</a>
       </div>
       <div class="about-row-btns">
-        <a class="btn" id="aboutGithubOpenBtn" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer" style="text-decoration:none;padding:7px 12px;font-size:12.5px">Открыть</a>
+        <a class="btn" id="aboutGithubOpenBtn" href="https://github.com/15jojoD4c/Tracker" target="_blank" rel="noopener noreferrer" style="text-decoration:none;padding:7px 12px;font-size:12.5px">Открыть</a>
         <button class="btn btn-s" id="copyAboutGhBtn" type="button" style="padding:7px 10px;font-size:12.5px">Копировать</button>
+      </div>
+    </div>
+    <div class="about-row">
+      <div class="about-row-info">
+        <span class="about-row-lbl">Исходный проект Kirokucho</span>
+        <a class="about-link" id="aboutOriginalLink" href="https://github.com/Ueste/Kirokucho" target="_blank" rel="noopener noreferrer">github.com/Ueste/Kirokucho ↗</a>
       </div>
     </div>
   </div>
@@ -988,7 +994,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261334";
+const APP_VER = "20261335";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

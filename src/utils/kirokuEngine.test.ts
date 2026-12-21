@@ -4463,3 +4463,12 @@ test('Повторное использование снимка вкладки 
   assert.equal(same(item), false);
   assert.deepEqual(old.tags, ['Драма']);
 });
+
+test('Ссылка на текущую версию работает на GitHub Pages, локально и на собственном домене', () => {
+  const url = KirokuEngine.resolveGithubRepoUrl;
+  for (const hostname of ['localhost','test.invalid']) {
+    assert.equal(url({hostname,pathname:'/'}),'https://github.com/15jojoD4c/Tracker');
+  }
+  assert.equal(url({hostname:'15jojod4c.github.io',pathname:'/Tracker/'}),'https://github.com/15jojod4c/Tracker');
+  assert.equal(url({hostname:'example.github.io',pathname:'/other/'}),'https://github.com/example/other');
+});

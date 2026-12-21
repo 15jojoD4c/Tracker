@@ -1,14 +1,18 @@
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
 import {
   UNBUNDLED_COPY_ASSETS,
   createAutoAppVersionPlugin,
 } from './src/utils/appVersionPlugin.ts';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, import.meta.dirname, ['DISABLE_HMR', 'TRACKER_ALLOWED_HOSTS']);
+  const disableHmr = env.DISABLE_HMR === 'true';
   return {
+    // В public сейчас только архив AI Studio. Оригиналы доступны по прежним путям в репозитории.
+    build: { copyPublicDir: false },
     base: './',
     plugins: [
       createAutoAppVersionPlugin(import.meta.dirname),
@@ -53,12 +57,9 @@ export default defineConfig(() => {
     server: {
       host: '127.0.0.1',
       port: 3000,
-      allowedHosts: (process.env.TRACKER_ALLOWED_HOSTS || '').split(',').map(s => s.trim()).filter(Boolean),
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      allowedHosts: (env.TRACKER_ALLOWED_HOSTS || '').split(',').map(s => s.trim()).filter(Boolean),
+      hmr: !disableHmr,
+      watch: disableHmr ? null : {},
     },
   };
 });

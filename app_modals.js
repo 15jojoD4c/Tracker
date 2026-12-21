@@ -68,9 +68,9 @@ const closeAll = (fromPopState = false) => {
 
 const getSiteGithubRepoUrl = () => {
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.resolveGithubRepoUrl === 'function') {
-    return KirokuEngine.resolveGithubRepoUrl(window.location, 'https://github.com/Ueste/Kirokucho');
+    return KirokuEngine.resolveGithubRepoUrl(window.location, 'https://github.com/15jojoD4c/Tracker');
   }
-  return 'https://github.com/Ueste/Kirokucho';
+  return 'https://github.com/15jojoD4c/Tracker';
 };
 
 function syncGithubRepoLinks() {
@@ -81,7 +81,6 @@ function syncGithubRepoLinks() {
     $('aboutGithubLink').textContent = `${shortText} ↗`;
   }
   if ($('aboutGithubOpenBtn')) $('aboutGithubOpenBtn').href = url;
-  if ($('footerGithubLink')) $('footerGithubLink').href = url;
 }
 syncGithubRepoLinks();
 
@@ -92,7 +91,6 @@ const openAboutSiteModal = () => {
 };
 if ($('aboutSiteBtn')) $('aboutSiteBtn').onclick = openAboutSiteModal;
 if ($('accAboutBtn')) $('accAboutBtn').onclick = openAboutSiteModal;
-if ($('footerAboutBtn')) $('footerAboutBtn').onclick = openAboutSiteModal;
 if ($('copyAboutTgBtn')) {
   $('copyAboutTgBtn').onclick = async () => {
     const handle = '@Ueste';
@@ -776,7 +774,7 @@ if (typeof window !== 'undefined') {
   if (typeof requestIdleCallback === 'function') requestIdleCallback(runIdleQuotaGuard, { timeout: 2500 });
   else setTimeout(runIdleQuotaGuard, 1800);
 }
-let ruWarned = false, ruBusy = false;
+let ruWarned = false;
 const ruWarn = () => { if (!ruWarned) { ruWarned = true; toast('Не удалось получить русский текст — оставил как есть.', true); } };
 async function ruChunk(p) {
   if (!p || !p.trim()) return '';
@@ -2556,13 +2554,9 @@ function recheckEditorNumbers() {
 $('addModal').addEventListener('input', recheckEditorNumbers);
 stars.addEventListener('click', recheckEditorNumbers);
 
-let exTok = 0, exP = Promise.resolve();
-let _addModalSessionState = { initialFields: null, afPickedMeta: null };
+let _addModalSessionState = { initialFields: null };
 function resetAddModalSessionState() {
-  _addModalSessionState = { initialFields: null, afPickedMeta: null };
-}
-function setAddModalPickedMeta(meta) {
-  _addModalSessionState.afPickedMeta = meta || null;
+  _addModalSessionState = { initialFields: null };
 }
 
 const editorNumberIds = {
@@ -2648,15 +2642,13 @@ function readAddFormFields() {
 }
 
 function openAdd(item) {
-  exTok++; exP = Promise.resolve();
   $('formTitle').textContent = item ? 'Редактировать тайтл' : 'Добавить тайтл';
   $('saveNextBtn').style.display = item ? 'none' : '';
   $('draftPosterHint').hidden = !!item;
   const i = item || {id: '', title: '', category: 'Фильм', status: 'В планах', fav: false, year: '', rating: '', extRating: '', extSrc: '', description: '', titleEn: '', romaji: '', titleOrig: '', alt: '', tags: [], lists: [], author: '', studio: '', source: '', ongoing: false, eps: '', vols: '', dur: '', myNote: '', rewatchCount: 0, completedAt: 0};
   _addModalSessionState = {
     initialFields: null,
-    volsCleared: i.volsCleared === true,
-    afPickedMeta: null
+    volsCleared: i.volsCleared === true
   };
   showEditorNumberErrors({});
   $('editId').value = i.id;
@@ -2815,7 +2807,6 @@ $('saveItemBtn').onclick = async () => {
   const current = () => form === _addModalSessionState && session === _cloudSessionToken &&
     loaded && user && isCurrentStorageSession() && !isAccountDeletionInProgress();
   try {
-    await Promise.race([exP.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
     if (!current()) return;
     const invalid = validateAddFormNumbers();
     if (invalid) {
@@ -2827,9 +2818,8 @@ $('saveItemBtn').onclick = async () => {
     const { title } = fields;
     const editId = $('editId').value;
     if (!title) return toast('Название обязательно!');
-    const picked = form.afPickedMeta || {};
     if (!editId) {
-      const dupHit = findDuplicateMatch({ ...fields, aniId: picked.aniId || 0, mal: picked.mal || 0, tmdb: picked.tmdb || '' }, items);
+      const dupHit = findDuplicateMatch(fields, items);
       if (dupHit && !(await uiConfirm(`Тайтл «${dupHit.title}» (${dupHit.year || '—'}, ${dupHit.status}) уже есть в твоей коллекции.\nВсё равно добавить дубликат?`, 'Всё равно добавить'))) return;
     }
 
@@ -2851,18 +2841,18 @@ $('saveItemBtn').onclick = async () => {
       lastActionAt: nowActionTs,
       kind: 'title',
       needsReview: false,
-      recBy: oldRec?.recBy || picked.recBy || '',
-      aniId: picked.aniId || 0,
-      mal: picked.mal || 0,
-      tmdb: picked.tmdb || '',
-      format: picked.format || '',
-      isAdult: Boolean(picked.isAdult),
-      isManual: !picked.aniId && !picked.mal && !picked.shikiId && !picked.mdId && !(picked.tmdb && String(picked.tmdb).includes('/')) && !picked.imdbId && (!oldRec || isManualItemEditable(oldRec))
+      recBy: oldRec?.recBy || '',
+      aniId: oldRec?.aniId || 0,
+      mal: oldRec?.mal || 0,
+      tmdb: oldRec?.tmdb || '',
+      format: oldRec?.format || '',
+      isAdult: Boolean(oldRec?.isAdult),
+      isManual: !oldRec || isManualItemEditable(oldRec)
     };
     const initial = form.initialFields;
     // В облаке нулевые значения не хранятся. Отличаем явную очистку от неизвестного числа томов.
     if (it.vols) delete it.volsCleared;
-    else if (initial?.vols || picked.vols || oldRec?.volsCleared) it.volsCleared = true;
+    else if (initial?.vols || oldRec?.volsCleared) it.volsCleared = true;
     KirokuEngine.applyCollectionStatus(it, it.status, {
       previousStatus: oldRec?.status || 'В планах',
       nowMs: nowActionTs,
@@ -2871,7 +2861,6 @@ $('saveItemBtn').onclick = async () => {
       repeatsEdited: fields.rewatchCount !== initial?.rewatchCount
     });
 
-    if (picked.trailerId) it.trailerId = picked.trailerId;
     const old = oldRec || items.find(x => String(x.id) === String(it.id));
     if (old) {
       ['myNote', '_noteVariants', '_syncBase', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {

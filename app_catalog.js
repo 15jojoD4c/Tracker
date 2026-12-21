@@ -1917,65 +1917,6 @@ async function tmdbInfo(r) {
   return { ...out };
 }
 
-function tmdbExtra(r) {
-  const t = ++exTok;
-  return exP = (async () => {
-    const x = await tmdbInfo(r);
-    if (t !== exTok) return;
-    if (!$('inputAuthor').value.trim()) $('inputAuthor').value = x.author || '';
-    if (!$('inputStudio').value.trim()) $('inputStudio').value = x.studio || '';
-    if (x.ongoing) $('inputOngoing').checked = true;
-    if (x.dur && (!$('inputDur').value || Number($('inputDur').value) === 24)) $('inputDur').value = x.dur;
-    if (x.eps && !$('inputEps').value) $('inputEps').value = x.eps;
-  })();
-}
-
-function fillForm(r) {
-  exTok++;
-  if (typeof setAddModalPickedMeta === 'function') setAddModalPickedMeta(r);
-  // После выбора результата автозаполнения открываем поля названий (Этап 3 п.5)
-  setAddFormManualMode();
-  if (!$('inputTitle').value.trim()) $('inputTitle').value = r.title;
-  $('inputAuthor').value = r.author || '';
-  $('inputStudio').value = r.studio || '';
-  $('inputSource').value = r.source || '';
-  $('inputOngoing').checked = !!r.ongoing;
-  $('inputTitleEn').value = r.en || '';
-  if ($('inputRomaji')) $('inputRomaji').value = r.romaji || '';
-  $('inputTitleOrig').value = r.orig || '';
-  $('inputAlt').value = r.alt || '';
-  $('inputCategory').value = r.category;
-  const kindSel = $('inputKind');
-  if (kindSel) {
-    const kindCand = r.subKind || r.kind || 'Манга';
-    kindSel.value = [...kindSel.options].some(o => o.value === kindCand) ? kindCand : 'Манга';
-  }
-  $('inputYear').value = r.year;
-  $('inputExtRating').value = r.ext;
-  $('inputExtSrc').value = r.src || '';
-  if (typeof syncExtSrcSelectFromValue === 'function') syncExtSrcSelectFromValue(r.src || '');
-  $('inputDescription').value = r.desc;
-  $('inputTags').value = parseTags($('inputTags').value + ',' + r.tags.join(',')).join(', ');
-  setPoster(r.poster); afHint();
-  if (!$('inputEps').value) $('inputEps').value = r.eps || '';
-  if (!$('inputVols').value && !_addModalSessionState.volsCleared && !_addModalSessionState.initialFields?.vols) {
-    $('inputVols').value = r.vols || '';
-  }
-  if (!$('inputDur').value) $('inputDur').value = r.dur || '';
-  catFields();
-  pvDraw();
-  if (r.src === 'AniList' && !r.ruDone) {
-    const t0 = $('inputTitle').value, d0 = $('inputDescription').value;
-    ruFull(r).then(() => {
-      if ($('inputTitle').value === t0) { $('inputTitle').value = r.title; $('inputTitleEn').value = r.en || ''; }
-      if ($('inputDescription').value === d0) $('inputDescription').value = r.desc || '';
-      pvDraw();
-    }).catch(() => {});
-  }
-}
-
-// Поиск тайтлов выполняется напрямую через вкладку «Каталог»
-
 // ---------- Расчёт времени просмотра и пересмотров (Б4) ----------
 function formatWatchTimeRu(totalMinutes, missing = 0) {
   if (!totalMinutes) return missing ? 'нет данных' : '0 часов';
@@ -5308,14 +5249,6 @@ const QUICK_STATUS_OPTIONS = [
   ['Брошено', 'Брошено', '#c2543e', '✕'],
   ['Любимое', 'В любимое', '#e0457b', '❤']
 ];
-const SHORT_ST_BTN = {
-  'В планах': 'В планах',
-  'Смотрю/Читаю': 'Смотрю',
-  'Просмотрено/Прочитано': 'Просмотрено',
-  'Отложено': 'Отложено',
-  'Пересматриваю': 'Пересматриваю',
-  'Брошено': 'Брошено'
-};
 const SHORT_ST_ICON = {
   'В планах': '📋',
   'Смотрю/Читаю': '▶',

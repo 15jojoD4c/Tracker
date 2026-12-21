@@ -65,7 +65,7 @@ test('Прогресс одинаково фильтрует сетку, счё�
   let counts:Record<string,number> = {}, review = 0, categories:number[] = [];
   const groupSizes:number[] = [];
   const ctx = vm.createContext({
-    items, loaded:true, view:'grid', cat:'Кино и сериалы', kind:'Все', progFilter:'in_progress',
+    items, loaded:true, _cloudSessionToken:1, view:'grid', cat:'Кино и сериалы', kind:'Все', progFilter:'in_progress',
     KINO:['Сериал','Фильм'], animeSubKind:'Все', videoSubKind:'Сериал', getMangaSubKind(){}, getAnimeSubKind(){},
     ongOnly:false, finOnly:false, xf:null, prof:{}, colGroupFranchises:true, selMode:true, selSet:new Set([5]),
     KirokuEngine:{...engine, groupItemsByFranchise(list:object[], opts:object) {

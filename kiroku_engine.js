@@ -3110,7 +3110,10 @@
 
   function itemMatchesIdQuery(item, rawQuery) {
     if (!item || typeof item !== 'object') return false;
-    const parsed = parseDirectIdQuery(rawQuery);
+    return matchesParsedId(item, parseDirectIdQuery(rawQuery));
+  }
+
+  function matchesParsedId(item, parsed) {
     if (!parsed) return false;
     if (parsed.source === 'mangadex') {
       return String(item.mdId || '').toLowerCase() === parsed.mdId;
@@ -3848,37 +3851,44 @@
     return scored.map(x => x.item);
   }
 
+  const searchTextCache = new WeakMap();
+  function createCollectionSearch(rawQuery) {
+    const raw = String(rawQuery || '').trim();
+    const rawLow = raw.toLowerCase();
+    const id = parseDirectIdQuery(raw);
+    const q = normalizeSearchText(raw);
+    const tokens = q.split(' ');
+    return item => {
+      if (!raw) return true;
+      if (!item || typeof item !== 'object') return false;
+      if (id && matchesParsedId(item, id)) return true;
+      const rawHay = [
+        item.title,
+        item.titleEn,
+        item.romaji,
+        item.titleOrig,
+        item.alt,
+        item.author,
+        item.studio,
+        item.source,
+        item.year,
+        Array.isArray(item.tags) ? item.tags.join(' ') : ''
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (rawHay.includes(rawLow)) return true;
+      if (!q) return false;
+      // Названия и теги могут меняться на месте, поэтому сверяем исходный текст.
+      let cached = searchTextCache.get(item);
+      if (cached?.raw !== rawHay) {
+        cached = { raw: rawHay, normalized: normalizeSearchText(rawHay) };
+        searchTextCache.set(item, cached);
+      }
+      return cached.normalized.includes(q) ||
+        (tokens.length > 1 && tokens.every(token => cached.normalized.includes(token)));
+    };
+  }
+
   function itemMatchesSearchText(item, rawQuery) {
-    const qRaw = String(rawQuery || '').trim();
-    if (!qRaw) return true;
-    if (!item || typeof item !== 'object') return false;
-    if (itemMatchesIdQuery(item, qRaw)) return true;
-
-    const rawLow = qRaw.toLowerCase();
-    const rawHay = [
-      item.title,
-      item.titleEn,
-      item.romaji,
-      item.titleOrig,
-      item.alt,
-      item.author,
-      item.studio,
-      item.source,
-      item.year,
-      Array.isArray(item.tags) ? item.tags.join(' ') : ''
-    ].filter(Boolean).join(' ').toLowerCase();
-    if (rawHay.includes(rawLow)) return true;
-
-    const normQ = normalizeSearchText(qRaw);
-    if (!normQ) return false;
-    const normHay = normalizeSearchText(rawHay);
-    if (normHay.includes(normQ)) return true;
-
-    const qTokens = tokenizeSearchText(normQ);
-    if (qTokens.length >= 2) {
-      return qTokens.every(tok => normHay.includes(tok));
-    }
-    return false;
+    return createCollectionSearch(rawQuery)(item);
   }
 
   const STRICT_ANILIST_TAG_KEYS = new Set([
@@ -5562,6 +5572,21 @@
   function changedItemFields(item, base) {
     const keys = new Set([...Object.keys(item || {}), ...Object.keys(base || {})]);
     return [...keys].filter(k => !IGNORED_SYNC_FIELDS.has(k) && !sameField(item?.[k], base?.[k]));
+  }
+
+  // Снимки вкладок отделены от живых записей. Сверяем также удалённые поля,
+  // списки и версии заметок, даже если время правки осталось прежним.
+  function tabSnapshotMatches(item, previous) {
+    let count = 0;
+    for (const key of Object.keys(item)) {
+      if (key === '_noteVariants' ? !item[key]?.length : (key !== 'updatedAt' && IGNORED_SYNC_FIELDS.has(key))) continue;
+      count++;
+      const a = item[key], b = previous[key];
+      if (a === b && (a !== undefined || Object.hasOwn(previous, key))) continue;
+      if (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])) continue;
+      return false;
+    }
+    return count === Object.keys(previous).length;
   }
 
   // Копируем вложенные списки и оценки. Редактор может изменить их на месте.
@@ -9253,6 +9278,18 @@
     return sortedCandidates[0] || String(parts[0].title || '').trim();
   }
 
+  // Прогресс и оценки не влияют на разбор названий. Связи по ID проверяем заново.
+  const franchiseInfoCache = new WeakMap();
+  function cachedFranchiseInfo(item) {
+    const fields = [item.category, item.isTmdbAnime, item.franchiseKey, item.tmdbCollectionId,
+      item.title, item.titleRu, item.titleEn, item.en, item.romaji, item.titleOrig, item.orig];
+    const hit = franchiseInfoCache.get(item);
+    if (hit && fields.every((v, n) => v === hit.fields[n])) return hit.info;
+    const info = extractFranchiseRootInfo(item);
+    franchiseInfoCache.set(item, { fields, info });
+    return info;
+  }
+
   function groupItemsByFranchise(itemsList, /** @type {any} */ opts = null) {
     const list = (Array.isArray(itemsList) ? itemsList : []).filter(x => x && typeof x === 'object');
     const n = list.length;
@@ -9260,7 +9297,7 @@
       return { groups: [], totalItems: 0, totalFranchises: 0, multiPartCount: 0 };
     }
     const separateByMediaFamily = opts?.separateByMediaFamily !== false;
-    const infos = list.map(extractFranchiseRootInfo);
+    const infos = list.map(cachedFranchiseInfo);
 
     // Union-Find для транзитивного объединения всех связанных частей с защитой от конфликта явных разных franchiseKey
     const parent = Array.from({ length: n }, (_, i) => i);
@@ -9352,11 +9389,16 @@
     let multiPartCount = 0;
 
     buckets.forEach(indices => {
+      if (opts?.countOnly && indices.length < 2) return;
       const rawParts = indices.map(i => list[i]);
       const dedupedParts = opts?.deduplicateParts === false
         ? rawParts
         : deduplicateFranchiseParts(rawParts);
-      const partInfos = dedupedParts.map(extractFranchiseRootInfo);
+      if (opts?.countOnly) {
+        if (dedupedParts.length > 1) multiPartCount++;
+        return;
+      }
+      const partInfos = dedupedParts.map(cachedFranchiseInfo);
       // Сортируем части внутри франшизы хронологически: по году, затем основной сериал/фильм раньше OVA/спешлов
       const parts = dedupedParts.slice().sort((a, b) => {
         const ya = Number(a.year) || 9999;
@@ -9479,7 +9521,7 @@
     return {
       groups,
       totalItems: n,
-      totalFranchises: groups.length,
+      totalFranchises: buckets.size,
       multiPartCount
     };
   }
@@ -12781,6 +12823,7 @@
     rankShikimoriRuCandidates,
     rankCatalogSearchResults,
     itemMatchesSearchText,
+    createCollectionSearch,
     getMinAniListTagRank,
     mapAniListTagAlias,
     computeAniListQueryMinTagRank,
@@ -12837,6 +12880,7 @@
     sameCollectionVersion,
     profileWithoutCollectionFields,
     snapshotItemFields,
+    tabSnapshotMatches,
     changedItemFields,
     itemSyncBasePatch,
     mergeItemVersions,

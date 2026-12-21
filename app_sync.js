@@ -101,7 +101,7 @@ function coordinateLocalSave(write, closing) {
     const previous = tab.rows, oldStamp = tab.stamp;
     const task = write(tab.stamp);
     const stamp = _lastLocalItemsWrite;
-    tab.rows = collectionById(items, true);
+    tab.rows = collectionById(items, true, previous);
     tab.stamp = stamp;
     return Promise.resolve(task).then(ok => {
       if (!ok && current() && tab.stamp === stamp) {
@@ -143,8 +143,10 @@ function coordinateLocalSave(write, closing) {
 // не подтверждает, что эта вкладка уже получила соответствующий список.
 let collectionBasis = null;
 
-function collectionById(list, forTab = false) {
+function collectionById(list, forTab = false, previous = null) {
   return new Map(list.map(it => {
+    const old = previous?.get(String(it.id));
+    if (old && KirokuEngine.tabSnapshotMatches(it, old)) return [String(it.id), old];
     const row = KirokuEngine.snapshotItemFields(it);
     if (forTab && it._noteVariants?.length) row._noteVariants = [...it._noteVariants];
     return [String(it.id), row];

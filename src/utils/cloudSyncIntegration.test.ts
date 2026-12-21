@@ -2718,23 +2718,31 @@ test('Повторная очистка старого документа не �
 test('При одной правке из трёх частей целиком передаётся только изменённая', async () => {
   const { a, uid, save, dispose } = await startPair([1, 2, 3].map(id => syncTitle(id, { description: 'x'.repeat(342000) })));
   try {
-    let full = 0, revisions = 0;
+    let full = 0, revisions = 0, bytes = 0;
+    // Размер JSON для частей коллекции, без служебных данных транспорта и профиля.
     const run = a.sandbox.runTransaction;
     a.sandbox.runTransaction = (db: any, execute: any, opts: any) => run(db, (tx: any) => execute({
       ...tx,
       update(ref: any, data: any) {
         assert.deepEqual(Object.keys(data), ['chunkRev']);
         revisions++;
+        bytes += Buffer.byteLength(JSON.stringify(data));
         tx.update(ref, data);
       },
       set(ref: any, data: any, options: any) {
-        if (data.isColChunk) full++;
+        if (data.isColChunk) {
+          full++;
+          bytes += Buffer.byteLength(JSON.stringify(data));
+        }
         tx.set(ref, data, options);
       }
     }), opts);
     Object.assign(a.sandbox.items[1], { dirty: true, updatedAt: 200, watchedEps: 4 });
     assert.equal(await save(a), true);
     assert.deepEqual([full, revisions], [1, 2]);
+    assert.ok(bytes >= 342000 && bytes < 350000, String(bytes));
+    const partialBytes = bytes;
+    bytes = 0;
     assert.deepEqual(activeCollection(a, uid).map(it => it.watchedEps), [2, 4, 2]);
 
     // В браузере без Web Crypto нет надёжного сравнения, выдаём полные документы.
@@ -2742,6 +2750,7 @@ test('При одной правке из трёх частей целиком �
     Object.assign(a.sandbox.items[0], { dirty: true, updatedAt: 300, watchedEps: 5 });
     assert.equal(await save(a), true);
     assert.deepEqual([full, revisions], [4, 2]);
+    assert.ok(bytes > 2.9 * partialBytes && bytes < 3.1 * partialBytes, String(bytes));
     assert.deepEqual(activeCollection(a, uid).map(it => it.watchedEps), [5, 4, 2]);
   } finally { dispose(); }
 });

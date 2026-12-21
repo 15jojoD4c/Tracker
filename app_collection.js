@@ -584,7 +584,7 @@ function buildCardProgressUI(pc, info, i) {
       target.updatedAt = nowMs;
       target.lastActionAt = nowMs;
       cloudSave(target);
-      refresh();
+      refresh({ itemId: target.id });
       const targetDoneLbl = getStatusLabelForCategory('Просмотрено/Прочитано', target.category);
       toast(`«${shortTitle}» → «${targetDoneLbl}»`, false, {
         label: 'Отменить',
@@ -595,7 +595,7 @@ function buildCardProgressUI(pc, info, i) {
           KirokuEngine.restoreItemProgressSnapshot(cur, res.snapshot);
           cur.updatedAt = Date.now();
           cloudSave(cur);
-          refresh();
+          refresh({ itemId: cur.id });
         }
       });
     };
@@ -1180,11 +1180,20 @@ function formatFranchiseStatusSummary(group) {
   return bits.join(' · ');
 }
 
+// Сохраняем видимые данные отдельно от объектов частей, которые меняются на месте.
+function franchiseCardKey(group) {
+  return JSON.stringify([group.title, group.category, group.yearMin, group.yearMax, group.statusCounts,
+    group.dominantStatus, group.ongoing, group.upcoming, group.favCount, group.pin, group.avgMyRating,
+    group.maxExtRating, group.extSrc, group.tags, group.representative.posterFallbacks,
+    group.items.map(part => [part.id, part.title])]);
+}
+
 function createFranchiseCollectionCardNode(group, renderMeta = null) {
   const rep = group.representative || group.items[0];
   const card = el('div', 'card is-franchise');
   card.dataset.franchiseKey = String(group.key || '');
   card._franchiseGroup = group;
+  card._renderKey = franchiseCardKey(group);
 
   const pc = el('div', 'pc');
   const img = el('img');
@@ -1275,7 +1284,7 @@ function createFranchiseCollectionCardNode(group, renderMeta = null) {
   card.tabIndex = 0;
   card.onclick = () => {
     if ($('qaFloatMenu')?.classList.contains('open')) { closeQuickAddStatusMenu(); return; }
-    openFranchiseModal(group, 'collection');
+    openFranchiseModal(card._franchiseGroup, 'collection');
   };
   card.onkeydown = e => { if (e.target === card && e.key === 'Enter') card.click(); };
   return card;
@@ -1567,7 +1576,9 @@ function updateSingleItemCardInDOM(itemId) {
   const existingNode = grid.querySelector(`.card[data-id="${CSS.escape(String(itemId))}"]`);
   const matches = it ? itemMatchesCurrentCollectionFilter(it) : false;
   if (existingNode && matches) {
+    const focus = document.activeElement;
     patchCollectionCardNode(existingNode, it);
+    if (!focus.isConnected) restoreCollectionCardFocus(existingNode, focus);
     const lIdx = lastList.findIndex(x => String(x.id) === String(itemId));
     if (lIdx > -1) lastList[lIdx] = it;
     refreshOpenFranchiseModal();
@@ -1612,7 +1623,7 @@ function render(appendMore = false, keepDepth = false) {
   }
   const pageSize = getActiveRenderPageSize();
   currentRenderLimit = keepDepth ? Math.max(pageSize, currentRenderLimit) : pageSize;
-  const reuse = keepDepth && collectionPage && !collectionPage.canGroupFranchises && !colGroupFranchises
+  const reuse = keepDepth && collectionPage && collectionPage.canGroupFranchises === colGroupFranchises
     && collectionPage.session === _cloudSessionToken && loaded && items.length;
   collectionPage = null;
   if (!reuse) grid.replaceChildren();
@@ -1795,30 +1806,59 @@ function render(appendMore = false, keepDepth = false) {
   appendCollectionPage(collectionPage, false, reuse);
 }
 
+function restoreCollectionCardFocus(card, focus) {
+  // После последней серии «+1» меняется на «Завершить», после завершения остаётся карточка.
+  const button = focus.matches('.card-ep-plus-btn, .card-ep-finish-btn')
+    ? card.querySelector('.card-ep-plus-btn, .card-ep-finish-btn')
+    : focus.matches('.card-ep-minus-btn') ? card.querySelector('.card-ep-minus-btn') : null;
+  (card.contains(focus) ? focus : button && !button.disabled ? button : card).focus({preventScroll:true});
+}
+
+function createCollectionEntry(entry, grouped, meta) {
+  const card = grouped && entry.isFranchise
+    ? createFranchiseCollectionCardNode(entry, meta)
+    : createCollectionCardNode(grouped ? entry.items[0] : entry, meta);
+  if (grouped) card._selectionIds = entry.partIds;
+  return card;
+}
+
 // При сортировке перемещаем готовые карточки, сохраняя фокус на том же элементе.
-function reconcileCollectionCards(rows, isMobile) {
-  const prior = new Map([...grid.children].map(card => [card.dataset.id, card]));
+function reconcileCollectionCards(rows, isMobile, grouped) {
+  const prior = new Map([...grid.children].map(card => [
+    card._franchiseGroup ? 'group:' + card.dataset.franchiseKey : 'item:' + card.dataset.id, card
+  ]));
   const focus = document.activeElement;
   const active = grid.contains(focus) && focus.closest('.card');
-  const control = active ? [...active.querySelectorAll('button, select, input')].indexOf(focus) : -1;
+  const position = active ? Array.prototype.indexOf.call(grid.children, active) : -1;
   let next = grid.firstElementChild;
-  for (const [index, item] of rows.entries()) {
-    const id = String(item.id);
-    let card = prior.get(id);
-    prior.delete(id);
+  for (const [index, entry] of rows.entries()) {
+    const group = grouped && entry.isFranchise;
+    const item = grouped ? entry.items[0] : entry;
+    const key = group ? 'group:' + entry.key : 'item:' + item.id;
+    let card = prior.get(key);
+    prior.delete(key);
     if (!card) {
-      card = createCollectionCardNode(item, { index, isMobile, isAppend: true });
+      card = createCollectionEntry(entry, grouped, { index, isMobile, isAppend: true });
+    } else if (group) {
+      if (card._franchiseGroup.poster !== entry.poster || card._renderKey !== franchiseCardKey(entry)) {
+        const updated = createCollectionEntry(entry, grouped, { index, isMobile, isAppend: true });
+        if (next === card) next = updated;
+        card.replaceWith(updated);
+        card = updated;
+      }
+      card._franchiseGroup = entry;
     } else if (card._item !== item || card._poster !== item.poster ||
                card._description !== item.description || card._renderKey !== collectionCardKey(item)) {
       patchCollectionCardNode(card, item);
     }
+    if (grouped) card._selectionIds = entry.partIds;
     if (card === next) next = next.nextElementSibling;
     else grid.insertBefore(card, next);
   }
   prior.forEach(card => card.remove());
-  if (active?.isConnected && document.activeElement !== focus) {
-    const updated = active.querySelectorAll('button, select, input')[control];
-    (updated && !updated.disabled ? updated : active).focus({preventScroll:true});
+  if (active && document.activeElement !== focus) {
+    if (active.isConnected) restoreCollectionCardFocus(active, focus);
+    else grid.children[Math.min(position, grid.children.length - 1)]?.focus({preventScroll:true});
   }
 }
 
@@ -1833,12 +1873,9 @@ function appendCollectionPage(page, isAppend, reuse = false) {
   $('countInfo').textContent = `Показано: ${startIdx + slice.length} из ${renderEntries.length}${suffix}`;
   const isMobileVp = window.innerWidth <= 768;
   const frag = document.createDocumentFragment();
-  if (reuse) reconcileCollectionCards(slice, isMobileVp);
+  if (reuse) reconcileCollectionCards(slice, isMobileVp, canGroupFranchises);
   else slice.forEach((entry, idx) => {
-    const node = (canGroupFranchises && entry && entry.isFranchise)
-      ? createFranchiseCollectionCardNode(entry, { index: idx, isAppend, isMobile: isMobileVp })
-      : createCollectionCardNode(canGroupFranchises ? entry.items[0] : entry, { index: idx, isAppend, isMobile: isMobileVp });
-    if (canGroupFranchises) node._selectionIds = entry.partIds;
+    const node = createCollectionEntry(entry, canGroupFranchises, { index: idx, isAppend, isMobile: isMobileVp });
     if (isAppend && typeof syncCollectionCardSelection === 'function') syncCollectionCardSelection(node);
     if (!isAppend && idx < 12) node.style.setProperty('--card-i', String(idx));
     frag.append(node);

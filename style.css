@@ -2445,6 +2445,11 @@ html[data-theme=white] .title-main-copy-btn:hover,
 html[data-theme=white] .title-alt-toggle-btn:hover {
   background: rgba(0, 0, 0, 0.06);
 }
+#colToolbar #colFranchiseBtn.on {
+  background: var(--ac) !important;
+  color: var(--on);
+  color: contrast-color(var(--ac));
+}
 #colToolbar #colFranchiseBtn {
   white-space: nowrap;
   flex-shrink: 0;

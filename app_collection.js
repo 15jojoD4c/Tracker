@@ -888,11 +888,24 @@ function getActiveRenderPageSize() {
 }
 let currentRenderLimit = getActiveRenderPageSize();
 
+// Снимок значений нужен и при правке объекта на месте. Постер и описание сравниваем отдельно,
+// чтобы не копировать загруженные пользователем изображения в строку.
+function collectionCardKey(i) {
+  return JSON.stringify([i.title, i.category, i.subKind, i.kind, i.format, i.year, i.endYear, i.status,
+    i.rating, i.extRating, i.ext, i.extSrc, i.src, i.fav, i.pin, i.ongoing, i.upcoming, i.tags, i.tmdb,
+    i.eps, i.watchedEps, i.vols, i.rewatchCount, i.addedAt, i.importSource, i.needsReview,
+    i.isTmdbAnime, i.isAnimatedSeries, i.tmdbGenreIds, i.origLang, i.originCountry, i.updatedAt, i.posterFallbacks]);
+}
+
 function createCollectionCardNode(i, renderMeta = null) {
   const stLabel = getStatusLabelForCategory(i.status, i.category);
   const card = el('div', 'card'), pc = el('div', 'pc'), img = el('img'), stEl = el('div', 'status', stLabel);
   card.dataset.id = String(i.id);
   card._item = i;
+  card._renderKey = collectionCardKey(i);
+  card._poster = i.poster;
+  card._description = i.description;
+  img.alt = '';
   stEl.dataset.s = i.status;
   const imgStrategy = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getCardImageLoadingStrategy === 'function')
     ? KirokuEngine.getCardImageLoadingStrategy(renderMeta?.index || 0, {
@@ -977,6 +990,9 @@ function createCollectionCardNode(i, renderMeta = null) {
 function patchCollectionCardNode(card, i) {
   if (!card || !i) return;
   card._item = i;
+  card._renderKey = collectionCardKey(i);
+  card._poster = i.poster;
+  card._description = i.description;
   const stLabel = getStatusLabelForCategory(i.status, i.category);
   const pc = card.querySelector('.pc');
   const info = card.querySelector('.ci');
@@ -1093,13 +1109,14 @@ function readCollectionFilters() {
 function selectCollectionItems(vis, { q, st, tg, lf } = readCollectionFilters()) {
   const list = [], statusCandidates = [], categoryCandidates = [];
   const engine = typeof KirokuEngine !== 'undefined' ? KirokuEngine : null;
+  const matches = q && engine?.createCollectionSearch?.(q);
   for (const i of vis) {
     if (!i || !matchesReleaseFilter(i)) continue;
     if (progFilter !== 'all' && engine?.matchesCollectionProgressFilter && !engine.matchesCollectionProgressFilter(i, progFilter)) continue;
     if (tg !== 'Все' && !(i.tags || []).some(t => t.toLowerCase() === tg)) continue;
     if (lf !== 'Все' && !itemMatchesCollectionListFilter(i, lf)) continue;
     if (xf && !xmatch(i)) continue;
-    if (q && !(engine?.itemMatchesSearchText
+    if (q && !(matches ? matches(i) : engine?.itemMatchesSearchText
       ? engine.itemMatchesSearchText(i, q)
       : names(i).includes(q) || engine?.itemMatchesIdQuery?.(i, q))) continue;
 
@@ -1171,6 +1188,7 @@ function createFranchiseCollectionCardNode(group, renderMeta = null) {
 
   const pc = el('div', 'pc');
   const img = el('img');
+  img.alt = '';
   const imgStrategy = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.getCardImageLoadingStrategy === 'function')
     ? KirokuEngine.getCardImageLoadingStrategy(renderMeta?.index || 0, {
         isAppend: Boolean(renderMeta?.isAppend),
@@ -1374,6 +1392,7 @@ function renderFranchiseModalContent(group, mode = 'collection') {
     const row = el('div', 'fr-part-row');
     row.tabIndex = 0;
     const pImg = el('img', 'fr-part-poster');
+    pImg.alt = '';
     pImg.loading = 'lazy';
     applyPosterImg(pImg, livePart.poster, livePart);
 
@@ -1580,7 +1599,7 @@ function getCollectionGrouping(vis, list, withCards) {
   const prev = cache[key];
   if (prev && (!withCards || prev.groups) && prev.list.length === list.length
       && prev.list.every((item, index) => item === list[index])) return prev;
-  const { groups, multiPartCount } = KirokuEngine.groupItemsByFranchise(list, { includePartIds: withCards });
+  const { groups, multiPartCount } = KirokuEngine.groupItemsByFranchise(list, { includePartIds: withCards, countOnly: !withCards });
   cache[key] = { list, groups: withCards ? groups : null, multiPartCount };
   collectionGroupingCache.set(vis, cache);
   return cache[key];
@@ -1593,8 +1612,10 @@ function render(appendMore = false, keepDepth = false) {
   }
   const pageSize = getActiveRenderPageSize();
   currentRenderLimit = keepDepth ? Math.max(pageSize, currentRenderLimit) : pageSize;
+  const reuse = keepDepth && collectionPage && !collectionPage.canGroupFranchises && !colGroupFranchises
+    && collectionPage.session === _cloudSessionToken && loaded && items.length;
   collectionPage = null;
-  grid.replaceChildren();
+  if (!reuse) grid.replaceChildren();
   grid.className = 'grid' + (view === 'list' ? ' list' : '');
   if (typeof syncColSearchClearBtn === 'function') syncColSearchClearBtn();
   if ($('viewBtn')) {
@@ -1753,6 +1774,7 @@ function render(appendMore = false, keepDepth = false) {
   }
   renderStatusAndCategoryBanner(selectionFranchises);
   if (!renderEntries.length) {
+    if (reuse) grid.replaceChildren();
     $('countInfo').textContent = `Показано: 0 из 0${suffix}`;
     const emptyBox = el('div', 'msg col-empty-filtered');
     emptyBox.append(el('div', null, 'Ничего не найдено по выбранным фильтрам.'));
@@ -1769,12 +1791,39 @@ function render(appendMore = false, keepDepth = false) {
     return grid.append(emptyBox);
   }
 
-  collectionPage = { renderEntries, canGroupFranchises, suffix };
-  appendCollectionPage(collectionPage, false);
+  collectionPage = { renderEntries, canGroupFranchises, suffix, session: _cloudSessionToken };
+  appendCollectionPage(collectionPage, false, reuse);
+}
+
+// При сортировке перемещаем готовые карточки, сохраняя фокус на том же элементе.
+function reconcileCollectionCards(rows, isMobile) {
+  const prior = new Map([...grid.children].map(card => [card.dataset.id, card]));
+  const focus = document.activeElement;
+  const active = grid.contains(focus) && focus.closest('.card');
+  const control = active ? [...active.querySelectorAll('button, select, input')].indexOf(focus) : -1;
+  let next = grid.firstElementChild;
+  for (const [index, item] of rows.entries()) {
+    const id = String(item.id);
+    let card = prior.get(id);
+    prior.delete(id);
+    if (!card) {
+      card = createCollectionCardNode(item, { index, isMobile, isAppend: true });
+    } else if (card._item !== item || card._poster !== item.poster ||
+               card._description !== item.description || card._renderKey !== collectionCardKey(item)) {
+      patchCollectionCardNode(card, item);
+    }
+    if (card === next) next = next.nextElementSibling;
+    else grid.insertBefore(card, next);
+  }
+  prior.forEach(card => card.remove());
+  if (active?.isConnected && document.activeElement !== focus) {
+    const updated = active.querySelectorAll('button, select, input')[control];
+    (updated && !updated.disabled ? updated : active).focus({preventScroll:true});
+  }
 }
 
 // При догрузке используем уже отсортированную выборку. Полный render сбрасывает её.
-function appendCollectionPage(page, isAppend) {
+function appendCollectionPage(page, isAppend, reuse = false) {
   const { renderEntries, canGroupFranchises, suffix } = page;
   const moreBtn = $('colLoadMoreBtn');
   const pageSize = getActiveRenderPageSize();
@@ -1784,7 +1833,8 @@ function appendCollectionPage(page, isAppend) {
   $('countInfo').textContent = `Показано: ${startIdx + slice.length} из ${renderEntries.length}${suffix}`;
   const isMobileVp = window.innerWidth <= 768;
   const frag = document.createDocumentFragment();
-  slice.forEach((entry, idx) => {
+  if (reuse) reconcileCollectionCards(slice, isMobileVp);
+  else slice.forEach((entry, idx) => {
     const node = (canGroupFranchises && entry && entry.isFranchise)
       ? createFranchiseCollectionCardNode(entry, { index: idx, isAppend, isMobile: isMobileVp })
       : createCollectionCardNode(canGroupFranchises ? entry.items[0] : entry, { index: idx, isAppend, isMobile: isMobileVp });
@@ -1793,7 +1843,7 @@ function appendCollectionPage(page, isAppend) {
     if (!isAppend && idx < 12) node.style.setProperty('--card-i', String(idx));
     frag.append(node);
   });
-  grid.append(frag);
+  if (!reuse) grid.append(frag);
 
   if (moreBtn) {
     if (renderEntries.length > currentRenderLimit) {

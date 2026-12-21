@@ -174,25 +174,29 @@ document.addEventListener('click', e => {
 
 // Для радиогруппы одна остановка Tab. Стрелки остаются за браузером.
 function dialogTabStops(dialog) {
-  const selector = 'input:not([type=hidden]), select, textarea, button, a[href], [tabindex]';
+  const selector = 'input:not([type=hidden]), select, textarea, button, a[href], summary, [tabindex]';
   return [...dialog.querySelectorAll(selector)].filter(node =>
-    node.tabIndex >= 0 && !node.disabled && node.getClientRects().length &&
+    node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden' &&
     (node.type !== 'radio' || node.checked || !node.name ||
       ![...dialog.querySelectorAll('input[type=radio]:checked')].some(other => other.name === node.name)));
 }
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Tab' && !e.defaultPrevented && dlgDone) {
-    const dialog = getOpenModalsInStackOrder()[0];
-    if (dialog?.id !== 'dlgModal') return;
+  if (e.defaultPrevented || $('accountRemovalNotice')?.open) return;
+  const lightbox = $('posterLightboxModal')?.classList.contains('open');
+  if (e.key === 'Tab') {
+    const dialog = lightbox ? $('posterLightboxModal') : getOpenModalsInStackOrder()[0];
+    if (!dialog) return;
     const stops = dialogTabStops(dialog);
     const first = stops[0], last = stops.at(-1);
-    if (!dialog.contains(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+    const active = document.activeElement;
+    if (!stops.includes(active) || active === (e.shiftKey ? first : last)) {
       e.preventDefault();
-      (e.shiftKey ? last : first)?.focus();
+      ((e.shiftKey ? last : first) || dialog).focus();
     }
     return;
   }
+  if (lightbox) return;
   if (e.key === 'Escape') {
     document.querySelector('.folder-actions[open]')?.removeAttribute('open');
     $('accMenu')?.classList.remove('open');
@@ -216,6 +220,15 @@ const _bindPosterPreviewImg = () => {
   if (!img) return;
   img._onPosterFinalFail = pvDraw;
   applyPosterImg(img, posterValue, null);
+  if (posterValue && posterValue !== FALL) {
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    img.setAttribute('aria-label', 'Увеличить постер');
+  } else {
+    img.removeAttribute('tabindex');
+    img.removeAttribute('role');
+    img.removeAttribute('aria-label');
+  }
   const baseErr = img.onerror;
   img.onerror = () => {
     if (baseErr) baseErr();
@@ -2388,8 +2401,11 @@ $('inputTags')?.addEventListener('input', () => {
 });
 
 const stars = el('div', 'stars');
-const starPaint = () => [...stars.children].forEach((b, k) => b.classList.toggle('on', k < +$('inputRating').value));
-for (let k = 1; k <= 10; k++) { const b = el('button', null, '★'); b.type = 'button'; b.title = 'Оценка ' + k; b.onclick = () => { $('inputRating').value = +$('inputRating').value === k ? '' : k; starPaint(); draftSave(); pvDraw(); }; stars.append(b); }
+const starPaint = () => [...stars.children].forEach((b, k) => {
+  b.classList.toggle('on', k < +$('inputRating').value);
+  b.setAttribute('aria-pressed', String(k + 1 === +$('inputRating').value));
+});
+for (let k = 1; k <= 10; k++) { const b = el('button', null, '★'); b.type = 'button'; b.title = 'Оценка ' + k; b.setAttribute('aria-label', b.title + ' из 10'); b.onclick = () => { $('inputRating').value = +$('inputRating').value === k ? '' : k; starPaint(); draftSave(); pvDraw(); }; stars.append(b); }
 $('inputRating').parentElement.append(stars);
 $('inputRating').addEventListener('input', starPaint);
 

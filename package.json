@@ -8,11 +8,17 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit",
+    "lint": "tsc --noEmit && node tests/check-browser-js.mjs",
+    "test:browser": "node tests/browser/smoke.mjs",
+    "test:performance": "node tests/browser/performance.mjs",
     "test": "tsx --test src/utils/kirokuEngine.test.ts src/utils/cloudSyncIntegration.test.ts src/utils/interface.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
+    "axe-core": "4.11.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
+    "playwright": "1.58.2",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.0"

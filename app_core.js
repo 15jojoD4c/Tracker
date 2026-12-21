@@ -1314,7 +1314,8 @@ function writeLocalCollection(forceEmpty, allowSafetyShrink, previousStamp) {
       }
     } else {
       // При огромной коллекции (1500–10000+ тайтлов) основная копия живёт в IndexedDB, не переполняя 5 МБ localStorage
-      const compactItems = slimItems.map(x => ({ ...x, description: (x.description || '').slice(0, 120) }));
+      const compactItems = slimItems.map(x => typeof x.description === 'string' && x.description.length > 120
+        ? { ...x, description: x.description.slice(0, 120) } : x);
       writeLsPayload(JSON.stringify(compactItems));
     }
   } catch (e) {

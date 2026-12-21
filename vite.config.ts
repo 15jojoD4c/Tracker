@@ -9,6 +9,7 @@ import {
 
 export default defineConfig(() => {
   return {
+    base: './',
     plugins: [
       createAutoAppVersionPlugin(import.meta.dirname),
       // Copies src/assets into dist/ so root-relative URLs like

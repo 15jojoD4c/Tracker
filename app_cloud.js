@@ -1620,6 +1620,7 @@ function scheduleColRevBump(bumpOpts = {}) {
   }, 2600);
 }
 
+/** @returns {Promise<boolean>} */
 const profCloud = (onlyWatchingCheck = false) => {
   if (isAccountDeletionInProgress()) return Promise.resolve(false);
   if (!user) return Promise.resolve(false);
@@ -1723,6 +1724,7 @@ function cancelLegacySaveTimers() {
   _cloudSaveTimers.clear();
 }
 
+/** @returns {Promise<boolean | void>} */
 const cloudSave = it => {
   if (!it || isAccountDeletionInProgress()) return Promise.resolve();
   it.updatedAt = Date.now();

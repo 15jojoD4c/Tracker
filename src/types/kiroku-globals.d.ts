@@ -2,6 +2,8 @@
 // used by client JS files checked via // @ts-check.
 
 declare const KirokuEngine: Record<string, any> & {
+  createCollectionSearch: (query: string) => (item: Record<string, unknown>) => boolean;
+  tabSnapshotMatches: (item: Record<string, unknown>, previous: Record<string, unknown>) => boolean;
   TMDB_IMAGE_MIRROR_HOSTS?: string[];
   SYSTEM_MANUAL_LIST_KEY?: string;
   DEFAULT_MANUAL_LIST_NAME?: string;
@@ -237,6 +239,7 @@ interface Window {
   };
   __FIREBASE_OFFLINE_FALLBACK?: boolean;
   __appCheckReady?: Promise<unknown>;
+  __getAppCheckToken?: (force: boolean) => Promise<{token: string}>;
   __initFirebaseAppCheck?: (app: any) => Promise<any>;
   _hostCircuitBreaker?: any;
   KirokuEngine?: typeof KirokuEngine;
@@ -267,8 +270,8 @@ declare const GoogleAuthProvider: {
 };
 
 // Cross-module functions defined in app_sync.js / app_cloud.js / app_collection.js / app_modals.js / app_catalog.js / app.js
-declare function _jikanJson(url: string, timeoutMs?: number): Promise<any>;
-declare function fetchTmdbJson(url: string, timeoutMs?: number): Promise<any>;
+declare function _jikanJson(url: string, timeoutMs?: number, opts?: { priority?: string, signal?: AbortSignal }): Promise<any>;
+declare function fetchTmdbJson(url: string, timeoutMs?: number, retried?: boolean, signal?: AbortSignal | null, deadline?: number): Promise<any>;
 declare function getActiveTmdbKey(): string;
 declare function hideModalElement(el: HTMLElement | null, fromPopState?: boolean): void;
 declare function hasExternalCatalogId(item: any): boolean;
@@ -277,8 +280,13 @@ declare function getCatalogLookupIndex(forceRebuild?: boolean): unknown;
 declare function findInCollectionWithIndex(item: any, index: unknown): any;
 declare function toast(msg: string, isErr?: boolean, act?: { label: string; fn: () => void } | null): void;
 declare function quickAdd(item: any, status?: string): Promise<any>;
-declare function cloudSave(item: any, opts?: any): void;
-declare function profCloud(skipCustomLists?: boolean): void;
+declare function previewJsonBackup(raw: Record<string, unknown>, fingerprint: string): Promise<void>;
+declare function previewAndExecuteImport(
+  rows: Record<string, unknown>[], sourceName: string, fingerprint?: string, replaceAll?: boolean,
+  profile?: Record<string, unknown> | null, info?: Record<string, unknown>
+): Promise<void>;
+declare function cloudSave(item: Record<string, unknown>): Promise<boolean | void>;
+declare function profCloud(onlyWatchingCheck?: boolean): Promise<boolean>;
 declare function refreshLists(): void;
 declare function renderMyListsFolderBlock(): void;
 declare function refresh(opts?: any): void;

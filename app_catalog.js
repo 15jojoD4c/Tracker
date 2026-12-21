@@ -6690,55 +6690,46 @@ window.addEventListener('resize', () => {
   const body = $('cgFilterSheetBody');
   const hdr = $('cgFilterSheetHdr');
   if (!sheet) return;
-  let startY = 0, curDy = 0, tracking = false, startTs = 0;
-
-  const onStart = e => {
-    if (window.innerWidth > 768 || !$('cgFilters')?.classList.contains('fopen')) return;
-    if (!e.touches || e.touches.length !== 1) return;
-    const inHeader = hdr && hdr.contains(e.target);
-    const bodyAtTop = !body || body.scrollTop <= 0;
-    if (!inHeader && !bodyAtTop) return;
-    startY = e.touches[0].clientY;
-    curDy = 0;
-    startTs = Date.now();
-    tracking = true;
-  };
-  const onMove = e => {
-    if (!tracking || !e.touches || e.touches.length !== 1) return;
-    const dy = e.touches[0].clientY - startY;
-    if (dy <= 0) {
-      curDy = 0;
-      return;
-    }
-    const inHeader = hdr && hdr.contains(e.target);
-    if (!inHeader && body && body.scrollTop > 0) {
-      tracking = false;
-      sheet.style.transition = '';
-      sheet.style.transform = '';
-      return;
-    }
-    curDy = dy;
-    sheet.style.transition = 'none';
-    sheet.style.transform = `translate3d(0, ${Math.min(dy, window.innerHeight)}px, 0)`;
-    if (e.cancelable) e.preventDefault();
-  };
-  const onEnd = () => {
-    if (!tracking) return;
-    tracking = false;
-    const dt = Math.max(1, Date.now() - startTs);
-    const velocity = curDy / dt;
+  let start = null, dy = 0;
+  const cancel = () => {
+    start = null;
+    dy = 0;
     sheet.style.transition = '';
-    if (curDy > 82 || (curDy > 36 && velocity > 0.45)) {
-      setCgFiltersOpen(false);
-    } else {
-      sheet.style.transform = '';
-    }
-    curDy = 0;
+    sheet.style.transform = '';
   };
-  sheet.addEventListener('touchstart', onStart, { passive: true });
-  sheet.addEventListener('touchmove', onMove, { passive: false });
-  sheet.addEventListener('touchend', onEnd, { passive: true });
-  sheet.addEventListener('touchcancel', onEnd, { passive: true });
+  sheet.addEventListener('touchstart', e => {
+    cancel();
+    if (window.innerWidth > 768 || !$('cgFilters')?.classList.contains('fopen') ||
+        e.touches.length !== 1 || e.target.closest('input, textarea, select, [contenteditable]')) return;
+    const header = hdr?.contains(e.target);
+    if (!header && body?.scrollTop > 0) return;
+    const { clientX, clientY } = e.touches[0];
+    start = { clientX, clientY, header, time: Date.now() };
+  }, { passive: true });
+  const distance = touch => {
+    const y = touch.clientY - start.clientY;
+    const x = Math.abs(touch.clientX - start.clientX);
+    if (Math.max(x, Math.abs(y)) < 8) return 0;
+    return y > x * 1.4 && (start.header || !body || body.scrollTop <= 0) ? y : -1;
+  };
+  sheet.addEventListener('touchmove', e => {
+    if (!start) return;
+    if (e.touches.length !== 1) return cancel();
+    dy = distance(e.touches[0]);
+    if (dy < 0) return cancel();
+    if (!dy && !sheet.style.transform) return;
+    sheet.style.transition = 'none';
+    sheet.style.transform = 'translate3d(0,' + Math.min(dy, window.innerHeight) + 'px,0)';
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+  sheet.addEventListener('touchend', e => {
+    if (!start || !dy || !e.changedTouches.length) return cancel();
+    const travel = distance(e.changedTouches[0]);
+    const velocity = travel / Math.max(1, Date.now() - start.time);
+    cancel();
+    if (travel > 82 || (travel > 36 && velocity > 0.45)) setCgFiltersOpen(false);
+  }, { passive: true });
+  sheet.addEventListener('touchcancel', cancel, { passive: true });
 })();
 
 // Меню «🎲 Подобрать»

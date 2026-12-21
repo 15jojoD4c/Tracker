@@ -6552,7 +6552,12 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   if (initialArt && initialArt !== FALL) {
     heroArtBg.style.backgroundImage = `url("${initialArt.replace(/["\\()\r\n]/g, '')}")`;
   }
-  const posterImg = el('img', 'tp-poster'); applyPosterImg(posterImg, activeItem.poster, activeItem);
+  const posterImg = el('img', 'tp-poster');
+  posterImg.alt = '';
+  posterImg.tabIndex = 0;
+  posterImg.setAttribute('role', 'button');
+  posterImg.setAttribute('aria-label', 'Увеличить постер «' + activeItem.title + '»');
+  applyPosterImg(posterImg, activeItem.poster, activeItem);
   const heroInfo = el('div', 'tp-hero-info');
   const badgesRow = el('div', 'row tp-badges-row'); badgesRow.style.marginBottom = '8px';
   const stPill = el('span', 'status', activeItem.status ? getStatusLabelForCategory(activeItem.status, activeItem.category) : 'В каталоге'); stPill.dataset.s = activeItem.status || 'В планах';
@@ -9094,6 +9099,13 @@ document.addEventListener('keydown', e => {
 });
 
 // Просмотр постера на странице, в карточке персонажа и форме редактирования.
+document.addEventListener('keydown', e => {
+  if (!e.defaultPrevented && (e.key === 'Enter' || e.key === ' ') &&
+      e.target.matches?.('img[role="button"]')) {
+    e.preventDefault();
+    e.target.click();
+  }
+});
 const _readCleanLightboxHeading = elNode => {
   if (!elNode) return '';
   const mainSpan = elNode.querySelector && elNode.querySelector('.title-alt-text');
@@ -10296,7 +10308,36 @@ function refresh(opts = {}) {
 
 // Синхронизация прокрутки (включая тач-блокировку фона, мобильный свайп вниз для закрытия шторок и кнопки закрытия)
 {
-  const mods = [...document.querySelectorAll('.modal')]; let back = null;
+  const mods = [...document.querySelectorAll('.modal')];
+  const lightbox = $('posterLightboxModal');
+  const focusStack = [];
+  const blocked = new Set();
+  function syncModalFocus(top) {
+    if (top === (focusStack.at(-1)?.dialog || null)) return;
+    let target = null;
+    const previous = focusStack.findIndex(entry => entry.dialog === top);
+    if (!top || previous >= 0) {
+      // При закрытии нескольких окон возвращаемся к вызову первого из них.
+      target = focusStack.splice(previous + 1)[0]?.opener;
+    } else {
+      focusStack.push({ dialog: top, opener: document.activeElement });
+    }
+    for (const node of blocked) node.inert = false;
+    blocked.clear();
+    if (top) {
+      top.tabIndex = -1;
+      for (const node of document.body.children) {
+        if (node === top || node.inert || node.matches('script, style, #accountRemovalNotice, #toasts')) continue;
+        node.inert = true;
+        blocked.add(node);
+      }
+    }
+    if (!target?.isConnected || !target.getClientRects().length || (top && !top.contains(target))) {
+      target = top ? dialogTabStops(top)[0] || top : $('accBtn');
+    }
+    target?.focus({ preventScroll: true });
+    if (!top) scheduleLocalTabRefresh();
+  }
   const resetModalSwipeVisual = m => {
     if (!m) return;
     m.style.backgroundColor = '';
@@ -10311,7 +10352,8 @@ function refresh(opts = {}) {
       if (!m.style.display || m.style.display === 'none') resetModalSwipeVisual(m);
     });
     const open = getOpenModalsInStackOrder()[0];
-    const locked = Boolean(open);
+    const top = lightbox.classList.contains('open') ? lightbox : open;
+    const locked = Boolean(top);
     document.documentElement.classList.toggle('modal-open', locked);
     document.body.classList.toggle('modal-open', locked);
     document.documentElement.style.overflow = locked ? 'hidden' : '';
@@ -10321,8 +10363,9 @@ function refresh(opts = {}) {
     const hasOwnClose = Boolean(open && (open.querySelector('[id$="CloseBtn"], [id^="close"], #cropCancelBtn') ||
       open.querySelector('#dlgCancel')?.offsetWidth));
     $('modalX').classList.toggle('show', Boolean(open && !hasOwnClose));
-    if (open) {
-      if (!back) back = document.activeElement;
+    if (open && !hasOwnClose && $('modalX').parentElement !== open) open.append($('modalX'));
+    syncModalFocus(top);
+    if (open && top === open) {
       const curTab = document.querySelector('#mainTabs .tab.on')?.dataset.v || 'catalog';
       const isFull = $('titlePageView')?.style.display === 'block';
       const curTitleKey = history.state?.titleKey || '';
@@ -10331,20 +10374,11 @@ function refresh(opts = {}) {
         syncCurrentHistoryStateSnapshot();
       }
       pushAppHistoryState({ tab: curTab, fullPage: isFull, titleKey: curTitleKey, modal: open.id }, alreadyModalState);
-      const f = open.id === 'dlgModal' ? dialogTabStops(open)[0]
-        : open.querySelector('input:not([type=hidden]),select,textarea,button');
-      if (f) setTimeout(() => {
-        if (getOpenModalsInStackOrder()[0] === open && !open.contains(document.activeElement)) {
-          f.focus({ preventScroll: true });
-        }
-      }, 30);
-    } else if (back) {
-      try { back.focus({preventScroll: true}); } catch (e) {}
-      back = null;
-      scheduleLocalTabRefresh();
     }
   };
-  mods.forEach(m => new MutationObserver(sync).observe(m, {attributes: true, attributeFilter: ['style']}));
+  const observer = new MutationObserver(sync);
+  mods.forEach(m => observer.observe(m, {attributes:true, attributeFilter:['style']}));
+  observer.observe(lightbox, {attributes:true, attributeFilter:['class']});
 
   let _mTouchX = 0;
   let _mTouchY = 0;

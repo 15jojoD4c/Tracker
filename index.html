@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261333" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261333" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261333">
-<link rel="stylesheet" href="./mobile.css?v=20261333" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261334" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261334" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261334">
+<link rel="stylesheet" href="./mobile.css?v=20261334" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -356,7 +356,7 @@ body:not(.auth-checking) #bootScreen{display:none}
       <!-- Отдельный блок «Мои подборки» (личные папки) -->
       <div class="my-lists-sec" id="myListsBlock">
         <div class="row my-lists-hdr" style="justify-content:space-between;gap:8px">
-          <button class="my-lists-toggle-btn" id="myListsToggleBtn" type="button" aria-expanded="true" aria-label="Свернуть или развернуть подборки" title="Свернуть подборки">
+          <button class="my-lists-toggle-btn" id="myListsToggleBtn" type="button" aria-expanded="true" aria-controls="myListsFoldersGrid" title="Свернуть подборки">
             <span class="my-lists-chev" aria-hidden="true">▾</span>
             <b style="font-size:14px">Мои подборки</b>
             <span class="meta" id="myListsCountMeta" style="margin:0">0 папок</span>
@@ -532,7 +532,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 </div>
 
 <!-- Модальное окно: Состав франшизы (все сезоны, фильмы и OVA одной серии) -->
-<div class="modal" id="franchiseModal" style="z-index:995"><div class="mc franchise-modal-mc" style="max-width:680px">
+<div class="modal" id="franchiseModal" role="dialog" aria-modal="true" aria-labelledby="franchiseModalTitle" style="z-index:995"><div class="mc franchise-modal-mc" style="max-width:680px">
   <div class="row franchise-modal-head" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap;gap:12px">
     <div style="min-width:0">
       <div class="fr-modal-kicker-row">
@@ -554,7 +554,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 </div></div>
 
 <!-- Модальное окно: Добавление / редактирование тайтла -->
-<div class="modal" id="addModal"><div class="mc">
+<div class="modal" id="addModal" role="dialog" aria-modal="true" aria-labelledby="formTitle"><div class="mc">
   <h3 id="formTitle" style="margin:0">Добавить тайтл</h3>
   <input type="hidden" id="editId">
   <div class="fs">Основное</div>
@@ -563,9 +563,9 @@ body:not(.auth-checking) #bootScreen{display:none}
     <select id="inputStatus"><option>В планах</option><option>Смотрю/Читаю</option><option>Просмотрено/Прочитано</option><option>Отложено</option><option>Пересматриваю</option><option>Брошено</option></select>
   </div>
   <div class="row" style="gap:16px;padding:4px 2px">
-    <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;color:#f472b6;font-weight:700"><input type="checkbox" id="inputFavHeart" style="width:18px;height:18px"> ❤ Отметить как «Любимое» (не сбрасывает статус просмотра)</label>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;color:var(--favorite-text);font-weight:700"><input type="checkbox" id="inputFavHeart" style="width:18px;height:18px"> ❤ Отметить как «Любимое» (не сбрасывает статус просмотра)</label>
   </div>
-  <select id="inputKind" style="display:none"><option>Манга</option><option>Манхва</option><option>Маньхуа</option><option>Додзинси</option><option>Комикс</option></select>
+  <select id="inputKind" aria-label="Вид манги" style="display:none"><option>Манга</option><option>Манхва</option><option>Маньхуа</option><option>Додзинси</option><option>Комикс</option></select>
   <div id="manualTitlesSec" style="display:flex;flex-direction:column;gap:8px">
     <div class="fs">Название</div>
     <input type="text" id="inputTitle" placeholder="Название (русское) *">
@@ -645,14 +645,14 @@ body:not(.auth-checking) #bootScreen{display:none}
 </div></div>
 
 <!-- Модальное окно: Полная статистика -->
-<div class="modal" id="statsModal"><div class="mc" style="max-width:640px">
+<div class="modal" id="statsModal" role="dialog" aria-modal="true" aria-label="Полная статистика"><div class="mc" style="max-width:640px">
   <div class="row" style="justify-content:space-between"><h3 style="margin:0">📊 Полная статистика</h3><button class="btn btn-s" id="closeStatsTopBtn" type="button">✕</button></div>
   <div id="statsBody"></div>
   <div class="mb" style="justify-content:flex-end"><button class="btn btn-s" id="closeStatsBtn" type="button">Закрыть</button></div>
 </div></div>
 
 <!-- Модальное окно: Проверка вышедших и анонсированных сиквелов -->
-<div class="modal" id="sequelsModal"><div class="mc" style="max-width:680px">
+<div class="modal" id="sequelsModal" role="dialog" aria-modal="true" aria-label="Проверка сиквелов и продолжений"><div class="mc" style="max-width:680px">
   <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:10px">
     <h3 style="margin:0;line-height:1.25">🔔 Проверка сиквелов и продолжений</h3>
     <button class="btn btn-s" id="closeSequelsTopBtn" type="button" aria-label="Закрыть" style="flex-shrink:0">✕</button>
@@ -681,7 +681,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 </div></div>
 
 <!-- Модальное окно: Настройки профиля и приватности -->
-<div id="profModal" class="modal"><div class="mc" style="max-width:560px">
+<div id="profModal" role="dialog" aria-modal="true" aria-label="Настройки профиля" class="modal"><div class="mc" style="max-width:560px">
   <h2 style="margin:0">Настройки профиля</h2>
   <div class="meta" id="pfAuthInfoBanner" style="margin:0;padding:8px 12px;background:rgba(92,106,196,.12);border-radius:var(--radius-sm);border:1px solid var(--bd)"></div>
   <div id="pfAuthProvidersSection" style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
@@ -756,7 +756,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   </div>
 </div>
 
-<div id="dataModal" class="modal"><div class="mc" style="max-width:540px">
+<div id="dataModal" role="dialog" aria-modal="true" aria-label="Данные и импорт" class="modal"><div class="mc" style="max-width:540px">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Данные и импорт</h2><button class="btn btn-s" id="closeDataModalBtn" aria-label="Закрыть" type="button">✕</button></div>
 
   <div class="fs" style="margin-top:4px">Импорт закладок и списков</div>
@@ -811,7 +811,7 @@ body:not(.auth-checking) #bootScreen{display:none}
 </div></div>
 
 <!-- Модальное окно: Оформление, темы и цвета (сохранены id accSw, accTh, accReset) -->
-<div id="themeModal" class="modal"><div class="mc" style="max-width:480px">
+<div id="themeModal" role="dialog" aria-modal="true" aria-label="Оформление сайта" class="modal"><div class="mc" style="max-width:480px">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Оформление сайта</h2><button class="btn btn-s" id="closeThemeModalBtn" aria-label="Закрыть" type="button">✕</button></div>
   <div class="fs">Цвет акцента</div>
   <div class="sw" id="accSw" title="Цвет оформления" style="padding:4px 0"></div>
@@ -850,7 +850,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div class="mb" style="justify-content:flex-end"><button class="btn btn-s" id="dlgCancel" type="button">Отмена</button><button class="btn" id="dlgOk" type="button">ОК</button></div>
 </div></div>
 
-<div id="cropModal" class="modal" style="z-index:1600"><div class="mc" style="max-width:560px">
+<div id="cropModal" role="dialog" aria-modal="true" aria-labelledby="cropModalTitle" class="modal" style="z-index:1600"><div class="mc" style="max-width:560px">
   <div class="row" style="justify-content:space-between"><h3 id="cropModalTitle" style="margin:0">Кадрирование изображения</h3><button class="btn btn-s" id="cropCancelBtn" type="button">✕</button></div>
   <div class="meta" style="margin:0">Перетаскивай картинку мышкой или пальцем и регулируй масштаб ползунком:</div>
   <div class="crop-stage-wrap">
@@ -867,10 +867,10 @@ body:not(.auth-checking) #bootScreen{display:none}
   </div>
 </div></div>
 
-<div id="charPopupModal" class="modal" style="z-index:1400"><div class="mc">
-  <button type="button" class="char-pop-close" id="charPopCloseBtn">✕</button>
+<div id="charPopupModal" role="dialog" aria-modal="true" aria-labelledby="charPopRuName" class="modal" style="z-index:1400"><div class="mc">
+  <button type="button" class="char-pop-close" id="charPopCloseBtn" aria-label="Закрыть">✕</button>
   <div class="char-pop-layout">
-    <img id="charPopPoster" class="char-pop-poster" alt="" referrerpolicy="no-referrer">
+    <img id="charPopPoster" tabindex="0" role="button" aria-label="Увеличить изображение персонажа" class="char-pop-poster" alt="" referrerpolicy="no-referrer">
     <div style="min-width:0;padding-right:24px">
       <div id="charPopBadge" class="char-pop-badge">Главный персонаж</div>
       <h3 id="charPopRuName" class="char-pop-ru"></h3>
@@ -897,7 +897,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   </div>
 </div></div>
 
-<div id="aboutSiteModal" class="modal" style="z-index:1350"><div class="mc about-modal-mc" style="max-width:460px">
+<div id="aboutSiteModal" role="dialog" aria-modal="true" aria-label="О сайте и связь" class="modal" style="z-index:1350"><div class="mc about-modal-mc" style="max-width:460px">
   <div class="row" style="justify-content:space-between;align-items:center">
     <h3 style="margin:0;display:flex;align-items:center;gap:8px"><span class="brand" aria-hidden="true" style="width:24px;height:24px;font-size:11px">▶</span>О сайте Kirokucho</h3>
     <button class="btn btn-s" id="closeAboutSiteBtn" type="button" aria-label="Закрыть" style="padding:5px 10px">✕</button>
@@ -937,7 +937,7 @@ body:not(.auth-checking) #bootScreen{display:none}
   </div>
 </div></div>
 
-<div id="posterLightboxModal" role="dialog" aria-label="Просмотр постера">
+<div id="posterLightboxModal" role="dialog" aria-modal="true" aria-label="Просмотр постера">
   <div class="poster-lb-stage" id="posterLightboxStage">
     <img id="posterLightboxImg" src="" alt="Постер" referrerpolicy="no-referrer" draggable="false">
   </div>
@@ -988,7 +988,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261333";
+const APP_VER = "20261334";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

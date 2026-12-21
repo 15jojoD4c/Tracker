@@ -4415,3 +4415,51 @@ test('Firestore и Storage передают App Check, обновляют ток
     assert.equal(count,1);
   }
 });
+
+test('Поиск учитывает изменения названия, тегов и внешнего номера на месте', () => {
+  const item = { title: 'Ёлка', tags: ['Драма'], year: 2021, mal: 57 };
+  const search = KirokuEngine.createCollectionSearch('драма елка 2021');
+  const byId = KirokuEngine.createCollectionSearch('mal:57');
+  assert.equal(search(item), true);
+  assert.equal(byId(item), true);
+  item.tags[0] = 'Комедия';
+  item.mal = 58;
+  assert.equal(search(item), false);
+  assert.equal(byId(item), false);
+  item.tags[0] = 'Драма';
+  item.title = 'Другая история';
+  assert.equal(search(item), false);
+  assert.equal(KirokuEngine.createCollectionSearch('')(item), true);
+});
+
+test('Быстрый подсчёт франшиз совпадает с полной группировкой после правок', () => {
+  const items = ['Луна', 'Ветер', 'Город'].map((title, i) => ({
+    id: i + 1, title, category: 'Сериал', franchiseKey: i < 2 ? 'moon' : '', watchedEps: 0
+  }));
+  function compare() {
+    const fast = KirokuEngine.groupItemsByFranchise(items, { countOnly: true });
+    const full = KirokuEngine.groupItemsByFranchise(structuredClone(items));
+    assert.deepEqual(fast.groups, []);
+    assert.equal(fast.totalFranchises, full.groups.length);
+    assert.equal(fast.multiPartCount, full.multiPartCount);
+  }
+  compare();
+  items[0].watchedEps = 3;
+  items[1].franchiseKey = '';
+  compare();
+  items[2].title = 'Ветер 2';
+  compare();
+});
+
+test('Повторное использование снимка вкладки учитывает удалённые поля, списки и версии заметок', () => {
+  const item = { id: 1, tags: ['Драма'], updatedAt: 12, dirty: true, _noteVariants: ['Текст'] };
+  const old = { ...KirokuEngine.snapshotItemFields(item), _noteVariants: [...item._noteVariants] };
+  const same = (row: object) => KirokuEngine.tabSnapshotMatches(row, old);
+  assert.equal(same({ ...item, dirty: false }), true);
+  assert.equal(same({ ...item, updatedAt: 13 }), false);
+  assert.equal(same({ ...item, _noteVariants: [] }), false);
+  assert.equal(same({ id: 1, updatedAt: 12, _noteVariants: ['Текст'] }), false);
+  item.tags[0] = 'Комедия';
+  assert.equal(same(item), false);
+  assert.deepEqual(old.tags, ['Драма']);
+});

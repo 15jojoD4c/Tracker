@@ -2,7 +2,9 @@ node_modules/
 dist/
 .aistudio/
 .playwright-cli/
-.env.local
+.env
+.env.*
+!.env.example
 Бэкап/
 bun.lock
 /firebase-debug.log

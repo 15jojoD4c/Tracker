@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit && node tests/check-browser-js.mjs",
-    "test:browser": "node tests/browser/smoke.mjs",
+    "test:browser": "node tests/browser/smoke.mjs && node tests/browser/navigation.mjs",
     "test:performance": "node tests/browser/performance.mjs",
     "test": "tsx --test src/utils/kirokuEngine.test.ts src/utils/cloudSyncIntegration.test.ts src/utils/interface.test.ts"
   },

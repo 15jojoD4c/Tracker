@@ -1456,7 +1456,7 @@ async function previewJsonBackup(raw, fp) {
     if (id > 0) seenIds.add(id);
     const wasFavStatus = x.status === 'Любимое';
     const knownStatus = wasFavStatus
-      ? (x.prevSt && STATS.includes(x.prevSt) ? x.prevSt : 'Просмотрено/Прочитано')
+      ? KirokuEngine.readLegacyFavoriteStatus(x, STATS)
       : (STATS.includes(x.status) ? x.status : '');
     const unknownCategory = !CATS.includes(x.category) && !['Кино', 'Манхва', 'Маньхуа', 'Додзинси'].includes(x.category);
     const resolvedStatus = knownStatus || 'В планах';
@@ -4846,10 +4846,7 @@ async function openCharacterPopup(ch) {
     if (!imgEl) return;
     imgEl.onload = null;
     imgEl.onerror = null;
-    if (imgEl._posterStallTimer) {
-      clearTimeout(imgEl._posterStallTimer);
-      imgEl._posterStallTimer = 0;
-    }
+    stopPosterWatch(imgEl);
     imgEl.classList.remove('ld');
     imgEl.removeAttribute('src');
   };
@@ -8255,7 +8252,6 @@ function clearPrivateViews() {
   tabDone = false;
   window._fullPageRenderTok = (window._fullPageRenderTok || 0) + 1;
   _charPopupReqTok++;
-  afTok++;
   resetPrivateCatalogState();
   CharacterSeiyuuManager.cache.clear();
   lastList = [];
@@ -9922,6 +9918,7 @@ function captureCollectionHistorySnapshot() {
     cat: typeof cat !== 'undefined' ? cat : 'Всё',
     kind: typeof kind !== 'undefined' ? kind : 'Все',
     animeSubKind, videoSubKind, progFilter,
+    sort: $('sortSelect')?.value, groupFranchises: colGroupFranchises, view,
     ongOnly: Boolean(typeof ongOnly !== 'undefined' && ongOnly),
     finOnly: Boolean(typeof finOnly !== 'undefined' && finOnly)
   };
@@ -9954,6 +9951,10 @@ function restoreCollectionHistorySnapshot(snap, limit = 0) {
   animeSubKind = s.animeSubKind || 'Все';
   videoSubKind = s.videoSubKind || 'Все';
   progFilter = s.progFilter || 'all';
+  // Воспроизводим конкретный экран, не меняя сохранённые настройки профиля.
+  if (s.sort && $('sortSelect')) $('sortSelect').value = s.sort;
+  if (typeof s.groupFranchises === 'boolean') colGroupFranchises = s.groupFranchises;
+  if (s.view) view = s.view;
   if (typeof syncCollectionCategoryButtons === 'function') syncCollectionCategoryButtons();
   ongOnly = Boolean(s.ongOnly);
   finOnly = Boolean(s.finOnly);

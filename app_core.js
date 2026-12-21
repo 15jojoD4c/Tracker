@@ -25,7 +25,6 @@ async function sha256Hex(str) {
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0') + '_' + s.length;
 }
-const _jikanPosterCache = new Map();
 function isValidPosterUrl(u) {
   if (!u || typeof u !== 'string') return false;
   const s = u.trim();
@@ -60,51 +59,51 @@ function getPosterFallbackCandidates(rawPosterUrl, itemRef) {
   return list.slice(0, 6);
 }
 
+const _jikanPosterCache = new Map();
 const _tmdbPosterCache = new Map();
 let _posterReqSeq = 0;
+
+// Один запрос для одновременных обращений. Неудачу не запоминаем, а при
+// переполнении вытесняем ссылку, которой дольше всего не пользовались.
+function cachedPoster(cache, key, fetchUrl) {
+  const now = Date.now();
+  const hit = cache.get(key);
+  cache.delete(key);
+  if (hit && now < hit.expires) {
+    cache.set(key, hit);
+    return hit.promise;
+  }
+  const promise = Promise.resolve().then(fetchUrl).then(url => {
+    return isValidPosterUrl(url) ? url : '';
+  }).catch(() => '').then(url => {
+    if (!url && cache.get(key)?.promise === promise) cache.delete(key);
+    return url;
+  });
+  cache.set(key, { promise, expires: now + 30 * 60 * 1000 });
+  if (cache.size > 256) cache.delete(cache.keys().next().value);
+  return promise;
+}
 
 async function _fetchJikanPoster(malId, category) {
   const idNum = Number(malId);
   if (!idNum || idNum <= 0) return '';
   const ep = category === 'Аниме' ? 'anime' : 'manga';
-  const cacheKey = ep + '_' + idNum;
-  if (_jikanPosterCache.has(cacheKey)) return _jikanPosterCache.get(cacheKey);
-  const p = (async () => {
-    try {
-      const j = await _jikanJson(`https://api.jikan.moe/v4/${ep}/${idNum}`, 6000);
-      const u = j?.data?.images?.jpg?.large_image_url || j?.data?.images?.jpg?.image_url || j?.data?.images?.webp?.large_image_url || '';
-      const valid = isValidPosterUrl(u) ? u : '';
-      if (!valid) _jikanPosterCache.delete(cacheKey);
-      return valid;
-    } catch (e) {
-      _jikanPosterCache.delete(cacheKey);
-      return '';
-    }
-  })();
-  _jikanPosterCache.set(cacheKey, p);
-  return p;
+  return cachedPoster(_jikanPosterCache, ep + '_' + idNum, async () => {
+    const j = await _jikanJson('https://api.jikan.moe/v4/' + ep + '/' + idNum, 6000);
+    const images = j?.data?.images;
+    return images?.jpg?.large_image_url || images?.jpg?.image_url || images?.webp?.large_image_url;
+  });
 }
 
 async function _fetchTmdbFreshPoster(tmdbId) {
   const rawId = String(tmdbId || '').trim();
   if (!/^(movie|tv)\/\d+$/i.test(rawId)) return '';
   if (typeof fetchTmdbJson !== 'function' || typeof getActiveTmdbKey !== 'function') return '';
-  if (_tmdbPosterCache.has(rawId)) return _tmdbPosterCache.get(rawId);
-  const p = (async () => {
-    try {
-      const k = getActiveTmdbKey();
-      const d = await fetchTmdbJson(`https://api.themoviedb.org/3/${rawId}?api_key=${encodeURIComponent(k)}&language=ru-RU`, 5500);
-      const u = d?.poster_path ? ('https://image.tmdb.org/t/p/w342' + d.poster_path) : '';
-      const valid = isValidPosterUrl(u) ? u : '';
-      if (!valid) _tmdbPosterCache.delete(rawId);
-      return valid;
-    } catch (e) {
-      _tmdbPosterCache.delete(rawId);
-      return '';
-    }
-  })();
-  _tmdbPosterCache.set(rawId, p);
-  return p;
+  return cachedPoster(_tmdbPosterCache, rawId, async () => {
+    const k = getActiveTmdbKey();
+    const d = await fetchTmdbJson('https://api.themoviedb.org/3/' + rawId + '?api_key=' + encodeURIComponent(k) + '&language=ru-RU', 5500);
+    return d?.poster_path ? ('https://image.tmdb.org/t/p/w342' + d.poster_path) : '';
+  });
 }
 
 // Предпочитаемое зеркало картинок TMDB в текущей сессии и между перезапусками (автоматически выбирается при недоступности wsrv.nl/image.tmdb.org)
@@ -292,36 +291,67 @@ function safePosterUrl(u) {
   return s;
 }
 
+// Дальние ленивые изображения могут ждать прокрутки дольше сетевого таймаута.
+const posterWatches = new WeakMap();
+let activePosterWatches = 0;
+const posterVisibility = typeof IntersectionObserver === 'undefined' ? null :
+  new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      const watch = posterWatches.get(target);
+      if (!watch) continue;
+      if (!target.isConnected) stopPosterWatch(target);
+      else if (isIntersecting) watch.start();
+      else watch.pause();
+    }
+  }, { rootMargin: '600px 0px' });
+
+function stopPosterWatch(img) {
+  const watch = posterWatches.get(img);
+  if (!watch) return;
+  watch.pause();
+  posterVisibility?.unobserve(img);
+  posterWatches.delete(img);
+  if (--activePosterWatches === 0) posterRemoval?.disconnect();
+}
+
+// Для ещё не видимой карточки при удалении нет события пересечения.
+const posterRemoval = typeof MutationObserver === 'undefined' ? null : new MutationObserver(records => {
+  for (const record of records) {
+    for (const node of record.removedNodes) {
+      if (!(node instanceof Element) || node.isConnected) continue;
+      if (node.tagName === 'IMG') stopPosterWatch(node);
+      else if (node.childElementCount) node.querySelectorAll('img[data-poster-req-tok]').forEach(stopPosterWatch);
+    }
+  }
+});
+
 function _armPosterStallWatchdog(imgEl, reqTok, raw, itemRef, timeoutMs = 7500) {
   if (!imgEl) return;
-  if (imgEl._posterStallTimer) {
+  stopPosterWatch(imgEl);
+  const src = imgEl.src;
+  if (!src || src.startsWith('data:')) return;
+  const pause = () => {
     clearTimeout(imgEl._posterStallTimer);
     imgEl._posterStallTimer = 0;
-  }
-  const src = String(imgEl.src || '');
-  if (!src || src === FALL || src.startsWith('data:')) return;
-  imgEl._posterStallTimer = setTimeout(() => {
-    imgEl._posterStallTimer = 0;
-    if ((imgEl.dataset.posterReqTok || '') !== reqTok || imgEl.dataset.posterFailed === '1') return;
-    if (!imgEl.isConnected || (imgEl.complete && imgEl.naturalWidth > 0)) return;
-    const isVisibleOrEager = imgEl.loading !== 'lazy' || (() => {
-      try {
-        const r = imgEl.getBoundingClientRect();
-        return r.width > 0 && r.top < (window.innerHeight || 900) + 600;
-      } catch (e) { return false; }
-    })();
-    if (isVisibleOrEager) {
+  };
+  const start = () => {
+    if (imgEl._posterStallTimer) return;
+    imgEl._posterStallTimer = setTimeout(() => {
+      stopPosterWatch(imgEl);
+      if (imgEl.src !== src || imgEl.dataset.posterReqTok !== reqTok || imgEl.dataset.posterFailed === '1') return;
+      if (!imgEl.isConnected || (imgEl.complete && imgEl.naturalWidth > 0)) return;
       handlePosterImgError(imgEl, raw, itemRef);
-    }
-  }, timeoutMs);
+    }, timeoutMs);
+  };
+  posterWatches.set(imgEl, { start, pause });
+  if (++activePosterWatches === 1) posterRemoval?.observe(document.body, { childList: true, subtree: true });
+  if (imgEl.loading === 'lazy' && posterVisibility) posterVisibility.observe(imgEl);
+  else start();
 }
 
 function _finalizePosterFailure(imgEl) {
   if (!imgEl) return;
-  if (imgEl._posterStallTimer) {
-    clearTimeout(imgEl._posterStallTimer);
-    imgEl._posterStallTimer = 0;
-  }
+  stopPosterWatch(imgEl);
   imgEl.dataset.posterFailed = '1';
   imgEl.onerror = null;
   imgEl.src = FALL;
@@ -338,10 +368,7 @@ function _finalizePosterFailure(imgEl) {
 function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
   if (!imgEl || imgEl.dataset.posterFailed === '1') return;
   const reqTok = imgEl.dataset.posterReqTok || '';
-  if (imgEl._posterStallTimer) {
-    clearTimeout(imgEl._posterStallTimer);
-    imgEl._posterStallTimer = 0;
-  }
+  stopPosterWatch(imgEl);
   if (imgEl.src && imgEl.src.includes('wsrv.nl')) {
     _hostCircuitBreaker.recordFailure('wsrv.nl');
     if (imgEl.src.includes('image.tmdb.org')) _wsrvTmdbFailCount++;
@@ -442,6 +469,7 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
         imgEl.dataset.posterStep = '3';
         imgEl.dataset.fallbackPosters = JSON.stringify([...candidates, jUrl]);
         imgEl.src = safePosterUrl(jUrl);
+        _armPosterStallWatchdog(imgEl, reqTok, jUrl, itemRef);
       } else {
         _finalizePosterFailure(imgEl);
       }
@@ -464,6 +492,7 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
         imgEl.dataset.posterStep = '0';
         imgEl.dataset.fallbackPosters = JSON.stringify([...candidates, tUrl]);
         imgEl.src = safePosterUrl(tUrl);
+        _armPosterStallWatchdog(imgEl, reqTok, tUrl, itemRef);
       } else {
         _finalizePosterFailure(imgEl);
       }
@@ -485,15 +514,9 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
   delete imgEl.dataset.posterFailed;
   imgEl.referrerPolicy = 'no-referrer';
   imgEl.decoding = 'async';
-  if (imgEl._posterStallTimer) {
-    clearTimeout(imgEl._posterStallTimer);
-    imgEl._posterStallTimer = 0;
-  }
+  stopPosterWatch(imgEl);
   imgEl.onload = () => {
-    if (imgEl._posterStallTimer) {
-      clearTimeout(imgEl._posterStallTimer);
-      imgEl._posterStallTimer = 0;
-    }
+    stopPosterWatch(imgEl);
     imgEl.classList.add('ld');
     if (imgEl.src && imgEl.src.includes('wsrv.nl')) {
       _hostCircuitBreaker.recordSuccess('wsrv.nl');
@@ -531,6 +554,7 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
         imgEl.dataset.rawPoster = jUrl;
         imgEl.dataset.fallbackPosters = JSON.stringify([jUrl]);
         imgEl.src = safePosterUrl(jUrl);
+        _armPosterStallWatchdog(imgEl, reqTok, jUrl, itemRef);
       }
     });
   } else if (!raw && itemRef?.tmdb && /^(movie|tv)\/\d+$/i.test(String(itemRef.tmdb)) && ['Фильм', 'Сериал', 'Мультфильм'].includes(itemRef?.category)) {
@@ -541,6 +565,7 @@ function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
         imgEl.dataset.rawPoster = tUrl;
         imgEl.dataset.fallbackPosters = JSON.stringify([tUrl]);
         imgEl.src = safePosterUrl(tUrl);
+        _armPosterStallWatchdog(imgEl, reqTok, tUrl, itemRef);
       }
     });
   }
@@ -981,7 +1006,9 @@ const fix = i => {
   }
   if (i.status === 'Любимое') {
     i.fav = true;
-    i.status = i.prevSt && i.prevSt !== 'Любимое' ? i.prevSt : 'Просмотрено/Прочитано';
+    const previous = KirokuEngine.readLegacyFavoriteStatus(i, STATS);
+    if (!previous) i.needsReview = true;
+    i.status = previous || 'В планах';
   }
   i.kind = 'title';
   i.archived = false;
@@ -1054,7 +1081,7 @@ function formatAddedDateRu(it) {
 }
 const FALL = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="280" viewBox="0 0 200 280"><rect width="200" height="280" fill="%23222534"/><text x="50%" y="50%" fill="%23777" font-family="Arial, sans-serif" font-size="16" text-anchor="middle" dominant-baseline="middle">Нет постера</text></svg>';
 
-let user = /** @type {any} */ (null), items = /** @type {any[]} */ ([]), loaded = false, cat = 'Всё', kind = 'Все', unsub = /** @type {any} */ (null), posterValue = '', view = (localStorage.getItem('view') === 'list' ? 'list' : 'grid'), ongOnly = false, finOnly = false, progFilter = 'all', xf = /** @type {any} */ (null), lastList = /** @type {any[]} */ ([]), afTok = 0;
+let user = /** @type {any} */ (null), items = /** @type {any[]} */ ([]), loaded = false, cat = 'Всё', kind = 'Все', unsub = /** @type {any} */ (null), posterValue = '', view = (localStorage.getItem('view') === 'list' ? 'list' : 'grid'), ongOnly = false, finOnly = false, progFilter = 'all', xf = /** @type {any} */ (null), lastList = /** @type {any[]} */ ([]);
 let isInitialCloudLoading = false;
 let _manualCloudSyncActive = false;
 let _initialCloudRetryTimer = /** @type {ReturnType<typeof setTimeout> | number} */ (0);

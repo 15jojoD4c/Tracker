@@ -9,6 +9,9 @@ const html = read('index.html');
 test('Версия всех стилей и скриптов совпадает с APP_VER', () => {
   const version = html.match(/const APP_VER = "(\d+)"/)?.[1];
   assert.ok(version);
+  for (const file of ['README.md', 'docs/project_spec.md']) {
+    assert.ok(read(file).split('\n').slice(0,10).join('\n').includes('`'+version+'`'), file);
+  }
   const versions = [...html.matchAll(/\?v=(\d+)/g)];
   assert.equal(versions.length, 10);
   for (const match of versions) assert.equal(match[1], version);
@@ -395,15 +398,19 @@ test('Возврат в коллекцию восстанавливает фил
   const app = read('app.js');
   const code = app.slice(app.indexOf('function captureCollectionHistorySnapshot('),app.indexOf('function syncCurrentHistoryStateSnapshot('));
   const fields: Record<string, any> = {
-    searchInput: {}, statusFilter: { options: [{value: 'Отложено'}] }
+    searchInput: {}, sortSelect: {value:'yearAsc'}, statusFilter: { options: [{value: 'Отложено'}] }
   };
   const ctx = vm.createContext({
     KirokuEngine, currentRenderLimit: 48, $: (id: string) => fields[id],
+    view:'list', colGroupFranchises:true,
     xf:null, progFilter:'unfinished', animeSubKind:'Фильм', videoSubKind:'Все',
     render(append: boolean, keep: boolean) { assert.equal(append, false); assert.equal(keep, true); }
   });
   vm.runInContext(code, ctx);
   const snap = ctx.captureCollectionHistorySnapshot();
+  fields.sortSelect.value = 'dateDesc';
+  ctx.colGroupFranchises = false;
+  ctx.view = 'grid';
   ctx.progFilter = 'all';
   ctx.animeSubKind = 'Все';
   ctx.restoreCollectionHistorySnapshot({...snap, q:'История', status:'Отложено'}, 96);
@@ -412,10 +419,14 @@ test('Возврат в коллекцию восстанавливает фил
   assert.equal(fields.searchInput.value, 'История');
   assert.equal(fields.statusFilter.value, 'Отложено');
   assert.equal(ctx.currentRenderLimit, 96);
+  assert.deepEqual([fields.sortSelect.value,ctx.colGroupFranchises,ctx.view],['yearAsc',true,'list']);
   ctx.restoreCollectionHistorySnapshot({videoSubKind:'Сериал'},96);
   assert.equal(ctx.progFilter,'all');
   assert.equal(ctx.animeSubKind,'Все');
   assert.equal(ctx.videoSubKind,'Сериал');
+  assert.deepEqual([fields.sortSelect.value,ctx.colGroupFranchises,ctx.view],['yearAsc',true,'list']);
+  ctx.restoreCollectionHistorySnapshot({sort:'wrong',groupFranchises:'false',view:'wrong'},96);
+  assert.deepEqual([fields.sortSelect.value,ctx.colGroupFranchises,ctx.view],['yearAsc',true,'list']);
 });
 
 test('Три размера доступны в каталоге и коллекции, скрыты в профиле и тайтле', () => {
@@ -1162,7 +1173,7 @@ async function editorHarness() {
     node.removeAttribute = (key: string) => { delete node[key]; };
   }
   vm.runInContext(ui.slice(ui.indexOf('const LBL ='), ui.indexOf('Object.entries(LBL)')) +
-    ui.slice(ui.indexOf('let exTok ='), ui.indexOf("$('addModal').addEventListener('input', draftSave)")) +
+    ui.slice(ui.indexOf('let _addModalSessionState ='), ui.indexOf("$('addModal').addEventListener('input', draftSave)")) +
     ui.slice(ui.indexOf('let saving = false'), ui.indexOf('const toList =')), s);
   return {s, get, messages, data, countSaves: () => saves};
 }
@@ -1783,4 +1794,43 @@ test('Пакетная привязка учитывает разные номе
   assert.equal(s.items[0].description, 'Своё');
   assert.equal(s.items[0].aniId, undefined);
   assert.equal(s.items[0].watchedEps, 3);
+});
+
+test('Избранное из старой копии и браузера сохраняет прежний статус и прогресс', async () => {
+  const {s} = await importHarness();
+  const old = { ...series, status:'Любимое', prevSt:'Смотрю/Читаю', watchedEps:3 };
+  const local = vm.runInContext('fix',s)({...old});
+  await s.previewJsonBackup({version:1,items:[old]},'');
+  assert.equal(s.items.length,1);
+  for (const item of [local, s.items[0]]) {
+    assert.equal(item.fav,true);
+    assert.equal(item.status,'Смотрю/Читаю');
+    assert.equal(item.watchedEps,3);
+  }
+});
+
+test('Правка названия в форме сохраняет привязку к каталогу и трейлер', async () => {
+  const {s,get} = await editorHarness();
+  const item = {...series, format:'TV', trailerId:'abc12345', isAdult:true};
+  s.items = [item];
+  s.openAdd(item);
+  get('inputTitle').value = 'Новое название';
+  await get('saveItemBtn').onclick();
+  const edited = s.items[0];
+  assert.equal(edited.title,'Новое название');
+  assert.deepEqual([edited.tmdb,edited.format,edited.trailerId,edited.isAdult,edited.isManual],
+    [series.tmdb,'TV','abc12345',true,false]);
+});
+
+test('Неизвестный прежний статус избранного не завершает сериал автоматически', async () => {
+  const {s} = await importHarness();
+  const old = { ...series, status:'Любимое', prevSt:'Неизвестно', watchedEps:3 };
+  const local = vm.runInContext('fix',s)({...old});
+  await s.previewJsonBackup({version:1,items:[old]},'');
+  for (const item of [local, s.items[0]]) {
+    assert.equal(item.fav,true);
+    assert.equal(item.status,'В планах');
+    assert.equal(item.needsReview,true);
+    assert.equal(item.watchedEps,3);
+  }
 });

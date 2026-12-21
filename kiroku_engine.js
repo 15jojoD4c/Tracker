@@ -1930,6 +1930,12 @@
     return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
   }
 
+  // В старых копиях сердечко заменяло статус. Читаем одинаково из браузера и JSON.
+  function readLegacyFavoriteStatus(item, statuses) {
+    if (!item.prevSt || item.prevSt === 'Любимое') return 'Просмотрено/Прочитано';
+    return statuses.includes(item.prevSt) ? item.prevSt : '';
+  }
+
   // Применяется по явному действию пользователя. Загрузка коллекции не меняет историю.
   function applyCollectionStatus(item, newStatus, {
     previousStatus = item?.status, nowMs = Date.now(), dateUnknown = false,
@@ -3506,6 +3512,8 @@
     };
   }
 
+  const collectionSorts = ['dateDesc', 'dateAsc', 'titleAsc', 'ratingDesc', 'extDesc', 'yearDesc', 'yearAsc'];
+
   function buildCollectionHistorySnapshot(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const xf = src.xf && typeof src.xf === 'object' && String(src.xf.k || '').trim() && String(src.xf.v || '').trim()
@@ -3521,6 +3529,10 @@
       kind: String(src.kind || 'Все'),
       animeSubKind: String(src.animeSubKind || 'Все'),
       videoSubKind: String(src.videoSubKind || 'Все'),
+      // Старая история не содержала эти настройки. При возврате оставляем текущий выбор.
+      sort: collectionSorts.includes(src.sort) ? src.sort : null,
+      groupFranchises: typeof src.groupFranchises === 'boolean' ? src.groupFranchises : null,
+      view: ['grid', 'list'].includes(src.view) ? src.view : null,
       progFilter: ['in_progress', 'unfinished'].includes(src.progFilter) ? src.progFilter : 'all',
       ongOnly: Boolean(src.ongOnly),
       finOnly: Boolean(src.finOnly)
@@ -10492,8 +10504,8 @@
     };
   }
 
-  function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/Ueste/Kirokucho') {
-    const cleanFallback = String(fallbackUrl || 'https://github.com/Ueste/Kirokucho').trim().replace(/\/+$/, '');
+  function resolveGithubRepoUrl(locationLike, fallbackUrl = 'https://github.com/15jojoD4c/Tracker') {
+    const cleanFallback = String(fallbackUrl || 'https://github.com/15jojoD4c/Tracker').trim().replace(/\/+$/, '');
     try {
       const host = String(locationLike?.hostname || '').trim().toLowerCase();
       const pathname = String(locationLike?.pathname || '').trim();
@@ -12760,6 +12772,7 @@
     normalizeItemProgress,
     parseCollectionDate,
     formatCollectionDateInput,
+    readLegacyFavoriteStatus,
     applyCollectionStatus,
     applyStatusProgressTransition,
     setWatchedEps,

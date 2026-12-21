@@ -158,6 +158,7 @@ try {
   await click('#logoutBtn');
   await page.getByRole('button',{name:'Выйти к экрану входа'}).click();
   await page.locator('#localModeBtn').waitFor();
+  assert.equal(await page.locator('#botnav').isVisible(),false);
   await click('#localModeBtn');
   await checkItem(page);
   console.log('Просмотр постера с клавиатуры, выход и повторный вход');

@@ -5912,12 +5912,16 @@ function rerenderCatalogGridFromSeen() {
     ? KirokuEngine.groupItemsByFranchise(cgSeenItems).groups
     : cgSeenItems.map(item => ({ items: [item] }));
   // Сохраняем карточки и уже загруженные постеры при расширении выдачи.
+  const focus = document.activeElement;
+  const active = cgGrid.contains(focus) && focus.closest('.card');
+  const focusedItem = active && (active._r || active._franchiseGroup?.items[0]);
   const old = new Map();
-  for (const card of cgGrid.children) {
+  const stale = new Set(cgGrid.children);
+  for (const card of stale) {
     const key = card._r || card._franchiseGroup?.items[0];
     if (key) old.set(key, card);
   }
-  groups.forEach((group, idx) => {
+  const cards = groups.map((group, idx) => {
     const first = group.items[0];
     let card = old.get(first);
     const previous = card?._franchiseGroup;
@@ -5930,13 +5934,22 @@ function rerenderCatalogGridFromSeen() {
       else cgCard(first, idx);
       card = cgGrid.lastElementChild;
     }
+    stale.delete(card);
+    return card;
+  });
+  // Сначала убираем поглощённые части, чтобы не перемещать все карточки за ними.
+  for (const card of stale) {
+    ruCardSession?.forget(card);
+    card.remove();
+  }
+  cards.forEach((card, idx) => {
     const here = cgGrid.children[idx];
     if (card !== here) cgGrid.insertBefore(card, here);
   });
-  while (cgGrid.children.length > groups.length) {
-    const stale = cgGrid.lastElementChild;
-    ruCardSession?.forget(stale);
-    stale.remove();
+  if (focusedItem && document.activeElement !== focus) {
+    const index = groups.findIndex(group => group.items.includes(focusedItem));
+    const target = focus.isConnected ? focus : cards[index];
+    target?.focus({preventScroll:true});
   }
   cgSeenItems.forEach(item => changedCatalogCards.delete(item));
   cgMarks();
@@ -6098,10 +6111,19 @@ async function cgLoad(reset) {
     const append = res => {
       if (t !== cg.t || signal.aborted || window._cgInCreatorView) return;
       showVideoSourceNotice(signal);
+      let groupChanged = false;
       const vis = res.filter(r => {
         if (!verifyCatalogItemMatchesFilters(r) || !cgPass(r)) return false;
         const { existing, keys } = findCatalogDedupHit(r, cgSeenKeys, cgSeenItems);
-        if (existing) return false;
+        if (existing) {
+          // Поздний источник может связать уже показанные части одной франшизы.
+          if (cg.groupFranchises && existing !== r) {
+            enrichCatalogCardInPlace(existing, r);
+            registerCatalogDedupKeys(existing, keys, cgSeenKeys);
+          }
+          if (changedCatalogCards.has(existing)) groupChanged = true;
+          return false;
+        }
         registerCatalogDedupKeys(r, keys, cgSeenKeys);
         cgSeenItems.push(r);
         return true;
@@ -6112,14 +6134,14 @@ async function cgLoad(reset) {
       }
       if (!firstBatchVis.length && vis.length) firstBatchVis = vis;
       if (cg.groupFranchises) {
-        if (vis.length > 0) rerenderCatalogGridFromSeen();
+        if (vis.length > 0 || groupChanged) rerenderCatalogGridFromSeen();
       } else {
         vis.forEach(cgCard);
       }
       shown += vis.length;
     };
     for (let tries = 0; tries < 2; tries++) {
-      const partial = reset && cg.q && !cg.groupFranchises ? append : null;
+      const partial = reset && cg.q ? append : null;
       const res = await cgFetch(cg.page, 24, cg.q, $('cgMode').value, null, signal, partial);
       if (t !== cg.t || signal.aborted) return;
       append(res);

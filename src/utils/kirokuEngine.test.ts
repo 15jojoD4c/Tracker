@@ -3847,7 +3847,7 @@ test('collection append reuses sorted rows and keeps the offset across a viewpor
   const rendered: number[] = [];
   const page = { renderEntries: Array.from({ length: 155 }, (_, i) => i), suffix: '' };
   const button = { style: {}, textContent: '' };
-  const s = browserSection('app_collection.js', 'function appendCollectionPage(', "if ($('colLoadMoreBtn'))", {
+  const s = browserSection('app_collection.js', 'function createCollectionEntry(', "if ($('colLoadMoreBtn'))", {
     currentRenderLimit: 48, getActiveRenderPageSize: () => 60, window: { innerWidth: 1366 },
     $: () => button, document: { createDocumentFragment: () => ({ append() {} }) },
     createCollectionCardNode: (id: number) => rendered.push(id), grid: { append() {} }

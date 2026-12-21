@@ -559,11 +559,19 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
   };
 
   const idbVaultMock = {
+    async localExitKeys() {
+      return [...storage.idbMap.keys()].filter(k => k.startsWith('localExit_'));
+    },
     async get(k: string, withMeta = false) {
       if (withMeta) return { items: deepClone(storage.idbMap.get(k)), meta: deepClone(storage.idbMap.get(k + '_meta')) };
       return storage.idbMap.has(k) ? deepClone(storage.idbMap.get(k)) : undefined;
     },
-    async set(k: string, v: any, meta?: any) {
+    async set(k: string, v: any, meta?: any, merge?: (value: any, version: any) => any) {
+      if (merge) {
+        const next = merge(storage.idbMap.get(k), storage.idbMap.get(k + '_meta'));
+        v = next.items;
+        meta = next.meta;
+      }
       storage.idbMap.set(String(k), deepClone(v));
       if (meta) storage.idbMap.set(k + '_meta', deepClone(meta));
       return true;
@@ -2288,7 +2296,7 @@ test('Удаление кэша проверяет оба хранилища и 
   try {
     const { localStorageMap: ls, idbMap: idb } = h.storage;
     for (const k of ['draft_other', 'draft_local_user', 'prof', 'prof_other', 'localItems']) ls.set(k, 'demo');
-    for (const k of ['weeklyAutoBackups_local_user', 'weeklyAutoBackups_other', 'prof', 'prof_other', 'localItems_meta']) idb.set(k, 'demo');
+    for (const k of ['weeklyAutoBackups_local_user', 'weeklyAutoBackups_other', 'prof', 'prof_other', 'localItems_meta', 'localExit_test']) idb.set(k, 'demo');
     ls.set('draft', JSON.stringify({ userId: 'other' }));
     assert.equal(await h.sandbox.purgeUserLocalCaches('local_user'), true);
     assert.ok(ls.has('draft') && ls.has('draft_other') && ls.has('prof_other') && ls.has('cacheEpoch_local_user'));
@@ -2974,4 +2982,36 @@ test('Перенос из локального режима сохраняет �
     assert.deepEqual(activeCollection(a, uid).map(it => [it.id,it.rating || '']), [[1,''],[2,''],[3,'7']]);
     assert.deepEqual(a.storage.idbMap.get('items_local_user'), source);
   } finally { dispose(); }
+});
+
+test('Обложка А → Б на другом устройстве → А получает новую действующую ссылку', async () => {
+  const uid = 'photo-test';
+  const server = createSharedServer(packServerChunksForMock(uid, [], {}, 1000, 'init'));
+  const a = createCloudTestHarness({ server, uid });
+  const b = createCloudTestHarness({ server, uid });
+  const picture = (value: string) => 'data:image/png;base64,' + Buffer.from(value.repeat(600)).toString('base64');
+  const cover = () => a.getServerDoc('prof_' + uid)!.cover;
+  const pathOf = (url: string) => decodeURIComponent(url.split('/o/')[1].split('?')[0]);
+  try {
+    await a.api.activateCloudUserSession(a.sandbox.auth.currentUser);
+    a.sandbox.prof.cover = picture('a');
+    assert.equal(await a.api.profCloud(), true);
+    const first = cover();
+    await b.api.activateCloudUserSession(b.sandbox.auth.currentUser);
+    assert.equal(b.sandbox.prof.cover, first);
+    b.sandbox.prof.cover = picture('b');
+    assert.equal(await b.api.profCloud(), true);
+    const second = cover();
+    for (let i = 0; i < 100 && a.sandbox.prof.cover !== second; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(a.sandbox.prof.cover, second);
+    assert.ok(!server.storageFiles.has(pathOf(first)));
+    a.sandbox.prof.cover = picture('a');
+    assert.equal(await a.api.profCloud(), true);
+    const restored = cover();
+    const file = server.storageFiles.get(pathOf(restored));
+    assert.ok(file && restored.endsWith(file.token));
+    assert.ok(!server.storageFiles.has(pathOf(second)));
+  } finally { a.dispose(); b.dispose(); }
 });

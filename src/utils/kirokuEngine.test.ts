@@ -1038,6 +1038,38 @@ test('compareCollectionItems keeps most recently updated/actioned titles at top 
   assert.deepEqual(sorted.map(x => x.id), [3, 2, 1]);
 });
 
+test('Даты коллекции не зависят от правок. Записи без известной даты остаются в конце', () => {
+  const rows = [
+    {id:1, title:'Море', addedAt:1600000000000, completedAt:1650000000000},
+    {id:2, title:'Лес', addedAt:1610000000000, completedAt:1640000000000},
+    {id:3, title:'Горы', updatedAt:1750000000000},
+    {id:1620000000000001, title:'Город', lastActionAt:1760000000000}
+  ];
+  const order = (mode:string) => [...rows].sort((a,b) => KirokuEngine.compareCollectionItems(a,b,mode)).map(i=>i.id);
+  const old = JSON.stringify(rows);
+  assert.deepEqual(order('addedDesc'), [rows[3].id,2,1,3]);
+  assert.deepEqual(order('addedAsc'), [1,2,rows[3].id,3]);
+  assert.deepEqual(order('completedDesc').slice(0,2), [1,2]);
+  assert.deepEqual(order('completedAsc').slice(0,2), [2,1]);
+  assert.equal(order('dateDesc')[0], rows[3].id);
+  assert.equal(JSON.stringify(rows), old);
+});
+
+test('Дата повтора не затирает первое завершение, отмена восстанавливает прежний порядок франшиз', () => {
+  const part = { id:1, title:'Гроза', category:'Сериал', franchiseKey:'storm', year:2020,
+    eps:12, watchedEps:11, status:'Пересматриваю', completedAt:1600000000000, addedAt:1590000000000 };
+  const sibling = { ...part, id:2, title:'Молния', year:2022, completedAt:1620000000000, addedAt:1610000000000 };
+  const group = () => KirokuEngine.groupItemsByFranchise([part,sibling]).groups[0];
+  const before = { ...part };
+  const change = KirokuEngine.completeItemFromProgress(part,1700000000000);
+  assert.equal(part.completedAt,before.completedAt);
+  assert.equal(group().completedAt,1700000000000);
+  assert.equal(group().addedAt,1610000000000);
+  KirokuEngine.restoreItemProgressSnapshot(part,change.snapshot);
+  assert.deepEqual(part,before);
+  assert.equal(group().completedAt,1620000000000);
+});
+
 test('deduplicateFranchiseParts merges Shikimori and AniList duplicates sharing mal id cleanly', () => {
   const parts = [
     { id: 101, title: 'Тетрадь смерти: Переписывание', year: '2007', category: 'Аниме', mal: 2994, shikiId: '2994', status: 'Просмотрено/Прочитано', rating: '9', poster: 'https://shiki.example/1.jpg' },

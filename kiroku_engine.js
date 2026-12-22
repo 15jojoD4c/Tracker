@@ -39,7 +39,7 @@
       if (v === '' || v === null) continue;
       if (Array.isArray(v) && v.length === 0) continue;
       if (v === false && (k === 'fav' || k === 'pin' || k === 'ongoing' || k === 'needsReview' || k === 'isAdult' || k === 'isManual' || k === 'skipAutoMatch')) continue;
-      if (v === 0 && (k === 'rewatchCount' || k === 'watchedEps' || k === 'completedAt' || k === 'aniId' || k === 'mal' || k === 'eps' || k === 'vols' || k === 'dur')) continue;
+      if (v === 0 && (k === 'rewatchCount' || k === 'watchedEps' || k === 'completedAt' || k === 'lastCompletedAt' || k === 'aniId' || k === 'mal' || k === 'eps' || k === 'vols' || k === 'dur')) continue;
       out[k] = v;
     }
     for (const k of pendingImageFields(out)) delete out[k];
@@ -1946,6 +1946,10 @@
     const repeat = 'Пересматриваю';
     if (newStatus === done && previousStatus !== done) {
       if (!dateUnknown && !item.completedAt) item.completedAt = nowMs;
+      else if (!dateUnknown && previousStatus === repeat) {
+        // У пересмотра свой момент завершения. Дата первого просмотра остаётся в истории.
+        item.lastCompletedAt = nowMs;
+      }
       if (previousStatus === repeat && !repeatsEdited) {
         const count = Math.max(0, Math.floor(Number(item.rewatchCount) || 0));
         if (count < 100) item.rewatchCount = count + 1;
@@ -1954,6 +1958,7 @@
       item.watchedEps = 0;
     } else if (newStatus !== done && newStatus !== repeat && (previousStatus !== newStatus || newStatus === 'В планах')) {
       item.completedAt = 0;
+      delete item.lastCompletedAt;
     }
     item.status = newStatus;
     applyStatusProgressTransition(item, newStatus);
@@ -2078,7 +2083,7 @@
     const prevRewatchCount = item.rewatchCount;
     const prevCompletedAt = item.completedAt || null;
     const prevWatchedEps = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
-    const snapshot = { prevStatus, prevCompletedAt, prevWatchedEps, prevRewatchCount };
+    const snapshot = { prevStatus, prevCompletedAt, prevWatchedEps, prevRewatchCount, prevLastCompletedAt: item.lastCompletedAt };
     if (prevStatus === 'Просмотрено/Прочитано') return { changed: false, snapshot };
     applyCollectionStatus(item, 'Просмотрено/Прочитано', { nowMs: Number(nowMs) || Date.now() });
     return { changed: true, snapshot };
@@ -2090,6 +2095,10 @@
     if ('prevRewatchCount' in snapshot) {
       if (snapshot.prevRewatchCount == null) delete item.rewatchCount;
       else item.rewatchCount = snapshot.prevRewatchCount;
+    }
+    if ('prevLastCompletedAt' in snapshot) {
+      if (snapshot.prevLastCompletedAt) item.lastCompletedAt = snapshot.prevLastCompletedAt;
+      else delete item.lastCompletedAt;
     }
     if ('prevCompletedAt' in snapshot) {
       if (snapshot.prevCompletedAt) item.completedAt = snapshot.prevCompletedAt;
@@ -2142,6 +2151,9 @@
     if (finOnly) filters.push({ key: 'finOnly', label: 'Завершено' });
     if (progFilter === 'in_progress') filters.push({ key: 'progFilter', label: '▶ В процессе' });
     else if (progFilter === 'unfinished') filters.push({ key: 'progFilter', label: '⏳ Недосмотрено' });
+    for (const genre of s.genres || []) {
+      filters.push({ key: 'tag', genre: genre.key, label: (genre.mode === 1 ? '✓ ' : '− ') + genre.name });
+    }
     if (tagValue !== 'Все') {
       filters.push({ key: 'tag', label: `Жанр: ${tagLabel}` });
     }
@@ -2156,6 +2168,7 @@
     let moreCount = 0;
     if (ongOnly || finOnly) moreCount++;
     if (tagValue !== 'Все') moreCount++;
+    moreCount += s.genres?.length || 0;
     if (listValue !== 'Все') moreCount++;
 
     return {
@@ -3512,7 +3525,7 @@
     };
   }
 
-  const collectionSorts = ['dateDesc', 'dateAsc', 'titleAsc', 'ratingDesc', 'extDesc', 'yearDesc', 'yearAsc'];
+  const collectionSorts = ['dateDesc', 'dateAsc', 'addedDesc', 'addedAsc', 'completedDesc', 'completedAsc', 'titleAsc', 'ratingDesc', 'extDesc', 'yearDesc', 'yearAsc'];
 
   function buildCollectionHistorySnapshot(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
@@ -3523,6 +3536,8 @@
       q: String(src.q || '').trim(),
       xf,
       tag: String(src.tag || 'Все'),
+      genres: Array.isArray(src.genres) ? src.genres.filter(pair =>
+        Array.isArray(pair) && typeof pair[0] === 'string' && (pair[1] === 1 || pair[1] === -1)) : [],
       list: String(src.list || 'Все'),
       status: String(src.status || 'Все'),
       cat: String(src.cat || 'Всё'),
@@ -8693,6 +8708,18 @@
   }
 
   // --- Шаг 4: Сортировка коллекции по дате последнего действия, любимые персонажи и зум постера ---
+  // Только явные даты и старый формат номера, в котором записан момент добавления.
+  function collectionDateTs(item, added) {
+    const raw = added ? item.addedAt : (item.lastCompletedAt || item.completedAt);
+    const value = Number(raw);
+    if (Number.isFinite(value) && value > 0) return value;
+    const parsed = raw && parseCollectionDate(raw);
+    if (parsed) return parsed;
+    if (!added) return 0;
+    const id = Number(item.id);
+    return id > 1e14 ? Math.floor(id / 1000) : (id > 1e11 && id < 1e13 ? id : 0);
+  }
+
   function getItemLastActivityTs(item) {
     if (!item || typeof item !== 'object') return 0;
     const toTs = v => {
@@ -8736,6 +8763,15 @@
       { numeric: true, sensitivity: 'base' }
     );
 
+    if (['addedDesc', 'addedAsc', 'completedDesc', 'completedAsc'].includes(mode)) {
+      const added = mode.startsWith('added');
+      const left = collectionDateTs(a, added), right = collectionDateTs(b, added);
+      // Неизвестные даты всегда внизу. Правки подборок не влияют даже на равные даты.
+      if (!left && right) return 1;
+      if (left && !right) return -1;
+      if (left !== right) return mode.endsWith('Asc') ? left - right : right - left;
+      return cmpTitle() || idA - idB;
+    }
     if (mode === 'dateAsc') {
       if (tsA !== tsB) return tsA - tsB;
       const tDiff = cmpTitle();
@@ -9463,7 +9499,11 @@
       let myRatingCnt = 0;
       let maxExtRating = 0;
       let extSrc = '';
-      let lastActionAt = 0;
+      let lastActionAt = 0, addedAt = 0, completedAt = 0;
+      for (const part of rawParts) {
+        addedAt = Math.max(addedAt, collectionDateTs(part, true));
+        completedAt = Math.max(completedAt, collectionDateTs(part, false));
+      }
       let pin = false;
       let ongoing = false;
       let upcoming = false;
@@ -9538,7 +9578,7 @@
         extRating: maxExtRating,
         maxExtRating,
         extSrc,
-        lastActionAt,
+        lastActionAt, addedAt, completedAt,
         pin,
         ongoing,
         upcoming: !ongoing && upcoming,

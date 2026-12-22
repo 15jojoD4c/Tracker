@@ -2437,8 +2437,7 @@ function renderChips() {
     ongOnly: Boolean(ongOnly),
     finOnly: Boolean(finOnly),
     progFilter: typeof progFilter !== 'undefined' ? progFilter : 'all',
-    tagValue: $('tagFilter')?.value || 'Все',
-    tagLabel: $('tagFilter')?.selectedOptions?.[0]?.textContent || '',
+    genres: [...genreModes].map(([key, mode]) => ({key, mode, name: collectionGenreNames.get(key)})),
     listValue: $('listFilter')?.value || 'Все',
     listLabel: $('listFilter')?.selectedOptions?.[0]?.textContent || '',
     xf
@@ -2454,7 +2453,7 @@ function renderChips() {
         if (state.finOnly) filters.push({ key: 'finOnly', label: 'Завершено' });
         if (state.progFilter === 'in_progress') filters.push({ key: 'progFilter', label: '▶ В процессе' });
         else if (state.progFilter === 'unfinished') filters.push({ key: 'progFilter', label: '⏳ Недосмотрено' });
-        if (state.tagValue !== 'Все') filters.push({ key: 'tag', label: 'Жанр: ' + state.tagLabel });
+        for (const g of state.genres) filters.push({key:'tag', genre:g.key, label:(g.mode === 1 ? '✓ ' : '− ') + g.name});
         if (state.listValue !== 'Все') filters.push({ key: 'list', label: state.listLabel });
         if (state.xf && state.xf.v) filters.push({ key: 'xf', label: `${{author: 'Автор', studio: 'Студия', source: 'Источник'}[state.xf.k] || 'Фильтр'}: ${state.xf.v}` });
         return { filters, totalCount: filters.length, showResetAll: filters.length >= 2 };
@@ -2503,7 +2502,7 @@ function renderChips() {
     status: () => { if ($('statusFilter')) $('statusFilter').value = 'Все'; render(false); },
     ongOnly: () => { ongOnly = false; $('ongBtn')?.classList.remove('on'); render(false); },
     finOnly: () => { finOnly = false; $('finBtn')?.classList.remove('on'); render(false); },
-    tag: () => { if ($('tagFilter')) $('tagFilter').value = 'Все'; render(false); },
+    tag: key => { genreModes.delete(key); syncGenreButtons(); render(false); },
     list: () => {
       if ($('listFilter')) $('listFilter').value = 'Все';
       if (typeof syncListFilterActionButtons === 'function') syncListFilterActionButtons();
@@ -2518,7 +2517,7 @@ function renderChips() {
     c.type = 'button';
     c.dataset.filterKey = f.key;
     c.title = 'Убрать фильтр: ' + f.label;
-    c.onclick = removeHandlers[f.key] || (() => render(false));
+    c.onclick = f.key === 'tag' ? () => removeHandlers.tag(f.genre) : removeHandlers[f.key] || (() => render(false));
     box.append(c);
   });
 }
@@ -5284,7 +5283,7 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
 
   const existing = findInCollectionWithIndex(r, getCatalogLookupIndex(true));
   if (existing) {
-    const keys = isFavPick ? ['fav'] : ['status', 'watchedEps', 'completedAt', 'rewatchCount', 'needsReview'];
+    const keys = isFavPick ? ['fav'] : ['status', 'watchedEps', 'completedAt', 'lastCompletedAt', 'rewatchCount', 'needsReview'];
     const previous = Object.fromEntries(keys.map(key => [key, existing[key]]));
     if (isFavPick) {
       existing.fav = !existing.fav;
@@ -5577,9 +5576,14 @@ function openQuickAddStatusMenu(anchorBtn, r, onAfterPick = null, fromHover = fa
   if (existing) {
     const delB = el('button'); delB.type = 'button'; delB.style.color = '#fda4af';
     delB.append(el('span', null, '🗑 Удалить из коллекции'));
-    delB.onclick = e => {
+    delB.onclick = async e => {
       e.stopPropagation();
       closeQuickAddStatusMenu();
+      if (anchorBtn.closest('#titlePageView')) {
+        const session = _cloudSessionToken;
+        if (!await uiConfirm('Точно удалить этот тайтл из коллекции?', 'Удалить', true)) return;
+        if (session !== _cloudSessionToken || !anchorBtn.isConnected || !items.includes(existing)) return;
+      }
       removeItem(existing.id, true);
       if (onAfterPick) onAfterPick(null);
     };

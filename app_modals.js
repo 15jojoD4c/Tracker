@@ -2851,7 +2851,7 @@ $('saveItemBtn').onclick = async () => {
     const it = {
       ...edited,
       id: oldRec?.id ?? newId(),
-      addedAt: oldRec?.addedAt || (editId ? born(oldRec) : nowActionTs) || nowActionTs,
+      addedAt: oldRec ? oldRec.addedAt || 0 : nowActionTs,
       updatedAt: nowActionTs,
       lastActionAt: nowActionTs,
       kind: 'title',
@@ -2865,6 +2865,12 @@ $('saveItemBtn').onclick = async () => {
       isManual: !oldRec || isManualItemEditable(oldRec)
     };
     const initial = form.initialFields;
+    if (oldRec && initial?.completedAt === fields.completedAt) {
+      // Поле даты показывает только день. При правке других полей сохраняем точное время.
+      it.completedAt = oldRec.completedAt || 0;
+    } else {
+      delete it.lastCompletedAt;
+    }
     // В облаке нулевые значения не хранятся. Отличаем явную очистку от неизвестного числа томов.
     if (it.vols) delete it.volsCleared;
     else if (initial?.vols || oldRec?.volsCleared) it.volsCleared = true;

@@ -294,12 +294,73 @@ function catCounts(vis) {
   }
 }
 
+const genreModes = new Map();
+const collectionGenreNames = new Map();
+
+function syncGenreButtons() {
+  $('genreCount').textContent = genreModes.size ? '(' + genreModes.size + ')' : '· Все';
+  for (const button of $('tagFilter').querySelectorAll('button')) {
+    const key = button.dataset.genre;
+    const mode = genreModes.get(key) || 0;
+    const label = collectionGenreNames.get(key);
+    const state = mode === 1 ? 'включён' : mode === -1 ? 'исключён' : 'без фильтра';
+    button.dataset.mode = String(mode);
+    button.textContent = (mode === 1 ? '✓ ' : mode === -1 ? '− ' : '') + label;
+    button.setAttribute('aria-label', label + ', ' + state);
+  }
+}
+
+function setCollectionGenres(pairs = []) {
+  genreModes.clear();
+  for (const [key, mode] of pairs) {
+    if (collectionGenreNames.has(key)) genreModes.set(key, mode);
+  }
+  syncGenreButtons();
+}
+
 function refreshTags() {
-  const sel = $('tagFilter'), old = sel.value, map = new Map();
-  getVisibleItems().forEach(i => (i.tags || []).forEach(t => { if (!map.has(t.toLowerCase())) map.set(t.toLowerCase(), t); }));
-  sel.replaceChildren(new Option('Жанры: Все', 'Все'));
-  [...map].sort((a, b) => a[1].localeCompare(b[1], 'ru')).forEach(([k, v]) => sel.add(new Option(v, k)));
-  sel.value = map.has(old) ? old : 'Все';
+  const box = $('tagFilter');
+  collectionGenreNames.clear();
+  for (const item of getVisibleItems()) {
+    for (const tag of item.tags || []) {
+      const label = tag.trim(), key = label.toLowerCase();
+      if (key && !collectionGenreNames.has(key)) collectionGenreNames.set(key, label);
+    }
+  }
+  for (const key of genreModes.keys()) if (!collectionGenreNames.has(key)) genreModes.delete(key);
+  box.replaceChildren();
+  if (!collectionGenreNames.size) box.textContent = 'В коллекции пока нет жанров';
+  for (const [key] of [...collectionGenreNames].sort((a, b) => a[1].localeCompare(b[1], 'ru'))) {
+    const button = el('button');
+    button.type = 'button';
+    button.dataset.genre = key;
+    button.onclick = () => {
+      const mode = genreModes.get(key);
+      if (mode === -1) genreModes.delete(key);
+      else genreModes.set(key, mode === 1 ? -1 : 1);
+      syncGenreButtons();
+      render(false);
+    };
+    box.append(button);
+  }
+  syncGenreButtons();
+}
+
+// В завершённых можно выбрать свой порядок. До первого выбора наследуем общий.
+function syncCollectionSort(restored = null) {
+  const select = $('sortSelect');
+  const done = $('statusFilter').value === 'Просмотрено/Прочитано';
+  const baseKey = getUidStorageKey('collectionSort');
+  const key = done ? getUidStorageKey('completedSort') : baseKey;
+  if (!restored && select.dataset.scope === key) return;
+  select.dataset.scope = key;
+  for (const option of select.options) {
+    if (option.value.startsWith('completed')) option.hidden = option.disabled = !done;
+  }
+  let saved;
+  try { saved = localStorage.getItem(key) || localStorage.getItem(baseKey); } catch (e) {}
+  const choice = saved || restored;
+  select.value = [...select.options].some(o => !o.disabled && o.value === choice) ? choice : 'dateDesc';
 }
 
 function refreshLists(preferredVal = null) {
@@ -519,7 +580,73 @@ function formatCardEpsMeta(item) {
   return total ? `${total} ${unit}` : '';
 }
 
-const _cardProgressLastTapMs = new Map();
+// Пока кнопка нажата, обновляем только цифры и полоску. Перестройка карточки
+// и запись итогового значения выполняются один раз, до обработчиков выхода.
+let activeProgressPress = null;
+function bindProgressStep(button, item, delta, total, preview, commit) {
+  const session = _cloudSessionToken;
+  const live = () => session === _cloudSessionToken && items.find(it => String(it.id) === String(item.id));
+  button.oncontextmenu = e => e.preventDefault();
+  button.onclick = e => {
+    e.stopPropagation();
+    // Клавиатура и экранные дикторы могут прислать только click.
+    const target = live();
+    if (target && !isItemProgressLocked(target)) commit(KirokuEngine.clampWatchedEps(num(target.watchedEps) + delta, total));
+  };
+  button.onpointerdown = e => {
+    if (button.disabled || e.button !== 0 || !e.isPrimary || activeProgressPress) return;
+    if (selMode && grid.contains(button)) return;
+    const target = live();
+    if (!target || isItemProgressLocked(target)) return;
+    const start = num(target.watchedEps);
+    const pointer = e.pointerId;
+    let value = start, timer;
+    const ctrl = new AbortController();
+    const opts = { capture:true, signal:ctrl.signal };
+    const stop = event => {
+      if (ctrl.signal.aborted || (event?.pointerId != null && event.pointerId !== pointer)) return;
+      clearTimeout(timer);
+      ctrl.abort();
+      activeProgressPress = null;
+      // После замены кнопки браузер может отправить click уже следующей кнопке.
+      if (event?.type === 'pointerup') {
+        const guard = new AbortController();
+        const once = {capture:true, signal:guard.signal};
+        window.addEventListener('click', click => {
+          if (!click.detail || (click.pointerId > 0 && click.pointerId !== pointer)) return;
+          click.preventDefault();
+          click.stopImmediatePropagation();
+          guard.abort();
+        }, once);
+        window.addEventListener('pointerdown', () => guard.abort(), once);
+        setTimeout(() => guard.abort(), 450);
+      }
+      const current = live();
+      if (current && !isItemProgressLocked(current) && num(current.watchedEps) === start && value !== start) {
+        commit(value);
+      } else if (current && button.isConnected) preview(num(current.watchedEps));
+    };
+    const step = () => {
+      if (!button.isConnected || !button.getClientRects().length || session !== _cloudSessionToken) return stop();
+      const next = KirokuEngine.clampWatchedEps(value + delta, total);
+      if (next === value) return;
+      value = next;
+      preview(value);
+      timer = setTimeout(step, Math.abs(value - start) === 1 ? 360 : 85);
+    };
+    activeProgressPress = {button, stop};
+    button.addEventListener('keydown', event => {
+      if (event.key === 'Escape') stop();
+    }, opts);
+    try { button.setPointerCapture(pointer); } catch (err) {}
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur', 'pagehide', 'beforeunload', 'popstate']) {
+      window.addEventListener(type, stop, type === 'blur' ? {signal:ctrl.signal} : opts);
+    }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); }, opts);
+    step();
+  };
+}
+
 const _cardProgressBumpIds = new Set();
 
 function triggerCardProgressBump(itemId) {
@@ -533,6 +660,8 @@ function buildCardProgressUI(pc, info, i) {
   const total = Math.max(0, Math.floor(num(i.eps)));
   const watched = Math.max(0, Math.floor(num(i.watchedEps)));
   const isActiveWatch = i.status === 'Смотрю/Читаю' || i.status === 'Пересматриваю';
+
+  if (activeProgressPress && info.contains(activeProgressPress.button) && trackable && isActiveWatch) return;
 
   // Тонкая полоска прогресса 3px по низу постера
   let progTrack = pc.querySelector('.pc-prog-track');
@@ -579,7 +708,7 @@ function buildCardProgressUI(pc, info, i) {
       const nowMs = Date.now();
       const res = KirokuEngine.completeItemFromProgress(target, nowMs);
       if (!res.changed) return;
-      const completedAt = target.completedAt;
+      const { completedAt, lastCompletedAt } = target;
       const repeats = target.rewatchCount;
       target.updatedAt = nowMs;
       target.lastActionAt = nowMs;
@@ -591,7 +720,7 @@ function buildCardProgressUI(pc, info, i) {
         fn: () => {
           const cur = findLiveItem();
           if (!cur || cur.status !== 'Просмотрено/Прочитано' || cur.completedAt !== completedAt ||
-              cur.rewatchCount !== repeats || num(cur.watchedEps) !== res.snapshot.prevWatchedEps) return;
+              cur.lastCompletedAt !== lastCompletedAt || cur.rewatchCount !== repeats || num(cur.watchedEps) !== res.snapshot.prevWatchedEps) return;
           KirokuEngine.restoreItemProgressSnapshot(cur, res.snapshot);
           cur.updatedAt = Date.now();
           cloudSave(cur);
@@ -600,35 +729,17 @@ function buildCardProgressUI(pc, info, i) {
       });
     };
 
-    const runStep = delta => {
+    const runStep = value => {
       const target = findLiveItem();
       if (!target || !['Смотрю/Читаю', 'Пересматриваю'].includes(target.status)) return;
       const nowMs = Date.now();
-      const lastTap = _cardProgressLastTapMs.get(itemIdKey) || 0;
-      const act = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.computeCardProgressAction === 'function')
-        ? KirokuEngine.computeCardProgressAction(target, delta, nowMs, lastTap, 320)
-        : (() => {
-            if (nowMs - lastTap < 320) return { allowed: false, throttled: true, changed: false };
-            const tot = Math.max(0, Math.floor(num(target.eps)));
-            const prev = Math.max(0, Math.floor(num(target.watchedEps)));
-            const next = tot > 0 ? Math.min(tot, Math.max(0, prev + delta)) : Math.max(0, prev + delta);
-            return {
-              allowed: next !== prev,
-              throttled: false,
-              changed: next !== prev,
-              prev,
-              next,
-              total: tot,
-              reachedTotal: tot > 0 && next >= tot && prev < tot
-            };
-          })();
-      if (act.throttled || !act.allowed) return;
-      _cardProgressLastTapMs.set(itemIdKey, nowMs);
+      const act = KirokuEngine.computeCardProgressAction(target, value - num(target.watchedEps), nowMs);
+      if (!act.allowed) return;
       target.watchedEps = act.next;
       target.updatedAt = nowMs;
       target.lastActionAt = nowMs;
       triggerCardProgressBump(target.id);
-      cloudSave(target);
+      cloudSave(target, { flushLocal:true });
       refresh({ itemId: target.id });
 
       const prevVal = act.prev;
@@ -646,7 +757,6 @@ function buildCardProgressUI(pc, info, i) {
             if (!cur || isItemProgressLocked(cur) || cur.watchedEps !== act.next) return;
             cur.watchedEps = prevVal;
             cur.updatedAt = Date.now();
-            _cardProgressLastTapMs.delete(itemIdKey);
             triggerCardProgressBump(cur.id);
             cloudSave(cur);
             refresh({ itemId: cur.id });
@@ -660,14 +770,15 @@ function buildCardProgressUI(pc, info, i) {
     minusBtn.disabled = watched <= 0;
     minusBtn.title = `Уменьшить на 1 ${unit}`;
     minusBtn.setAttribute('aria-label', `Уменьшить на 1 ${unit}: ${i.title || ''}`);
-    minusBtn.onclick = e => {
-      e.stopPropagation();
-      runStep(-1);
-    };
 
     const countEl = el('span', 'card-ep-count' + (_cardProgressBumpIds.has(itemIdKey) ? ' is-bump' : ''));
     const numSpan = el('span', 'card-ep-num', total > 0 ? `${Math.min(watched, total)}/${total}` : String(watched));
     const unitSpan = el('span', 'card-ep-unit', ' ' + unit);
+    const preview = value => {
+      numSpan.textContent = total ? value + '/' + total : String(value);
+      if (progTrack && total) progTrack.firstChild.style.width = Math.round(value / total * 100) + '%';
+    };
+    bindProgressStep(minusBtn, i, -1, total, preview, runStep);
     countEl.append(numSpan, unitSpan);
     countEl.title = total > 0 ? `${Math.min(watched, total)} из ${total} ${unit}` : `${watched} ${unit}`;
 
@@ -688,10 +799,7 @@ function buildCardProgressUI(pc, info, i) {
       plusBtn.type = 'button';
       plusBtn.title = `Отметить +1 ${unit}`;
       plusBtn.setAttribute('aria-label', `Отметить +1 ${unit}: ${i.title || ''}`);
-      plusBtn.onclick = e => {
-        e.stopPropagation();
-        runStep(1);
-      };
+      bindProgressStep(plusBtn, i, 1, total, preview, runStep);
       stepper.append(plusBtn);
     }
 
@@ -708,6 +816,8 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
     containerEl.replaceChildren();
     return;
   }
+  // Фоновая загрузка сведений о тайтле не должна прерывать удержание.
+  if (activeProgressPress && containerEl.contains(activeProgressPress.button) && !isItemProgressLocked(item)) return;
   const unit = getItemProgressUnit(item);
   const isRead = isReadCategory(item.category);
   const seasonsList = (!isRead && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.normalizeSeasonsMeta === 'function')
@@ -744,8 +854,10 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
   }
 
   const ctrl = el('div', 'ep-tracker-ctrl');
+  const session = _cloudSessionToken;
   const commitChange = nextVal => {
-    const target = items.find(x => String(x.id) === String(item.id)) || item;
+    const target = session === _cloudSessionToken && items.find(x => String(x.id) === String(item.id));
+    if (!target) return;
     const res = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.setWatchedEps === 'function')
       ? KirokuEngine.setWatchedEps(target, nextVal)
       : (() => {
@@ -765,7 +877,7 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
       const nowTs = Date.now();
       target.updatedAt = nowTs;
       target.lastActionAt = nowTs;
-      cloudSave(target);
+      cloudSave(target, { flushLocal:true });
       refresh({ itemId: target.id });
       if (res.reachedTotal) {
         toast(`Все ${total} ${unit} отмечены!`);
@@ -803,10 +915,6 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
   minusBtn.type = 'button';
   minusBtn.disabled = locked || curVal <= 0;
   minusBtn.title = locked ? 'Смените статус для редактирования' : `Уменьшить на 1 ${unit}`;
-  minusBtn.onclick = e => {
-    e.stopPropagation();
-    commitChange(curVal - 1);
-  };
 
   const valLabel = (hasMultiSeasons && seasonPos)
     ? `${seasonPos.ep} / ${seasonPos.seasonTotal} ${unit}`
@@ -863,10 +971,23 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
   plusBtn.type = 'button';
   plusBtn.disabled = locked || (total > 0 && curVal >= total);
   plusBtn.title = locked ? 'Смените статус для редактирования' : `Прибавить +1 ${unit}`;
-  plusBtn.onclick = e => {
-    e.stopPropagation();
-    commitChange(curVal + 1);
+  const preview = value => {
+    const pos = hasMultiSeasons && KirokuEngine.watchedEpsToSeasonEp(value, seasonsList);
+    const pct = total ? Math.round(value / total * 100) : 0;
+    const caption = titleWrap.querySelector('small');
+    if (pos) {
+      ctrl.querySelector('select').value = String(pos.season);
+      valBtn.textContent = pos.ep + ' / ' + pos.seasonTotal + ' ' + unit;
+      caption.textContent = 'Сезон ' + pos.season + ', серия ' + pos.ep + ' · всего ' + value + ' / ' + total + ' ' + unit + ' (' + pct + '%)';
+    } else {
+      valBtn.textContent = value + (total ? ' / ' + total : '') + ' ' + unit;
+      if (total) caption.textContent = 'Прогресс: ' + pct + '%';
+    }
+    const bar = titleWrap.querySelector('progress');
+    if (bar) bar.value = value;
   };
+  bindProgressStep(minusBtn, item, -1, total, preview, commitChange);
+  bindProgressStep(plusBtn, item, 1, total, preview, commitChange);
 
   ctrl.append(minusBtn, valBtn, plusBtn);
   if (total && containerEl.classList.contains('tp-ep-tracker-wrap')) {
@@ -1102,7 +1223,7 @@ function matchesReleaseFilter(i) {
 function readCollectionFilters() {
   return {
     q: $('searchInput').value.toLowerCase().trim(),
-    st: $('statusFilter').value, tg: $('tagFilter').value, lf: $('listFilter').value
+    st: $('statusFilter').value, tg: genreModes, lf: $('listFilter').value
   };
 }
 
@@ -1113,7 +1234,14 @@ function selectCollectionItems(vis, { q, st, tg, lf } = readCollectionFilters())
   for (const i of vis) {
     if (!i || !matchesReleaseFilter(i)) continue;
     if (progFilter !== 'all' && engine?.matchesCollectionProgressFilter && !engine.matchesCollectionProgressFilter(i, progFilter)) continue;
-    if (tg !== 'Все' && !(i.tags || []).some(t => t.toLowerCase() === tg)) continue;
+    if (tg.size) {
+      const tags = new Set((i.tags || []).map(tag => tag.trim().toLowerCase()));
+      let matchesGenres = true;
+      for (const [key, mode] of tg) {
+        if (tags.has(key) !== (mode === 1)) { matchesGenres = false; break; }
+      }
+      if (!matchesGenres) continue;
+    }
     if (lf !== 'Все' && !itemMatchesCollectionListFilter(i, lf)) continue;
     if (xf && !xmatch(i)) continue;
     if (q && !(matches ? matches(i) : engine?.itemMatchesSearchText
@@ -1632,7 +1760,7 @@ function render(appendMore = false, keepDepth = false) {
   if ($('viewBtn')) {
     $('viewBtn').textContent = view === 'list' ? 'Вид: Список' : 'Вид: Сетка';
   }
-  const _moreFilterCount = (ongOnly || finOnly ? 1 : 0) + (progFilter !== 'all' ? 1 : 0) + ($('tagFilter')?.value && $('tagFilter').value !== 'Все' ? 1 : 0) + ($('listFilter')?.value && $('listFilter').value !== 'Все' ? 1 : 0);
+  const _moreFilterCount = (ongOnly || finOnly ? 1 : 0) + (progFilter !== 'all' ? 1 : 0) + genreModes.size + ($('listFilter')?.value && $('listFilter').value !== 'Все' ? 1 : 0);
   if ($('colMoreBtn')) {
     $('colMoreBtn').classList.toggle('has-filter', _moreFilterCount > 0);
     $('colMoreBtn').textContent = _moreFilterCount > 0 ? `Ещё (${_moreFilterCount}) ▾` : 'Ещё ▾';
@@ -1655,6 +1783,7 @@ function render(appendMore = false, keepDepth = false) {
   }
 
   const { q, st, tg, lf } = filters;
+  syncCollectionSort();
   const so = $('sortSelect').value;
 
   if (selSet.size) {
@@ -1791,7 +1920,7 @@ function render(appendMore = false, keepDepth = false) {
     emptyBox.append(el('div', null, 'Ничего не найдено по выбранным фильтрам.'));
     const hasActiveFilters = Boolean(
       q || st !== 'Все' || cat !== 'Всё' || kind !== 'Все' || animeSubKind !== 'Все' || videoSubKind !== 'Все'
-      || ongOnly || finOnly || progFilter !== 'all' || tg !== 'Все' || lf !== 'Все' || xf
+      || ongOnly || finOnly || progFilter !== 'all' || tg.size || lf !== 'Все' || xf
     );
     if (hasActiveFilters) {
       const rBtn = el('button', 'btn btn-s col-empty-reset-btn', '✕ Сбросить все фильтры');
@@ -1910,7 +2039,11 @@ $('searchInput').addEventListener('input', () => {
   clearTimeout(_searchDebounceTimer);
   _searchDebounceTimer = setTimeout(() => render(false), 180);
 });
-['statusFilter', 'tagFilter', 'sortSelect', 'listFilter'].forEach(id => $(id).addEventListener('change', () => {
+['statusFilter', 'sortSelect', 'listFilter'].forEach(id => $(id).addEventListener('change', () => {
+  if (id === 'sortSelect') {
+    const select = $('sortSelect');
+    try { localStorage.setItem(select.dataset.scope, select.value); } catch (e) {}
+  }
   if (id === 'listFilter') {
     syncListFilterActionButtons();
     if (typeof renderMyListsFolderBlock === 'function') renderMyListsFolderBlock();
@@ -2083,7 +2216,7 @@ function resetCollectionCategoryToAll(shouldRender = true) {
 function resetAllCollectionFilters(silent = false) {
   if ($('searchInput')) $('searchInput').value = '';
   if ($('statusFilter')) $('statusFilter').value = 'Все';
-  if ($('tagFilter')) $('tagFilter').value = 'Все';
+  setCollectionGenres();
   if ($('listFilter')) $('listFilter').value = 'Все';
   ongOnly = false;
   finOnly = false;

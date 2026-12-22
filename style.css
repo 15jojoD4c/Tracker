@@ -3961,3 +3961,21 @@ html[data-theme=white] .tp-rel-card.in-col .meta { color:var(--link)!important }
 #authUnavailable, .cg-source-notice { font-size: 14px; line-height: 1.45; color: var(--tx) }
 .cg-source-notice { padding: 12px; margin-bottom: 12px; background: var(--inp); border-radius: var(--radius-sm); border: 1px solid var(--bd) }
 #authScreen button:disabled { opacity: .6; cursor: default }
+
+/* Жанры коллекции */
+#collectionGenres { white-space:normal; line-height:1.4; font-size:14px }
+#collectionGenres summary { cursor:pointer; padding:10px 0; font-weight:600 }
+#collectionGenres p, #genreCount { font-size:12px; color:var(--mu) }
+#collectionGenres p { margin:0 0 8px; line-height:1.45 }
+#tagFilter { display:flex; flex-wrap:wrap; gap:6px; max-height:200px; overflow:auto }
+#tagFilter button {
+  min-height:40px; max-width:100%; white-space:normal; overflow-wrap:anywhere; padding:6px 11px; font:inherit;
+  font-size:13px; border:1px solid var(--bd); border-radius:var(--radius-pill);
+  background:var(--inp); color:var(--tx); cursor:pointer;
+}
+#tagFilter [data-mode="1"] { background:#126445; color:white; border-color:#46bf8e }
+#tagFilter [data-mode="-1"] { background:#91263d; color:white; border-color:#f790a4 }
+
+.card-ep-minus-btn, .card-ep-plus-btn, .ep-step-btn {
+  touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none;
+}

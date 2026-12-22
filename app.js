@@ -1506,6 +1506,7 @@ async function previewJsonBackup(raw, fp) {
       fav: !!(x.fav || wasFavStatus),
       isAdult: Boolean(x.isAdult),
       completedAt: compTs,
+      lastCompletedAt: isDone && compTs ? KirokuEngine.parseCollectionDate(x.lastCompletedAt) : 0,
       rewatchCount: x.rewatchCount ?? 0,
       poster: x.poster || '',
       posterFallbacks: Array.isArray(x.posterFallbacks) ? x.posterFallbacks.filter(Boolean).slice(0, 6) : [],
@@ -6908,14 +6909,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       refresh({ onlyList: true });
       pin.textContent = item.pin ? 'Открепить' : 'Закрепить';
     };
-    const remove = el('button', 'btn btn-d', 'Удалить из коллекции');
-    remove.type = 'button';
-    remove.onclick = async () => {
-      if (!(await uiConfirm('Точно удалить этот тайтл из коллекции?', 'Удалить', true))) return;
-      removeItem(item.id, true);
-      openFullTitlePage(item, true);
-    };
-    tools.append(pin, remove);
+    tools.append(pin);
     notes.append(tools);
   };
   let curMatch = inCol;
@@ -7462,7 +7456,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       }
       renderFullPageTagChips(cleanFreshTags);
     }
-    syncFullPageProgress(curMatch);
+    if (!tpProgressBox.querySelector('.ep-inline-input')) syncFullPageProgress(curMatch);
     if (metaPatchedLocal) {
       saveLocalItems();
       if (inCol && typeof cloudSave === 'function') cloudSave(inCol);
@@ -8271,6 +8265,11 @@ function clearPrivateViews() {
   window._fullPageRenderTok = (window._fullPageRenderTok || 0) + 1;
   _charPopupReqTok++;
   resetPrivateCatalogState();
+  activeProgressPress?.stop();
+  collectionGenreNames.clear();
+  setCollectionGenres();
+  $('tagFilter').replaceChildren();
+  delete $('sortSelect').dataset.scope;
   CharacterSeiyuuManager.cache.clear();
   lastList = [];
   xf = null;
@@ -9935,7 +9934,7 @@ function captureCollectionHistorySnapshot() {
   const raw = {
     q: $('searchInput')?.value || '',
     xf: xf ? { k: xf.k, v: xf.v } : null,
-    tag: $('tagFilter')?.value || 'Все',
+    genres: [...genreModes],
     list: $('listFilter')?.value || 'Все',
     status: $('statusFilter')?.value || 'Все',
     cat: typeof cat !== 'undefined' ? cat : 'Всё',
@@ -9957,10 +9956,7 @@ function restoreCollectionHistorySnapshot(snap, limit = 0) {
     : snap;
   if ($('searchInput')) $('searchInput').value = s.q || '';
   xf = s.xf ? { k: s.xf.k, v: s.xf.v } : null;
-  if ($('tagFilter')) {
-    const hasOpt = [...$('tagFilter').options].some(o => o.value === s.tag);
-    $('tagFilter').value = hasOpt ? s.tag : 'Все';
-  }
+  setCollectionGenres(s.genres?.length ? s.genres : [[s.tag, 1]]);
   if ($('listFilter')) {
     const hasList = [...$('listFilter').options].some(o => o.value === s.list);
     $('listFilter').value = hasList ? s.list : 'Все';
@@ -9975,7 +9971,7 @@ function restoreCollectionHistorySnapshot(snap, limit = 0) {
   videoSubKind = s.videoSubKind || 'Все';
   progFilter = s.progFilter || 'all';
   // Воспроизводим конкретный экран, не меняя сохранённые настройки профиля.
-  if (s.sort && $('sortSelect')) $('sortSelect').value = s.sort;
+  syncCollectionSort(s.sort);
   if (typeof s.groupFranchises === 'boolean') colGroupFranchises = s.groupFranchises;
   if (s.view) view = s.view;
   if (typeof syncCollectionCategoryButtons === 'function') syncCollectionCategoryButtons();
@@ -10036,17 +10032,17 @@ function openCollectionMetadataFilter(patch = {}, opts = {}) {
   if ($('searchInput')) $('searchInput').value = '';
   if ('xf' in patch) {
     xf = patch.xf ? { k: patch.xf.k, v: patch.xf.v } : null;
-    if (xf && $('tagFilter')) $('tagFilter').value = 'Все';
+    if (xf) setCollectionGenres();
   }
-  if ('tag' in patch && $('tagFilter')) {
+  if ('tag' in patch) {
     xf = null;
-    const tVal = String(patch.tag || 'Все');
-    const hasOpt = [...$('tagFilter').options].some(o => o.value === tVal);
-    $('tagFilter').value = hasOpt ? tVal : 'Все';
+    const key = String(patch.tag || '').trim().toLowerCase();
+    if (collectionGenreNames.has(key)) genreModes.set(key, 1);
+    syncGenreButtons();
   }
   if ('list' in patch && $('listFilter')) {
     xf = null;
-    if ($('tagFilter')) $('tagFilter').value = 'Все';
+    setCollectionGenres();
     const lVal = String(patch.list || 'Все');
     const hasOpt = [...$('listFilter').options].some(o => o.value === lVal);
     $('listFilter').value = hasOpt ? lVal : 'Все';

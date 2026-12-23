@@ -50,39 +50,79 @@ try {
   assert.deepEqual(comics,[[0,0,0],[1,0,0]]);
   console.log('Новые комиксы за два календарных года без выдуманного числа выпусков');
 
-  await page.evaluate(() => {
-    items = Array.from({length:180},(_,i)=>fix({
-      id:i+1, title:'История '+i, franchiseKey:'work-'+i, year:2000+i%20,
-      category:'Сериал', status:'Смотрю/Читаю', eps:10, watchedEps:3
-    }));
-    applyMainTabView('collection');
-    $('sortSelect').value = 'yearAsc';
-    view = 'list';
-    colGroupFranchises = true;
-    progFilter = 'in_progress';
-    render();
-    render(true);
-  });
-  const card = page.locator('#itemsGrid .card').nth(78);
-  await card.focus();
-  await page.waitForFunction(()=>window.scrollY>100);
-  await card.press('Enter');
-  await page.locator('#titlePageView').waitFor();
-  await page.evaluate(() => {
-    applyMainTabView('profile');
-    $('sortSelect').value = 'dateDesc';
-    view = 'grid';
-    colGroupFranchises = false;
-    progFilter = 'all';
-  });
-  await page.goBack();
-  await page.locator('#titlePageView').waitFor();
-  await page.goBack();
-  await page.waitForFunction(()=>history.state?.collectionSnap && !$('titlePageView').offsetHeight);
-  await page.waitForFunction(()=>history.state.uiState.scrollY>100 && Math.abs(scrollY-history.state.uiState.scrollY)<3);
-  assert.deepEqual(await page.evaluate(()=>[$('sortSelect').value, view, colGroupFranchises,
-    $('colFranchiseBtn').getAttribute('aria-pressed'), progFilter, grid.children.length]),
-    ['yearAsc','list',true,'true','in_progress',120]);
+  for (let attempt=0; attempt<7; attempt++) {
+    await page.evaluate(() => window.scrollTo(0,0));
+    await page.evaluate(() => {
+      items = Array.from({length:180},(_,i)=>fix({
+        id:i+1, title:'История '+i, franchiseKey:'work-'+i, year:2000+i%20,
+        category:'Сериал', status:'Смотрю/Читаю', eps:10, watchedEps:3
+      }));
+      applyMainTabView('collection');
+      $('sortSelect').value = 'yearAsc';
+      view = 'list';
+      colGroupFranchises = true;
+      progFilter = 'in_progress';
+      render();
+      render(true);
+    });
+    const card = page.locator('#itemsGrid .card').nth(78);
+    await card.focus();
+    await page.waitForFunction(()=>window.scrollY>100);
+    // Чередуем быстрый переход и открытие уже отрисованной строки.
+    const before = await card.evaluate(async (node, settled) => {
+      if (settled) {
+        for (let i=0; i<4; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      return { id:node.dataset.id, top:node.getBoundingClientRect().top };
+    }, attempt % 2 === 1);
+    await card.press('Enter');
+    await page.locator('#titlePageView').waitFor();
+    await page.evaluate(() => {
+      applyMainTabView('profile');
+      $('sortSelect').value = 'dateDesc';
+      view = 'grid';
+      colGroupFranchises = false;
+      progFilter = 'all';
+    });
+    await page.goBack();
+    await page.locator('#titlePageView').waitFor();
+    if (attempt === 0) await page.evaluate(() => {
+      // После возврата браузер уточняет высоту строки выше экрана.
+      window.addEventListener('popstate', async () => {
+        for (let i=0; i<3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+        const row = grid.children[60];
+        row.style.height = (parseFloat(getComputedStyle(row).height) + 5) + 'px';
+      }, {once:true});
+    });
+    await page.goBack();
+    await page.waitForFunction(()=>history.state?.collectionSnap && !$('titlePageView').offsetHeight);
+    await page.waitForFunction(()=>history.state.uiState.scrollY>100 && Math.abs(scrollY-history.state.uiState.scrollY)<3);
+    // Проверяем результат и после уточнения размеров отложенных карточек.
+    const after = await card.evaluate(async node => {
+      for (let i=0; i<6; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      const rect = node.getBoundingClientRect();
+      return { id:node.dataset.id, top:rect.top, visible:rect.top >= 0 && rect.bottom <= innerHeight,
+        delta:scrollY-history.state.uiState.scrollY, anchor:getComputedStyle(grid).overflowAnchor };
+    });
+    assert.equal(after.id, before.id);
+    assert.ok(after.visible);
+    assert.equal(after.anchor, 'auto');
+    assert.ok(Math.abs(after.delta) < 3, JSON.stringify(after));
+    if (attempt % 2 === 1) assert.ok(Math.abs(after.top-before.top) < 3, JSON.stringify({before,after}));
+    assert.deepEqual(await page.evaluate(()=>[$('sortSelect').value, view, colGroupFranchises,
+      $('colFranchiseBtn').getAttribute('aria-pressed'), progFilter, grid.children.length]),
+      ['yearAsc','list',true,'true','in_progress',120]);
+  }
+  // После прокрутки колесом отложенное восстановление не тянет список обратно.
+  assert.equal(await page.evaluate(async () => {
+    const top = scrollY;
+    const pending = restoreCollectionScroll(top, history.state.histId);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    window.dispatchEvent(new WheelEvent('wheel', {deltaY:80}));
+    window.scrollBy(0, 80);
+    await pending;
+    return scrollY - top;
+  }), 80);
   console.log('Коллекция, карточка, профиль и два возврата к прежней позиции и фильтрам');
 
   const cache = await page.evaluate(async () => {

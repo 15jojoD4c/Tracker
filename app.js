@@ -7180,7 +7180,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   }
   if (restoreUi && Number(restoreUi.scrollY) > 0) {
     requestAnimationFrame(() => {
-      if (window._fullPageRenderTok === pageRenderTok) {
+      if (window._fullPageRenderTok === pageRenderTok && page.style.display === 'block') {
         window.scrollTo(0, Number(restoreUi.scrollY) || 0);
       }
     });
@@ -9910,7 +9910,12 @@ function captureCurrentUiStateSnapshot() {
     // Без них в длинном списке браузер ограничивает scrollY первой оценкой высоты.
     collectionLayout: curTab === 'collection' && scrollY > 0 ? {
       width: grid.clientWidth,
-      heights: Array.from(grid.children, card => card.offsetHeight)
+      heights: Array.from(grid.children, card => {
+        // contain-intrinsic-block-size задаёт высоту содержимого без рамки и отступов.
+        const style = getComputedStyle(card);
+        return parseFloat(style.height) - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+          - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth);
+      })
     } : null,
     favCharsOpen: Boolean(curTab === 'collection' && $('favCharsViewBox')?.style.display !== 'none')
   };
@@ -9947,6 +9952,28 @@ function captureCollectionHistorySnapshot() {
   return (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildCollectionHistorySnapshot === 'function')
     ? KirokuEngine.buildCollectionHistorySnapshot(raw)
     : raw;
+}
+
+// После первого кадра браузер может сдвинуть список, уточнив высоты строк.
+// Учитываем эту поправку только до первого действия пользователя.
+async function restoreCollectionScroll(top, histId) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const options = { capture: true, passive: true, signal: controller.signal };
+  for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'popstate']) {
+    window.addEventListener(event, cancel, options);
+  }
+  try {
+    for (let frame = 0; frame < 5; frame++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (controller.signal.aborted || history.state?.histId !== histId) return;
+      if (frame === 0 || Math.abs(window.scrollY - top) >= 1) {
+        window.scrollTo({ left: 0, top, behavior: 'instant' });
+      }
+    }
+  } finally {
+    cancel();
+  }
 }
 
 function restoreCollectionHistorySnapshot(snap, limit = 0) {
@@ -10776,9 +10803,12 @@ window.addEventListener('popstate', e => {
       openFavCharsTab();
     }
     if (savedUi && Number(savedUi.scrollY) > 0) {
-      requestAnimationFrame(() => {
-        window.scrollTo(0, Number(savedUi.scrollY) || 0);
-      });
+      const top = Number(savedUi.scrollY);
+      if (targetTab === 'collection' && !savedUi.favCharsOpen) {
+        restoreCollectionScroll(top, e.state?.histId);
+      } else {
+        requestAnimationFrame(() => window.scrollTo(0, top));
+      }
     }
   } finally {
     _suppressHistoryPush = false;

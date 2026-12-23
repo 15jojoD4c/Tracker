@@ -109,10 +109,20 @@ async function checkCollection(browser, grouped, finish) {
   await context.close();
 }
 
-async function checkContrast(browser) {
+async function checkContrast(browser, fallback = false) {
   const context = await browser.newContext({hasTouch:true});
   const { page, errors } = await openTracker(context);
   await page.addStyleTag(staticStyles);
+  if (fallback) {
+    // Даже в новом браузере проверяем CSS с неизвестной цветовой функцией.
+    await page.evaluate(async () => {
+      const link = document.querySelector('link[href*="style.css"]');
+      const style = document.createElement('style');
+      const css = await (await fetch(link.href)).text();
+      style.textContent = css.replaceAll('contrast-color(', 'unsupported-contrast-color(');
+      link.replaceWith(style);
+    });
+  }
   await page.addScriptTag({path:'node_modules/axe-core/axe.min.js'});
   await page.locator('#colFranchiseBtn').click();
   for (const theme of ['white', '']) {
@@ -135,5 +145,6 @@ try {
     for (const finish of [false, true]) await checkCollection(browser, grouped, finish);
   }
   await checkContrast(browser);
+  await checkContrast(browser, true);
   console.log('Поиск по франшизам, прогресс на 321-й карточке и контраст проверены.');
 } finally { await browser.close(); }

@@ -9954,18 +9954,26 @@ function captureCollectionHistorySnapshot() {
     : raw;
 }
 
-// Пока content-visibility уточняет высоты строк, браузер может сдвинуть
-// уже восстановленную позицию. Отключаем привязку только у этой сетки.
-let collectionAnchorFrame = 0;
-function pauseCollectionScrollAnchoring() {
-  cancelAnimationFrame(collectionAnchorFrame);
-  grid.style.overflowAnchor = 'none';
-  let frames = 4;
-  function resume() {
-    if (--frames > 0) collectionAnchorFrame = requestAnimationFrame(resume);
-    else grid.style.overflowAnchor = '';
+// После первого кадра браузер может сдвинуть список, уточнив высоты строк.
+// Учитываем эту поправку только до первого действия пользователя.
+async function restoreCollectionScroll(top, histId) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const options = { capture: true, passive: true, signal: controller.signal };
+  for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'popstate']) {
+    window.addEventListener(event, cancel, options);
   }
-  collectionAnchorFrame = requestAnimationFrame(resume);
+  try {
+    for (let frame = 0; frame < 5; frame++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (controller.signal.aborted || history.state?.histId !== histId) return;
+      if (frame === 0 || Math.abs(window.scrollY - top) >= 1) {
+        window.scrollTo({ left: 0, top, behavior: 'instant' });
+      }
+    }
+  } finally {
+    cancel();
+  }
 }
 
 function restoreCollectionHistorySnapshot(snap, limit = 0) {
@@ -10795,13 +10803,12 @@ window.addEventListener('popstate', e => {
       openFavCharsTab();
     }
     if (savedUi && Number(savedUi.scrollY) > 0) {
-      requestAnimationFrame(() => {
-        if (targetTab === 'collection' && !savedUi.favCharsOpen) {
-          if (history.state?.histId !== e.state?.histId) return;
-          pauseCollectionScrollAnchoring();
-        }
-        window.scrollTo(0, Number(savedUi.scrollY) || 0);
-      });
+      const top = Number(savedUi.scrollY);
+      if (targetTab === 'collection' && !savedUi.favCharsOpen) {
+        restoreCollectionScroll(top, e.state?.histId);
+      } else {
+        requestAnimationFrame(() => window.scrollTo(0, top));
+      }
     }
   } finally {
     _suppressHistoryPush = false;

@@ -113,6 +113,16 @@ try {
       $('colFranchiseBtn').getAttribute('aria-pressed'), progFilter, grid.children.length]),
       ['yearAsc','list',true,'true','in_progress',120]);
   }
+  // После прокрутки колесом отложенное восстановление не тянет список обратно.
+  assert.equal(await page.evaluate(async () => {
+    const top = scrollY;
+    const pending = restoreCollectionScroll(top, history.state.histId);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    window.dispatchEvent(new WheelEvent('wheel', {deltaY:80}));
+    window.scrollBy(0, 80);
+    await pending;
+    return scrollY - top;
+  }), 80);
   console.log('Коллекция, карточка, профиль и два возврата к прежней позиции и фильтрам');
 
   const cache = await page.evaluate(async () => {

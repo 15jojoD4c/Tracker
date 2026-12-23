@@ -86,6 +86,14 @@ try {
     });
     await page.goBack();
     await page.locator('#titlePageView').waitFor();
+    if (attempt === 0) await page.evaluate(() => {
+      // После возврата браузер уточняет высоту строки выше экрана.
+      window.addEventListener('popstate', async () => {
+        for (let i=0; i<3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+        const row = grid.children[60];
+        row.style.height = (parseFloat(getComputedStyle(row).height) + 5) + 'px';
+      }, {once:true});
+    });
     await page.goBack();
     await page.waitForFunction(()=>history.state?.collectionSnap && !$('titlePageView').offsetHeight);
     await page.waitForFunction(()=>history.state.uiState.scrollY>100 && Math.abs(scrollY-history.state.uiState.scrollY)<3);
@@ -94,10 +102,11 @@ try {
       for (let i=0; i<6; i++) await new Promise(resolve => requestAnimationFrame(resolve));
       const rect = node.getBoundingClientRect();
       return { id:node.dataset.id, top:rect.top, visible:rect.top >= 0 && rect.bottom <= innerHeight,
-        delta:scrollY-history.state.uiState.scrollY };
+        delta:scrollY-history.state.uiState.scrollY, anchor:getComputedStyle(grid).overflowAnchor };
     });
     assert.equal(after.id, before.id);
     assert.ok(after.visible);
+    assert.equal(after.anchor, 'auto');
     assert.ok(Math.abs(after.delta) < 3, JSON.stringify(after));
     if (attempt % 2 === 1) assert.ok(Math.abs(after.top-before.top) < 3, JSON.stringify({before,after}));
     assert.deepEqual(await page.evaluate(()=>[$('sortSelect').value, view, colGroupFranchises,

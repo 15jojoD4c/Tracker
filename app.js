@@ -9954,6 +9954,20 @@ function captureCollectionHistorySnapshot() {
     : raw;
 }
 
+// Пока content-visibility уточняет высоты строк, браузер может сдвинуть
+// уже восстановленную позицию. Отключаем привязку только у этой сетки.
+let collectionAnchorFrame = 0;
+function pauseCollectionScrollAnchoring() {
+  cancelAnimationFrame(collectionAnchorFrame);
+  grid.style.overflowAnchor = 'none';
+  let frames = 4;
+  function resume() {
+    if (--frames > 0) collectionAnchorFrame = requestAnimationFrame(resume);
+    else grid.style.overflowAnchor = '';
+  }
+  collectionAnchorFrame = requestAnimationFrame(resume);
+}
+
 function restoreCollectionHistorySnapshot(snap, limit = 0) {
   if (!snap || typeof snap !== 'object') return false;
   const s = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.buildCollectionHistorySnapshot === 'function')
@@ -10782,6 +10796,10 @@ window.addEventListener('popstate', e => {
     }
     if (savedUi && Number(savedUi.scrollY) > 0) {
       requestAnimationFrame(() => {
+        if (targetTab === 'collection' && !savedUi.favCharsOpen) {
+          if (history.state?.histId !== e.state?.histId) return;
+          pauseCollectionScrollAnchoring();
+        }
         window.scrollTo(0, Number(savedUi.scrollY) || 0);
       });
     }

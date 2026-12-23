@@ -7180,7 +7180,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   }
   if (restoreUi && Number(restoreUi.scrollY) > 0) {
     requestAnimationFrame(() => {
-      if (window._fullPageRenderTok === pageRenderTok) {
+      if (window._fullPageRenderTok === pageRenderTok && page.style.display === 'block') {
         window.scrollTo(0, Number(restoreUi.scrollY) || 0);
       }
     });
@@ -9910,7 +9910,12 @@ function captureCurrentUiStateSnapshot() {
     // Без них в длинном списке браузер ограничивает scrollY первой оценкой высоты.
     collectionLayout: curTab === 'collection' && scrollY > 0 ? {
       width: grid.clientWidth,
-      heights: Array.from(grid.children, card => card.offsetHeight)
+      heights: Array.from(grid.children, card => {
+        // contain-intrinsic-block-size задаёт высоту содержимого без рамки и отступов.
+        const style = getComputedStyle(card);
+        return parseFloat(style.height) - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+          - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth);
+      })
     } : null,
     favCharsOpen: Boolean(curTab === 'collection' && $('favCharsViewBox')?.style.display !== 'none')
   };

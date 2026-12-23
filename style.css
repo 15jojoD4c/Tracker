@@ -2448,7 +2448,9 @@ html[data-theme=white] .title-alt-toggle-btn:hover {
 #colToolbar #colFranchiseBtn.on {
   background: var(--ac) !important;
   color: var(--on);
-  color: contrast-color(var(--ac));
+}
+@supports (color: contrast-color(black)) {
+  #colToolbar #colFranchiseBtn.on { color: contrast-color(var(--ac)) }
 }
 #colToolbar #colFranchiseBtn {
   white-space: nowrap;

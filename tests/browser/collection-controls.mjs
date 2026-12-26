@@ -180,7 +180,11 @@ async function checkProgress(browser, touch) {
   const value = () => page.evaluate(()=>items[0].watchedEps);
   const saves = () => page.evaluate(()=>window.saves || []);
   const plus = page.locator('.card-ep-plus-btn');
-  if (touch) await plus.tap(); else await plus.click();
+  if (touch) {
+    // Уведомление после первого касания может перекрыть кнопку у нижнего края.
+    await plus.evaluate(el => el.scrollIntoView({block:'center', behavior:'instant'}));
+    await plus.tap();
+  } else await plus.click();
   assert.equal(await value(),6);
   assert.deepEqual(await saves(),[6]);
   await down(plus);

@@ -1202,6 +1202,9 @@ const idbVault = (() => {
             } else {
               store.put(val, key);
               if (meta) store.put(meta, key + '_meta');
+              // При перезагрузке страница может закрыться до автоподтверждения
+              // транзакции. Все правки уходящей вкладки уже переданы в IndexedDB.
+              if (key.startsWith('localExit_')) tx.commit?.();
             }
           } catch (e) {
             try { tx.abort(); } catch (_) {}

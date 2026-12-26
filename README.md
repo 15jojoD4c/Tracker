@@ -4,7 +4,7 @@
 
 ## Как работает сайт
 
-Версия `APP_VER` — `20261343`. Приложение использует HTML, CSS и обычный JavaScript. Из `index.html` по очереди запускаются `kiroku_engine.js`, `app_core.js`, `app_sync.js`, `app_cloud.js`, `app_collection.js`, `app_modals.js`, `app_catalog.js` и `app.js`. У них общие функции и переменные. Порядок важен.
+Версия `APP_VER` — `20261345`. Приложение использует HTML, CSS и обычный JavaScript. Из `index.html` по очереди запускаются `kiroku_engine.js`, `app_core.js`, `app_sync.js`, `app_cloud.js`, `app_collection.js`, `app_modals.js`, `app_catalog.js` и `app.js`. У них общие функции и переменные. Порядок важен.
 
 Для работы без VPN у TMDB есть зеркала и резервные источники TVMaze и iTunes. Личный ключ TMDB можно отправлять только на `api.themoviedb.org`. Для аниме и чтения предусмотрены AniList, Shikimori, Jikan, MangaDex и Kitsu. Очереди Shikimori, Jikan и MangaDex отдают приоритет поиску перед фоновыми запросами. Доступность каждого источника зависит от сети.
 

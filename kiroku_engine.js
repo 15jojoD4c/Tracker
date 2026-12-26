@@ -3525,7 +3525,7 @@
     };
   }
 
-  const collectionSorts = ['dateDesc', 'dateAsc', 'addedDesc', 'addedAsc', 'completedDesc', 'completedAsc', 'titleAsc', 'ratingDesc', 'extDesc', 'yearDesc', 'yearAsc'];
+  const collectionSorts = ['date', 'added', 'completed', 'title', 'rating', 'ext', 'year'].flatMap(key => [key + 'Asc', key + 'Desc']);
 
   function buildCollectionHistorySnapshot(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
@@ -8778,21 +8778,22 @@
       if (tDiff !== 0) return tDiff;
       return idA - idB;
     }
-    if (mode === 'titleAsc') {
+    if (mode === 'titleAsc' || mode === 'titleDesc') {
       const tDiff = cmpTitle();
-      if (tDiff !== 0) return tDiff;
+      if (tDiff !== 0) return mode === 'titleAsc' ? tDiff : -tDiff;
       const yDiff = (numVal(a?.year) || 9999) - (numVal(b?.year) || 9999);
       if (yDiff !== 0) return yDiff;
       const catDiff = String(a?.category || '').localeCompare(String(b?.category || ''), 'ru');
       if (catDiff !== 0) return catDiff;
       return idA - idB;
     }
-    if (mode === 'ratingDesc') {
-      const diff = numVal(b?.rating) - numVal(a?.rating);
-      if (diff !== 0) return diff;
-    } else if (mode === 'extDesc') {
-      const diff = numVal(b?.extRating) - numVal(a?.extRating);
-      if (diff !== 0) return diff;
+    if (['ratingDesc', 'ratingAsc', 'extDesc', 'extAsc'].includes(mode)) {
+      const field = mode.startsWith('ext') ? 'extRating' : 'rating';
+      const left = numVal(a?.[field]), right = numVal(b?.[field]);
+      // Пустая оценка остаётся в конце при любом направлении.
+      if (!left && right) return 1;
+      if (left && !right) return -1;
+      if (left !== right) return mode.endsWith('Asc') ? left - right : right - left;
     } else if (mode === 'yearDesc') {
       const diff = numVal(b?.year) - numVal(a?.year);
       if (diff !== 0) return diff;

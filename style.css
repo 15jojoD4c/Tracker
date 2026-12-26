@@ -3729,6 +3729,18 @@ body[data-pview=collection] .collection-heading {
 .col-view-actions { display:grid;grid-template-columns:2fr 3fr;gap:6px }
 .col-view-actions .btn { padding:8px 4px;min-height:40px }
 #colMorePop > * { flex-shrink:0;min-width:0 }
+#sortDirection {
+  display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:3px;
+  background:var(--inp);border-radius:var(--radius-sm);
+}
+#sortDirection label { position:relative;cursor:pointer }
+#sortDirection input { position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer }
+#sortDirection span {
+  display:grid;place-items:center;min-height:40px;border-radius:var(--radius-sm);
+  color:var(--tx);font-size:13px;font-weight:600;text-align:center;
+}
+#sortDirection input:checked + span { background:var(--ac);color:var(--on) }
+#sortDirection input:focus-visible + span { outline:2px solid var(--link);outline-offset:1px }
 #manualBindAction .btn { white-space:normal;max-width:100% }
 #selectionStats { font-size:13px;color:var(--mu);margin:10px 0 }
 #selectionStats summary { cursor:pointer;padding:5px 0;width:fit-content }

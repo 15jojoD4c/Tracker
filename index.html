@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261342" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261342" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261342">
-<link rel="stylesheet" href="./mobile.css?v=20261342" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261343" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261343" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261343">
+<link rel="stylesheet" href="./mobile.css?v=20261343" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -473,20 +473,21 @@ body:not(.auth-checking) #bootScreen{display:none}
                 <button class="btn btn-s" id="viewBtn" type="button" title="Переключить вид: Сетка ↔ Список">Вид: Сетка</button>
                 <button class="btn btn-s" id="colStatsBtn" type="button">Полная статистика</button>
               </div>
-              <div class="fld"><label for="sortSelect" style="font-size:11.5px;color:var(--mu)">Сортировка списка</label>
-                <select id="sortSelect" style="width:100%">
-                  <option value="dateDesc">Сортировать: по последнему действию</option>
-                  <option value="dateAsc">Сначала старые</option>
-                  <option value="addedDesc">↓ По дате добавления в коллекцию</option>
-                  <option value="addedAsc">↑ По дате добавления в коллекцию</option>
-                  <option value="completedDesc" hidden disabled>↓ По дате завершения</option>
-                  <option value="completedAsc" hidden disabled>↑ По дате завершения</option>
-                  <option value="titleAsc">По алфавиту (А-Я)</option>
-                  <option value="ratingDesc">По моей оценке</option>
-                  <option value="extDesc">По внешней оценке</option>
-                  <option value="yearDesc">По году (новые)</option>
-                  <option value="yearAsc">По году (старые)</option>
+              <div class="fld">
+                <label for="sortSelect">Сортировка</label>
+                <select id="sortSelect">
+                  <option value="date">Последнее действие</option>
+                  <option value="added">Дата добавления</option>
+                  <option value="completed" hidden disabled>Дата завершения</option>
+                  <option value="title">Алфавит</option>
+                  <option value="rating">Моя оценка</option>
+                  <option value="ext">Внешняя оценка</option>
+                  <option value="year">Год выхода</option>
                 </select>
+                <div id="sortDirection" role="radiogroup" aria-label="Направление сортировки">
+                  <label><input type="radio" name="sortDirection" value="Desc" checked><span>Сначала новые</span></label>
+                  <label><input type="radio" name="sortDirection" value="Asc"><span>Сначала старые</span></label>
+                </div>
               </div>
               <div class="fld"><label style="font-size:11.5px;color:var(--mu)">Статус выхода</label>
                 <div class="row col-release-toggles" style="gap:6px">
@@ -1002,7 +1003,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261342";
+const APP_VER = "20261343";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

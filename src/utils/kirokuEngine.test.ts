@@ -1038,6 +1038,23 @@ test('compareCollectionItems keeps most recently updated/actioned titles at top 
   assert.deepEqual(sorted.map(x => x.id), [3, 2, 1]);
 });
 
+test('Алфавит и обе оценки меняют направление, сохраняя закрепления и пустые оценки в конце группы', () => {
+  const rows = [
+    {id:1, title:'Яблоко', rating:8, extRating:6.5},
+    {id:2, title:'Абрикос', rating:4, extRating:9},
+    {id:3, title:'Вишня', rating:0, extRating:''},
+    {id:4, title:'Банан', pin:true}
+  ];
+  for (const [mode, ids] of Object.entries({
+    titleAsc:[4,2,3,1], titleDesc:[4,1,3,2],
+    ratingAsc:[4,2,1,3], ratingDesc:[4,1,2,3],
+    extAsc:[4,1,2,3], extDesc:[4,2,1,3]
+  })) {
+    assert.equal(KirokuEngine.buildCollectionHistorySnapshot({sort:mode}).sort, mode);
+    assert.deepEqual([...rows].sort((a,b)=>KirokuEngine.compareCollectionItems(a,b,mode)).map(i=>i.id),ids);
+  }
+});
+
 test('Даты коллекции не зависят от правок. Записи без известной даты остаются в конце', () => {
   const rows = [
     {id:1, title:'Море', addedAt:1600000000000, completedAt:1650000000000},

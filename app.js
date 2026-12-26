@@ -9945,7 +9945,7 @@ function captureCollectionHistorySnapshot() {
     cat: typeof cat !== 'undefined' ? cat : 'Всё',
     kind: typeof kind !== 'undefined' ? kind : 'Все',
     animeSubKind, videoSubKind, progFilter,
-    sort: $('sortSelect')?.value, groupFranchises: colGroupFranchises, view,
+    sort: readCollectionSort(), groupFranchises: colGroupFranchises, view,
     ongOnly: Boolean(typeof ongOnly !== 'undefined' && ongOnly),
     finOnly: Boolean(typeof finOnly !== 'undefined' && finOnly)
   };
@@ -10282,9 +10282,9 @@ function refresh(opts = {}) {
   collectionGroupingCache.delete(items);
   const pview = document.body.dataset.pview || '';
   if (opts && opts.itemId != null) {
-    const curSort = $('sortSelect')?.value || 'dateDesc';
+    const curSort = $('sortSelect').value;
     const curStFilter = $('statusFilter')?.value || 'Все';
-    const needsResortOrRefilter = curSort === 'dateDesc' || curSort === 'dateAsc' || curSort === 'ratingDesc' || curStFilter !== 'Все';
+    const needsResortOrRefilter = curSort === 'date' || curSort === 'rating' || curSort === 'ext' || curStFilter !== 'Все';
     if (needsResortOrRefilter || colGroupFranchises) {
       render(false, true);
       refreshOpenFranchiseModal();

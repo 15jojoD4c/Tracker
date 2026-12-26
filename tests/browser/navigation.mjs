@@ -58,7 +58,7 @@ try {
         category:'Сериал', status:'Смотрю/Читаю', eps:10, watchedEps:3
       }));
       applyMainTabView('collection');
-      $('sortSelect').value = 'yearAsc';
+      setCollectionSort('yearAsc');
       view = 'list';
       colGroupFranchises = true;
       progFilter = 'in_progress';
@@ -79,7 +79,7 @@ try {
     await page.locator('#titlePageView').waitFor();
     await page.evaluate(() => {
       applyMainTabView('profile');
-      $('sortSelect').value = 'dateDesc';
+      setCollectionSort('dateDesc');
       view = 'grid';
       colGroupFranchises = false;
       progFilter = 'all';
@@ -109,7 +109,7 @@ try {
     assert.equal(after.anchor, 'auto');
     assert.ok(Math.abs(after.delta) < 3, JSON.stringify(after));
     if (attempt % 2 === 1) assert.ok(Math.abs(after.top-before.top) < 3, JSON.stringify({before,after}));
-    assert.deepEqual(await page.evaluate(()=>[$('sortSelect').value, view, colGroupFranchises,
+    assert.deepEqual(await page.evaluate(()=>[readCollectionSort(), view, colGroupFranchises,
       $('colFranchiseBtn').getAttribute('aria-pressed'), progFilter, grid.children.length]),
       ['yearAsc','list',true,'true','in_progress',120]);
   }

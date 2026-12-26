@@ -13,6 +13,7 @@ async function checkCollection(browser) {
   await page.evaluate(async () => {
     items = ['Луна','Море','Река','Степь','Город'].map((title,i) => fix({
       id:i+1, title, category:'Сериал', status:i === 4 ? 'Смотрю/Читаю' : 'Просмотрено/Прочитано',
+      rating:[8,4,0,9,6][i], extRating:[4,8,0,6,9][i],
       eps:40, watchedEps:3, addedAt:1600000000000 + i, updatedAt:1700000000000 + i,
       completedAt:[1620000000000,1630000000000,1620000000000,0,0][i],
       tags:[['Драма','Спорт'], ['Спорт'], ['Драма','Спорт','Боевик'], ['Драма'], ['Драма','Спорт','Ужасы']][i]
@@ -21,21 +22,48 @@ async function checkCollection(browser) {
     await flushLocalItemsNow();
   });
   const sort = page.locator('#sortSelect');
+  const direction = name => page.getByRole('radio',{name, exact:true});
+  const currentSort = () => page.evaluate(() => readCollectionSort());
   const more = () => page.click('#colMoreBtn');
   const status = name => page.click('#sideStatuses [data-status="' + name + '"]');
   const ids = () => page.evaluate(() => [...grid.children].map(c=>+c.dataset.id));
   const dates = () => page.evaluate(() => items.map(i=>[i.id,i.addedAt,i.completedAt]));
   const before = await dates();
   await more();
-  assert.ok(await sort.locator('[value=completedDesc]').isDisabled());
-  await sort.selectOption('addedAsc');
+  assert.deepEqual(await sort.locator('option:enabled').allTextContents(),
+    ['Последнее действие','Дата добавления','Алфавит','Моя оценка','Внешняя оценка','Год выхода']);
+  assert.ok(await sort.locator('[value=completed]').isDisabled());
+  for (const [criterion, descending, ascending] of [
+    ['rating',[4,1,5,2,3],[2,5,1,4,3]],
+    ['ext',[5,2,4,1,3],[1,4,2,5,3]]
+  ]) {
+    await sort.selectOption(criterion);
+    assert.deepEqual(await ids(),descending);
+    await direction('По убыванию').press('ArrowRight');
+    assert.ok(await direction('По возрастанию').isChecked());
+    assert.deepEqual(await ids(),ascending);
+  }
+  await sort.selectOption('title');
+  assert.ok(await direction('А–Я').isChecked());
+  assert.deepEqual(await ids(),[5,1,2,3,4]);
+  await direction('Я–А').check();
+  assert.deepEqual(await ids(),[4,3,2,1,5]);
+  await reload(page);
+  assert.equal(await currentSort(),'titleDesc');
+  assert.deepEqual(await ids(),[4,3,2,1,5]);
+  await more();
+  await sort.selectOption('added');
+  assert.ok(await direction('Сначала новые').isChecked());
+  await direction('Сначала старые').check();
   assert.deepEqual(await ids(),[1,2,3,4,5]);
   await more();
   await status('Просмотрено/Прочитано');
   await more();
-  await sort.selectOption('completedAsc');
+  await sort.selectOption('completed');
+  assert.deepEqual(await ids(),[2,1,3,4]);
+  await direction('Сначала старые').check();
   assert.deepEqual(await ids(),[1,3,2,4]);
-  await sort.selectOption('completedDesc');
+  await direction('Сначала новые').check();
   await more();
   assert.deepEqual(await ids(),[2,1,3,4]);
   await page.click('#selBtn');
@@ -48,9 +76,9 @@ async function checkCollection(browser) {
   assert.deepEqual(await ids(),[2,1,3,4]);
   assert.deepEqual(await dates(),before);
   await reload(page);
-  assert.equal(await sort.inputValue(),'addedAsc');
+  assert.equal(await currentSort(),'addedAsc');
   await status('Просмотрено/Прочитано');
-  assert.equal(await sort.inputValue(),'completedDesc');
+  assert.equal(await currentSort(),'completedDesc');
   assert.deepEqual(await ids(),[2,1,3,4]);
   await page.click('#accBtn');
   await page.click('#logoutBtn');
@@ -58,9 +86,9 @@ async function checkCollection(browser) {
   await page.click('#localModeBtn');
   await ready(page);
   await status('Все');
-  assert.equal(await sort.inputValue(),'addedAsc');
+  assert.equal(await currentSort(),'addedAsc');
   await status('Просмотрено/Прочитано');
-  assert.equal(await sort.inputValue(),'completedDesc');
+  assert.equal(await currentSort(),'completedDesc');
   await status('Все');
   console.log('Даты, массовое добавление, перезагрузка и повторный вход');
 

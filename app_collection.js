@@ -346,6 +346,32 @@ function refreshTags() {
   syncGenreButtons();
 }
 
+// Для истории и настроек профиля сохраняем прежние ключи, например addedAsc.
+function readCollectionSort() {
+  return $('sortSelect').value + $('sortDirection').querySelector(':checked').value;
+}
+
+function setCollectionSort(mode) {
+  const select = $('sortSelect');
+  const match = /^([a-z]+)(Asc|Desc)$/.exec(mode);
+  const option = match && [...select.options].find(o => o.value === match[1] && !o.disabled);
+  select.value = option ? option.value : 'date';
+  const direction = option ? match[2] : 'Desc';
+  const title = select.value === 'title';
+  const ratings = select.value === 'rating' || select.value === 'ext';
+  const directions = title
+    ? [['Asc', 'А–Я'], ['Desc', 'Я–А']]
+    : ratings
+      ? [['Desc', 'По убыванию'], ['Asc', 'По возрастанию']]
+      : [['Desc', 'Сначала новые'], ['Asc', 'Сначала старые']];
+  $('sortDirection').querySelectorAll('input').forEach((input, i) => {
+    const [value, label] = directions[i];
+    input.value = value;
+    input.checked = value === direction;
+    input.nextElementSibling.textContent = label;
+  });
+}
+
 // В завершённых можно выбрать свой порядок. До первого выбора наследуем общий.
 function syncCollectionSort(restored = null) {
   const select = $('sortSelect');
@@ -354,13 +380,11 @@ function syncCollectionSort(restored = null) {
   const key = done ? getUidStorageKey('completedSort') : baseKey;
   if (!restored && select.dataset.scope === key) return;
   select.dataset.scope = key;
-  for (const option of select.options) {
-    if (option.value.startsWith('completed')) option.hidden = option.disabled = !done;
-  }
+  const completed = select.querySelector('[value="completed"]');
+  completed.hidden = completed.disabled = !done;
   let saved;
   try { saved = localStorage.getItem(key) || localStorage.getItem(baseKey); } catch (e) {}
-  const choice = saved || restored;
-  select.value = [...select.options].some(o => !o.disabled && o.value === choice) ? choice : 'dateDesc';
+  setCollectionSort(saved || restored || 'dateDesc');
 }
 
 function refreshLists(preferredVal = null) {
@@ -1784,7 +1808,7 @@ function render(appendMore = false, keepDepth = false) {
 
   const { q, st, tg, lf } = filters;
   syncCollectionSort();
-  const so = $('sortSelect').value;
+  const so = readCollectionSort();
 
   if (selSet.size) {
     // Сохраняем отметки из других фильтров, исключаем удалённые записи.
@@ -1871,9 +1895,14 @@ function render(appendMore = false, keepDepth = false) {
     if (pinDiff !== 0) return pinDiff;
     const actTs = x => Math.max(Number(x.lastActionAt) || 0, Number(x.updatedAt) || 0, Number(x.addedAt) || 0, born(x));
     if (so === 'dateAsc') return (actTs(a) - actTs(b)) || (a.id - b.id);
-    if (so === 'titleAsc') return a.title.localeCompare(b.title, 'ru');
-    if (so === 'ratingDesc') return (num(b.rating) - num(a.rating)) || (actTs(b) - actTs(a));
-    if (so === 'extDesc') return (num(b.extRating) - num(a.extRating)) || (actTs(b) - actTs(a));
+    if (so === 'titleAsc' || so === 'titleDesc') return a.title.localeCompare(b.title, 'ru') * (so === 'titleAsc' ? 1 : -1);
+    if (so.startsWith('rating') || so.startsWith('ext')) {
+      const field = so.startsWith('ext') ? 'extRating' : 'rating';
+      const left = num(a[field]), right = num(b[field]);
+      if (!left && right) return 1;
+      if (left && !right) return -1;
+      return (so.endsWith('Asc') ? left - right : right - left) || (actTs(b) - actTs(a));
+    }
     if (so === 'yearDesc') return (num(b.year) - num(a.year)) || (actTs(b) - actTs(a));
     if (so === 'yearAsc') return ((num(a.year) || 9999) - (num(b.year) || 9999)) || (actTs(b) - actTs(a));
     return (actTs(b) - actTs(a)) || (b.id - a.id);
@@ -2039,10 +2068,11 @@ $('searchInput').addEventListener('input', () => {
   clearTimeout(_searchDebounceTimer);
   _searchDebounceTimer = setTimeout(() => render(false), 180);
 });
-['statusFilter', 'sortSelect', 'listFilter'].forEach(id => $(id).addEventListener('change', () => {
-  if (id === 'sortSelect') {
+['statusFilter', 'sortSelect', 'sortDirection', 'listFilter'].forEach(id => $(id).addEventListener('change', () => {
+  if (id === 'sortSelect' || id === 'sortDirection') {
     const select = $('sortSelect');
-    try { localStorage.setItem(select.dataset.scope, select.value); } catch (e) {}
+    if (id === 'sortSelect') setCollectionSort(select.value === 'title' ? 'titleAsc' : select.value + 'Desc');
+    try { localStorage.setItem(select.dataset.scope, readCollectionSort()); } catch (e) {}
   }
   if (id === 'listFilter') {
     syncListFilterActionButtons();

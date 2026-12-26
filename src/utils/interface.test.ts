@@ -68,7 +68,7 @@ test('Прогресс одинаково фильтрует сетку, счё�
   let counts:Record<string,number> = {}, review = 0, categories:number[] = [];
   const groupSizes:number[] = [];
   const ctx = vm.createContext({
-    genreModes:new Map(), syncCollectionSort(){}, items, loaded:true, _cloudSessionToken:1, view:'grid', cat:'Кино и сериалы', kind:'Все', progFilter:'in_progress',
+    genreModes:new Map(), syncCollectionSort(){}, readCollectionSort:()=>fields.sortSelect.value, items, loaded:true, _cloudSessionToken:1, view:'grid', cat:'Кино и сериалы', kind:'Все', progFilter:'in_progress',
     KINO:['Сериал','Фильм'], animeSubKind:'Все', videoSubKind:'Сериал', getMangaSubKind(){}, getAnimeSubKind(){},
     ongOnly:false, finOnly:false, xf:null, prof:{}, colGroupFranchises:true, selMode:true, selSet:new Set([5]),
     KirokuEngine:{...engine, groupItemsByFranchise(list:object[], opts:object) {
@@ -402,6 +402,7 @@ test('Возврат в коллекцию восстанавливает фил
   };
   const ctx = vm.createContext({
     genreModes:new Map(), setCollectionGenres(){},
+    readCollectionSort:()=>fields.sortSelect.value,
     syncCollectionSort(value:string) { if (value) fields.sortSelect.value=value; },
     KirokuEngine, currentRenderLimit: 48, $: (id: string) => fields[id],
     view:'list', colGroupFranchises:true,

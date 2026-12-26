@@ -71,7 +71,7 @@ async function checkCollection(browser, grouped, finish) {
       updatedAt:1700000000000 + n, category:'Сериал', status:'Смотрю/Читаю',
       year:2000 + n % 20, eps:12, watchedEps:finish ? 12 : 3
     }));
-    $('sortSelect').value = 'dateDesc';
+    setCollectionSort('dateDesc');
     colGroupFranchises = grouped;
     refresh();
     for (let i=0; i<8; i++) render(true);

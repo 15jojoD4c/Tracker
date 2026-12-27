@@ -356,9 +356,10 @@ async function commitCloudVersion(uid, expected, update, changes, current) {
   }, { maxAttempts: 3 });
 }
 
-// После переключения указателя удаляем только проверенные документы.
-// Старая попытка, потерявшая ответ сервера, не может удалить активную версию.
+// В обоих форматах хранения в очереди может оказаться вычисленный ID
+// тайтла, у которого никогда не было отдельного документа в Firestore.
 async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
+  const chunked = !opts.legacyTitles;
   const remaining = new Set(ids);
   // Для старых ID без префикса прямой запрос отсутствующего документа
   // запрещён. Один раз сверяем очередь с документами текущего владельца.
@@ -374,17 +375,34 @@ async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
     if (!current() || isCloudWriteBlocked()) throw collectionConflict();
     const group = [...remaining].slice(0, 6);
     if (group.some(id => !/^[a-zA-Z0-9_.:\-]{1,200}$/.test(id) ||
-        (id.startsWith('prof_') && !KirokuEngine.parseChunkDocIdMeta(id, uid).isChunkDoc))) throw collectionConflict();
-    await runTransaction(db, async tx => {
+        (id.startsWith('prof_') && (!chunked || !KirokuEngine.parseChunkDocIdMeta(id, uid).isChunkDoc)))) {
+      throw collectionConflict();
+    }
+
+    // Правила запрещают delete отсутствующего документа. Проверяем такие
+    // ID на сервере до транзакции. Отказ в чтении не означает отсутствие.
+    await Promise.all(group.map(async id => {
+      if (id.startsWith('prof_') || !KirokuEngine.isLegacyOwnerDocId(uid, id)) return;
+      const snap = await withCloudTimeout(getDocFromServer(doc(db, 'items', id)));
+      if (unconfirmedSnapshot(snap)) throw collectionConflict();
+      if (!snap.exists()) absent.add(id);
+    }));
+    if (!current() || isCloudWriteBlocked()) throw collectionConflict();
+    const candidates = group.filter(id => !absent.has(id));
+    // В старом формате проверяем даже пустую группу. Другое устройство
+    // могло уже перенести тайтлы в части коллекции.
+    if (candidates.length || !chunked) await runTransaction(db, async tx => {
       const header = requireCollectionProfile(await tx.get(doc(db, 'items', 'prof_' + uid)), uid);
-      if (!current() || !header?.colStorageV2) throw collectionConflict();
+      if (!current() || Boolean(header?.colStorageV2) !== chunked) throw collectionConflict();
       const active = new Set(KirokuEngine.resolveActiveChunkDocIds({
-        uid, chunkCount: header.colChunkCount, colChunkPrefix: header.colChunkPrefix
+        uid, chunkCount: header?.colChunkCount, colChunkPrefix: header?.colChunkPrefix
       }));
-      const targets = group.filter(id => !active.has(id) && !absent.has(id));
+      const targets = candidates.filter(id => !active.has(id));
       const refs = targets.map(id => doc(db, 'items', id));
       const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
       if (!current() || isCloudWriteBlocked()) throw collectionConflict();
+      // Повторно проверяем локальный список после ожидания сервера.
+      const removable = chunked ? null : new Set(KirokuEngine.filterPendingDeletesAgainstActiveItems(targets, items, uid));
       snaps.forEach((snap, i) => {
         if (unconfirmedSnapshot(snap)) throw collectionConflict();
         if (!snap.exists()) return;
@@ -393,13 +411,16 @@ async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
           throw collectionConflict();
         }
         if (opts.attempt && data.importAttempt !== opts.attempt) return;
-        if (!snap.id.startsWith('prof_') && (!isTitleDoc(data) ||
-            !KirokuEngine.sameCollectionVersion(header, opts.published))) throw collectionConflict();
+        if (!snap.id.startsWith('prof_')) {
+          if (!isTitleDoc(data)) throw collectionConflict();
+          if (chunked && !KirokuEngine.sameCollectionVersion(header, opts.published)) throw collectionConflict();
+          if (removable && !removable.has(snap.id)) return;
+        }
         tx.delete(refs[i]);
       });
     }, { maxAttempts: 2 });
     if (!current()) throw collectionConflict();
-    if (opts.acknowledge) removePendingDeletes(group, uid);
+    if (opts.acknowledge) removePendingDeletes(group, uid, { cleanupOnly: chunked });
     group.forEach(id => remaining.delete(id));
   }
 }

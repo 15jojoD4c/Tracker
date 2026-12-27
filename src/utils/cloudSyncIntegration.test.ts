@@ -3115,3 +3115,139 @@ test('Одновременная отвязка одной карточки и �
     }
   } finally {dispose();}
 });
+
+test('A Silent Voice удаляется из избранного и коллекции. Повтор и новый вход сохраняют «Форму голоса»', async () => {
+  const film = { status: 'Просмотрено/Прочитано', eps: 1, watchedEps: 1, completedAt: 90 };
+  const original = syncTitle(1, { ...film, title: 'Форма голоса', category: 'Аниме', mal: 28851, rating: '9' });
+  const duplicate = syncTitle(2, { ...film, title: 'A Silent Voice', category: 'Фильм', fav: true });
+  const { a, b, uid, dispose } = await startPair([original, duplicate]);
+  const id = uid + '_2';
+  const check = (list: any[]) => {
+    assert.equal(list.length, 1);
+    const [row] = list;
+    for (const key of ['id', 'title', 'rating', 'status', 'completedAt', 'watchedEps', 'myNote', 'mal']) {
+      assert.equal(row[key], (original as Record<string, any>)[key], key);
+    }
+    assert.ok(!row.fav);
+  };
+  try {
+    a.setServerDoc(id, { ...duplicate, userId: uid }, false);
+    a.faults.failWritePredicate = ops => ops.some(op => op.id === id && op.type === 'delete') ? 'permission-denied' : '';
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items.find((row: any) => row.id === 2)]);
+    check(activeCollection(a, uid));
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+    assert.equal(a.api.getState().cloudAccessError, 'permission-denied');
+    const before = a.state.refreshTokenCount;
+    assert.equal(await a.api.forceCloudSyncNow(true), false);
+    assert.ok(a.state.refreshTokenCount > before);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+
+    // Другой клиент уже удалил отдельный документ. Сбой подтверждения
+    // транзакции для отсутствующего тайтла не должен зациклить повтор.
+    a.faults.failWritePredicate = null;
+    await b.sandbox.deleteDoc(b.sandbox.doc(b.sandbox.db, 'items', id));
+    const transaction = a.sandbox.runTransaction;
+    a.sandbox.runTransaction = (db: any, execute: any, opts: any) => transaction(db, (tx: any) => execute({
+      ...tx, get: (ref: any) => {
+        if (ref.id === id) throw makeFirestoreErr('permission-denied');
+        return tx.get(ref);
+      }
+    }), opts);
+    assert.equal(await a.sandbox.triggerOneClickPendingFlush(), true);
+    assert.equal(a.api.getState().cloudAccessError, '');
+    assert.equal(a.api.getUnsyncedPendingCounts().total, 0);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    check(activeCollection(a, uid));
+    assert.equal(await b.api.forceCloudSyncNow(true), true);
+    check(b.sandbox.items);
+    const fresh = createCloudTestHarness({ server: a.server, uid, storage: a.storage });
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      check(fresh.sandbox.items);
+      assert.deepEqual([...fresh.api.getPendingDeletes(uid)], []);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('Поштучное удаление после сбоя пропускает отсутствующий ID и оставляет оригинал', async () => {
+  const uid = 'old_owner';
+  const original = { ...syncTitle(1), userId: uid };
+  const legacy = { ...syncTitle(2), userId: uid };
+  const h = createCloudTestHarness({ uid, server: createSharedServer({
+    [uid + '_1']: original, '2': legacy, ['prof_' + uid]: { kind: 'profile', isProfile: true, userId: uid, colCount: 2 }
+  }) });
+  try {
+    h.faults.failWritePredicate = ops => ops.some(op => op.id.startsWith('prof_col_')) ? 'permission-denied' : '';
+    await h.api.activateCloudUserSession(h.sandbox.auth.currentUser);
+    assert.equal(h.api.getState().chunkStorageDenied, true);
+    const missing = uid + '_2';
+    h.faults.failWritePredicate = ops => ops.some(op => op.type === 'delete' && !h.getServerDoc(op.id)) ? 'permission-denied' : '';
+    h.setOnline(false);
+    await h.sandbox.batchDeleteItemsWithUndo([h.sandbox.items.find((it: any) => it.id === 2)]);
+    assert.ok(h.api.getPendingDeletes(uid).includes(missing));
+    h.setOnline(true);
+    assert.equal(await h.api.flushPendingCloudChanges(), true);
+    assert.deepEqual(h.getServerDoc(uid + '_1'), original);
+    assert.equal(h.getServerDoc('2'), undefined);
+    assert.deepEqual([...h.api.getPendingDeletes(uid)], []);
+    assert.ok(!h.state.writeLog.some(op => op.id === missing));
+  } finally { h.dispose(); }
+});
+
+test('Отказ при проверке отсутствующей записи сохраняет очередь до ответа сервера после перезагрузки', async () => {
+  const { a, uid, dispose } = await startPair([syncTitle(1), syncTitle(2, { fav: true })]);
+  const id = uid + '_2';
+  let fresh;
+  try {
+    const read = a.sandbox.getDocFromServer;
+    a.sandbox.getDocFromServer = (ref: any) => {
+      if (ref.id === id) throw makeFirestoreErr('permission-denied');
+      return read(ref);
+    };
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+    assert.equal(a.api.getState().cloudAccessError, 'permission-denied');
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+    assert.deepEqual(activeCollection(a, uid).map(row => row.id), [1]);
+
+    fresh = createCloudTestHarness({ server: a.server, storage: a.storage, uid, online: false });
+    await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+    assert.deepEqual([...fresh.api.getPendingDeletes(uid)], [id]);
+    fresh.setOnline(true);
+    const serverRead = fresh.sandbox.getDocFromServer;
+    for (const metadata of [{ fromCache: true }, { fromCache: false, hasPendingWrites: true }]) {
+      fresh.sandbox.getDocFromServer = async (ref: any) => {
+        const snap = await serverRead(ref);
+        return ref.id === id ? { ...snap, metadata } : snap;
+      };
+      assert.equal(await fresh.api.forceCloudSyncNow(true), false);
+      assert.deepEqual([...fresh.api.getPendingDeletes(uid)], [id]);
+    }
+    fresh.sandbox.getDocFromServer = serverRead;
+    assert.equal(await fresh.api.forceCloudSyncNow(true), true);
+    assert.deepEqual([...fresh.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(activeCollection(fresh, uid).map(row => row.id), [1]);
+    assert.ok(!fresh.state.writeLog.some(op => op.id === id));
+  } finally { fresh?.dispose(); dispose(); }
+});
+
+test('Удаление по очереди не снимает новую команду с тем же ID во время ответа сервера', async () => {
+  const { a, uid, dispose } = await startPair([syncTitle(1), syncTitle(2)]);
+  const id = uid + '_2';
+  try {
+    const read = a.sandbox.getDocFromServer;
+    a.sandbox.getDocFromServer = async (ref: any) => {
+      const snap = await read(ref);
+      if (ref.id === id) {
+        a.sandbox.getDocFromServer = read;
+        // Повторное удаление после возврата карточки уже относится к следующей версии.
+        a.api.addPendingDeletes([id], uid);
+      }
+      return snap;
+    };
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+    assert.deepEqual([...a.sandbox.pendingTitleDeletes(uid)], [id]);
+    assert.equal(await a.api.flushPendingCloudChanges(), true);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(activeCollection(a, uid).map(row => row.id), [1]);
+  } finally { dispose(); }
+});

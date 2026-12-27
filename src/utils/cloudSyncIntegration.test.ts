@@ -469,6 +469,20 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       return finish(faults.restStatusOverride, {});
     }
 
+    if (url.endsWith('/documents:batchGet')) {
+      const prefix = 'projects/' + projectId + '/databases/(default)/documents/items/';
+      const { documents } = JSON.parse(init.body);
+      assert.equal(init.method, 'POST');
+      assert.ok(init.headers.Authorization.startsWith('Bearer '));
+      return finish(200, documents.map((name: string) => {
+        assert.ok(name.startsWith(prefix));
+        const id = name.slice(prefix.length);
+        const data = server.serverDocs.get(id);
+        const readTime = new Date().toISOString();
+        return data ? { found: encodeRestDoc(projectId, id, data), readTime } : { missing: name, readTime };
+      }));
+    }
+
     if (url.includes('/documents:runQuery')) {
       if (faults.failQueryCode === 'resource-exhausted' || faults.failReadCode === 'resource-exhausted') {
         return finish(429, { error: { message: 'Quota exceeded' } });
@@ -481,7 +495,7 @@ function createCloudTestHarness(opts: CloudHarnessOptions = {}) {
       const rows: any[] = [];
       for (const [id, data] of server.serverDocs.entries()) {
         if (!targetUid || data.userId === targetUid) {
-          rows.push({ document: encodeRestDoc(projectId, id, data) });
+          rows.push({ document: encodeRestDoc(projectId, id, data), readTime: new Date().toISOString() });
         }
       }
       return finish(200, rows);
@@ -3249,5 +3263,161 @@ test('Удаление по очереди не снимает новую ком
     assert.equal(await a.api.flushPendingCloudChanges(), true);
     assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
     assert.deepEqual(activeCollection(a, uid).map(row => row.id), [1]);
+  } finally { dispose(); }
+});
+
+test('818 карточек и одно удаление. Повтор после сбоя чтения не перезаписывает коллекцию', async () => {
+  const film = { status: 'Просмотрено/Прочитано', eps: 1, watchedEps: 1, completedAt: 90 };
+  const rows = Array.from({ length: 818 }, (_, n) => syncTitle(n + 1, { description: 'я'.repeat(560) }));
+  rows[0] = syncTitle(1, { ...film, title: 'Форма голоса', category: 'Аниме', mal: 28851, rating: '9' });
+  const duplicate = syncTitle(819, { ...film, title: 'A Silent Voice', category: 'Фильм', fav: true });
+  const { a, uid, dispose } = await startPair([...rows, duplicate]);
+  const id = uid + '_819';
+  let fresh;
+  try {
+    a.faults.failReadDocIds.add(id);
+    a.faults.restStatusOverride = 503;
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items.find((row: any) => row.id === 819)]);
+    const saved = activeCollection(a, uid);
+    assert.equal(saved.length, 818);
+    assert.equal(a.api.getState().cloudAccessError, 'unavailable');
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+    const version = a.getServerDoc('prof_' + uid)?.colRev;
+    assert.ok(a.getServerDoc('prof_' + uid)?.colChunkCount > 1);
+
+    // После перезагрузки чтение профиля и частей работает. При обращении
+    // к отдельному документу SDK по-прежнему сообщает о потере связи.
+    fresh = createCloudTestHarness({ server: a.server, uid, storage: a.storage, online: false });
+    await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+    assert.deepEqual([...fresh.api.getPendingDeletes(uid)], [id]);
+    fresh.faults.failReadDocIds.add(id);
+    fresh.setOnline(true);
+    assert.equal(await fresh.api.forceCloudSyncNow(true), true);
+    assert.deepEqual([...fresh.api.getPendingDeletes(uid)], []);
+    assert.equal(fresh.api.getUnsyncedPendingCounts().total, 0);
+    assert.equal(fresh.api.getState().cloudAccessError, '');
+    assert.equal(fresh.getServerDoc('prof_' + uid)?.colRev, version);
+    assert.ok(fresh.state.restLog.some(req => req.url.endsWith('/documents:batchGet') && req.status === 200));
+    assert.deepEqual(fresh.state.writeLog, []);
+    assert.deepEqual(deepClone(activeCollection(fresh, uid)), deepClone(saved));
+    assert.equal(fresh.sandbox.items.length, 818);
+    assert.ok(!fresh.sandbox.items.some((row: any) => row.id === 819));
+    assert.equal(fresh.sandbox.items.find((row: any) => row.id === 1).rating, '9');
+  } finally { fresh?.dispose(); dispose(); }
+});
+
+test('Повтор очистки без доступа к записи коллекции завершает только подтверждённое удаление', async () => {
+  const { a, uid, dispose } = await startPair([syncTitle(1), syncTitle(2)]);
+  const id = uid + '_2';
+  try {
+    a.faults.failReadDocIds.add(id);
+    a.faults.restStatusOverride = 503;
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+    const writes = a.state.writeLog.length;
+    a.faults.failWriteCode = 'unavailable';
+    a.faults.restStatusOverride = null;
+    a.faults.failReadDocIds.clear();
+    assert.equal(await a.sandbox.triggerOneClickPendingFlush(), true);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.equal(a.state.writeLog.length, writes);
+    assert.deepEqual(activeCollection(a, uid).map(row => row.id), [1]);
+  } finally { dispose(); }
+});
+
+test('Резервная проверка не снимает удаление по HTTP 404, неполному ответу или ответу о другом документе', async () => {
+  const { a, uid, dispose } = await startPair();
+  const id = uid + '_2';
+  try {
+    a.api.addPendingDeletes([id], uid, true);
+    a.faults.failReadDocIds.add(id);
+    const fetch = a.sandbox.fetch;
+    const readTime = new Date().toISOString();
+    const wrongPath = 'projects/' + a.sandbox.firebaseConfig.projectId + '/databases/(default)/documents/items/' + uid + '_1';
+    for (const [status, body] of [[404, {}], [200, []], [200, [{ readTime }]], [200, [{ readTime, missing: wrongPath }]], [403, {}]]) {
+      a.sandbox.fetch = async (url: string, opts: any) => url.endsWith('/documents:batchGet')
+        ? { ok: status === 200, status, json: async () => body } : fetch(url, opts);
+      assert.equal(await a.api.flushPendingCloudChanges(), false);
+      assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+    }
+    assert.equal(a.api.getState().cloudAccessError, 'permission-denied');
+    assert.deepEqual(a.state.writeLog, []);
+    a.sandbox.fetch = fetch;
+    assert.equal(await a.api.forceCloudSyncNow(true), true);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+  } finally { dispose(); }
+});
+
+test('Резервная проверка существующего документа требует подтверждения транзакции и не мешает новой правке', async () => {
+  const { a, uid, dispose } = await startPair();
+  const id = uid + '_2';
+  try {
+    a.setServerDoc(id, { ...syncTitle(2, { fav: true }), userId: uid }, false);
+    a.api.addPendingDeletes([id], uid, true);
+    const read = a.sandbox.getDocFromServer;
+    a.sandbox.getDocFromServer = (ref: any) => {
+      if (ref.id === id) throw makeFirestoreErr('deadline-exceeded');
+      return read(ref);
+    };
+    a.faults.failWritePredicate = ops => ops.some(op => op.id === id && op.type === 'delete') ? 'permission-denied' : '';
+    assert.equal(await a.api.flushPendingCloudChanges(), false);
+    assert.equal(a.api.getState().cloudAccessError, 'permission-denied');
+    assert.ok(a.getServerDoc(id));
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+    Object.assign(a.sandbox.items[0], { myNote: 'Новая заметка', dirty: true, updatedAt: 300 });
+    a.faults.failWritePredicate = null;
+    assert.equal(await a.api.forceCloudSyncNow(true), true);
+    assert.equal(a.getServerDoc(id), undefined);
+    assert.equal(activeCollection(a, uid)[0].myNote, 'Новая заметка');
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.ok(a.state.restLog.some(req => req.url.endsWith('/documents:batchGet')));
+  } finally { dispose(); }
+});
+
+test('Резервная проверка старого ID принимает только подтверждённую выборку владельца', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    a.api.addPendingDeletes(['42'], uid, true);
+    a.faults.failQueryCode = 'unavailable';
+    const fetch = a.sandbox.fetch;
+    const readTime = new Date().toISOString();
+    const wrongOwner = encodeRestDoc(a.sandbox.firebaseConfig.projectId, '99', { userId: 'other' });
+    for (const body of [[], [{}], [{ document: wrongOwner, readTime }]]) {
+      a.sandbox.fetch = async () => ({ status: 200, ok: true, json: async () => body });
+      assert.equal(await a.api.flushPendingCloudChanges(), false);
+      assert.deepEqual([...a.api.getPendingDeletes(uid)], ['42']);
+    }
+    a.sandbox.fetch = fetch;
+    assert.equal(await a.api.forceCloudSyncNow(true), true);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(a.state.writeLog, []);
+    assert.ok(a.state.restLog.some(req => req.url.endsWith('/documents:runQuery')));
+  } finally { dispose(); }
+});
+
+test('Повтор очистки через «Отправить сейчас» и «Повторить» убирает предупреждение только после ответа сервера', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    const id = uid + '_2';
+    a.api.addPendingDeletes([id], uid, true);
+    a.faults.failReadDocIds.add(id);
+    a.faults.restStatusOverride = 503;
+    a.api.setSync();
+    const banner = a.api.getEl('cloudStatusBanner');
+    const action = () => banner.children[1].children[0];
+    assert.match(action().textContent, /Отправить сейчас/);
+    assert.equal(await action().onclick(), false);
+    assert.match(banner.children[0].children[0].textContent, /Нет связи с сервером Firebase/);
+    assert.match(action().textContent, /Повторить/);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+
+    a.faults.restStatusOverride = null;
+    let retry;
+    a.sandbox.forceCloudSyncNow = (manual: boolean) => (retry = a.api.forceCloudSyncNow(manual));
+    action().onclick();
+    assert.equal(await retry, true);
+    assert.equal(banner.style.display, 'none');
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(a.state.writeLog, []);
   } finally { dispose(); }
 });

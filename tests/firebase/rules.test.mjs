@@ -4,7 +4,8 @@ import { createContext, runInContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { assertFails, initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { collection, deleteDoc, doc, getDocFromServer, getDocsFromServer, query, runTransaction,
+import { createMockUserToken } from '@firebase/util';
+import { collection, deleteDoc, disableNetwork, doc, enableNetwork, getDocFromServer, getDocsFromServer, query, runTransaction,
   setDoc, setLogLevel, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { deleteObject, getMetadata, listAll, ref, uploadBytes } from 'firebase/storage';
 
@@ -172,6 +173,16 @@ function deletionQueue({ db, uid }, ids, items = []) {
   const pending = new Set(ids);
   const app = createContext({
     items, db, doc, collection, where, query, getDocFromServer, getDocsFromServer, runTransaction,
+    firebaseConfig: { projectId }, CLOUD_REST_TIMEOUT_MS: 12000,
+    async _firestoreRestFetch(url, method, body, timeout, token, headers) {
+      const path = '/v1/projects/' + projectId + '/databases/(default)/documents:batchGet';
+      assert.equal(url, 'https://firestore.googleapis.com' + path);
+      const response = await fetch('http://127.0.0.1:' + config.emulators.firestore.port + path, {
+        method, body, signal: AbortSignal.timeout(timeout), redirect: 'error',
+        headers: { ...headers, Authorization: 'Bearer ' + createMockUserToken({ sub: uid }, projectId) }
+      });
+      return { ok: response.ok, status: response.status, data: await response.json() };
+    },
     isCloudWriteBlocked: () => false,
     isTitleDoc: data => data.kind === 'title',
     withCloudTimeout: task => task,
@@ -248,4 +259,24 @@ test('Запрет на чтение чужой записи нельзя при
   await env.withSecurityRulesDisabled(async ctx => {
     assert.deepEqual((await getDocFromServer(item(id, ctx.firestore()))).data(), foreign);
   });
+});
+
+test('При отключённом канале SDK ответ Firestore подтверждает только отсутствующий документ', async () => {
+  const { uid, db, item, profile, title } = fixture('offline_check');
+  const published = { ...profile, colStorageV2: true, colCount: 1, colChunkCount: 1 };
+  const existing = uid + '_8', missing = uid + '_9', foreign = uid + '_10';
+  await setDoc(item('prof_' + uid), published);
+  await setDoc(item(existing), title);
+  await env.withSecurityRulesDisabled(ctx => setDoc(item(foreign, ctx.firestore()), { ...title, userId: uid + '_two' }));
+  await disableNetwork(db);
+  try {
+    await assert.rejects(getDocFromServer(item(missing)), { code: 'unavailable' });
+    const first = deletionQueue({ db, uid }, [missing]);
+    await first.flush({ published });
+    assert.equal(first.pending.size, 0);
+    const denied = deletionQueue({ db, uid }, [foreign]);
+    await assert.rejects(denied.flush({ published }), { code: 'permission-denied' });
+    assert.ok(denied.pending.has(foreign));
+  } finally { await enableNetwork(db); }
+  assert.deepEqual((await getDocFromServer(item(existing))).data(), title);
 });

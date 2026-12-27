@@ -111,7 +111,8 @@ const same = (a, b) => {
     if (KirokuEngine.isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
   }
   // Для аниме не возвращаемся к сравнению одного перевода без года или типа.
-  if (KirokuEngine.isAnimeRecord(a) || KirokuEngine.isAnimeRecord(b)) return false;
+  if (KirokuEngine.isAnimeRecord(a) || KirokuEngine.isAnimeRecord(b) ||
+      KirokuEngine.isBackupVideo(a) || KirokuEngine.isBackupVideo(b)) return false;
   if (a.tmdb && b.tmdb && String(a.tmdb) === String(b.tmdb)) return true;
   if (a.imdbId && b.imdbId && String(a.imdbId) === String(b.imdbId)) return true;
   const malA = Number(a.mal) || Number(a.shikiId) || 0;
@@ -193,6 +194,7 @@ function createExternalMatchIndex() {
   function keys(item) {
     const { ns, tmdb, imdb, ani, mals, md, kitsu } = KirokuEngine.extractItemExternalIdSet(item);
     const out = [];
+    if (item.videoKey) out.push('video:' + item.videoKey);
     if (kitsu) out.push(ns + ':kitsu:' + kitsu);
     if (tmdb) out.push('tmdb:' + tmdb);
     if (imdb) out.push('imdb:' + imdb);
@@ -202,10 +204,10 @@ function createExternalMatchIndex() {
     return out;
   }
   return {
-    add(item) {
+    add(item, owner = item) {
       for (const key of keys(item)) {
         if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push(item);
+        buckets.get(key).push(owner);
       }
     },
     findAll(item) {
@@ -226,7 +228,12 @@ function createFastDuplicateIndex(pool = []) {
     if (!it) return;
     external.add(it);
     const meta = getCachedItemNormMeta(it);
-    for (const nt of meta.indexed) {
+    const names = new Set(meta.indexed);
+    for (const {card} of it.confirmedLinks || []) {
+      external.add(card, it);
+      for (const name of getCachedItemNormMeta(card).indexed) names.add(name);
+    }
+    for (const nt of names) {
       let arr = byTitle.get(nt);
       if (!arr) { arr = []; byTitle.set(nt, arr); }
       arr.push(it);
@@ -241,6 +248,15 @@ function createFastDuplicateIndex(pool = []) {
   pool.forEach(add);
   return {
     add,
+    possible(cand) {
+      const hits = new Set();
+      for (const name of getCachedItemNormMeta(cand).indexed) {
+        for (const it of byTitle.get(name) || []) {
+          if (KirokuEngine.possibleVideoPair(it,cand)) hits.add(it);
+        }
+      }
+      return [...hits];
+    },
     findAll(cand) {
       if (!cand) return [];
       const hits = new Set(external.findAll(cand));

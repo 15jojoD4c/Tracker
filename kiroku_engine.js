@@ -3022,7 +3022,12 @@
     if (relSt) snap.releaseStatus = relSt;
     const url = pickStr(item.url, 400);
     if (url) snap.url = url;
-    const src = pickStr(item.src || item.extSrc, 40);
+    const src = pickStr(item.src, 40);
+    snap.cardSource = cardSourceLabel(item);
+    if (item.extSrc) snap.extSrc = pickStr(item.extSrc, 40);
+    if (item.videoKey) snap.videoKey = pickStr(item.videoKey, 60);
+    if (item.imdbId) snap.imdbId = pickStr(item.imdbId, 20);
+    if (pickNum(item.seasonNumber)) snap.seasonNumber = pickNum(item.seasonNumber);
     if (src) snap.src = src;
     if (Array.isArray(item.tags) && item.tags.length) {
       snap.tags = item.tags.map(t => pickStr(t, 40)).filter(Boolean).slice(0, 12);
@@ -5154,6 +5159,7 @@
         tags,
         imdbId: sh.externals?.imdb || '',
         src: 'TVMaze',
+        videoKey: Number(sh.id) > 0 ? 'tvmaze:' + Number(sh.id) : '',
         url: sh.url || '',
         desc: stripSimpleHtml(sh.summary || ''),
         category: 'Сериал'
@@ -5204,6 +5210,7 @@
       const mappedTags = ITUNES_GENRE_TO_RU[rawGenre] || (rawGenre ? [rawGenre] : []);
       const linkObj = Array.isArray(e?.link) ? e.link.find(l => l?.attributes?.href) : e?.link;
       const url = String(linkObj?.attributes?.href || '');
+      const itunesId = Number(e.id?.attributes?.['im:id'] || url.match(/\/id(\d+)/)?.[1]) || 0;
       out.push({
         title,
         en: '',
@@ -5220,6 +5227,7 @@
         ext: '',
         tags: mappedTags,
         src: 'iTunes',
+        videoKey: itunesId ? 'itunes:' + itunesId : '',
         url,
         desc: summary,
         category: 'Фильм'
@@ -5670,6 +5678,20 @@
       if (!sameField(right, was)) {
         if (key === 'myNote') {
           variants.add(String(right ?? ''));
+        } else if (key === 'confirmedLinks') {
+          // Связи добавляются и снимаются независимо. Отмена на одном устройстве
+          // не должна пропасть при добавлении другой связи на втором.
+          const index = links => new Map((links || []).map(link => [
+            link.saved ? 'saved:' + link.saved.id : JSON.stringify(link.card), link
+          ]));
+          const previous = index(was), localLinks = index(left), remoteLinks = index(right);
+          const links = new Map([...remoteLinks, ...localLinks]);
+          for (const id of previous.keys()) {
+            if (!remoteLinks.has(id) || !localLinks.has(id)) links.delete(id);
+          }
+          if (links.size) result[key] = [...links.values()];
+          else delete result[key];
+          continue;
         } else if (key === 'lists' || key === 'tags') {
           // Упаковка пропускает пустой массив. Удаление прежних значений
           // совместимо с добавлением новых на другом устройстве.
@@ -7609,6 +7631,8 @@
     const compatible = matches.filter(x => !catalogIdentityConflict(item, x));
     const exact = compatible.filter(x => haveSharedExternalCatalogId(item, x));
     if (exact.length) return exact;
+    const confirmed = compatible.filter(x => matchesConfirmedLink(x,item) || matchesConfirmedLink(item,x));
+    if (confirmed.length) return confirmed;
     const year = Number(item.year);
     if (!year) return compatible;
     const dated = compatible.filter(x => Number(x.year) === year);
@@ -7627,7 +7651,7 @@
     const out = { ...base };
     const [first, second] = preferIncoming ? [incoming, base] : [base, incoming];
     // Объединение не является просмотром. Не выводим даты из updatedAt или ID.
-    if (isAnimeRecord(base) || isAnimeRecord(incoming)) {
+    if (isAnimeRecord(base) || isAnimeRecord(incoming) || isBackupVideo(base) || isBackupVideo(incoming)) {
       const added = [base.addedAt, incoming.addedAt].map(Number).filter(t => t > 0);
       if (added.length) out.addedAt = Math.min(...added);
       for (const field of ['lastActionAt', 'lastCompletedAt']) {
@@ -7692,7 +7716,7 @@
     if (Number(catalogMatch.seasons) > 0 && (forceManual || !Number(out.seasons))) out.seasons = Number(catalogMatch.seasons);
     if (catalogMatch.ext && (forceManual || !out.extRating)) {
       out.extRating = String(catalogMatch.ext);
-      out.extSrc = catalogMatch.src || out.extSrc || '';
+      out.extSrc = catalogMatch.extSrc || catalogMatch.src || out.extSrc || '';
     }
     if (Array.isArray(catalogMatch.tags) && catalogMatch.tags.length && (forceManual || !Array.isArray(out.tags) || !out.tags.length)) {
       out.tags = [...catalogMatch.tags];
@@ -7894,6 +7918,7 @@
     if (!a || !b) return false;
     const idA = extractItemExternalIdSet(a);
     const idB = extractItemExternalIdSet(b);
+    if (a.videoKey && a.videoKey === b.videoKey && idA.ns === idB.ns) return true;
     if (idA.tmdb && idB.tmdb && idA.tmdb === idB.tmdb) return true;
     if (idA.imdb && idB.imdb && idA.imdb === idB.imdb) return true;
     if (idA.ns === idB.ns) {
@@ -7909,6 +7934,15 @@
   // обогащения из разных баз. Явный формат важнее такого совпадения.
   function catalogIdentityConflict(a, b) {
     if (_itemsHaveConflictingExternalIds(a, b)) return true;
+    if (a.videoKey && b.videoKey && a.videoKey !== b.videoKey) return true;
+    if (isAnimeRecord(a) || isAnimeRecord(b) || a.videoKey || b.videoKey) {
+      const type = normalizeContentTypeBucket(a), other = normalizeContentTypeBucket(b);
+      if (type && other && type !== other) return true;
+      if (Number(a.seasonNumber) && Number(b.seasonNumber) && Number(a.seasonNumber) !== Number(b.seasonNumber)) return true;
+      if (Number(a.year) && Number(b.year) && Number(a.year) !== Number(b.year)) return true;
+      if (type === 'SERIES' && (Number(a.seasons) > 1) !== (Number(b.seasons) > 1) &&
+          !(a.tmdb && a.tmdb === b.tmdb) && (a.category === 'Аниме' || b.category === 'Аниме')) return true;
+    }
     const marker = x => [x.title, x.titleEn || x.en, x.romaji, x.titleOrig || x.orig]
       .map(extractSeasonPartMarker).find(Boolean) || '';
     const ma = marker(a), mb = marker(b);
@@ -8041,6 +8075,13 @@
     return areSeasonMarkersCompatible(stripFmtOnly(mA), stripFmtOnly(mB));
   }
 
+  // Источник первой карточки не меняется при обогащении и выборе рейтинга.
+  function cardSourceLabel(item) {
+    const name = item?.cardSource || item?.src || item?.importSource;
+    if (typeof name === 'string' && name.trim()) return name.trim().slice(0, 80);
+    return item?.isManual ? 'Вручную' : 'Неизвестен';
+  }
+
   function isAnimeRecord(item) {
     return item?.category === 'Аниме' || item?.isTmdbAnime === true;
   }
@@ -8071,7 +8112,9 @@
     if (ax.length && by.length && !sameNative) return false;
     // Игровая экранизация может иметь тот же перевод и год премьеры.
     for (const it of [a, b]) {
-      if (it.category === 'Аниме' || isTmdbJapaneseAnime(it)) continue;
+      if (it.category === 'Аниме') continue;
+      if (it.tmdbGenreIds?.length && !it.tmdbGenreIds.map(Number).includes(16)) return false;
+      if (isTmdbJapaneseAnime(it)) continue;
       // У старых карточек TMDB могут отсутствовать страна и жанры.
       if (it.tmdbGenreIds?.length || (it.origLang && it.origLang !== 'ja')) return false;
       if (!sameNative && [...x.primary].filter(n => y.primary.has(n)).length < 2) return false;
@@ -8080,10 +8123,124 @@
     if (!sameNative && a.romaji && b.romaji && normTitleStr(a.romaji) !== normTitleStr(b.romaji) &&
         !_setsIntersect(x.originals, y.originals)) return false;
     if (bucket === 'SERIES' && Number(a.eps) && Number(b.eps) && Number(a.eps) !== Number(b.eps)) return false;
-    if (_setsIntersect(x.primary, y.primary)) return true;
+    if (_setsIntersect(x.primary, y.primary)) {
+      // Для карточек разных баз один перевод без оригинала и без
+      // сопоставимого хронометража или числа серий требует подтверждения.
+      const cross = a.category !== b.category || cardSourceLabel(a) !== cardSourceLabel(b) ||
+        (hasExternalCatalogIdPure(a) && hasExternalCatalogIdPure(b));
+      const supported = sameNative || _setsIntersect(x.originals,y.originals) ||
+        [...x.primary].filter(name => y.primary.has(name)).length > 1 ||
+        (bucket === 'MOVIE' && Number(a.dur) > 0 && Number(b.dur) > 0) ||
+        (bucket === 'SERIES' && Number(a.eps) > 0 && Number(b.eps) > 0);
+      return !cross || supported;
+    }
     // Один общий синоним двух разных произведений не связывает их.
     const aliasHit = (left, right) => [...left.aliases].some(n => n.length >= 4 && right.primary.has(n));
     return aliasHit(x,y) || aliasHit(y,x);
+  }
+
+  // На резервных карточках перевод и год часто единственные известные сведения.
+  function isBackupVideo(item) {
+    // У TVMaze с проверенной привязкой к TMDB уже есть исходное название и тип.
+    if (item?.tmdb && item.imdbId && item.isTmdbAnime) return false;
+    return !!item?.videoKey || ['iTunes', 'TVMaze'].includes(item?.cardSource || item?.src || item?.extSrc);
+  }
+
+  function possibleVideoPair(a, b) {
+    if (!a || !b || a === b || !(isAnimeRecord(a) || isAnimeRecord(b) || isBackupVideo(a) || isBackupVideo(b))) return false;
+    const type = normalizeContentTypeBucket(a);
+    if (!['MOVIE','SERIES'].includes(type) || type !== normalizeContentTypeBucket(b) ||
+        !(Number(a.year) >= 1900) || Number(a.year) !== Number(b.year) || catalogIdentityConflict(a,b) ||
+        haveSharedExternalCatalogId(a,b) || !_areDupMarkersCompatibleForBucket(a,b,type)) return false;
+    if ([a,b].some(it => it.tmdbGenreIds?.length && !it.tmdbGenreIds.map(Number).includes(16)) &&
+        (isAnimeRecord(a) || isAnimeRecord(b))) return false;
+    if (type === 'SERIES' && Number(a.eps) && Number(b.eps) && Number(a.eps) !== Number(b.eps)) return false;
+    if (type === 'MOVIE' && Number(a.dur) && Number(b.dur) && Math.abs(a.dur - b.dur) > 10) return false;
+    const x = animeIdentityNames(a), y = animeIdentityNames(b);
+    if (!_setsIntersect(x.primary,y.primary)) return false;
+    if ([...x.originals].some(extractCjkCore) && [...y.originals].some(extractCjkCore) &&
+        !_setsIntersect(x.originals,y.originals)) return false;
+    return !isExactCrossSourceDuplicate(a,b).isDuplicate;
+  }
+
+  // Привязка принадлежит одной записи. Номера второй базы не копируем
+  // в основную карточку, чтобы отвязка действительно отменяла совпадение.
+  function linkIdentity(item) {
+    const card = {cardSource:cardSourceLabel(item)};
+    for (const k of ['title','category','format','year','eps','seasons','seasonNumber','dur','aniId','mal','shikiId',
+        'kitsuId','tmdb','imdbId','videoKey','isTmdbAnime','romaji','titleOrig','titleEn']) {
+      if (item[k]) card[k] = item[k];
+    }
+    if (item.orig) card.titleOrig = item.orig;
+    if (item.en) card.titleEn = item.en;
+    return card;
+  }
+
+  // Для двух сохранённых записей держим обратимую разницу личных полей.
+  // Обложки, номера и источник основной карточки остаются её собственными.
+  const linkFields = ['fav','pin','status','watchedEps','eps','rewatchCount','rating','criteria',
+    'completedAt','lastCompletedAt','addedAt','lastActionAt','myNote','_noteVariants','tags','lists'];
+
+  function linkSavedPair(primary, other) {
+    const merged = mergeDuplicatePersonalFields(primary, other);
+    if (merged.eps && merged.watchedEps > merged.eps) merged.eps = other.eps || 0;
+    normalizeItemProgress(merged);
+    const changes = {};
+    for (const k of linkFields) {
+      if (!sameField(primary[k],merged[k])) changes[k] = {before:primary[k] ?? null, after:merged[k] ?? null};
+    }
+    const saved = snapshotItemFields(other);
+    if (other._noteVariants?.length) saved._noteVariants = other._noteVariants;
+    const link = {card:linkIdentity(other), saved, changes:JSON.parse(JSON.stringify(changes))};
+    merged.confirmedLinks = [...(primary.confirmedLinks || []), link];
+    return merged;
+  }
+
+  function separateVideoLink(item, link) {
+    const primary = {...item, confirmedLinks:item.confirmedLinks.filter(l => l !== link)};
+    if (!primary.confirmedLinks.length) delete primary.confirmedLinks;
+    if (!link.saved) return [primary];
+    for (const k of linkFields) {
+      const change = link.changes?.[k];
+      // Более поздняя правка пользователя важнее снимка.
+      if (!change || !sameField(primary[k],change.after)) continue;
+      if (change.before == null) delete primary[k];
+      else primary[k] = change.before;
+    }
+    return [primary, {...link.saved, kind:'title'}];
+  }
+
+  function readVideoLinks(item) {
+    const result = {};
+    if (/^(?:itunes|tvmaze):[1-9]\d*$/.test(item.videoKey)) result.videoKey = item.videoKey;
+    if (!Array.isArray(item.confirmedLinks)) return result;
+    const links = [];
+    for (const entry of item.confirmedLinks) {
+      if (!entry?.card?.title || typeof entry.card.title !== 'string') continue;
+      const link = {card:linkIdentity(entry.card)};
+      if (entry.saved) {
+        const saved = snapshotItemFields(entry.saved);
+        if (!Number.isSafeInteger(Number(saved.id)) || Number(saved.id) <= 0 ||
+            typeof saved.title !== 'string' || saved.confirmedLinks) continue;
+        link.saved = saved;
+        link.changes = entry.changes;
+      }
+      links.push(link);
+    }
+    if (links.length) result.confirmedLinks = links;
+    return result;
+  }
+
+  function matchesConfirmedLink(owner, item) {
+    if (!Array.isArray(owner?.confirmedLinks) || !owner.confirmedLinks.length || !item || catalogIdentityConflict(owner,item)) return false;
+    return owner.confirmedLinks.some(({card}) => {
+      if (!card || catalogIdentityConflict(card,item)) return false;
+      if (haveSharedExternalCatalogId(card,item)) return true;
+      // В старых выгрузках iTunes может отсутствовать номер.
+      return !card.videoKey && !hasExternalCatalogIdPure(card) && cardSourceLabel(item) === card.cardSource &&
+        card.title === item.title && Number(card.year) === Number(item.year) && card.category === item.category &&
+        normalizeContentTypeBucket(card) === normalizeContentTypeBucket(item);
+    });
   }
 
   // Точное определение кросс-базового дубликата (Shikimori / AniList / MAL / TMDB):
@@ -8093,6 +8250,8 @@
     if (!a || !b || a === b) return { isDuplicate: false, reason: '' };
     if (catalogIdentityConflict(a, b)) return { isDuplicate: false, reason: '' };
     if (haveSharedExternalCatalogId(a, b)) return { isDuplicate: true, reason: 'shared_id' };
+    if (matchesConfirmedLink(a,b) || matchesConfirmedLink(b,a)) return { isDuplicate:true, reason:'confirmed' };
+    if (isBackupVideo(a) || isBackupVideo(b)) return { isDuplicate:false, reason:'' };
 
     const nsA = getItemMediaNamespace(a);
     const nsB = getItemMediaNamespace(b);
@@ -13210,6 +13369,14 @@
     planManualItemBindToCatalog,
     getItemMediaNamespace,
     isAnimeRecord,
+    cardSourceLabel,
+    isBackupVideo,
+    possibleVideoPair,
+    linkIdentity,
+    matchesConfirmedLink,
+    readVideoLinks,
+    linkSavedPair,
+    separateVideoLink,
     animeIdentityNames,
     extractItemExternalIdSet,
     haveSharedExternalCatalogId,

@@ -3051,3 +3051,67 @@ test('Объединённое аниме сохраняется после св
     } finally { fresh.dispose(); }
   } finally { dispose(); }
 });
+
+test('Подтверждённая пара и её отмена синхронизируются без потери новых правок и дат', async () => {
+  const film = {title:'Форма голоса',format:'MOVIE',year:2016,status:'Просмотрено/Прочитано',
+    completedAt:1600000000000,eps:1,watchedEps:1};
+  const {a,b,uid,dispose} = await startPair([
+    syncTitle(1,{...film,category:'Аниме',cardSource:'AniList',mal:28851,extSrc:'TMDB',extRating:'8.7',rating:'9',myNote:'А'}),
+    syncTitle(2,{...film,category:'Фильм',cardSource:'iTunes',videoKey:'itunes:12345',rating:'7',myNote:'Б',fav:true,
+      lastCompletedAt:1700000000000,rewatchCount:2,lists:['Кино']}),
+    syncTitle(3)
+  ]);
+  try {
+    const s = a.sandbox;
+    Object.assign(s,{saveUncertainMatchesCache(){}});
+    vm.runInContext(appPart('async function saveMergedRecords(', 'async function commitDuplicateGroupsMerge('),s);
+    const plan = vm.runInContext(`KirokuEngine.planDuplicateMerge(items, [items.filter(x=>x.id !== 3)],
+      it => it.id === 1 ? 1 : 0, KirokuEngine.linkSavedPair, {uid:user.uid,getDocIdFn:getCloudDocId})`,s);
+    assert.ok((await s.saveMergedRecords(plan)).synced);
+    await b.api.forceCloudSyncNow(true);
+    const second = b.sandbox;
+    const item = second.items.find((x:any)=>x.id===1);
+    assert.equal(second.items.length,2);
+    assert.equal(item.confirmedLinks[0].card.videoKey,'itunes:12345');
+    assert.deepEqual([item.fav,item.myNote,item.rating,item.cardSource,item.extSrc,item.rewatchCount],
+      [true,'А\nБ','9','AniList','TMDB',2]);
+    item.rating = '10';
+    const restored = second.KirokuEngine.separateVideoLink(item,item.confirmedLinks[0]);
+    second.clearRestoredItemDeletes(restored,uid);
+    second.items = [...restored,second.items.find((x:any)=>x.id===3)];
+    assert.ok((await second.batchSaveItems(restored)).synced);
+    await a.api.forceCloudSyncNow(true);
+    const fresh = createCloudTestHarness({server:a.server,uid,storage:a.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      await fresh.api.forceCloudSyncNow(true);
+      for (const list of [activeCollection(a,uid),s.items,fresh.sandbox.items]) {
+        assert.equal(list.length,3);
+        const first = list.find((x:any)=>x.id===1), other = list.find((x:any)=>x.id===2);
+        assert.ok(!first.confirmedLinks?.length && !first.fav);
+        assert.deepEqual([first.rating,first.myNote,first.completedAt,first.cardSource,first.extSrc],
+          ['10','А',film.completedAt,'AniList','TMDB']);
+        assert.deepEqual([other.myNote,other.fav,other.rating,other.lastCompletedAt,other.rewatchCount,other.videoKey],
+          ['Б',true,'7',1700000000000,2,'itunes:12345']);
+      }
+    } finally {fresh.dispose();}
+  } finally {dispose();}
+});
+
+test('Одновременная отвязка одной карточки и привязка другой не возвращают старую связь', async () => {
+  const link = (id:number) => ({card:{category:'Фильм',title:'Пример',year:2016,videoKey:'itunes:'+id,cardSource:'iTunes'}});
+  const {a,b,uid,save,dispose} = await startPair([syncTitle(1,{confirmedLinks:[link(10)]})]);
+  try {
+    const first = a.sandbox.items[0], second = b.sandbox.items[0];
+    delete first.confirmedLinks;
+    first.dirty = true;
+    second.confirmedLinks = [link(10),link(20)];
+    second.dirty = true;
+    assert.deepEqual(await Promise.all([save(a),save(b)]),[true,true]);
+    await a.api.forceCloudSyncNow(true);
+    await b.api.forceCloudSyncNow(true);
+    for (const list of [activeCollection(a,uid),a.sandbox.items,b.sandbox.items]) {
+      assert.deepEqual([...list[0].confirmedLinks].map(link=>link.card.videoKey),['itunes:20']);
+    }
+  } finally {dispose();}
+});

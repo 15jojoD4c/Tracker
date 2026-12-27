@@ -1332,7 +1332,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
       if (x.id) itemIds.set(String(x.id), String(id));
       const cleaned = fix({
         ...x, id, _docId: uid + '_' + id,
-        importBatchId: batchId, importSource: sourceName
+        importBatchId: batchId, importSource: sourceName, cardSource: x.cardSource || x.src || sourceName
       });
       if (x.needsReview || x._knownStatusFromImport === false || x._invalidNumbers) manualReview.add(id);
       delete cleaned._invalidNumbers;
@@ -1518,6 +1518,8 @@ async function previewJsonBackup(raw, fp) {
       year: x.year || '', endYear: x.endYear || '', endDate: x.endDate || '',
       rating: x.rating || '',
       extRating: x.extRating || '', extSrc: x.extSrc || '', description: x.description || '',
+      cardSource: KirokuEngine.cardSourceLabel(x),
+      ...KirokuEngine.readVideoLinks(x),
       titleEn: x.titleEn || '', romaji: x.romaji || '', titleOrig: x.titleOrig || '',
       alt: x.alt || '', author: x.author || '', studio: x.studio || '', cast: x.cast || '', source: x.source || '',
       trailerId: x.trailerId || '',
@@ -2282,6 +2284,8 @@ function mergeTwoDuplicateItems(best, other, preferIncoming = false) {
     if (!merged[k] && other[k]) merged[k] = other[k];
   });
   if (other.isTmdbAnime) merged.isTmdbAnime = true;
+  if (other.videoKey && !merged.videoKey) merged.videoKey = other.videoKey;
+  if (other.confirmedLinks?.length) merged.confirmedLinks = [...(merged.confirmedLinks || []), ...other.confirmedLinks];
   if (!Number(merged.mal) && Number(merged.shikiId) > 0) merged.mal = Number(merged.shikiId);
 
   const mergedHasId = hasExternalCatalogId(merged);
@@ -2377,6 +2381,7 @@ function detectCollectionDuplicateGroups() {
       ids.mals.forEach(m => keys.push(`mal:${ids.ns}:${m}`));
       if (ids.md) keys.push(`md:${ids.ns}:${ids.md}`);
       if (ids.kitsu) keys.push('kitsu:' + ids.kitsu);
+      if (it.videoKey) keys.push(it.videoKey);
       const yr = parseInt(it.year, 10) || 0;
       const bucket = typeof KirokuEngine.normalizeContentTypeBucket === 'function' ? KirokuEngine.normalizeContentTypeBucket(it) : '';
       if (yr >= 1900 && bucket && !KirokuEngine.isAnimeRecord(it)) keys.push(`yt:${ids.ns}:${yr}:${bucket}`);
@@ -2484,7 +2489,9 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
   if (groups.some(group => group.some(it => !live.has(it)))) return stopped;
   if (opts.exportBackup && !snapshot.downloadStarted) downloadPreOpJsonSnapshot(snapshot);
   const score = it => opts.preferred?.has(it) ? Infinity : itemCompletenessScore(it);
-  const plan = KirokuEngine.planDuplicateMerge(items, groups, score, mergeTwoDuplicateItems, {
+  const merge = (a,b) => opts.linkedIds?.has(String(b.id))
+    ? KirokuEngine.linkSavedPair(a,b) : mergeTwoDuplicateItems(a,b);
+  const plan = KirokuEngine.planDuplicateMerge(items, groups, score, merge, {
     uid: user.uid, getDocIdFn: getCloudDocId
   });
   const changed = new Set([...plan.removedItems, ...plan.winners].map(it => String(it.id)));
@@ -2539,11 +2546,52 @@ async function autoMergeExactDuplicatesInCollection(opts = {}) {
 }
 window.autoMergeExactDuplicatesInCollection = autoMergeExactDuplicatesInCollection;
 
+async function undoVideoLink(item, link) {
+  const session = _cloudSessionToken;
+  const snapshot = preparePreOperationJsonSnapshot('dedup');
+  const message = 'Отменить связь с «' + link.card.title + '»? ' +
+    (link.saved ? 'Вторая запись вернётся в коллекцию. Последующие правки основной сохранятся.' : 'Основная запись останется в коллекции.');
+  if (!await uiConfirm(message, 'Отменить связь') || session !== _cloudSessionToken) return;
+  if (!items.includes(item) || !item.confirmedLinks?.includes(link) ||
+      !await persistPreOpSnapshotToSafetyCache(snapshot) || !isCurrentBackupSnapshot(snapshot)) {
+    toast('Проверь коллекцию. Связь не изменена.', true);
+    return;
+  }
+  const restored = KirokuEngine.separateVideoLink(item,link);
+  const [primary, second] = restored;
+  if (second && items.some(it => String(it.id) === String(second.id))) {
+    toast('Номер второй записи уже занят. Проверь коллекцию.',true);
+    return;
+  }
+  clearRestoredItemDeletes(restored, snapshot.uid);
+  items = items.map(it => it === item ? primary : it);
+  if (second) items.push(second);
+  const result = await batchSaveItems(restored);
+  if (session !== _cloudSessionToken) return;
+  refresh();
+  toast(!result.localSaved && !result.synced ? 'Не удалось сохранить изменения. Скачай JSON.' : 'Связь отменена.');
+  return primary;
+}
+
 async function findAndMergeDuplicatesModal() {
   if (staleLocalSession === _cloudSessionToken) return toast(staleTabMessage, true);
   hideModalElement('dataModal');
 
   const groups = detectCollectionDuplicateGroups();
+  // Слабые совпадения доступны только в ручном диалоге. Одну запись
+  // нельзя одновременно включить в несколько операций.
+  const taken = new Set(groups.flat());
+  const possible = new Set();
+  const index = createFastDuplicateIndex();
+  for (const item of items) {
+    if (taken.has(item) || item.confirmedLinks?.length || item._noteVariants?.length) continue;
+    for (const other of index.possible(item)) {
+      const pair = [other,item];
+      possible.add(pair);
+      groups.push(pair);
+    }
+    index.add(item);
+  }
   if (!groups.length) {
     return toast('Повторов не найдено — все записи в твоей коллекции уникальны! ✨');
   }
@@ -2558,6 +2606,7 @@ async function findAndMergeDuplicatesModal() {
   const selected = new Map();
   const confirmed = await dlgOpen(() => {
     $('dlgTitle').textContent = `🧹 Найдено групп дублей: ${groups.length} (лишних записей: ${totalExtra})`;
+    if (possible.size) $('dlgTitle').textContent = 'Проверка повторов и возможных пар';
     $('dlgText').textContent = 'Для каждой группы выбери основную запись или пропусти группу. Её оценка, дата и оценки по критериям имеют приоритет. Заметки и подборки объединятся. Сохраним больший прогресс, а при повторе — прогресс повтора.';
     const body = $('dlgBody'); body.replaceChildren();
     const offerEl = createPreOpSnapshotOfferElement(preDedupSnapshot);
@@ -2565,8 +2614,11 @@ async function findAndMergeDuplicatesModal() {
     const wrap = el('div', 'import-preview-list');
     const sync = () => {
       const count = [...selected.keys()].reduce((sum, group) => sum + group.length - 1, 0);
-      $('dlgOk').disabled = !count;
-      $('dlgOk').textContent = count ? 'Объединить · убрать ' + count : 'Выбери записи';
+      const chosen = [...selected.keys()].flat();
+      const overlap = new Set(chosen).size !== chosen.length;
+      $('dlgOk').disabled = !count || overlap;
+      $('dlgOk').textContent = overlap ? 'Выбери одну пару для каждой записи' :
+        count ? 'Объединить · убрать ' + count : 'Выбери записи';
     };
     groups.forEach((group, index) => {
       const sorted = [...group].sort((a, b) => itemCompletenessScore(b) - itemCompletenessScore(a));
@@ -2575,13 +2627,18 @@ async function findAndMergeDuplicatesModal() {
       select.id = 'dedupWinner' + index;
       const label = el('label', null, 'Основная запись · ' + sorted[0].title);
       label.htmlFor = select.id;
+      if (possible.has(group)) {
+        row.append(el('b', null, 'Возможная пара · свяжи только если это одно произведение'));
+        row.append(el('div', 'meta', 'Вторую запись можно вернуть на странице тайтла.'));
+      }
       row.append(label);
       select.add(new Option('Пропустить группу', ''));
       sorted.forEach((it, i) => {
+        if (possible.has(group)) row.append(el('div','meta', KirokuEngine.cardSourceLabel(it)));
         row.append(el('div', 'meta', (i + 1) + '. ' + importRecordLabel(it) + ' · ' + personalValuesLabel(it)));
         select.add(new Option((i + 1) + '. ' + it.title + ' · ' + personalValuesLabel(it), String(i)));
       });
-      select.value = autoRefSet.has(group) ? '0' : '';
+      select.value = !possible.has(group) && autoRefSet.has(group) ? '0' : '';
       select.onchange = () => {
         if (select.value === '') selected.delete(group);
         else selected.set(group, sorted[Number(select.value)]);
@@ -2595,7 +2652,8 @@ async function findAndMergeDuplicatesModal() {
   }, 'Объединить', false, () => selected.size > 0);
   if (!confirmed) return false;
   const result = await commitDuplicateGroupsMerge([...selected.keys()], {
-    snapshot: preDedupSnapshot, preferred: new Set(selected.values()), exportBackup: true
+    snapshot: preDedupSnapshot, preferred: new Set(selected.values()), exportBackup: true,
+    linkedIds:new Set([...selected.keys()].filter(pair => possible.has(pair)).flat().map(it => String(it.id)))
   });
   return result.ok;
 }
@@ -2680,7 +2738,8 @@ async function restoreUncertainMatchesFromStorage() {
 // Этап 1 п.11 + Шаг 1: аккуратная привязка с защитой от перезаписи чужого контента и авто-починкой сериалов TMDB
 function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceManual = false) {
   if (!it || !match) return;
-  if (!forceManual && KirokuEngine.catalogIdentityConflict(it, match)) return;
+  if (!forceManual && (KirokuEngine.catalogIdentityConflict(it, match) ||
+      KirokuEngine.matchesConfirmedLink(it, match) || KirokuEngine.possibleVideoPair(it,match))) return;
   const oldProgress = it.watchedEps;
   const oldTotal = it.eps;
   const itHasId = hasExternalCatalogId(it);
@@ -2712,6 +2771,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
     delete it.mal;
     delete it.shikiId;
     delete it.kitsuId;
+    delete it.videoKey;
     delete it.mdId;
     delete it.tmdb;
     delete it.imdbId;
@@ -2858,7 +2918,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   if (match.year && !it.year) it.year = String(match.year);
   if (match.endYear && !it.endYear) it.endYear = String(match.endYear);
   if (match.endDate && !it.endDate) it.endDate = String(match.endDate);
-  if (match.ext && (!it.extRating || forceManual)) { it.extRating = String(match.ext); it.extSrc = match.src || ''; }
+  if (match.ext && (!it.extRating || forceManual)) { it.extRating = String(match.ext); it.extSrc = match.extSrc || match.src || ''; }
   if (match.desc && (!it.description || forceManual || (hasRu(match.desc) && !hasRu(it.description)))) it.description = match.desc;
   if (match.author && (!it.author || forceManual)) it.author = match.author;
   if (match.studio && (!it.studio || forceManual)) it.studio = match.studio;
@@ -2885,6 +2945,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
   if (Array.isArray(match.tmdbGenreIds) && match.tmdbGenreIds.length) it.tmdbGenreIds = [...match.tmdbGenreIds];
   if (match.origLang) it.origLang = match.origLang;
   if (Array.isArray(match.originCountry) && match.originCountry.length) it.originCountry = [...match.originCountry];
+  if (match.videoKey && !it.videoKey) it.videoKey = match.videoKey;
   if (match.isTmdbAnime) it.isTmdbAnime = true;
   if (match.isAnimatedSeries) it.isAnimatedSeries = true;
 
@@ -3361,6 +3422,7 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
   }
   if (!unchanged() || (opts.dialog && dlgDone !== opts.dialog)) return noop;
   if (automatic && (!KirokuEngine.hasExternalCatalogIdPure(match) || KirokuEngine.catalogIdentityConflict(item, match) ||
+      KirokuEngine.matchesConfirmedLink(item,match) || KirokuEngine.possibleVideoPair(item,match) ||
       (item.year && match.year && Number(item.year) !== Number(match.year) &&
         !KirokuEngine.haveSharedExternalCatalogId(item, match)))) return noop;
 
@@ -6829,7 +6891,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         ? String(meta.extRating)
         : (num(meta.averageScore) > 0 ? (num(meta.averageScore) / 10).toFixed(1) : '');
       if (mScore) {
-        const mSrc = meta.extSrc || (t.tmdb ? 'TMDB' : (t.aniId ? 'AniList' : 'Shikimori'));
+        const mSrc = meta.extSrc || (meta.mediaType ? 'TMDB' : 'AniList');
         extLabel = `★ ${mScore} (${mSrc})`;
       }
     }
@@ -6859,6 +6921,22 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     const addDt = formatAddedDateRu(inCol);
     if (addDt) addedSpecBox = addSpec(`Добавлено в «${getStatusLabelForCategory(inCol.status, inCol.category)}»`, addDt, 'added');
   }
+  const sourceSpec = addSpec('Источник карточки', KirokuEngine.cardSourceLabel(activeItem), 'cardSource');
+  const showVideoLinks = item => {
+    sourceSpec.querySelector('b').textContent = KirokuEngine.cardSourceLabel(item || activeItem);
+    sourceSpec.querySelectorAll('button').forEach(button => button.remove());
+    if (window._readOnlyMode) return;
+    for (const link of item?.confirmedLinks || []) {
+      const button = el('button', 'btn btn-s', 'Отменить связь с «' + link.card.title + '»');
+      button.type = 'button';
+      button.onclick = async () => {
+        const primary = await undoVideoLink(item,link);
+        if (primary && button.isConnected) openFullTitlePage(primary,true);
+      };
+      sourceSpec.append(button);
+    }
+  };
+  showVideoLinks(inCol);
   const idsSpecBox = el('div', 'tp-spec-box');
   idsSpecBox.dataset.spec = 'ids';
   const fillFullPageIdsSpecBox = targetObj => {
@@ -6988,6 +7066,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         paintNotes(updated);
         renderFullPageListChips(updated);
         syncFullPageProgress(updated);
+        showVideoLinks(updated);
         syncFullPageRatingSpecs(updated || activeItem, latestMediaMeta);
       });
     };
@@ -9853,7 +9932,7 @@ if ($('shikiImportBtn')) {
                 format: m.format || '', status,
                 needsReview: Boolean(!knownSt),
                 rating: e.score ? String(e.score) : '', extRating: m.averageScore ? (m.averageScore / 10).toFixed(1) : '',
-                extSrc: 'AniList', poster: isValidPosterUrl(m.coverImage?.large) ? m.coverImage.large : '', year: m.startDate?.year || '',
+                cardSource: 'AniList', extSrc: 'AniList', poster: isValidPosterUrl(m.coverImage?.large) ? m.coverImage.large : '', year: m.startDate?.year || '',
                 eps: (mediaType === 'ANIME' ? m.episodes : m.chapters) || 0,
                 watchedEps: e.progress ?? 0,
                 vols: m.volumes || 0, dur: m.duration || 0,
@@ -9903,7 +9982,7 @@ if ($('shikiImportBtn')) {
                 needsReview: Boolean(!knownSt),
                 rating: r.score ? String(r.score) : '',
                 extRating: d.score ? String(d.score) : '',
-                extSrc: 'Shikimori',
+                cardSource: 'Shikimori', extSrc: 'Shikimori',
                 poster: posterUrl,
                 year: yearVal ? String(yearVal) : '',
                 eps: (isAn ? d.episodes : d.chapters) ?? 0,

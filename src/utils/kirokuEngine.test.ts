@@ -4637,3 +4637,51 @@ test('Продолжения и переход из избранных перс�
     [edge({english:'A Silent Voice', native:'聲の形'})], [edge({russian:'Форма голоса', native:'映画 聲の形'})]);
   assert.equal(edges.length,1);
 });
+
+test('TVMaze и iTunes не склеиваются с сезоном, ремейком или одноимённым фильмом по одному переводу', () => {
+  const e = KirokuEngine;
+  const [backup] = e.normalizeTvmazeShowsToCatalogItems([{id:709,name:'Example',premiered:'2019-01-01',externals:{imdb:'tt112345678'}}]);
+  const tv = {title:'Пример',category:'Сериал',tmdb:'tv/501',format:'TV',year:2019,isTmdbAnime:true,
+    imdbId:'tt112345678',orig:'テスト',seasons:3};
+  const season = {title:'Example',category:'Аниме',year:2019,aniId:951,format:'TV',eps:12,orig:'テスト'};
+  assert.equal(backup.videoKey,'tvmaze:709');
+  assert.equal(e.isExactCrossSourceDuplicate(backup,tv).isDuplicate,true);
+  assert.equal(e.possibleVideoPair(backup,season),true);
+  assert.equal(e.isExactCrossSourceDuplicate(season,tv).isDuplicate,false);
+  assert.equal(e.possibleVideoPair(season,tv),false);
+  assert.equal(e.isExactCrossSourceDuplicate(season,{...tv,seasons:1}).isDuplicate,true);
+  for (const other of [{...season,year:2022},{...season,title:'Example Season 2'},
+    {...season,format:'MOVIE'},{...season,format:'OVA'},{...season,category:'Манга',format:'MANGA'}]) {
+    assert.equal(e.isExactCrossSourceDuplicate(season,other).isDuplicate,false);
+    assert.equal(e.possibleVideoPair(season,other),false);
+  }
+  const owner = {...season,confirmedLinks:[{card:e.linkIdentity(backup)}]};
+  assert.equal(e.matchesConfirmedLink(owner,{...backup,title:'Перевод'}),true);
+  assert.equal(e.matchesConfirmedLink(owner,{...backup,videoKey:'tvmaze:799'}),false);
+  assert.equal(e.matchesConfirmedLink(owner,{...backup,year:2025}),false);
+  const old = {title:'Форма голоса',category:'Аниме',year:2016,format:'MOVIE',mal:28851,cardSource:'Jikan'};
+  const anime = {...old,cardSource:'Kitsu',mal:0,kitsuId:22};
+  assert.equal(e.isExactCrossSourceDuplicate(old,anime).isDuplicate,false);
+  assert.equal(e.possibleVideoPair(old,anime),true);
+  const live = {...anime,category:'Фильм',tmdbGenreIds:[18],tags:['Мультфильм'],origLang:'ja'};
+  assert.equal(e.isExactCrossSourceDuplicate(old,live).isDuplicate,false);
+  assert.equal(e.possibleVideoPair(old,live),false);
+});
+
+test('Источник карточки не выводится из рейтинга и переживает восстановление страницы и JSON', () => {
+  const e = KirokuEngine;
+  const film = {title:'Фильм',category:'Фильм',year:2020,src:'TMDB',extSrc:'AniList',ext:'8.2',tmdb:'movie/22'};
+  const restored = e.parseTitlePageSnapshot(e.serializeTitlePageSnapshot(film));
+  assert.equal(e.cardSourceLabel(restored),'TMDB');
+  assert.match(e.resolveTitleRatingDisplay(restored).extRatingLabel,/AniList/);
+  assert.equal(e.cardSourceLabel({extSrc:'AniList',tmdb:'movie/22'}),'Неизвестен');
+  assert.equal(e.cardSourceLabel({isManual:true,extSrc:'TMDB'}),'Вручную');
+  const second = {title:'Фильм',category:'Фильм',year:2020,cardSource:'iTunes',videoKey:'itunes:20',
+    id:28,rating:'7',myNote:'Проверка',fav:true,_docId:'old_28'};
+  const linked = e.linkSavedPair({...film,id:12,rating:'9'},second);
+  const json = e.readVideoLinks(JSON.parse(JSON.stringify(linked)));
+  assert.equal(e.matchesConfirmedLink(json,second),true);
+  const [first,other] = e.separateVideoLink({...linked,...json},json.confirmedLinks[0]);
+  assert.ok(!first.fav && !first.confirmedLinks && !other._docId);
+  assert.deepEqual([other.myNote,other.rating,other.fav],['Проверка','7',true]);
+});

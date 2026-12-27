@@ -21,8 +21,9 @@ const splitAltNames = altStr => String(altStr || '').split(/[,;|\n]+|\s+\/\s+/).
 // Кэширование нормализованных названий и маркеров в WeakMap для исключения повторных вызовов normTitleStr
 const _itemNormMetaCache = new WeakMap();
 function getCachedItemNormMeta(o) {
-  if (!o || typeof o !== 'object') return { strictPrimary: [], primary: [], all: [], marker: '' };
-  const sig = `${o.title || ''}\x00${o.titleEn || o.en || ''}\x00${o.romaji || ''}\x00${o.titleOrig || o.orig || o.origTitle || ''}\x00${o.alt || ''}\x00${o.format || ''}`;
+  if (!o || typeof o !== 'object') return { strictPrimary: [], primary: [], all: [], indexed: [], marker: '' };
+  const sig = [o.category, o.titleRu, o.title, o.titleEn, o.en, o.romaji, o.titleOrig, o.orig,
+    o.origTitle, o.alt, o.format, o.eps, o.dur, o.tmdb, o.isTmdbAnime].join('\x00');
   let cached = _itemNormMetaCache.get(o);
   if (cached && cached.sig === sig) return cached;
 
@@ -47,7 +48,12 @@ function getCachedItemNormMeta(o) {
   const strictPrimary = [...new Set(rawPrimary.map(normTitleStr).filter(x => x && x.length >= 2))];
   const primary = [...new Set([...rawPrimary, ...qualifyingAlts].map(normTitleStr).filter(x => x && x.length >= 2))];
   const all = [...new Set(rawAll.map(normTitleStr).filter(x => x && x.length >= 2))];
-  cached = { sig, strictPrimary, primary, all, marker };
+  const normalized = new Set(all);
+  if (o.category === 'Аниме' || KINO.includes(o.category) || o.isTmdbAnime) {
+    const { primary, aliases } = KirokuEngine.animeIdentityNames(o);
+    for (const name of [...primary, ...aliases]) normalized.add(name);
+  }
+  cached = { sig, strictPrimary, primary, all, indexed:[...normalized], marker };
   _itemNormMetaCache.set(o, cached);
   return cached;
 }
@@ -104,6 +110,8 @@ const same = (a, b) => {
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isExactCrossSourceDuplicate === 'function') {
     if (KirokuEngine.isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
   }
+  // Для аниме не возвращаемся к сравнению одного перевода без года или типа.
+  if (KirokuEngine.isAnimeRecord(a) || KirokuEngine.isAnimeRecord(b)) return false;
   if (a.tmdb && b.tmdb && String(a.tmdb) === String(b.tmdb)) return true;
   if (a.imdbId && b.imdbId && String(a.imdbId) === String(b.imdbId)) return true;
   const malA = Number(a.mal) || Number(a.shikiId) || 0;
@@ -183,8 +191,9 @@ const same = (a, b) => {
 function createExternalMatchIndex() {
   const buckets = new Map();
   function keys(item) {
-    const { ns, tmdb, imdb, ani, mals, md } = KirokuEngine.extractItemExternalIdSet(item);
+    const { ns, tmdb, imdb, ani, mals, md, kitsu } = KirokuEngine.extractItemExternalIdSet(item);
     const out = [];
+    if (kitsu) out.push(ns + ':kitsu:' + kitsu);
     if (tmdb) out.push('tmdb:' + tmdb);
     if (imdb) out.push('imdb:' + imdb);
     if (ani) out.push(ns + ':ani:' + ani);
@@ -217,8 +226,7 @@ function createFastDuplicateIndex(pool = []) {
     if (!it) return;
     external.add(it);
     const meta = getCachedItemNormMeta(it);
-    const allNames = [...new Set([...(meta.primary || []), ...(meta.all || [])])];
-    for (const nt of allNames) {
+    for (const nt of meta.indexed) {
       let arr = byTitle.get(nt);
       if (!arr) { arr = []; byTitle.set(nt, arr); }
       arr.push(it);
@@ -236,7 +244,7 @@ function createFastDuplicateIndex(pool = []) {
     findAll(cand) {
       if (!cand) return [];
       const hits = new Set(external.findAll(cand));
-      for (const name of getCachedItemNormMeta(cand).all) {
+      for (const name of getCachedItemNormMeta(cand).indexed) {
         for (const it of byTitle.get(name) || []) hits.add(it);
       }
       for (const it of byCjk.get(getCjkKey(cand)) || []) hits.add(it);

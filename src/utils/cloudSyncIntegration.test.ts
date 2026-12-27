@@ -3015,3 +3015,39 @@ test('Обложка А → Б на другом устройстве → А п�
     assert.ok(!server.storageFiles.has(pathOf(second)));
   } finally { a.dispose(); b.dispose(); }
 });
+
+test('Объединённое аниме сохраняется после сверки со вторым устройством и повторного входа', async () => {
+  const film = {category:'Аниме', format:'MOVIE', status:'Просмотрено/Прочитано',
+    eps:1, watchedEps:1, year:2016, completedAt:1600000000000};
+  const {a,b,uid,dispose} = await startPair([
+    syncTitle(1,{...film, title:'A Silent Voice', titleOrig:'聲の形', mal:28851, aniId:20954,
+      rating:'9', myNote:'Кино', addedAt:1500000000000}),
+    syncTitle(2,{...film, title:'Форма голоса', titleOrig:'映画 聲の形', category:'Фильм',
+      tmdb:'movie/378064', isTmdbAnime:true, myNote:'Пересмотр', fav:true, lists:['Лучшее'],
+      addedAt:1550000000000, rewatchCount:2, lastCompletedAt:1700000000000}),
+    syncTitle(3)
+  ]);
+  try {
+    const s = a.sandbox;
+    Object.assign(s, {num:(v:any) => Number(v)||0, hasRu:(v:string) => /[А-я]/.test(v), saveUncertainMatchesCache() {}});
+    vm.runInContext(appPart('function mergeTwoDuplicateItems(', 'function detectCollectionDuplicateGroups(') +
+      appPart('function hasExternalCatalogId(', 'function getLinkAttemptsMap(') +
+      appPart('async function saveMergedRecords(', 'async function commitDuplicateGroupsMerge('), s);
+    const plan = vm.runInContext(`KirokuEngine.planDuplicateMerge(items, [items.filter(x=>x.id !== 3)],
+      it => it.id === 1 ? 1 : 0, mergeTwoDuplicateItems, {uid:user.uid, getDocIdFn:getCloudDocId})`, s);
+    assert.ok((await s.saveMergedRecords(plan)).synced);
+    await b.api.forceCloudSyncNow(true);
+    const fresh = createCloudTestHarness({server:a.server,uid,storage:a.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      await fresh.api.forceCloudSyncNow(true);
+      for (const list of [activeCollection(a,uid), b.sandbox.items, fresh.sandbox.items]) {
+        assert.deepEqual([...list].map(it => it.id).sort(),[1,3]);
+        const kept = list.find((it:any) => it.id === 1);
+        assert.deepEqual([kept.mal,kept.aniId,kept.tmdb,kept.status,kept.fav,kept.rating,kept.watchedEps,
+          kept.addedAt, kept.completedAt, kept.lastCompletedAt, kept.rewatchCount, kept.myNote, ...kept.lists],
+          [28851,20954,'movie/378064',film.status,true,'9',1,1500000000000,1600000000000,1700000000000,2,'Кино\nПересмотр','Лучшее']);
+      }
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});

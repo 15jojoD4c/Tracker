@@ -1477,7 +1477,7 @@ async function previewJsonBackup(raw, fp) {
     const isDone = KirokuEngine.hasCompletedItem({ status: resolvedStatus });
     const compTs = isDone ? KirokuEngine.parseCollectionDate(x.completedAt) : 0;
     const badDate = isDone && x.completedAt && x.completedAt !== '0' && !compTs;
-    const badId = ['id', 'mal', 'aniId', 'shikiId'].some(key => {
+    const badId = ['id', 'mal', 'aniId', 'shikiId', 'kitsuId'].some(key => {
       const value = x[key];
       return value != null && value !== '' && (!['number', 'string'].includes(typeof value) ||
         !Number.isSafeInteger(Number(value)) || Number(value) < 0);
@@ -1527,6 +1527,7 @@ async function previewJsonBackup(raw, fp) {
       eps: x.eps ?? 0, watchedEps: x.watchedEps ?? 0, vols: x.vols ?? 0,
       ...(x.volsCleared && !Number(x.vols) ? { volsCleared: true } : {}),
       format: x.format || '', aniId: +x.aniId || 0, mal: +x.mal || 0, shikiId: +x.shikiId || 0,
+      ...(x.kitsuId && KirokuEngine.isAnimeRecord(x) ? { kitsuId: +x.kitsuId } : {}),
       franchiseKey: typeof x.franchiseKey === 'string' ? x.franchiseKey : '',
       tmdbCollectionId: typeof x.tmdbCollectionId === 'string' || typeof x.tmdbCollectionId === 'number' ? String(x.tmdbCollectionId) : '',
       relatedIds: Array.isArray(x.relatedIds) ? x.relatedIds.filter(v => typeof v === 'string' || typeof v === 'number') : undefined,
@@ -2277,9 +2278,10 @@ function mergeTwoDuplicateItems(best, other, preferIncoming = false) {
 
   // Внешние идентификаторы (Shikimori / AniList / MAL / TMDB / IMDb / MangaDex) склеиваем всегда,
   // даже если базы расходятся в метке формата (например, SPECIAL на Shikimori vs MOVIE на AniList)
-  ['aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId'].forEach(k => {
+  ['aniId', 'mal', 'shikiId', 'kitsuId', 'mdId', 'tmdb', 'imdbId'].forEach(k => {
     if (!merged[k] && other[k]) merged[k] = other[k];
   });
+  if (other.isTmdbAnime) merged.isTmdbAnime = true;
   if (!Number(merged.mal) && Number(merged.shikiId) > 0) merged.mal = Number(merged.shikiId);
 
   const mergedHasId = hasExternalCatalogId(merged);
@@ -2374,9 +2376,10 @@ function detectCollectionDuplicateGroups() {
       if (ids.ani > 0) keys.push(`ani:${ids.ns}:${ids.ani}`);
       ids.mals.forEach(m => keys.push(`mal:${ids.ns}:${m}`));
       if (ids.md) keys.push(`md:${ids.ns}:${ids.md}`);
+      if (ids.kitsu) keys.push('kitsu:' + ids.kitsu);
       const yr = parseInt(it.year, 10) || 0;
       const bucket = typeof KirokuEngine.normalizeContentTypeBucket === 'function' ? KirokuEngine.normalizeContentTypeBucket(it) : '';
-      if (yr >= 1900 && bucket) keys.push(`yt:${ids.ns}:${yr}:${bucket}`);
+      if (yr >= 1900 && bucket && !KirokuEngine.isAnimeRecord(it)) keys.push(`yt:${ids.ns}:${yr}:${bucket}`);
     } else {
       if (it.tmdb) keys.push('tmdb:' + it.tmdb);
       if (it.imdbId) keys.push('imdb:' + it.imdbId);
@@ -2387,7 +2390,7 @@ function detectCollectionDuplicateGroups() {
       if (it.mdId) keys.push('md:' + it.mdId);
     }
     const meta = getCachedItemNormMeta(it);
-    [...new Set([...(meta.primary || []), ...(meta.all || [])])].forEach(nt => keys.push('t:' + nt));
+    meta.indexed.forEach(nt => keys.push('t:' + nt));
     const cjkK = getCjkBucketKey(it);
     if (cjkK) keys.push(cjkK);
     return keys;
@@ -2600,7 +2603,7 @@ window.findAndMergeDuplicatesModal = findAndMergeDuplicatesModal;
 
 // ---------- КНОПКА «🔗 Связать коллекцию с каталогом» (Исправлен Этап 1 п.11) ----------
 function hasExternalCatalogId(it) {
-  return Boolean(Number(it.aniId) > 0 || Number(it.mal) > 0 || Number(it.shikiId) > 0 || Boolean(it.mdId) || (it.tmdb && String(it.tmdb).includes('/')));
+  return Boolean(Number(it.aniId) > 0 || Number(it.mal) > 0 || Number(it.shikiId) > 0 || (KirokuEngine.isAnimeRecord(it) && Number(it.kitsuId) > 0) || Boolean(it.mdId) || (it.tmdb && String(it.tmdb).includes('/')));
 }
 
 // Хранение попыток связывания и очереди спорных совпадений в localStorage (чтобы не засорять документы в базе и восстанавливать очередь после перезагрузки — Этап 1 п.11)
@@ -2686,6 +2689,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
     (Number(it.aniId) > 0 && Number(match.aniId) > 0 && Number(it.aniId) === Number(match.aniId))
     || (Number(it.mal) > 0 && Number(match.mal) > 0 && Number(it.mal) === Number(match.mal))
     || (Number(it.shikiId) > 0 && Number(match.shikiId) > 0 && Number(it.shikiId) === Number(match.shikiId))
+    || (Number(it.kitsuId) > 0 && Number(it.kitsuId) === Number(match.kitsuId))
     || (it.mdId && match.mdId && String(it.mdId) === String(match.mdId))
     || (it.tmdb && match.tmdb && String(it.tmdb) === String(match.tmdb))
     || (it.imdbId && match.imdbId && String(it.imdbId) === String(match.imdbId))
@@ -2707,6 +2711,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
     delete it.aniId;
     delete it.mal;
     delete it.shikiId;
+    delete it.kitsuId;
     delete it.mdId;
     delete it.tmdb;
     delete it.imdbId;
@@ -2755,6 +2760,7 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
       if (match.aniId) it.aniId = Number(match.aniId);
       if (match.mal) it.mal = Number(match.mal);
       if (match.shikiId) it.shikiId = Number(match.shikiId);
+      if (match.kitsuId) it.kitsuId = Number(match.kitsuId);
       if (match.mdId) it.mdId = String(match.mdId);
       if (match.tmdb) it.tmdb = String(match.tmdb);
       if (match.imdbId) it.imdbId = String(match.imdbId);
@@ -2763,11 +2769,13 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
         delete it.aniId;
         delete it.mal;
         delete it.shikiId;
+        if (!match.kitsuId) delete it.kitsuId;
       }
     } else {
       if (match.aniId && !Number(it.aniId)) it.aniId = Number(match.aniId);
       if (match.mal && !Number(it.mal)) it.mal = Number(match.mal);
       if (match.shikiId && !Number(it.shikiId)) it.shikiId = Number(match.shikiId);
+      if (match.kitsuId && !it.kitsuId) it.kitsuId = Number(match.kitsuId);
       if (match.mdId && !it.mdId) it.mdId = String(match.mdId);
       if (match.tmdb && !it.tmdb) it.tmdb = String(match.tmdb);
       if (match.imdbId && !it.imdbId) it.imdbId = String(match.imdbId);
@@ -3905,7 +3913,7 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
     toast(`Ищу варианты для «${it.title}»…`);
     try {
       const searchProbe = hasExternalCatalogId(it)
-        ? { ...it, aniId: 0, mal: 0, shikiId: '', tmdb: '', imdbId: '', mdId: '' }
+        ? { ...it, aniId: 0, mal: 0, shikiId: '', kitsuId: 0, tmdb: '', imdbId: '', mdId: '' }
         : it;
       const res = await findCatalogMatchForItem(searchProbe);
       cands = res.candidates || [];
@@ -7764,7 +7772,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       if (node.type === 'TMDB_MOVIE') {
         const titleStr = node.title?.english || node.title?.romaji || 'Фильм';
         const matchedInCol = findInCollectionWithIndex({
-          tmdb: node.tmdb, title: titleStr, category: 'Фильм', year: node.startDate?.year || ''
+          tmdb: node.tmdb, title: titleStr, orig: node.title?.romaji, category: 'Фильм', year: node.startDate?.year || ''
         }, getCatalogLookupIndex());
         const card = el('div', 'tp-rel-card' + (matchedInCol || node.isCurrent ? ' in-col' : ''));
         const im = el('img');
@@ -7806,7 +7814,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       const resolvedCat = node.type === 'ANIME' ? 'Аниме' : node.format === 'NOVEL' ? 'Ранобэ' : 'Манга';
       const relatedTitle = {
         title: titleStr, category: resolvedCat, format: node.format,
-        aniId: node.id, mal: node.idMal, year: node.startDate?.year
+        aniId: node.id, mal: node.idMal, year: node.startDate?.year, romaji: node.title?.romaji,
+        ...(node.type === 'ANIME' ? { kitsuId: node.kitsuId, orig: node.title?.native } : {})
       };
       const matchedInCol = findInCollectionWithIndex(relatedTitle, getCatalogLookupIndex());
       const card = el('div', 'tp-rel-card' + (matchedInCol ? ' in-col' : ''));
@@ -7827,11 +7836,10 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       card.append(im, inf);
       card.onclick = () => {
         openFullTitlePage({
-          aniId: node.id || 0, mal: node.idMal || 0, title: titleStr, en: node.title?.romaji || titleStr,
-          romaji: node.title?.romaji || '', poster: isValidPosterUrl(node.coverImage?.large) ? node.coverImage.large : '',
-          year: node.startDate?.year || '',
+          ...relatedTitle, en: node.title?.english || node.title?.romaji || titleStr,
+          poster: isValidPosterUrl(node.coverImage?.large) ? node.coverImage.large : '',
           ext: node.averageScore ? (node.averageScore / 10).toFixed(1) : '',
-          format: node.format || '', category: resolvedCat, src: node.id ? 'AniList' : 'Shikimori', tags: []
+          src: node.id ? 'AniList' : relatedTitle.kitsuId ? 'Kitsu' : 'Shikimori', tags: []
         });
       };
       return card;
@@ -8168,6 +8176,7 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
               poster: x.poster_path ? 'https://image.tmdb.org/t/p/w342' + x.poster_path : '',
               year: (x.release_date || x.first_air_date || '').slice(0, 4),
               ext: x.vote_count ? x.vote_average.toFixed(1) : '', tags: (x.genre_ids || []).map(g => TG[g]).filter(Boolean),
+              origLang: x.original_language, tmdbGenreIds: x.genre_ids, originCountry: x.origin_country,
               tmdb: x.media_type + '/' + x.id, src: 'TMDB', url: 'https://www.themoviedb.org/' + x.media_type + '/' + x.id,
               desc: x.overview || '', category: x.media_type === 'tv' ? 'Сериал' : 'Фильм'
             }
@@ -8186,6 +8195,7 @@ async function openCatalogByCreator(kindType, nameStr, itemCat, fromHistory = fa
       cgGrid.append(el('div', 'msg', `Работы для «${nameStr}» не найдены.`));
       return;
     }
+    if (found.some(KirokuEngine.isAnimeRecord)) found = collapseAnimeCards(found);
     if ($('cgSourceCaption')) $('cgSourceCaption').textContent = `🔎 Работы ${kindType === 'studio' ? 'студии' : 'автора/режиссёра'}: ${nameStr} (${found.length})`;
     found.forEach(cgCard);
     cgMarks();
@@ -10326,6 +10336,7 @@ let _profileViewDirty = false;
 
 function refresh(opts = {}) {
   collectionGroupingCache.delete(items);
+  if (typeof _cgLookupIdx !== 'undefined') _cgLookupIdx = null;
   const pview = document.body.dataset.pview || '';
   if (opts && opts.itemId != null) {
     const curSort = $('sortSelect').value;

@@ -3877,6 +3877,7 @@ function getCatalogItemDedupKeys(r) {
     const ids = KirokuEngine.extractItemExternalIdSet(r);
     ids.mals.forEach(m => keys.push(`mal_${ids.ns}_${m}`));
     if (ids.ani > 0) keys.push(`ani_${ids.ns}_${ids.ani}`);
+    if (ids.kitsu) keys.push(`kitsu_${ids.ns}_${ids.kitsu}`);
     if (ids.md) keys.push(`md_${ids.ns}_${ids.md}`);
     if (ids.tmdb) keys.push(`tmdb_${ids.tmdb}`);
     if (ids.imdb) keys.push(`imdb_${ids.imdb}`);
@@ -3909,6 +3910,12 @@ function enrichCatalogCardInPlace(target, src) {
   if (!Number(target.mal) && Number(src.mal) > 0) target.mal = src.mal;
   if (!Number(target.shikiId) && Number(src.shikiId) > 0) target.shikiId = src.shikiId;
   if (!target.mdId && src.mdId) target.mdId = src.mdId;
+  if (!target.kitsuId && src.kitsuId && KirokuEngine.isAnimeRecord(src)) target.kitsuId = src.kitsuId;
+  if (src.parentTitles?.length && KirokuEngine.isAnimeRecord(src)) {
+    target.parentTitles = [...new Set([...(target.parentTitles || []), ...src.parentTitles])];
+  }
+  if (src.isTmdbAnime) target.isTmdbAnime = true;
+  if (!target.format && src.format) target.format = src.format;
   if (!target.tmdb && src.tmdb) target.tmdb = src.tmdb;
   if (!target.imdbId && src.imdbId) target.imdbId = src.imdbId;
   if (!target.franchiseKey && src.franchiseKey) target.franchiseKey = src.franchiseKey;
@@ -4033,6 +4040,24 @@ function registerCatalogDedupKeys(r, keys, keyMap) {
   }
 }
 
+// Поздний ответ может связать уже показанные карточки разными номерами
+// или добавить оригинальное название. Перепроверяем только выдачу, не коллекцию.
+function collapseAnimeCards(cards) {
+  const index = createFastDuplicateIndex();
+  const kept = [];
+  for (const card of cards) {
+    const earlier = KirokuEngine.isAnimeRecord(card) || card.tmdb ? index.find(card) : null;
+    if (earlier && (KirokuEngine.isAnimeRecord(earlier) || KirokuEngine.isAnimeRecord(card))) {
+      enrichCatalogCardInPlace(earlier, card);
+      index.add(earlier);
+    } else {
+      kept.push(card);
+      if (KirokuEngine.isAnimeRecord(card) || card.tmdb) index.add(card);
+    }
+  }
+  return kept;
+}
+
 function interleaveAndDedupCatalogLists(lists) {
   const out = [];
   const keyMap = new Map();
@@ -4055,7 +4080,8 @@ function interleaveAndDedupCatalogLists(lists) {
       registerCatalogDedupKeys(r, keys, keyMap);
     }
   }
-  return out;
+  return out.some(r => KirokuEngine.isAnimeRecord(r) && changedCatalogCards.has(r))
+    ? collapseAnimeCards(out) : out;
 }
 
 function getCachedCatalogMatchesForRuQuery(q, gFilter) {
@@ -4228,6 +4254,10 @@ function mapTmdbSingle(d, mediaType) {
     alt: '',
     isAdult: Boolean(d.adult),
     originCountry: meta.originCountry,
+    origLang: meta.origLang,
+    tmdbGenreIds: meta.tmdbGenreIds,
+    isTmdbAnime: meta.isTmdbAnime,
+    format: meta.format,
     dur: meta.dur,
     eps: meta.eps,
     poster: p342,
@@ -5265,27 +5295,49 @@ function buildCollectionLookupIndex(pool = items) {
   return { pool, byId, duplicates: createFastDuplicateIndex(pool) };
 }
 
-function findInCollectionWithIndex(r, idx) {
+function findInCollectionWithIndex(r, idx, onAmbiguous = null) {
   if (!r || !idx) return null;
   const local = r.id != null && idx.byId.get(String(r.id));
   if (local && (local === r || (r._docId && r._docId === local._docId) ||
       (!r._docId && r.kind === 'title' && !KirokuEngine.catalogIdentityConflict(local, r)))) return local;
-  return idx.duplicates.find(r);
+  const matches = idx.duplicates.findAll(r);
+  if (matches.length > 1 && onAmbiguous) onAmbiguous(matches);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
   if (!r || !loaded || !user) return;
   const session = _cloudSessionToken;
+  if (KirokuEngine.isAnimeRecord(r) && (r.idMal || r.malId || r.mal_id || r.shiki_id || r.anilistId)) {
+    r = { ...r, mal: Number(r.mal || r.idMal || r.malId || r.mal_id) || 0,
+      aniId: Number(r.aniId || r.anilistId) || 0, shikiId: Number(r.shikiId || r.shiki_id) || 0 };
+  }
   const isFavPick = (targetStatus === 'Любимое' || targetStatus === '❤ Любимое');
   const resolvedSt = ['Просмотрено', 'Прочитано'].includes(targetStatus) ? 'Просмотрено/Прочитано'
     : ['Смотрю', 'Читаю'].includes(targetStatus) ? 'Смотрю/Читаю'
     : STATS.includes(targetStatus) ? targetStatus : 'В планах';
 
-  const existing = findInCollectionWithIndex(r, getCatalogLookupIndex(true));
+  // Несколько подходящих записей не означают, что тайтла нет в коллекции.
+  let ambiguous = false;
+  const checkMatches = matches => {
+    if (!matches.some(KirokuEngine.isAnimeRecord)) return;
+    ambiguous = true;
+    toast('В коллекции несколько совпадений. Проверь их перед изменением статуса.', false,
+      { label: 'Найти повторы', fn: () => findAndMergeDuplicatesModal() });
+  };
+  const existing = findInCollectionWithIndex(r, getCatalogLookupIndex(true), checkMatches);
+  if (ambiguous) return;
   if (existing) {
     const keys = isFavPick ? ['fav'] : ['status', 'watchedEps', 'completedAt', 'lastCompletedAt', 'rewatchCount', 'needsReview'];
     const previous = Object.fromEntries(keys.map(key => [key, existing[key]]));
     if (isFavPick) {
+      // При добавлении через другую базу запоминаем только недостающие номера.
+      if (existing !== r && (KirokuEngine.isAnimeRecord(existing) || KirokuEngine.isAnimeRecord(r)) &&
+          KirokuEngine.isExactCrossSourceDuplicate(existing, r).isDuplicate) {
+        for (const key of ['aniId','mal','shikiId','kitsuId','tmdb','imdbId']) {
+          if (!existing[key] && r[key]) existing[key] = r[key];
+        }
+      }
       existing.fav = !existing.fav;
     } else {
       if (existing !== r && r.kind !== 'title') applyCatalogMatchToItem(existing, r, true);
@@ -5354,6 +5406,7 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
       tags: r.tags || [], author: r.author || '', studio: r.studio || '', source: r.source || '', ongoing: !!r.ongoing, upcoming: !!r.upcoming,
       trailerId: r.trailerId || '',
       shikiId: Number(r.shikiId) || 0,
+      ...(r.kitsuId && KirokuEngine.isAnimeRecord(r) ? { kitsuId: Number(r.kitsuId) } : {}),
       mdId: r.mdId || '',
       franchiseKey: r.franchiseKey || '',
       tmdbCollectionId: r.tmdbCollectionId || '',
@@ -5365,6 +5418,9 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
     });
     if (r.tmdb) { try { Object.assign(it, await tmdbInfo(r)); } catch (e) {} }
     if (r.tmdb) it.tmdb = r.tmdb;
+    if (r.imdbId && !it.imdbId) it.imdbId = r.imdbId;
+    if (r.isTmdbAnime) it.isTmdbAnime = true;
+    if (r.category === 'Аниме' && r.tmdb) it.category = 'Аниме';
     if (['AniList', 'Shikimori', 'Jikan', 'MangaDex'].includes(r.src) || r.aniId || r.mal || r.shikiId || r.mdId) {
       it.aniId = r.aniId || 0; it.mal = r.mal || 0;
       if (['AniList', 'Shikimori', 'Jikan', 'MangaDex'].includes(r.src) && (!r.ruDone || !r.desc)) {
@@ -5373,6 +5429,8 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
           it.title = r.title;
           it.titleEn = r.en || it.titleEn || '';
           if (r.romaji) it.romaji = r.romaji;
+          if (r.orig) it.titleOrig = r.orig;
+          if (r.alt) it.alt = r.alt;
           it.description = r.desc || it.description || '';
           if (isValidPosterUrl(r.poster) && !isValidPosterUrl(it.poster)) it.poster = r.poster;
           if (Array.isArray(r.posterFallbacks) && r.posterFallbacks.length) {
@@ -5384,7 +5442,18 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
     }
     if (!loaded || session !== _cloudSessionToken) return;
     KirokuEngine.applyCollectionStatus(it, resolvedSt, { previousStatus: 'В планах', nowMs: addedNow });
-    if (has(r)) { cgMarks(); return findInCollectionWithIndex(r, getCatalogLookupIndex()); }
+    // За время загрузки описания могли появиться новые ID или запись с другого устройства.
+    const index = getCatalogLookupIndex(true);
+    const lateMatch = findInCollectionWithIndex(it, index, checkMatches) || findInCollectionWithIndex(r, index, checkMatches);
+    if (ambiguous) return;
+    if (lateMatch) {
+      cgMarks();
+      if (KirokuEngine.isAnimeRecord(it) || KirokuEngine.isAnimeRecord(lateMatch)) {
+        const update = isFavPick ? !lateMatch.fav : resolvedSt !== 'В планах' && lateMatch.status !== resolvedSt;
+        if (update) return quickAdd(lateMatch, targetStatus, onUndo);
+      }
+      return lateMatch;
+    }
     it.lastActionAt = Date.now();
     it.updatedAt = it.lastActionAt;
     items.push(it);
@@ -5962,6 +6031,22 @@ window.rerenderCatalogGridFromSeen = rerenderCatalogGridFromSeen;
 
 const cgSeenKeys = new Map();
 let cgSeenItems = [];
+
+function collapseSeenAnime() {
+  if (window._cgInCreatorView || !cgSeenItems.some(KirokuEngine.isAnimeRecord)) return false;
+  const kept = collapseAnimeCards(cgSeenItems);
+  if (kept.length === cgSeenItems.length) return false;
+  cgSeenItems = kept;
+  cgSeenKeys.clear();
+  for (const r of kept) registerCatalogDedupKeys(r, getCatalogItemDedupKeys(r), cgSeenKeys);
+  return true;
+}
+
+function reconcileSeenAnime() {
+  if (collapseSeenAnime()) rerenderCatalogGridFromSeen();
+  else cgMarks();
+}
+
 let _cgBusy = false;
 const _shikiFranchiseExpCache = new Map();
 let _cgExpandedShikiKeys = new Set();
@@ -6062,6 +6147,7 @@ async function expandCatalogSeenFranchisesIfNeeded(token, signal = null) {
   }
 
   if (changed && token === cg.t && !(signal && signal.aborted)) {
+    collapseSeenAnime();
     rerenderCatalogGridFromSeen();
     ruCards();
   }
@@ -6121,7 +6207,7 @@ async function cgLoad(reset) {
         const { existing, keys } = findCatalogDedupHit(r, cgSeenKeys, cgSeenItems);
         if (existing) {
           // Поздний источник может связать уже показанные части одной франшизы.
-          if (cg.groupFranchises && existing !== r) {
+          if (existing !== r && (cg.groupFranchises || KirokuEngine.isAnimeRecord(existing) || KirokuEngine.isAnimeRecord(r))) {
             enrichCatalogCardInPlace(existing, r);
             registerCatalogDedupKeys(existing, keys, cgSeenKeys);
           }
@@ -6138,6 +6224,7 @@ async function cgLoad(reset) {
       }
       if (!firstBatchVis.length && vis.length) firstBatchVis = vis;
       if (cg.groupFranchises) {
+        if (groupChanged) collapseSeenAnime();
         if (vis.length > 0 || groupChanged) rerenderCatalogGridFromSeen();
       } else {
         vis.forEach(cgCard);
@@ -6207,6 +6294,10 @@ async function cgLoad(reset) {
       renderCatalogDidYouMean(dymSuggestions);
     }
 
+    if (!cg.groupFranchises && cgSeenItems.some(it => changedCatalogCards.has(it)) && collapseSeenAnime()) {
+      rerenderCatalogGridFromSeen();
+    }
+    firstBatchVis = firstBatchVis.filter(it => cgSeenItems.includes(it));
     syncCatalogSourceCaption(firstBatchVis);
     cgMarks();
     if (reset) {
@@ -7354,11 +7445,13 @@ async function runSequelsCheckScan(opts = {}) {
               if (!isLater) return;
               const yr = pDate ? Number(pDate.slice(0, 4)) : 0;
               const isFuture = !pDate || pDate > new Date().toISOString().slice(0, 10);
+              const anime = KirokuEngine.normalizeTmdbSeriesMetadata(part, 'movie').isTmdbAnime;
               relationRecords.push({
                 parentItem: mv,
                 relationType: 'tmdb_collection_sequel',
                 node: {
-                  tmdb: String(part.id),
+                  tmdb: anime ? 'movie/' + part.id : String(part.id),
+                  ...(anime ? { isTmdbAnime:true } : {}),
                   category: 'Фильм',
                   format: 'MOVIE',
                   status: isFuture ? 'NOT_YET_RELEASED' : 'FINISHED',
@@ -7368,7 +7461,7 @@ async function runSequelsCheckScan(opts = {}) {
                   titleOrig: part.original_title || '',
                   orig: part.original_title || '',
                   year: yr ? String(yr) : '',
-                  dur: 110,
+                  dur: anime ? Number(part.runtime) || 0 : 110,
                   extRating: part.vote_average > 0 ? Number(part.vote_average).toFixed(1) : '',
                   ext: part.vote_average > 0 ? Number(part.vote_average).toFixed(1) : '',
                   poster: part.poster_path ? 'https://image.tmdb.org/t/p/w500' + part.poster_path : '',
@@ -7409,6 +7502,9 @@ async function runSequelsCheckScan(opts = {}) {
     }
 
     if (_sequelsScanAbort !== ctrl) return;
+    if (missing.some(KirokuEngine.isAnimeRecord)) {
+      missing = collapseAnimeCards(missing).filter(it => !KirokuEngine.isAnimeRecord(it) || !has(it));
+    }
     _sequelsLastResults = missing;
 
     const checkedTotal = getCheckedCount();

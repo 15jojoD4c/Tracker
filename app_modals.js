@@ -2877,6 +2877,7 @@ $('saveItemBtn').onclick = async () => {
       tmdb: oldRec?.tmdb || '',
       format: oldRec?.format || '',
       isAdult: Boolean(oldRec?.isAdult),
+      cardSource: oldRec ? KirokuEngine.cardSourceLabel(oldRec) : 'Вручную',
       isManual: !oldRec || isManualItemEditable(oldRec)
     };
     const initial = form.initialFields;
@@ -2899,7 +2900,7 @@ $('saveItemBtn').onclick = async () => {
 
     const old = oldRec || items.find(x => String(x.id) === String(it.id));
     if (old) {
-      ['myNote', '_noteVariants', '_syncBase', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'kitsuId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
+      ['myNote', '_noteVariants', '_syncBase', 'confirmedLinks', 'videoKey', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'kitsuId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
         if (old[k] && !it[k]) it[k] = old[k];
       });
       if (it.aniId || it.mal || it.shikiId || it.mdId || (it.tmdb && String(it.tmdb).includes('/')) || it.imdbId) {

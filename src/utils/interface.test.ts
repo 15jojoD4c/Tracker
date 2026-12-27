@@ -1958,3 +1958,17 @@ test('Введённый вручную счётчик повторов при �
   assert.equal(s.items[0].rewatchCount, 4);
   assert.equal(s.items[0].watchedEps, series.eps);
 });
+
+test('Изменение данных после открытия спорной пары отменяет объединение и сохраняет обе записи', async () => {
+  const {s} = await linkHarness();
+  const a = s.fix({...film,id:1,category:'Аниме',cardSource:'AniList',rating:'8'});
+  const b = s.fix({...film,id:2,cardSource:'iTunes',videoKey:'itunes:12345',fav:true});
+  s.items = [a,b];
+  const snapshot = s.preparePreOperationJsonSnapshot('dedup');
+  a.rating = '9';
+  const result = await s.commitDuplicateGroupsMerge([[a,b]], {
+    snapshot, preferred:new Set([a]), linkedIds:new Set(['1','2'])
+  });
+  assert.equal(result.ok,false);
+  assert.deepEqual([s.items.length,a.rating,b.fav,!!a.confirmedLinks,s._recentlyDeletedIds.size],[2,'9',true,false,0]);
+});

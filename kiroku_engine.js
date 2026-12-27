@@ -2776,6 +2776,7 @@
     const parentAniIds = new Set();
     const parentMalIds = new Set();
     const parentTmdbIds = new Set();
+    const animeParents = new Set();
     const parentTitles = new Set();
     for (const p of parents) {
       if (!p) continue;
@@ -2783,6 +2784,11 @@
       if (Number(p.mal) > 0) parentMalIds.add(Number(p.mal));
       if (Number(p.shikiId) > 0) parentMalIds.add(Number(p.shikiId));
       if (p.tmdb) parentTmdbIds.add(String(p.tmdb));
+      if (isAnimeRecord(p)) {
+        const ids = extractItemExternalIdSet(p);
+        if (ids.ani) animeParents.add('ani:' + ids.ani);
+        ids.mals.forEach(id => animeParents.add('mal:' + id));
+      }
       [p.title, p.titleEn, p.en, p.titleOrig, p.orig].forEach(t => {
         const nt = normSimple(t);
         if (nt.length >= 3) parentTitles.add(nt);
@@ -2812,18 +2818,19 @@
       if (!titleMain) continue;
 
       // Пропускаем, если совпадает с исходным тайтлом или уже есть в коллекции
-      if (aniId > 0 && parentAniIds.has(aniId)) continue;
-      if (mal > 0 && parentMalIds.has(mal)) continue;
+      const anime = isAnimeRecord(n);
+      if (aniId > 0 && (anime ? animeParents.has('ani:' + aniId) : parentAniIds.has(aniId))) continue;
+      if (mal > 0 && (anime ? animeParents.has('mal:' + mal) : parentMalIds.has(mal))) continue;
       if (tmdb && parentTmdbIds.has(tmdb)) continue;
       if (checkOwned(n)) continue;
 
       const dedupKey = aniId > 0
-        ? `ani:${aniId}`
+        ? (anime ? 'anime:' : 'ani:') + aniId
         : mal > 0
           ? `mal:${cat}:${mal}`
           : tmdb
             ? `tmdb:${cat}:${tmdb}`
-            : `t:${cat}:${nt}`;
+            : anime ? 'candidate:' + byKey.size : `t:${cat}:${nt}`;
 
       const rawSt = String(n.status || n.releaseStatus || '').toUpperCase();
       const yr = Number(n.year) || 0;
@@ -2971,9 +2978,18 @@
       category: pickStr(item.category, 40)
     };
     if (item.id != null && String(item.id).trim()) snap.id = String(item.id).trim().slice(0, 80);
-    if (pickNum(item.aniId)) snap.aniId = pickNum(item.aniId);
-    if (pickNum(item.mal)) snap.mal = pickNum(item.mal);
-    if (pickNum(item.shikiId)) snap.shikiId = pickNum(item.shikiId);
+    const ani = pickNum(item.aniId || item.anilistId);
+    const mal = pickNum(item.mal || item.malId || item.mal_id || item.idMal);
+    const shiki = pickNum(item.shikiId || item.shiki_id);
+    if (ani) snap.aniId = ani;
+    if (mal) snap.mal = mal;
+    if (shiki) snap.shikiId = shiki;
+    if (isAnimeRecord(item)) {
+      if (item.isTmdbAnime) snap.isTmdbAnime = true;
+      if (pickNum(item.kitsuId)) snap.kitsuId = pickNum(item.kitsuId);
+      if (item.imdbId) snap.imdbId = pickStr(item.imdbId, 20);
+      if (item.alt) snap.alt = pickStr(item.alt, 600);
+    }
     const tmdbVal = typeof item.tmdb === 'number' ? pickNum(item.tmdb) : pickStr(item.tmdb, 40);
     if (tmdbVal) snap.tmdb = tmdbVal;
     if (pickStr(item.mdId, 80)) snap.mdId = pickStr(item.mdId, 80);
@@ -7346,6 +7362,7 @@
       Number(item.aniId) > 0
       || Number(item.mal) > 0
       || Number(item.shikiId) > 0
+      || (isAnimeRecord(item) && Number(item.kitsuId) > 0)
       || Boolean(item.mdId && String(item.mdId).trim())
       || Boolean(item.tmdb && String(item.tmdb).includes('/'))
       || Boolean(item.imdbId && String(item.imdbId).trim())
@@ -7609,6 +7626,15 @@
   function mergeDuplicatePersonalFields(base, incoming, preferIncoming = false) {
     const out = { ...base };
     const [first, second] = preferIncoming ? [incoming, base] : [base, incoming];
+    // Объединение не является просмотром. Не выводим даты из updatedAt или ID.
+    if (isAnimeRecord(base) || isAnimeRecord(incoming)) {
+      const added = [base.addedAt, incoming.addedAt].map(Number).filter(t => t > 0);
+      if (added.length) out.addedAt = Math.min(...added);
+      for (const field of ['lastActionAt', 'lastCompletedAt']) {
+        const latest = Math.max(Number(base[field]) || 0, Number(incoming[field]) || 0);
+        if (latest) out[field] = latest;
+      }
+    }
     if (Number(first.rating) || Number(second.rating)) out.rating = Number(first.rating) ? first.rating : second.rating;
     if (first.criteria || second.criteria) out.criteria = { ...second.criteria, ...first.criteria };
     if (first.completedAt || second.completedAt) out.completedAt = first.completedAt || second.completedAt;
@@ -7852,7 +7878,8 @@
     const imdb = /^tt\d{4,}$/.test(imdbRaw) ? imdbRaw : '';
     const md = String(item?.mdId || item?.mangadexId || '').trim();
     const ns = getItemMediaNamespace(item);
-    return { ns, tmdb, imdb, ani, mals, md };
+    const kitsu = ns === 'watch' && Number(item?.kitsuId) > 0 ? Number(item.kitsuId) : 0;
+    return { ns, tmdb, imdb, ani, mals, md, kitsu };
   }
 
   function _setsIntersect(setA, setB) {
@@ -7870,6 +7897,7 @@
     if (idA.tmdb && idB.tmdb && idA.tmdb === idB.tmdb) return true;
     if (idA.imdb && idB.imdb && idA.imdb === idB.imdb) return true;
     if (idA.ns === idB.ns) {
+      if (idA.kitsu && idA.kitsu === idB.kitsu) return true;
       if (_setsIntersect(idA.mals, idB.mals)) return true;
       if (idA.ani > 0 && idB.ani > 0 && idA.ani === idB.ani) return true;
       if (idA.md && idB.md && idA.md === idB.md) return true;
@@ -7897,6 +7925,8 @@
     if (!a || !b) return false;
     const idA = extractItemExternalIdSet(a);
     const idB = extractItemExternalIdSet(b);
+    if (idA.ns !== idB.ns && (isAnimeRecord(a) || isAnimeRecord(b))) return true;
+    if (idA.kitsu && idB.kitsu && idA.kitsu !== idB.kitsu) return true;
     if (idA.tmdb && idB.tmdb && idA.tmdb !== idB.tmdb) return true;
     if (idA.imdb && idB.imdb && idA.imdb !== idB.imdb) return true;
     if (idA.ns === idB.ns) {
@@ -7940,6 +7970,8 @@
       return (Number(item.eps) > 1 || Number(item.seasons) > 0 || String(item.tmdb || '').startsWith('tv/')) ? 'SERIES' : 'MOVIE';
     }
     if (cat === 'Аниме' && Number(item.eps) >= 2) return 'SERIES';
+    if (cat === 'Аниме' && (String(item.tmdb || '').startsWith('movie/') ||
+        (Number(item.eps) === 1 && Number(item.dur) >= 60))) return 'MOVIE';
     return '';
   }
 
@@ -8009,6 +8041,51 @@
     return areSeasonMarkersCompatible(stripFmtOnly(mA), stripFmtOnly(mB));
   }
 
+  function isAnimeRecord(item) {
+    return item?.category === 'Аниме' || item?.isTmdbAnime === true;
+  }
+
+  // У карточки и сохранённой записи разные имена полей. Используем целые
+  // названия, включая цифры и латиницу в японском оригинале (например, 86).
+  function animeIdentityNames(item, bucket = normalizeContentTypeBucket(item)) {
+    const normalize = value => {
+      let name = normTitleStr(String(value || '').normalize('NFKC'));
+      if (bucket === 'MOVIE') {
+        name = name.replace(/^(?:映画|劇場版)\s*[「『]?|^(?:gekijouban|gekijōban)\s+/u, '')
+          .replace(/[」』]$/u, '').replace(/\s+(?:(?:the )?movie|фильм)$/u, '').trim();
+      }
+      return name;
+    };
+    const names = values => new Set(values.flat().map(normalize).filter(n => n.length >= 2));
+    const originals = names([item.titleOrig, item.orig, item.origTitle]);
+    const primary = names([item.title, item.titleRu, item.titleEn, item.en, item.romaji, ...originals]);
+    const aliases = names(String(item.alt || '').split(/[,;|\n]+|\s+\/\s+/));
+    return { originals, primary, aliases };
+  }
+
+  function animeNamesMatch(a, b, bucket) {
+    const x = animeIdentityNames(a, bucket), y = animeIdentityNames(b, bucket);
+    const native = set => [...set].filter(n => extractCjkCore(n));
+    const ax = native(x.originals), by = native(y.originals);
+    const sameNative = ax.some(n => y.originals.has(n));
+    if (ax.length && by.length && !sameNative) return false;
+    // Игровая экранизация может иметь тот же перевод и год премьеры.
+    for (const it of [a, b]) {
+      if (it.category === 'Аниме' || isTmdbJapaneseAnime(it)) continue;
+      // У старых карточек TMDB могут отсутствовать страна и жанры.
+      if (it.tmdbGenreIds?.length || (it.origLang && it.origLang !== 'ja')) return false;
+      if (!sameNative && [...x.primary].filter(n => y.primary.has(n)).length < 2) return false;
+    }
+    if (bucket === 'MOVIE' && Number(a.dur) && Number(b.dur) && Math.abs(a.dur - b.dur) > 10) return false;
+    if (!sameNative && a.romaji && b.romaji && normTitleStr(a.romaji) !== normTitleStr(b.romaji) &&
+        !_setsIntersect(x.originals, y.originals)) return false;
+    if (bucket === 'SERIES' && Number(a.eps) && Number(b.eps) && Number(a.eps) !== Number(b.eps)) return false;
+    if (_setsIntersect(x.primary, y.primary)) return true;
+    // Один общий синоним двух разных произведений не связывает их.
+    const aliasHit = (left, right) => [...left.aliases].some(n => n.length >= 4 && right.primary.has(n));
+    return aliasHit(x,y) || aliasHit(y,x);
+  }
+
   // Точное определение кросс-базового дубликата (Shikimori / AniList / MAL / TMDB):
   // 1) Общий внешний ID (mal_id/shikiId, aniId, tmdb, imdbId, mdId в одном пространстве имён), ИЛИ
   // 2) Полное совпадение оригинального/канонического названия, года выхода и типа контента (фильм/сериал/OVA/спешл/манга/ранобэ).
@@ -8039,6 +8116,12 @@
 
     if (!_areDupMarkersCompatibleForBucket(a, b, typeA)) {
       return { isDuplicate: false, reason: '' };
+    }
+
+    if (isAnimeRecord(a) || isAnimeRecord(b)) {
+      return animeNamesMatch(a, b, typeA)
+        ? { isDuplicate: true, reason: 'orig_year_type' }
+        : { isDuplicate: false, reason: '' };
     }
 
     const titlesA = _collectCanonicalTitleVariants(a, typeA);
@@ -8152,6 +8235,7 @@
             // считаются авторитетным совпадением и не должны отбрасываться из-за различий SPECIAL vs MOVIE между базами
             const exactMem = isExactCrossSourceDuplicate(member, cand);
             if (exactMem.isDuplicate) continue;
+            if (isAnimeRecord(member) || isAnimeRecord(cand)) return;
             if (!areFormatsAndEpisodesCompatible(member, cand)) return;
             const mA = _extractImportMarker(member.title || member.titleEn || member.romaji || '');
             const mB = _extractImportMarker(cand.title || cand.titleEn || cand.romaji || '');
@@ -8260,6 +8344,7 @@
     const areFranchisePartsDuplicate = (a, b) => {
       if (_itemsHaveConflictingExternalIds(a, b)) return false;
       if (isExactCrossSourceDuplicate(a, b).isDuplicate) return true;
+      if (isAnimeRecord(a) || isAnimeRecord(b)) return false;
       // Дополнительно внутри одной франшизы: одинаковые название + год + тип (даже если один из элементов без внешнего ID)
       const nsA = getItemMediaNamespace(a);
       const nsB = getItemMediaNamespace(b);
@@ -8289,7 +8374,9 @@
       const grp = [list[i]];
       for (let j = i + 1; j < list.length; j++) {
         if (visited[j]) continue;
-        if (grp.some(member => areFranchisePartsDuplicate(member, list[j])) && !grp.some(member => _itemsHaveConflictingExternalIds(member, list[j]))) {
+        const anime = isAnimeRecord(list[j]) || grp.some(isAnimeRecord);
+        if (anime ? grp.every(member => areFranchisePartsDuplicate(member, list[j]))
+          : grp.some(member => areFranchisePartsDuplicate(member, list[j])) && !grp.some(member => _itemsHaveConflictingExternalIds(member, list[j]))) {
           visited[j] = 1;
           grp.push(list[j]);
         }
@@ -8340,6 +8427,7 @@
         if (!Number(merged.mal) && Number(other.mal) > 0) merged.mal = Number(other.mal);
         if (!Number(merged.shikiId) && Number(other.shikiId) > 0) merged.shikiId = Number(other.shikiId);
         if (!merged.mal && merged.shikiId) merged.mal = merged.shikiId;
+        if (!merged.kitsuId && other.kitsuId) merged.kitsuId = other.kitsuId;
         if (!merged.tmdb && other.tmdb) merged.tmdb = other.tmdb;
         if (!merged.imdbId && other.imdbId) merged.imdbId = other.imdbId;
         if (!merged.mdId && other.mdId) merged.mdId = other.mdId;
@@ -8888,6 +8976,8 @@
     const srcTitleEn = String(favChar.sourceTitleEn || '').trim();
 
     const norm = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const source = {title:srcTitle, titleEn:srcTitleEn, category:srcCat, format:favChar.sourceFormat,
+      year:favChar.sourceYear, aniId:srcAniId, mal:srcMal, shikiId:srcShikiId, tmdb:srcTmdb, mdId:srcMdId};
     const srcTitleNorm = norm(srcTitle);
     const srcTitleEnNorm = norm(srcTitleEn);
 
@@ -8895,6 +8985,14 @@
     let matched = null;
     if (srcId) {
       matched = list.find(it => it.id != null && String(it.id).trim() === srcId) || null;
+    }
+    if (srcCat === 'Аниме') {
+      if (matched && catalogIdentityConflict(source, matched)) matched = null;
+      const hits = matched ? [matched] : selectDuplicateCandidates(source,
+        list.filter(it => isExactCrossSourceDuplicate(source, it).isDuplicate));
+      if (hits.length === 1) return { matchedInCollection:true, item:hits[0] };
+      // При неоднозначности открываем исходную карточку без чужого статуса.
+      return { matchedInCollection:false, item:{ ...source, title:srcTitle || srcTitleEn, poster:favChar.sourcePoster } };
     }
     if (!matched && srcAniId) {
       matched = list.find(it => Number(it.aniId) === srcAniId && (!srcCat || it.category === srcCat))
@@ -9987,7 +10085,7 @@
       const nid = Number(node.id) || 0;
       const nMal = Number(node.idMal) || 0;
       const nType = String(node.type || '').toUpperCase();
-      if (currentAniId > 0 && nid > 0 && nid === currentAniId) return true;
+      if (currentAniId > 0 && nid > 0 && nid === currentAniId && (!currentType || !nType || currentType === nType)) return true;
       if (currentMalId > 0 && nMal > 0 && nMal === currentMalId && (!currentType || !nType || currentType === nType)) {
         // Если на AniList франшиза разбита на несколько стадий с общим MAL ID (например SBR 1st/2nd STAGE),
         // не удаляем соседнюю стадию с другим AniList ID. Удаляем только запись без AniList ID (из Shikimori) или с совпадающим названием.
@@ -10002,6 +10100,11 @@
       return false;
     };
 
+    const animeCard = node => ({
+      category: 'Аниме', aniId: node.id, mal: node.idMal, kitsuId: node.kitsuId,
+      year: node.startDate?.year, format: node.format, title: node.title?.russian,
+      en: node.title?.english, romaji: node.title?.romaji, orig: node.title?.native
+    });
     const edgeTitleKey = node => {
       const t = node?.title?.romaji || node?.title?.english || node?.title?.russian || node?.title?.native || '';
       const norm = normTitleStr(t);
@@ -10052,6 +10155,20 @@
         }
       }
 
+      if (node.type === 'ANIME') {
+        const card = animeCard(node);
+        if (card.kitsuId) keys.push('kitsu:ANIME:' + card.kitsuId);
+        if (card.year) {
+          for (const name of animeIdentityNames(card).primary) keys.push('anime:' + card.year + ':' + name);
+        }
+        // Поиск по всем названиям не должен склеивать разные ID или части.
+        const candidates = new Set(keys.map(k => seenKeys.get(k)).filter(i => i != null));
+        const hits = [...candidates].filter(i => out[i].node.type === 'ANIME' &&
+          isExactCrossSourceDuplicate(card, animeCard(out[i].node)).isDuplicate);
+        const byId = hits.filter(i => haveSharedExternalCatalogId(card, animeCard(out[i].node)));
+        const matches = byId.length ? byId : hits;
+        existingIdx = matches.length === 1 ? matches[0] : -1;
+      }
       if (existingIdx >= 0) {
         const prev = out[existingIdx];
         const prevNode = prev.node || {};
@@ -10062,6 +10179,7 @@
         const mergedTitle = {
           ...(prevNode.title || {}),
           ...(node.title || {}),
+          ...(node.type === 'ANIME' ? { native: node.title?.native || prevNode.title?.native || '' } : {}),
           russian: node.title?.russian || prevNode.title?.russian || '',
           english: (hasCyrillic(prevNode.title?.english) ? prevNode.title.english : '')
             || (hasCyrillic(node.title?.english) ? node.title.english : '')
@@ -10396,6 +10514,7 @@
           kitsuId: Number(dst.id) || 0,
           title: {
             russian: '',
+            ...(isRelAnime ? { native: attr.titles?.ja_jp || '' } : {}),
             english: titleEn || titleRom,
             romaji: titleRom || titleEn
           },
@@ -13090,6 +13209,8 @@
     filterAmbiguousCatalogCandidates,
     planManualItemBindToCatalog,
     getItemMediaNamespace,
+    isAnimeRecord,
+    animeIdentityNames,
     extractItemExternalIdSet,
     haveSharedExternalCatalogId,
     catalogIdentityConflict,

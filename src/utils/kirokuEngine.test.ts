@@ -3818,10 +3818,12 @@ test('ruCards batches visible titles, joins active requests and ignores cancelle
     _r: { mal, category: 'Аниме', title: 'Title' } as any, querySelector: () => null
   }));
   let notify: any, flush: any, finish: any, signal: any;
+  let reconciled = 0;
   const calls: number[][] = [];
   const s = browserSection('app_modals.js', 'const getRuCacheKey =', 'const spl =', {
     SHK: { 'Аниме': 'animes' }, RUC: {}, hasRu: (t: string) => /[а-я]/i.test(t),
     document: { querySelectorAll: () => [] }, saveRuCacheLocal() {},
+    reconcileSeenAnime() { reconciled++; },
     cgGrid: { children: cards, contains: (c: any) => cards.includes(c) },
     IntersectionObserver: class {
       constructor(fn: any) { notify = (...targets: any[]) => fn(targets.map(target => ({ target, isIntersecting: true }))); }
@@ -3844,6 +3846,7 @@ test('ruCards batches visible titles, joins active requests and ignores cancelle
   finish({ 1: 'Название' });
   await first;
   assert.equal(cards[2]._r.title, 'Название');
+  assert.equal(reconciled, 1);
   assert.ok(!cards[1]._r.ruTitle);
   notify(cards[1]);
   const retry = flush();
@@ -3852,6 +3855,7 @@ test('ruCards batches visible titles, joins active requests and ignores cancelle
   assert.equal(signal.aborted, true);
   finish({ 2: 'Старый поиск' });
   await retry;
+  assert.equal(reconciled, 1);
   assert.equal(cards[1]._r.title, 'Title');
   cards[0]._r.desc = 'Text';
   s.ruTranslate = async () => { throw Error('offline'); };
@@ -4564,4 +4568,72 @@ test('Смешанный импорт сохраняет совместимые 
   assert.equal(anime.rows[3].tmdb, 'movie/5');
   assert.ok(!anime.rows[2].mdId && !anime.rows[2].mal && anime.rows[2].volsCleared);
   assert.deepEqual(KirokuEngine.planImportCategory(rows, '').rows, original);
+});
+
+test('Аниме из разных каталогов — поиск, индекс, франшиза и восстановление карточки согласованы', () => {
+  const s = browserSection('app_collection.js', 'const KINO =', 'function getVisibleItems()', { KirokuEngine });
+  const catalog = fs.readFileSync(new URL('../../app_catalog.js', import.meta.url), 'utf8');
+  vm.runInContext(catalog.slice(catalog.indexOf('function buildCollectionLookupIndex('), catalog.indexOf('async function quickAdd(')), s);
+  const find = vm.runInContext('findDuplicateMatch', s);
+  const pairs = [
+    [{category:'Аниме', title:'A Silent Voice', romaji:'Koe no Katachi', titleOrig:'聲の形', mal:28851, year:2016, format:'MOVIE'},
+      {category:'Фильм', title:'Форма голоса', orig:'映画 聲の形', year:'2016', format:'MOVIE', isTmdbAnime:true, tmdb:'movie/378064'}],
+    [{category:'Аниме', title:'Твоё имя', titleOrig:'君の名は。', year:'2016', format:'MOVIE'},
+      {category:'Фильм', title:'Your Name', orig:'君の名は。', year:2016, isTmdbAnime:true}],
+    [{category:'Аниме', title:'Мой сосед Тоторо', year:1988, format:'MOVIE', alt:'My Neighbor Totoro, Tonari no Totoro'},
+      {category:'Аниме', title:'Tonari no Totoro', year:1988, format:'MOVIE', kitsuId:12}],
+    [{category:'Аниме', title:'Старое название', kitsuId:103}, {category:'Аниме', title:'В переводе', kitsuId:103}],
+    [{category:'Аниме', title:'Стальной алхимик', format:'TV', mal:5114},
+      {category:'Аниме', title:'Fullmetal Alchemist: Brotherhood', format:'TV', idMal:5114}]
+  ];
+  for (const pair of pairs) for (const [left,right] of [pair, [...pair].reverse()]) {
+    const saved = {...left, id:42};
+    const idx = s.buildCollectionLookupIndex([saved]);
+    assert.equal(find(right,[saved]),saved);
+    assert.equal(s.findInCollectionWithIndex(right,idx),saved);
+    assert.equal(KirokuEngine.deduplicateFranchiseParts([saved,right]).length,1);
+    const restored = KirokuEngine.parseTitlePageSnapshot(KirokuEngine.serializeTitlePageSnapshot(right));
+    assert.equal(s.findInCollectionWithIndex(restored,idx),saved);
+  }
+});
+
+test('Одного названия, короткого псевдонима или общего номера в разных базах недостаточно для объединения аниме', () => {
+  const s = browserSection('app_collection.js', 'const KINO =', 'function getVisibleItems()', { KirokuEngine });
+  const a = {category:'Аниме', title:'Форма голоса', titleOrig:'聲の形', romaji:'Koe no Katachi',
+    year:2016, format:'MOVIE', mal:28851, aniId:20954, kitsuId:201, dur:130, alt:'Слово, ABC'};
+  const base = {title:a.title, category:a.category, format:a.format, year:a.year};
+  for (const b of [
+    {title:a.title, category:a.category}, {...base, year:2017}, {...base, format:'TV', mal:a.mal},
+    {...base, category:'Манга', format:'MANGA', mal:a.mal}, {...base,category:'Фильм',tmdb:'movie/888',isTmdbAnime:false},
+    {...base, title:'Форма голоса 2'}, {...base, orig:'別の映画'}, {...base, romaji:'Another work'},
+    {...base, mal:123, aniId:a.aniId}, {...base, aniId:a.mal}, {...base, kitsuId:202}, {...base, dur:40},
+    {...base, title:'ABC'}, {...base, title:'Другой фильм', alt:'Слово'}, {...base, format:'OVA'}
+  ]) {
+    assert.equal(KirokuEngine.isExactCrossSourceDuplicate(a,b).isDuplicate,false,JSON.stringify(b));
+    assert.equal(s.createFastDuplicateIndex([a]).find(b),null,JSON.stringify(b));
+    assert.equal(KirokuEngine.deduplicateFranchiseParts([a,b]).length,2,JSON.stringify(b));
+  }
+  const link = {...base, alt:'Чужая история'};
+  const other = {...base, title:'Чужая история',mal:123};
+  assert.ok(KirokuEngine.clusterDuplicateItemGroups([a,link,other],()=>false).every(group=>group.length < 3));
+  const edge = (id:number, mal:number) => ({node:{type:'ANIME', id, idMal:mal, title:{romaji:a.romaji},format:a.format,startDate:{year:a.year}}});
+  assert.equal(KirokuEngine.mergeFranchiseRelationEdges([edge(1,10)],[edge(2,20)]).length,2);
+});
+
+test('Продолжения и переход из избранных персонажей различают аниме и мангу с одинаковым номером', () => {
+  const film = {id: 20, title:'Форма голоса', category:'Аниме', mal:28851, aniId:20954, year:2016, format:'MOVIE'};
+  const manga = {...film, id:21, category:'Манга', format:'MANGA'};
+  const source = {sourceCat:'Аниме', sourceTitle:'A Silent Voice', sourceMal:film.mal};
+  const resolve = KirokuEngine.resolveFavCharacterSourceTarget;
+  assert.equal(resolve(source, [manga,film]).item, film);
+  assert.equal(resolve(source, [manga]).matchedInCollection, false);
+  assert.equal(resolve({sourceCat:'Аниме',sourceTitle:film.title}, [film]).matchedInCollection, false);
+  const rec = (node:any) => ({relationType:'SEQUEL',node});
+  const noId = {category:'Аниме',title:'Новая история',format:'TV'};
+  const missing = KirokuEngine.extractMissingSequels([manga],[rec(film),rec({...noId,year:2022}),rec({...noId,year:2025})]);
+  assert.deepEqual(missing.map((it:any)=>it.year),['2025','2022','2016']);
+  const edge = (title:any) => ({node:{type:'ANIME',format:'MOVIE',title,startDate:{year:2016}}});
+  const edges = KirokuEngine.mergeFranchiseRelationEdges(
+    [edge({english:'A Silent Voice', native:'聲の形'})], [edge({russian:'Форма голоса', native:'映画 聲の形'})]);
+  assert.equal(edges.length,1);
 });

@@ -1016,6 +1016,7 @@ function createRuCardSession() {
   const visible = new Set();
   const running = new Map();
   const session = { controller, observer: null, timer: 0 };
+  let translatedAnime = false;
 
   async function flush() {
     session.timer = 0;
@@ -1027,13 +1028,21 @@ function createRuCardSession() {
       const kind = SHK[r.category], id = Number(r.mal);
       if (!kind || !id) continue;
       const key = kind + id;
-      if (RUC[key]) { ruSet(card, RUC[key]); continue; }
+      if (RUC[key]) {
+        ruSet(card, RUC[key]);
+        if (r.category === 'Аниме') translatedAnime = true;
+        continue;
+      }
       if (!running.has(key)) {
         running.set(key, new Set());
         if (!groups.has(kind)) groups.set(kind, []);
         groups.get(kind).push(id);
       }
       running.get(key).add(card);
+    }
+    if (translatedAnime) {
+      translatedAnime = false;
+      reconcileSeenAnime();
     }
     for (const [kind, ids] of groups) {
       for (let i = 0; i < ids.length; i += 50) {
@@ -1054,7 +1063,10 @@ function createRuCardSession() {
           }
           running.delete(key);
         }
-        if (changed) saveRuCacheLocal();
+        if (changed) {
+          saveRuCacheLocal();
+          if (kind === SHK['Аниме']) reconcileSeenAnime();
+        }
       }
     }
   }
@@ -1076,7 +1088,10 @@ function createRuCardSession() {
   session.watch = card => {
     const r = card._r, key = getRuCacheKey(r);
     const cached = RUC['t_' + key] || RUC[SHK[r.category] + r.mal];
-    if (!hasRu(r.title) && cached) ruSet(card, cached);
+    if (!hasRu(r.title) && cached) {
+      ruSet(card, cached);
+      if (r.category === 'Аниме') { translatedAnime = true; schedule(); }
+    }
     if (hasRu(RUC['d_' + key])) ruSetDesc(card, RUC['d_' + key]);
     if (r.ruTitle || !r.mal || !SHK[r.category]) return;
     if (session.observer) session.observer.observe(card);
@@ -2884,7 +2899,7 @@ $('saveItemBtn').onclick = async () => {
 
     const old = oldRec || items.find(x => String(x.id) === String(it.id));
     if (old) {
-      ['myNote', '_noteVariants', '_syncBase', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
+      ['myNote', '_noteVariants', '_syncBase', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'kitsuId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
         if (old[k] && !it[k]) it[k] = old[k];
       });
       if (it.aniId || it.mal || it.shikiId || it.mdId || (it.tmdb && String(it.tmdb).includes('/')) || it.imdbId) {

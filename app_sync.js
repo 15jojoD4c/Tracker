@@ -356,6 +356,47 @@ async function commitCloudVersion(uid, expected, update, changes, current) {
   }, { maxAttempts: 3 });
 }
 
+function canRetryDeleteRead(error, current) {
+  return ['unavailable', 'deadline-exceeded'].includes(error?.code) && current() && !isCloudWriteBlocked();
+}
+
+async function readOwnerDocsForDeletion(uid, current) {
+  const owned = query(collection(db, 'items'), where('userId', '==', uid));
+  try {
+    return await withCloudTimeout(getDocsFromServer(owned), 8000);
+  } catch (error) {
+    if (!canRetryDeleteRead(error, current)) throw error;
+    const result = await readDocsViaRestQuery(uid, CLOUD_REST_TIMEOUT_MS, '', { forDeletion: true });
+    if (!result) throw error;
+    return result;
+  }
+}
+
+// При недоступности канала SDK проверяем документ отдельным запросом с
+// авторизацией текущего пользователя. Обычный HTTP 404 (например, от прокси)
+// не доказывает отсутствие документа. Нужен ответ Firestore с точным путём.
+async function isQueuedTitleAbsent(id, current) {
+  try {
+    const snap = await withCloudTimeout(getDocFromServer(doc(db, 'items', id)), 8000);
+    if (unconfirmedSnapshot(snap) || snap.id !== id) throw collectionConflict();
+    return !snap.exists();
+  } catch (error) {
+    if (!canRetryDeleteRead(error, current)) throw error;
+    const root = 'projects/' + firebaseConfig.projectId + '/databases/(default)/documents';
+    const name = root + '/items/' + id;
+    const response = await _firestoreRestFetch('https://firestore.googleapis.com/v1/' + root + ':batchGet',
+      'POST', JSON.stringify({ documents: [name] }), CLOUD_REST_TIMEOUT_MS, '', { 'Content-Type': 'application/json' });
+    if (!current() || isCloudWriteBlocked()) throw collectionConflict();
+    if (response?.status === 403) throw Object.assign(new Error('Нет доступа к записи.'), { code: 'permission-denied' });
+    if (response?.status === 429) throw Object.assign(new Error('Исчерпана квота Firestore.'), { code: 'resource-exhausted' });
+    const data = response?.data;
+    if (!response?.ok || !Array.isArray(data) || data.length !== 1 || !data[0]?.readTime || data[0].error) throw error;
+    if (data[0].missing === name && !data[0].found) return true;
+    if (data[0].found?.name === name && !data[0].missing) return false;
+    throw error;
+  }
+}
+
 // В обоих форматах хранения в очереди может оказаться вычисленный ID
 // тайтла, у которого никогда не было отдельного документа в Firestore.
 async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
@@ -367,7 +408,7 @@ async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
   const absent = new Set(legacy);
   if (legacy.length) {
     if (!current() || isCloudWriteBlocked()) throw collectionConflict();
-    const owned = await withCloudTimeout(getDocsFromServer(query(collection(db, 'items'), where('userId', '==', uid))));
+    const owned = await readOwnerDocsForDeletion(uid, current);
     if (!current() || unconfirmedSnapshot(owned) || owned.docs.some(unconfirmedSnapshot)) throw collectionConflict();
     for (const snap of owned.docs) absent.delete(snap.id);
   }
@@ -383,9 +424,7 @@ async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
     // ID на сервере до транзакции. Отказ в чтении не означает отсутствие.
     await Promise.all(group.map(async id => {
       if (id.startsWith('prof_') || !KirokuEngine.isLegacyOwnerDocId(uid, id)) return;
-      const snap = await withCloudTimeout(getDocFromServer(doc(db, 'items', id)));
-      if (unconfirmedSnapshot(snap)) throw collectionConflict();
-      if (!snap.exists()) absent.add(id);
+      if (await isQueuedTitleAbsent(id, current)) absent.add(id);
     }));
     if (!current() || isCloudWriteBlocked()) throw collectionConflict();
     const candidates = group.filter(id => !absent.has(id));
@@ -578,7 +617,7 @@ async function publishCollection(uid, expected, plan, replacement, current) {
 }
 
 async function finishCollectionWrite(uid, plan, snapshot, pending, extra, current, replacement) {
-  const { updates, rows, waiting, obsolete } = plan;
+  const { updates, rows, waiting } = plan;
   const committed = new Map(snapshot.map(it => [String(it.id), it]));
   const version = KirokuEngine.collectionVersion(updates);
   Object.assign(prof, version, { schemaMigratedV4: true });
@@ -614,7 +653,11 @@ async function finishCollectionWrite(uid, plan, snapshot, pending, extra, curren
     flushLocalItemsNow(!items.length && !rows.length);
   }
   profSaveLocal(true);
+  return finishCollectionCleanup(uid, plan, pending, current, replacement, changedAgain);
+}
 
+async function finishCollectionCleanup(uid, plan, pending, current, replacement = null, changedAgain = false) {
+  const { updates, rows, waiting, obsolete } = plan;
   // Смена версии подтверждает удаление из списка, но старые одиночные
   // документы и предыдущие части могут по-прежнему существовать.
   const stillPending = new Set(getPendingDeletes(uid));
@@ -624,8 +667,10 @@ async function finishCollectionWrite(uid, plan, snapshot, pending, extra, curren
   const ignored = taken.filter(id => !allowedPending.has(id));
   if (ignored.length) removePendingDeletes(ignored, uid);
   if (cleanup.length) {
-    const remember = replacement ? KirokuEngine.filterPendingDeletesAgainstActiveItems(cleanup, rows, uid) : cleanup;
-    if (remember.length) addPendingDeletes(remember, uid, true);
+    if (!plan.cleanupOnly) {
+      const remember = replacement ? KirokuEngine.filterPendingDeletesAgainstActiveItems(cleanup, rows, uid) : cleanup;
+      if (remember.length) addPendingDeletes(remember, uid, true);
+    }
     try {
       await removeVerifiedDocuments(uid, cleanup, current, { published: updates, acknowledge: true });
     } catch (e) {
@@ -636,7 +681,7 @@ async function finishCollectionWrite(uid, plan, snapshot, pending, extra, curren
   if (!current()) return false;
   const pendingNow = getPendingDeletes(uid);
   const dirty = changedAgain || waiting.size > 0 || pendingNow.length > 0 ||
-    (!replacement && (items.length !== snapshot.length || items.some(it => it.dirty)));
+    (!replacement && (items.length !== rows.length || items.some(it => it.dirty)));
   try {
     if (dirty) localStorage.setItem('colChunksDirty_' + uid, '1');
     else localStorage.removeItem('colChunksDirty_' + uid);
@@ -652,6 +697,21 @@ async function finishCollectionWrite(uid, plan, snapshot, pending, extra, curren
   // После подтверждённой полной замены её результат уже действителен,
   // даже если фоновая очистка старых частей потребует повтора.
   return Boolean(replacement) || !dirty;
+}
+
+// Повторяем только очистку, если список уже подтверждён сервером. Любая
+// новая команда удаления, смена состава или правка требует обычной записи.
+function canRetryCleanupOnly(uid, expected, snapshot) {
+  if (!expected.colStorageV2 || !KirokuEngine.sameCollectionVersion(prof, expected) ||
+      pendingTitleDeletes(uid).length || items.some(it => it.dirty) ||
+      snapshot.length !== expected.colCount || snapshot.length !== collectionBasis.rows.size) return false;
+  const ids = collectionBasis.rows.keys();
+  return snapshot.every(it => {
+    const id = String(it.id);
+    if (ids.next().value !== id || it._noteVariants?.length || KirokuEngine.pendingImageFields(it).length) return false;
+    const base = collectionBasis.rows.get(id);
+    return it.updatedAt === base.updatedAt && !KirokuEngine.changedItemFields(it, base).length;
+  });
 }
 
 async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
@@ -697,6 +757,11 @@ async function _saveCollectionChunksToCloudImpl(uid, listToPack, opts = {}) {
         try {
           if (localStorage.getItem('profDirty_' + uid) === '1') extra = buildCleanProfPayloadForCloud(uid, false);
         } catch (e) {}
+      }
+      if (!replacement && !extra && pending.length && source === items && canRetryCleanupOnly(uid, expected, snapshot)) {
+        return await finishCollectionCleanup(uid, {
+          cleanupOnly: true, updates: expected, rows: snapshot, waiting: new Set(), obsolete: []
+        }, pending, current);
       }
       const plan = await buildCollectionWrite(uid, expected, snapshot, replacement, extra, explicitEmptyAllowed);
       if (!current()) return false;

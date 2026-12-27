@@ -818,7 +818,7 @@ async function readDocViaRestFallback(docId, timeoutMs = CLOUD_REST_TIMEOUT_MS, 
   }
 }
 
-async function readDocsViaRestQuery(uid, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '') {
+async function readDocsViaRestQuery(uid, timeoutMs = CLOUD_REST_TIMEOUT_MS, cachedToken = '', { forDeletion = false } = {}) {
   const projectId = (firebaseConfig && firebaseConfig.projectId) || '';
   if (!uid || !projectId) return null;
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:runQuery`;
@@ -835,6 +835,18 @@ async function readDocsViaRestQuery(uid, timeoutMs = CLOUD_REST_TIMEOUT_MS, cach
     if (res.status === 403) { const e = new Error('Firestore permission denied'); e.code = 'permission-denied'; throw e; }
     if (!res.ok) return null;
     const rows = res.data;
+    if (forDeletion) {
+      // Для пустого результата Firestore возвращает одну строку со временем
+      // чтения. Пустой массив или повреждённый ответ не подтверждают удаление.
+      const prefix = 'projects/' + projectId + '/databases/(default)/documents/items/';
+      if (!Array.isArray(rows) || !rows.length || rows.some(row => {
+        if (!row?.readTime || row.error) return true;
+        if (!row.document) return rows.length !== 1 || Object.keys(row).some(key => key !== 'readTime' && key !== 'done');
+        const name = row.document.name;
+        return typeof name !== 'string' || !name.startsWith(prefix) || !name.slice(prefix.length) ||
+          name.slice(prefix.length).includes('/') || row.document.fields?.userId?.stringValue !== uid;
+      })) return null;
+    }
     const docs = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.decodeFirestoreRestQueryResponse === 'function')
       ? KirokuEngine.decodeFirestoreRestQueryResponse(rows) : [];
     return { docs, metadata: { fromCache: false } };

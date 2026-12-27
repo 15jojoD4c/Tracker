@@ -196,10 +196,12 @@ function addPendingDeletes(docIds, forUid, forCleanup = false) {
   setPendingDeletes([...previous, ...docIds], forUid, docIds);
 }
 
-function removePendingDeletes(docIds, forUid) {
+function removePendingDeletes(docIds, forUid, { cleanupOnly = false } = {}) {
   if (!docIds?.length) return;
-  const rm = new Set(docIds.map(String));
   const pending = getPendingDeletes(forUid);
+  // Пока сервер отвечал, карточку могли вернуть и удалить снова. У новой
+  // команды нет отметки об уже сохранённой версии коллекции.
+  const rm = new Set(docIds.map(String).filter(id => !cleanupOnly || deletionQueue.cleanup.has(id)));
   forgetRecentDeletes(rm, forUid);
   const next = pending.filter(id => !rm.has(id));
   if (next.length !== pending.length) setPendingDeletes(next, forUid, docIds);
@@ -478,6 +480,7 @@ async function triggerOneClickPendingFlush() {
   if (before.pendingImages && !isCloudQuotaBlocked()) _storageUploadBlockedUntil = 0;
   const needServerRecovery = !isInitialCloudSyncDone(user.uid)
     || isInitialCloudSyncBlocked(user.uid)
+    || (before.pendingDeletes && cloudAccessError === 'permission-denied')
     || cloudAccessError === 'unavailable'
     || cloudAccessError === 'timeout';
   if (needServerRecovery && typeof window.forceCloudSyncNow === 'function') {
@@ -2188,14 +2191,8 @@ async function flushPendingCloudChanges(showToast = false) {
     }
 
     if (pendingDeletes.length) {
-      for (let i = 0; i < pendingDeletes.length; i += 350) {
-        const chunk = pendingDeletes.slice(i, i + 350);
-        const b = writeBatch(db);
-        chunk.forEach(dId => b.delete(doc(db, 'items', dId)));
-        await track(b.commit());
-        if (!current()) return false;
-        removePendingDeletes(chunk, uid);
-      }
+      await removeVerifiedDocuments(uid, pendingDeletes, current, { legacyTitles: true, acknowledge: true });
+      if (!current()) return false;
     }
     const readyItems = dirtyItems.filter(it => !it._noteVariants?.length);
     if (readyItems.length) {
@@ -2678,6 +2675,7 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
 
   // При ручном клике сбрасываем временный кулдаун и при таймауте/обрыве переподключаем транспорт Firestore
   const hadTransportIssue = cloudAccessError === 'timeout' || cloudAccessError === 'unavailable';
+  const refreshDeleteToken = manual && cloudAccessError === 'permission-denied' && getPendingDeletes(effUid).length > 0;
   clearTimeout(_initialCloudRetryTimer);
   _initialCloudRetryTimer = 0;
   _cloudEmptyNoticeDismissed = false;
@@ -2702,7 +2700,7 @@ window.forceCloudSyncNow = async function forceCloudSyncNow(manual = true) {
       if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
       let cachedToken = '';
       if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
-        try { cachedToken = await withCloudTimeout(auth.currentUser.getIdToken(), 6000); } catch (tokErr) {}
+        try { cachedToken = await withCloudTimeout(auth.currentUser.getIdToken(refreshDeleteToken), 6000); } catch (tokErr) {}
       }
       if (sessionToken !== _cloudSessionToken || _activeCloudSessionUid !== effUid) return false;
       const prefetchedChunks = new Map();

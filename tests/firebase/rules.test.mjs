@@ -1,5 +1,6 @@
 // Проверки используют только эмуляторы на этом компьютере и вымышленные профили.
 import { after, test } from 'node:test';
+import { createContext, runInContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { assertFails, initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -164,4 +165,87 @@ test('Список и файлы Storage видны владельцу, непо
   await assertFails(uploadBytes(photo, new Uint8Array(2 * 1024 * 1024 + 1), jpeg));
   await deleteObject(photo);
   assert.equal((await listAll(ref(storage, 'users/' + uid + '/posters'))).items.length, 0);
+});
+
+// Запускаем обработчик очереди Tracker с SDK сайта и правилами из репозитория.
+function deletionQueue({ db, uid }, ids, items = []) {
+  const pending = new Set(ids);
+  const app = createContext({
+    items, db, doc, collection, where, query, getDocFromServer, getDocsFromServer, runTransaction,
+    isCloudWriteBlocked: () => false,
+    isTitleDoc: data => data.kind === 'title',
+    withCloudTimeout: task => task,
+    removePendingDeletes(ids, owner) {
+      assert.equal(owner, uid);
+      ids.forEach(id => pending.delete(id));
+    }
+  });
+  for (const file of ['kiroku_engine.js', 'app_sync.js']) {
+    runInContext(readFileSync(new URL('../../' + file, import.meta.url), 'utf8'), app, { filename: file });
+  }
+  return {
+    pending,
+    flush: options => app.removeVerifiedDocuments(uid, [...pending], () => true, { ...options, acknowledge: true })
+  };
+}
+
+test('После удаления дубля из части коллекции можно подтвердить отсутствие его отдельной записи', async () => {
+  const { uid, db, item, profile, chunk, title } = fixture('duplicate');
+  const current = 'prof_col_' + uid + '_0';
+  const published = { ...profile, colStorageV2: true, colChunkCount: 1, colCount: 1, colRev: 123, colChunkRev: 123 };
+  const original = { ...title, title: 'Форма голоса', rating: '9' };
+  await setDoc(item(current), { ...chunk, payloadJson: JSON.stringify([original]) });
+  await setDoc(item('prof_' + uid), published);
+  const duplicate = uid + '_9';
+  assert.equal((await getDocFromServer(item(duplicate))).exists(), false);
+  await assertFails(deleteDoc(item(duplicate)));
+
+  const { pending, flush } = deletionQueue({ db, uid }, [duplicate]);
+  await assert.rejects(flush({ legacyTitles: true }), { code: 'collection-conflict' });
+  assert.ok(pending.has(duplicate));
+  await flush({ published });
+  assert.equal(pending.size, 0);
+  assert.deepEqual(JSON.parse((await getDocFromServer(item(current))).data().payloadJson), [original]);
+});
+
+test('Поштучное хранение. Несуществующий ID не блокирует удаление реального дубля', async () => {
+  const { uid, db, item, profile, title } = fixture('legacy_delete');
+  const original = { ...title, title: 'Форма голоса' };
+  const duplicate = { ...title, title: 'A Silent Voice', id: 9, fav: true };
+  const legacyId = '9';
+  const missing = uid + '_9';
+  await setDoc(item('prof_' + uid), profile);
+  await setDoc(item(uid + '_8'), original);
+  await env.withSecurityRulesDisabled(ctx => setDoc(item(legacyId, ctx.firestore()), duplicate));
+
+  // Прежний пакет целиком отклонялся, даже если настоящий дубль принадлежал владельцу.
+  const batch = writeBatch(db);
+  batch.delete(item(missing));
+  batch.delete(item(legacyId));
+  await assertFails(batch.commit());
+  assert.deepEqual((await getDocFromServer(item(legacyId))).data(), duplicate);
+
+  const ids = [missing, legacyId];
+  const { pending, flush } = deletionQueue({ db, uid }, ids, [original]);
+  await flush({ legacyTitles: true });
+  assert.equal(pending.size, 0);
+  // Повтор после потери подтверждения. Прямое чтение исчезнувшего старого ID запрещено.
+  await assertFails(getDocFromServer(item(legacyId)));
+  ids.forEach(id => pending.add(id));
+  await flush({ legacyTitles: true });
+  assert.equal(pending.size, 0);
+  assert.deepEqual((await getDocFromServer(item(uid + '_8'))).data(), original);
+});
+
+test('Запрет на чтение чужой записи нельзя принять за подтверждение удаления', async () => {
+  const { uid, db, item, title } = fixture('foreign_delete');
+  const id = uid + '_8';
+  const foreign = { ...title, userId: uid + '_two' };
+  await env.withSecurityRulesDisabled(ctx => setDoc(item(id, ctx.firestore()), foreign));
+  const { pending, flush } = deletionQueue({ db, uid }, [id]);
+  await assert.rejects(flush({ legacyTitles: true }), { code: 'permission-denied' });
+  assert.ok(pending.has(id));
+  await env.withSecurityRulesDisabled(async ctx => {
+    assert.deepEqual((await getDocFromServer(item(id, ctx.firestore()))).data(), foreign);
+  });
 });

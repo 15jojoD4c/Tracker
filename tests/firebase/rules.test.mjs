@@ -172,7 +172,7 @@ test('Список и файлы Storage видны владельцу, непо
 function deletionQueue({ db, uid }, ids, items = []) {
   const pending = new Set(ids);
   const app = createContext({
-    items, db, doc, collection, where, query, getDocFromServer, getDocsFromServer, runTransaction,
+    items, db, doc, collection, where, query, getDocFromServer, getDocsFromServer, runTransaction, fix: row => row,
     firebaseConfig: { projectId }, CLOUD_REST_TIMEOUT_MS: 12000,
     async _firestoreRestFetch(url, method, body, timeout, token, headers) {
       const path = '/v1/projects/' + projectId + '/databases/(default)/documents:batchGet';
@@ -279,4 +279,49 @@ test('При отключённом канале SDK ответ Firestore под
     assert.ok(denied.pending.has(foreign));
   } finally { await enableNetwork(db); }
   assert.deepEqual((await getDocFromServer(item(existing))).data(), title);
+});
+
+test('Правила с проверкой resource.data.userId. Повтор удаления из частей при отказе на чтение отсутствующего ID', async t => {
+  // Отдельный проект эмулятора. Правила из репозитория разрешают get отсутствующего ID владельца.
+  const strict = await initializeTestEnvironment({
+    projectId: projectId + '-owner',
+    firestore: { ...emulator('firestore'), rules: `
+      rules_version = '2';
+      service cloud.firestore {
+        match /databases/{database}/documents {
+          match /items/{docId} {
+            allow read, delete: if request.auth != null && resource.data.userId == request.auth.uid;
+            allow create: if request.auth != null && request.resource.data.userId == request.auth.uid;
+            allow update: if request.auth != null && resource.data.userId == request.auth.uid
+              && request.resource.data.userId == request.auth.uid;
+          }
+        }
+      }` }
+  });
+  t.after(() => strict.cleanup());
+  const uid = 'reader_' + runId;
+  const db = strict.authenticatedContext(uid).firestore();
+  const item = id => doc(db, 'items', id);
+  const published = { kind: 'profile', isProfile: true, userId: uid, colStorageV2: true,
+    colChunkCount: 1, colCount: 1, colRev: 123, colChunkRev: 123 };
+  const original = { id: 8, title: 'Форма голоса', rating: '9', watchedEps: 1, completedAt: 90 };
+  const current = 'prof_col_' + uid + '_0';
+  await setDoc(item('prof_' + uid), published);
+  await setDoc(item(current), { userId: uid, isColChunk: true, chunkIdx: 0, chunkTotal: 1,
+    chunkRev: 123, payloadJson: JSON.stringify([original]) });
+  const missing = uid + '_9', existing = uid + '_10';
+  await setDoc(item(existing), { userId: uid, kind: 'title', id: 10, title: 'A Silent Voice', fav: true });
+  await assert.rejects(getDocFromServer(item(missing)), { code: 'permission-denied' });
+  await assertFails(getDocsFromServer(own(strict.authenticatedContext('other').firestore(), uid)));
+  const { pending, flush } = deletionQueue({ db, uid }, [missing, existing], [original]);
+  await flush({ published });
+  assert.equal(pending.size, 0);
+  assert.deepEqual((await getDocsFromServer(own(db, uid))).docs.map(s => s.id).sort(), [current, 'prof_' + uid].sort());
+
+  // Потеряли локальное подтверждение, оба отдельных документа теперь недоступны.
+  pending.add(existing);
+  await flush({ published });
+  assert.equal(pending.size, 0);
+  assert.deepEqual((await getDocFromServer(item('prof_' + uid))).data(), published);
+  assert.deepEqual(JSON.parse((await getDocFromServer(item(current))).data().payloadJson), [original]);
 });

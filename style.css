@@ -1491,7 +1491,7 @@ html[data-theme=white] .sync.warn.clickable{background:#fef3c7;border-color:#fcd
 .cloud-banner-title{font-weight:700;font-size:13.5px;color:#fff;display:flex;align-items:center;gap:6px}
 .cloud-banner-desc{color:#d1d5db;font-size:12.5px}
 .cloud-banner-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.cloud-banner-actions .btn{padding:6px 12px;font-size:12.5px;min-height:44px}
+.cloud-banner-actions .btn{padding:5px 10px;font-size:12.5px;min-height:40px}
 #dlgModal .mc:has(.note-choices, .collection-note-text) > * { min-width: 0; flex-shrink: 0 }
 #dlgModal .mc:has(.note-choices, .collection-note-text) .btn { min-height: 44px }
 .collection-note-text { width: 100%; font-size: 16px; resize: vertical; min-height: 110px; max-height: 48vh }
@@ -3652,7 +3652,7 @@ header .sync .sync-ic { font-family:system-ui,sans-serif }
   header .hdr-inner { min-height:72px }
   header .brand { width:34px;height:34px }
   header .logo { font-size:26px }
-  header #openModalBtn { min-height:42px }
+  header #openModalBtn { min-height:38px;padding:7px 13px }
   .app-container { display:grid;grid-template-columns:clamp(210px,17vw,232px) minmax(0,1fr);gap:clamp(14px,1vw,24px) }
   .workspace { padding-top:24px }
   .nav-bar-wrap {

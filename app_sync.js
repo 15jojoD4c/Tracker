@@ -361,15 +361,44 @@ function canRetryDeleteRead(error, current) {
 }
 
 async function readOwnerDocsForDeletion(uid, current) {
+  if (!current() || isCloudWriteBlocked()) throw collectionConflict();
   const owned = query(collection(db, 'items'), where('userId', '==', uid));
+  let result;
   try {
-    return await withCloudTimeout(getDocsFromServer(owned), 8000);
+    result = await withCloudTimeout(getDocsFromServer(owned), 8000);
   } catch (error) {
     if (!canRetryDeleteRead(error, current)) throw error;
-    const result = await readDocsViaRestQuery(uid, CLOUD_REST_TIMEOUT_MS, '', { forDeletion: true });
+    result = await readDocsViaRestQuery(uid, CLOUD_REST_TIMEOUT_MS, '', { forDeletion: true });
     if (!result) throw error;
-    return result;
   }
+  if (!current() || isCloudWriteBlocked() || unconfirmedSnapshot(result)) throw collectionConflict();
+  const byId = new Map();
+  for (const snap of result.docs) {
+    const data = snap.data();
+    if (unconfirmedSnapshot(snap) || data?.userId !== uid || byId.has(snap.id)) throw collectionConflict();
+    byId.set(snap.id, data);
+  }
+  return byId;
+}
+
+// Правила с resource.data.userId запрещают даже get несуществующего документа.
+// Для уже опубликованного списка сверяем профиль и все его активные части
+// из одной серверной выборки владельца. Отказ сам по себе ничего не подтверждает.
+function verifiedCleanupRows(uid, owned, published) {
+  const profile = owned.get('prof_' + uid);
+  if (!profile?.colStorageV2 || !KirokuEngine.sameCollectionVersion(profile, published)) throw collectionConflict();
+  const version = KirokuEngine.collectionVersion(profile);
+  const { colChunkCount: count, colChunkPrefix } = version;
+  if (!Number.isInteger(count) || count < 0 || count > 500 || version.colCount == null ||
+      (!count && !version.colClearedRev)) throw collectionConflict();
+  const ids = KirokuEngine.resolveActiveChunkDocIds({ uid, chunkCount: count, colChunkPrefix });
+  const chunks = ids.map((id, idx) => {
+    const data = owned.get(id);
+    if (!data?.isColChunk || data.chunkIdx !== idx || data.chunkTotal !== count) throw collectionConflict();
+    return data;
+  });
+  if (!KirokuEngine.validateLoadedChunks(chunks, count).valid) throw collectionConflict();
+  return unpackVerifiedCollection(chunks, version);
 }
 
 // При недоступности канала SDK проверяем документ отдельным запросом с
@@ -405,13 +434,9 @@ async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
   // Для старых ID без префикса прямой запрос отсутствующего документа
   // запрещён. Один раз сверяем очередь с документами текущего владельца.
   const legacy = ids.filter(id => !KirokuEngine.isLegacyOwnerDocId(uid, id));
-  const absent = new Set(legacy);
-  if (legacy.length) {
-    if (!current() || isCloudWriteBlocked()) throw collectionConflict();
-    const owned = await readOwnerDocsForDeletion(uid, current);
-    if (!current() || unconfirmedSnapshot(owned) || owned.docs.some(unconfirmedSnapshot)) throw collectionConflict();
-    for (const snap of owned.docs) absent.delete(snap.id);
-  }
+  let owned = legacy.length ? await readOwnerDocsForDeletion(uid, current) : null;
+  let verifiedRows;
+  const absent = new Set(legacy.filter(id => !owned.has(id)));
   while (remaining.size) {
     if (!current() || isCloudWriteBlocked()) throw collectionConflict();
     const group = [...remaining].slice(0, 6);
@@ -422,10 +447,26 @@ async function removeVerifiedDocuments(uid, ids, current, opts = {}) {
 
     // Правила запрещают delete отсутствующего документа. Проверяем такие
     // ID на сервере до транзакции. Отказ в чтении не означает отсутствие.
+    const denied = new Map();
     await Promise.all(group.map(async id => {
       if (id.startsWith('prof_') || !KirokuEngine.isLegacyOwnerDocId(uid, id)) return;
-      if (await isQueuedTitleAbsent(id, current)) absent.add(id);
+      try {
+        if (await isQueuedTitleAbsent(id, current)) absent.add(id);
+      } catch (error) {
+        if (error?.code !== 'permission-denied' || !chunked || !opts.acknowledge || !opts.published?.colChunkRev) throw error;
+        denied.set(id, error);
+      }
     }));
+    if (denied.size) {
+      owned ??= await readOwnerDocsForDeletion(uid, current);
+      verifiedRows ??= verifiedCleanupRows(uid, owned, opts.published);
+      const safe = KirokuEngine.filterPendingDeletesAgainstActiveItems([...denied.keys()], verifiedRows, uid);
+      if (safe.length !== denied.size) throw collectionConflict();
+      for (const [id, error] of denied) {
+        if (owned.has(id)) throw error;
+        absent.add(id);
+      }
+    }
     if (!current() || isCloudWriteBlocked()) throw collectionConflict();
     const candidates = group.filter(id => !absent.has(id));
     // В старом формате проверяем даже пустую группу. Другое устройство

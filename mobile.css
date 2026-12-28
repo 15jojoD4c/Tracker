@@ -100,7 +100,6 @@ header,
   .logo{font-size:17px;letter-spacing:-.02em}
   .sync-lbl{display:none}
   .sync.clickable{padding:0!important;width:34px;height:34px;min-width:34px;min-height:34px;justify-content:center;font-size:15px}
-  #openModalBtn{min-height:34px;height:34px;padding:0 11px;font-size:13px;gap:3px;white-space:nowrap}
   .av{width:34px;height:34px}
 
   /* Компактная симметричная шапка каталога (4 аккуратных ряда без наложений) */
@@ -348,9 +347,9 @@ header {
 }
 
 #openModalBtn {
-  min-height: 30px !important;
-  height: 30px !important;
-  padding: 0 9px !important;
+  min-height: 34px !important;
+  height: 34px !important;
+  padding: 0 7px !important;
   font-size: 12px !important;
   gap: 3px;
   white-space: nowrap;
@@ -394,7 +393,6 @@ body:not([data-pview=profile]) #sectionName { display:none }
 .cloud-banner-actions .btn {
   flex: 1 1 auto;
   justify-content: center;
-  min-height: 44px;
 }
 
 /* Верхние вкладки на планшете/широком телефоне и нижняя панель навигации */
@@ -1921,19 +1919,21 @@ html[data-grid-size="sm"] .grid:not(.list) .card-ep-finish-btn {
   margin: 8px 0 4px;
 }
 
-@media (max-width: 420px) {
+@media (max-width: 460px) {
   .add-btn-lbl {
     display: none;
   }
 
   #openModalBtn {
-    width: 30px !important;
+    width: 34px !important;
     padding: 0 !important;
     justify-content: center;
     font-size: 17px !important;
     line-height: 1;
   }
+}
 
+@media (max-width: 420px) {
   .char-pop-layout {
     grid-template-columns: 1fr !important;
     text-align: center;
@@ -2170,8 +2170,6 @@ html[data-grid-size="sm"] .fr-count-badge {
 /* Компактная шапка и нижняя навигация */
 header .hdr-inner { min-height:58px }
 header .hdr-inner > .row { gap:3px }
-header #openModalBtn { height:38px!important;min-height:38px!important }
-header #openModalBtn { width:36px!important }
 html[data-theme] #botnav { background:var(--card)!important;border-color:var(--bd) }
 #botnav button { min-height:52px;gap:4px }
 html[data-theme] #botnav button.on { color:var(--link)!important;background:var(--tint)!important }

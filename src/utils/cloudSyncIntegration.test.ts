@@ -3218,6 +3218,7 @@ test('Отказ при проверке отсутствующей записи
       if (ref.id === id) throw makeFirestoreErr('permission-denied');
       return read(ref);
     };
+    a.faults.failQueryCode = 'permission-denied';
     await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
     assert.equal(a.api.getState().cloudAccessError, 'permission-denied');
     assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
@@ -3266,7 +3267,10 @@ test('Удаление по очереди не снимает новую ком
   } finally { dispose(); }
 });
 
-test('818 карточек и одно удаление. Повтор после сбоя чтения не перезаписывает коллекцию', async () => {
+test('818 карточек и одно удаление. Повтор после сбоя чтения не перезаписывает коллекцию', () => checkPendingRetry('unavailable'));
+test('818 карточек и одно удаление. После перезагрузки get по-прежнему запрещён правилами', () => checkPendingRetry('permission-denied'));
+
+async function checkPendingRetry(code: 'permission-denied' | 'unavailable') {
   const film = { status: 'Просмотрено/Прочитано', eps: 1, watchedEps: 1, completedAt: 90 };
   const rows = Array.from({ length: 818 }, (_, n) => syncTitle(n + 1, { description: 'я'.repeat(560) }));
   rows[0] = syncTitle(1, { ...film, title: 'Форма голоса', category: 'Аниме', mal: 28851, rating: '9' });
@@ -3275,36 +3279,49 @@ test('818 карточек и одно удаление. Повтор после
   const id = uid + '_819';
   let fresh;
   try {
-    a.faults.failReadDocIds.add(id);
+    const blockRead = (h: typeof a) => {
+      const read = h.sandbox.getDocFromServer;
+      h.sandbox.getDocFromServer = (ref: any) => {
+        if (ref.id === id) throw makeFirestoreErr(code);
+        return read(ref);
+      };
+    };
+    blockRead(a);
     a.faults.restStatusOverride = 503;
+    a.faults.failQueryCode = 'permission-denied';
     await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items.find((row: any) => row.id === 819)]);
     const saved = activeCollection(a, uid);
     assert.equal(saved.length, 818);
-    assert.equal(a.api.getState().cloudAccessError, 'unavailable');
+    assert.equal(a.api.getState().cloudAccessError, code);
     assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
     const version = a.getServerDoc('prof_' + uid)?.colRev;
     assert.ok(a.getServerDoc('prof_' + uid)?.colChunkCount > 1);
 
-    // После перезагрузки чтение профиля и частей работает. При обращении
-    // к отдельному документу SDK по-прежнему сообщает о потере связи.
+    // После перезагрузки доступна выборка владельца, но прямое чтение по-прежнему не работает.
     fresh = createCloudTestHarness({ server: a.server, uid, storage: a.storage, online: false });
     await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
     assert.deepEqual([...fresh.api.getPendingDeletes(uid)], [id]);
-    fresh.faults.failReadDocIds.add(id);
+    blockRead(fresh);
     fresh.setOnline(true);
     assert.equal(await fresh.api.forceCloudSyncNow(true), true);
     assert.deepEqual([...fresh.api.getPendingDeletes(uid)], []);
     assert.equal(fresh.api.getUnsyncedPendingCounts().total, 0);
     assert.equal(fresh.api.getState().cloudAccessError, '');
     assert.equal(fresh.getServerDoc('prof_' + uid)?.colRev, version);
-    assert.ok(fresh.state.restLog.some(req => req.url.endsWith('/documents:batchGet') && req.status === 200));
+    if (code === 'permission-denied') {
+      assert.ok(fresh.state.readLog.some(req => req.op === 'getDocsFromServer'));
+    } else {
+      assert.ok(fresh.state.restLog.some(req => req.url.endsWith('/documents:batchGet') && req.status === 200));
+    }
     assert.deepEqual(fresh.state.writeLog, []);
     assert.deepEqual(deepClone(activeCollection(fresh, uid)), deepClone(saved));
     assert.equal(fresh.sandbox.items.length, 818);
     assert.ok(!fresh.sandbox.items.some((row: any) => row.id === 819));
-    assert.equal(fresh.sandbox.items.find((row: any) => row.id === 1).rating, '9');
+    const kept = fresh.sandbox.items.find((row: any) => row.id === 1);
+    assert.deepEqual([kept.title, kept.rating, kept.status, kept.watchedEps, kept.completedAt, !!kept.fav],
+      ['Форма голоса', '9', film.status, 1, 90, false]);
   } finally { fresh?.dispose(); dispose(); }
-});
+}
 
 test('Повтор очистки без доступа к записи коллекции завершает только подтверждённое удаление', async () => {
   const { a, uid, dispose } = await startPair([syncTitle(1), syncTitle(2)]);
@@ -3335,6 +3352,7 @@ test('Резервная проверка не снимает удаление �
     const readTime = new Date().toISOString();
     const wrongPath = 'projects/' + a.sandbox.firebaseConfig.projectId + '/databases/(default)/documents/items/' + uid + '_1';
     for (const [status, body] of [[404, {}], [200, []], [200, [{ readTime }]], [200, [{ readTime, missing: wrongPath }]], [403, {}]]) {
+      if (status === 403) a.faults.failQueryCode = 'permission-denied';
       a.sandbox.fetch = async (url: string, opts: any) => url.endsWith('/documents:batchGet')
         ? { ok: status === 200, status, json: async () => body } : fetch(url, opts);
       assert.equal(await a.api.flushPendingCloudChanges(), false);
@@ -3343,6 +3361,7 @@ test('Резервная проверка не снимает удаление �
     assert.equal(a.api.getState().cloudAccessError, 'permission-denied');
     assert.deepEqual(a.state.writeLog, []);
     a.sandbox.fetch = fetch;
+    a.faults.failQueryCode = '';
     assert.equal(await a.api.forceCloudSyncNow(true), true);
     assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
   } finally { dispose(); }
@@ -3418,6 +3437,58 @@ test('Повтор очистки через «Отправить сейчас»
     assert.equal(await retry, true);
     assert.equal(banner.style.display, 'none');
     assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(a.state.writeLog, []);
+  } finally { dispose(); }
+});
+
+test('Сверка удаления не принимает устаревшие, неполные данные или карточку, которая ещё есть в облаке', async () => {
+  const { a, uid, dispose } = await startPair();
+  const id = uid + '_2', profile = 'prof_' + uid, part = 'prof_col_' + uid + '_0';
+  const published = a.getServerDoc(profile)!;
+  const chunk = a.getServerDoc(part)!;
+  const flush = () => a.sandbox.removeVerifiedDocuments(uid, [id], () => true, { published, acknowledge: true });
+  const retained = async (code = 'collection-conflict') => {
+    await assert.rejects(flush(), { code });
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], [id]);
+  };
+  try {
+    a.api.addPendingDeletes([id], uid, true);
+    a.sandbox.getDocFromServer = () => { throw makeFirestoreErr('permission-denied'); };
+    a.faults.forceFromCacheReads = true;
+    await retained();
+    a.faults.forceFromCacheReads = false;
+    a.setServerDoc(profile, { ...published, colRev: published.colRev + 1 }, false);
+    await retained();
+    a.setServerDoc(profile, published, false);
+    for (const invalid of [null, { ...chunk, chunkRev: published.colChunkRev + 1 },
+      { ...chunk, payloadJson: '[]' }, { ...chunk, payloadJson: JSON.stringify([syncTitle(2)]) }]) {
+      a.setServerDoc(part, invalid, false);
+      await retained();
+    }
+    a.setServerDoc(part, chunk, false);
+    a.setServerDoc(id, { ...syncTitle(2), userId: uid }, false);
+    await retained('permission-denied');
+    assert.ok(a.getServerDoc(id));
+    a.setServerDoc(id, null, false);
+    await flush();
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.deepEqual(a.state.writeLog, []);
+  } finally { dispose(); }
+});
+
+test('Сверка удаления после отказа batchGet использует один запрос владельца для нескольких групп', async () => {
+  const { a, uid, dispose } = await startPair();
+  try {
+    const ids = Array.from({ length: 8 }, (_, i) => uid + '_' + (i + 2));
+    a.api.addPendingDeletes(ids, uid, true);
+    for (const id of ids) a.faults.failReadDocIds.add(id);
+    const fetch = a.sandbox.fetch;
+    a.sandbox.fetch = async (url: string, opts: any) => url.endsWith('/documents:batchGet')
+      ? { ok: false, status: 403, json: async () => ({}) } : fetch(url, opts);
+    a.faults.failQueryCode = 'unavailable';
+    assert.equal(await a.api.flushPendingCloudChanges(), true);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)], []);
+    assert.equal(a.state.restLog.filter(req => req.url.endsWith('/documents:runQuery')).length, 1);
     assert.deepEqual(a.state.writeLog, []);
   } finally { dispose(); }
 });

@@ -196,6 +196,8 @@ async function checkProgress(browser, touch) {
   await page.waitForTimeout(300);
   assert.deepEqual(await saves(),[6,end]);
   assert.equal(await value(),end);
+  await page.waitForFunction(()=>!hasPendingLocalItemsSave());
+  assert.deepEqual(await page.evaluate(()=>localProgressKeys()),[]);
   assert.equal(await page.locator('#titlePageView').isVisible(),false);
   await reload(page);
   assert.equal(await value(),end);
@@ -252,6 +254,40 @@ async function checkProgress(browser, touch) {
     await page.mouse.up();
     assert.ok(await value() <= 27);
   }
+
+  // Вторая вкладка держит блокировку дольше, чем живёт страница.
+  // Резервная запись IndexedDB при выходе также не успевает завершиться.
+  const other = await openTracker(context);
+  await other.page.evaluate(()=>new Promise(ready=>{
+    navigator.locks.request('saveCollection_local_user',()=>new Promise(release=>{
+      window.unlock = release;
+      ready(true);
+    }));
+  }));
+  await page.evaluate(()=>{
+    const set = idbVault.set;
+    idbVault.set = (key,...args)=>key.startsWith('localExit_') ? Promise.resolve(false) : set(key,...args);
+  });
+  // Короткое нажатие ещё в очереди, когда начинается следующее удержание.
+  await buttons.first().evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+  const before = await value();
+  if (touch) await buttons.first().tap();
+  else await buttons.first().click();
+  const start = await value();
+  assert.equal(start,before-1);
+  await down(buttons.first());
+  await page.waitForFunction(start=>parseInt(document.querySelector('#titlePageView .ep-val-btn').textContent)<=start-3,start);
+  await page.reload({waitUntil:'domcontentloaded'});
+  await other.page.evaluate(()=>window.unlock());
+  await ready(page);
+  await up();
+  const restored = await value();
+  assert.ok(restored <= start-3);
+  assert.deepEqual(await page.evaluate(()=>localProgressKeys()),[]);
+  await reload(page);
+  assert.deepEqual(await page.evaluate(()=>[items[0].addedAt,items[0].completedAt,items[0].watchedEps]),
+    [1600000000000,1650000000000,restored]);
+  assert.deepEqual(other.errors,[]);
   assert.deepEqual(errors,[]);
   console.log(touch ? 'Сенсорный экран и главы' : 'Мышь и серии', '— повтор, отмена, ручной ввод и сохранение');
   await context.close();

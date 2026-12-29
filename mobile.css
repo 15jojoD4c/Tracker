@@ -347,16 +347,16 @@ header {
 }
 
 #openModalBtn {
-  min-height: 34px !important;
-  height: 34px !important;
-  padding: 0 7px !important;
-  font-size: 12px !important;
-  gap: 3px;
-  white-space: nowrap;
+  position: relative;
+  min-height: 30px;
+  padding: 0 6px;
+  font-size: 12px;
   flex-shrink: 0;
 }
 
-#gridSizes { height:38px;padding:0 4px;font-size:13px }
+/* Оставляем область касания больше видимой кнопки, в пределах зазоров шапки. */
+#openModalBtn::after { content:"";position:absolute;inset:-7px -3px }
+#gridSizes { height:30px;padding:0 2px }
 #sectionName { font-size:12px;padding-left:9px }
 body:not([data-pview=profile]) #sectionName { display:none }
 
@@ -1925,10 +1925,9 @@ html[data-grid-size="sm"] .grid:not(.list) .card-ep-finish-btn {
   }
 
   #openModalBtn {
-    width: 34px !important;
-    padding: 0 !important;
-    justify-content: center;
-    font-size: 17px !important;
+    width: 30px;
+    padding: 0;
+    font-size: 17px;
     line-height: 1;
   }
 }
@@ -2178,6 +2177,11 @@ html[data-theme] #botnav button.on { color:var(--link)!important;background:var(
   header .hdr-inner { padding-inline:6px!important;gap:2px!important }
   header .logo { font-size:15px!important }
   header .brand { width:23px;height:23px }
+}
+@media(max-width:359px) {
+  /* Освобождаем место под полное название размера даже рядом со счётчиком. */
+  header:has(#gridSizes:not([hidden])) .brand { display:none }
+  #gridSizes { font-size:13px!important;padding-inline:0 }
 }
 
 .collection-heading h2 { font-size:21px }

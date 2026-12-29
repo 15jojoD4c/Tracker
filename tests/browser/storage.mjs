@@ -58,6 +58,7 @@ try {
       return write.call(this, k, v);
     };
     getPendingDeletes('test-uid');
+    rememberCollectionBasis('test-uid', [{id:1,rating:'5'},{id:2,rating:'6'},{id:3,rating:'7'}], {});
   }, key);
   for (const [tab, id] of [[a,1],[b,2]]) {
     await tab.page.evaluate(id => addPendingDeletes(['test-uid_' + id], 'test-uid'), id);
@@ -84,11 +85,14 @@ try {
     try {
       user = {uid:'test-uid'};
       await hydratePendingDeletesFromIdb('test-uid');
-      return {all:getPendingDeletes('test-uid'), titles:pendingTitleDeletes('test-uid')};
+      const changed = id => Boolean(changedSincePendingDelete('test-uid',{id,rating:'9'}));
+      return {all:getPendingDeletes('test-uid'), titles:pendingTitleDeletes('test-uid'),
+        changed:[1,2,3].filter(changed)};
     } finally { user = previous; }
   });
   assert.deepEqual(restored.all.sort(), ['test-uid_2','test-uid_3']);
   assert.deepEqual(restored.titles, ['test-uid_2']);
+  assert.deepEqual(restored.changed, [2]);
   assert.deepEqual([...a.errors,...b.errors,...fresh.errors], []);
   console.log('Две вкладки сохраняют очередь удалений и учитывают подтверждения');
 

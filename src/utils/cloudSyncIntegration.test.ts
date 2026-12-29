@@ -3628,3 +3628,105 @@ test('Удаление без сети сохраняет отдельной к�
     assert.equal(a.api.getUnsyncedPendingCounts().total,0);
   } finally {dispose();}
 });
+
+for (const mode of ['оценка', 'заметка без смены даты', 'только соседняя карточка']) {
+  test('Перезагрузка после удаления без сети, правка в облаке — ' + mode, async () => {
+    const {a,b,uid,save,dispose} = await startPair([syncTitle(1),syncTitle(2,{rating:'6',fav:true})]);
+    const key = 'pendingCloudDeletes_' + uid;
+    try {
+      a.setOnline(false);
+      if (mode === 'заметка без смены даты') {
+        const set = a.sandbox.localStorage.setItem;
+        a.sandbox.localStorage.setItem = (k:string,v:string) => {
+          if (k.startsWith(key)) throw new Error('QuotaExceededError');
+          set(k,v);
+        };
+      }
+      await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+      Object.assign(b.sandbox.items[0],{watchedEps:8,dirty:true,updatedAt:250});
+      if (mode === 'оценка') Object.assign(b.sandbox.items[1],{rating:'9',dirty:true,updatedAt:200});
+      if (mode === 'заметка без смены даты') Object.assign(b.sandbox.items[1],{myNote:'Новая заметка',dirty:true});
+      await save(b);
+      const fresh = createCloudTestHarness({server:a.server,uid,storage:a.storage,online:false});
+      try {
+        await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+        assert.deepEqual([...fresh.api.getPendingDeletes(uid)],[uid+'_2']);
+        fresh.setOnline(true);
+        for (let n=0;n<2;n++) assert.equal(await fresh.api.forceCloudSyncNow(true),true);
+        assert.deepEqual(activeCollection(fresh,uid).map(it=>[it.id,it.watchedEps]),[[1,8]]);
+        const copies = fresh.sandbox.readSyncReviews(uid);
+        assert.equal(copies.length,mode === 'только соседняя карточка' ? 0 : 1);
+        if (copies.length) {
+          const {reason,item} = copies[0];
+          assert.deepEqual([reason,item.id,item.fav,item.watchedEps],['deleted',2,true,2]);
+          assert.equal(item.rating,mode === 'оценка' ? '9' : '6');
+          assert.equal(item.myNote,mode === 'оценка' ? 'Старая заметка' : 'Новая заметка');
+        }
+        assert.equal(fresh.api.getUnsyncedPendingCounts().total,0);
+        assert.equal(b.sandbox.readSyncReviews(uid).length,0);
+        assert.equal(JSON.stringify(a.storage.idbMap.get(key+'_meta')).includes(uid+'_2'),false);
+      } finally {fresh.dispose();}
+    } finally {dispose();}
+  });
+}
+
+test('Восстановление завершается в браузере до ответа облака и переживает перезагрузку', async () => {
+  const {a,uid,dispose} = await startPair();
+  try {
+    const tab = a.sandbox;
+    tab.saveSyncReviews(uid,[{reason:'deleted',item:syncTitle(2,{rating:'9'})}]);
+    tab.dlgOpen = async () => 'restore';
+    let duringWrite = -1;
+    tab.runSerializedChunkWrite = async () => {
+      duringWrite = tab.readSyncReviews(uid).length;
+      return false;
+    };
+    await tab.reviewSyncVersions();
+    assert.equal(duringWrite,0);
+    assert.equal(a.api.getUnsyncedPendingCounts().total,1);
+    const fresh = createCloudTestHarness({server:a.server,uid,storage:a.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      assert.equal(await fresh.api.forceCloudSyncNow(true),true);
+      assert.deepEqual(activeCollection(fresh,uid).map(it=>[it.id,it.rating]),[[1,undefined],[2,'9']]);
+      assert.equal(fresh.sandbox.readSyncReviews(uid).length,0);
+      assert.equal(fresh.api.getUnsyncedPendingCounts().total,0);
+    } finally {fresh.dispose();}
+  } finally {dispose();}
+});
+
+test('При отказе локального хранилища и облака сохраняется копия для сравнения', async () => {
+  const {a,uid,dispose} = await startPair();
+  try {
+    a.setOnline(false);
+    const tab = a.sandbox;
+    tab.saveSyncReviews(uid,[{reason:'deleted',item:syncTitle(2,{rating:'9'})}]);
+    tab.dlgOpen = async () => 'restore';
+    tab.flushLocalItemsNow = async () => false;
+    await tab.reviewSyncVersions();
+    assert.equal(tab.readSyncReviews(uid)[0].item.rating,'9');
+    assert.deepEqual(activeCollection(a,uid).map(it=>it.id),[1]);
+  } finally {dispose();}
+});
+
+test('Старая спорная версия не создаёт дубль и переносит оценку только при совпадении каталожного ID', async () => {
+  const film = {...syncTitle(1),category:'Фильм',tmdb:'movie/378064',rating:'6',fav:true};
+  const {a,uid,dispose} = await startPair([film]);
+  try {
+    const tab = a.sandbox;
+    for (const tmdb of ['movie/42',film.tmdb]) {
+      const row = {reason:'deleted',item:{...film,tmdb,rating:'9',fav:false}};
+      tab.saveSyncReviews(uid,[row]);
+      tab.dlgOpen = async () => 'restore';
+      await tab.reviewSyncVersions();
+      assert.equal(tab.items.length,1);
+      assert.equal(tab.readSyncReviews(uid).length,1);
+      tab.dlgOpen = async () => 'rating';
+      await tab.reviewSyncVersions();
+      const matches = tmdb === film.tmdb;
+      assert.deepEqual(activeCollection(a,uid).map(it=>[it.id,it.rating,it.fav]),[[1,matches ? '9' : '6',true]]);
+      assert.equal(tab.readSyncReviews(uid).length,matches ? 0 : 1);
+      if (!matches) tab.saveSyncReviews(uid,[],row);
+    }
+  } finally {dispose();}
+});

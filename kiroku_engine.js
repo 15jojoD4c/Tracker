@@ -1939,6 +1939,7 @@
     if (!item || typeof item !== 'object') return;
     const done = 'Просмотрено/Прочитано';
     const repeat = 'Пересматриваю';
+    const oldProgress = Number(item.watchedEps) || 0;
     if (newStatus === done && previousStatus !== done) {
       if (!dateUnknown && !item.completedAt) item.completedAt = nowMs;
       else if (!dateUnknown && previousStatus === repeat) {
@@ -1957,6 +1958,7 @@
     }
     item.status = newStatus;
     applyStatusProgressTransition(item, newStatus);
+    if (oldProgress !== item.watchedEps || progressEdited) item.progressUpdatedAt = nowMs;
   }
 
   function applyStatusProgressTransition(item, newStatus) {
@@ -1980,6 +1982,7 @@
     const prev = clampWatchedEps(item.watchedEps, total);
     const next = clampWatchedEps(nextValue, total);
     item.watchedEps = next;
+    if (next !== prev) item.progressUpdatedAt = Date.now();
     return {
       changed: next !== prev,
       locked: false,
@@ -2079,6 +2082,7 @@
     const prevCompletedAt = item.completedAt || null;
     const prevWatchedEps = Math.max(0, Math.floor(Number(item.watchedEps) || 0));
     const snapshot = { prevStatus, prevCompletedAt, prevWatchedEps, prevRewatchCount, prevLastCompletedAt: item.lastCompletedAt };
+    snapshot.prevProgressUpdatedAt = item.progressUpdatedAt;
     if (prevStatus === 'Просмотрено/Прочитано') return { changed: false, snapshot };
     applyCollectionStatus(item, 'Просмотрено/Прочитано', { nowMs: Number(nowMs) || Date.now() });
     return { changed: true, snapshot };
@@ -2101,6 +2105,8 @@
     }
     if (typeof snapshot.prevWatchedEps === 'number') {
       item.watchedEps = Math.max(0, Math.floor(snapshot.prevWatchedEps));
+      if (snapshot.prevProgressUpdatedAt) item.progressUpdatedAt = snapshot.prevProgressUpdatedAt;
+      else delete item.progressUpdatedAt;
     }
     return true;
   }
@@ -5658,9 +5664,60 @@
     return patch;
   }
 
+  // Сопоставление привязок требует общего номера базы. Совпадения названия
+  // недостаточно, даже когда изначально обе правки относились к одному ID.
+  function differentBindings(base, local, remote) {
+    const rebound = it => it.isManual === false && (
+      isManualTitleItem(base) || it.bindingUpdatedAt && it.bindingUpdatedAt !== base?.bindingUpdatedAt
+    );
+    if (!rebound(local) || !rebound(remote)) return false;
+    return !haveSharedExternalCatalogId(local, remote) || catalogIdentityConflict(local, remote);
+  }
+
+  function reviewCopy(reason, item) {
+    const copy = snapshotItemFields(item);
+    if (item._noteVariants?.length) copy._noteVariants = [...item._noteVariants];
+    return { reason, item: copy };
+  }
+
+  // Не переносим текст или старые номера из редактора ручной записи на
+  // уже выбранное произведение. Личные поля сверяются обычным способом.
+  const manualCardFields = new Set(['title', 'titleEn', 'titleOrig', 'romaji', 'alt', 'year', 'description',
+    'author', 'studio', 'source', 'poster', 'category', 'subKind', 'eps', 'vols', 'volsCleared', 'dur',
+    'ongoing', 'extRating', 'extSrc', 'aniId', 'anilistId', 'mal', 'malId', 'mal_id', 'idMal', 'unconfirmedCatalogIds']);
+
+  function manualEditDuringBinding(base, local, remote) {
+    if (!isManualTitleItem(base)) return null;
+    const draft = isManualTitleItem(local) ? local : isManualTitleItem(remote) ? remote : null;
+    if (!draft) return null;
+    const bound = draft === local ? remote : local;
+    if (bound.isManual !== false) return null;
+    const fields = changedItemFields(draft, base).filter(k => manualCardFields.has(k) &&
+      !(k === 'subKind' && !base.subKind && draft.subKind === 'Манга' && base.category === 'Манга'));
+    return fields.length ? { draft, bound, fields } : null;
+  }
+
   function mergeItemVersions(base, local, remote) {
+    if (differentBindings(base, local, remote)) {
+      return { item: { ...remote }, changed: false, review: reviewCopy('binding', local) };
+    }
     const result = { ...remote };
+    const edit = manualEditDuringBinding(base, local, remote);
     const localWinsTie = Number(local.updatedAt || 0) >= Number(remote.updatedAt || 0);
+    // Время оценки не датирует прогресс. Для старых клиентов без метки
+    // оставляем оба значения до выбора пользователя.
+    const progressTime = it => it.progressUpdatedAt !== base.progressUpdatedAt ? Number(it.progressUpdatedAt) || 0 : 0;
+    const progressChanged = it => !sameField(it.watchedEps, base.watchedEps);
+    const bothProgress = base.id != null && progressChanged(local) && progressChanged(remote);
+    const leftTime = progressTime(local), rightTime = progressTime(remote);
+    const comparable = leftTime > 0 && rightTime > 0 && leftTime !== rightTime;
+    // Завершение и начало нового прохода определяют смысл счётчика, даже
+    // если в старой карточке ещё нет общего количества серий или даты правки.
+    const status = local.status !== base.status && (remote.status === base.status || localWinsTie)
+      ? local.status : remote.status;
+    const changedPass = bothProgress && local.status !== remote.status &&
+      (status === 'Пересматриваю' || status === 'Просмотрено/Прочитано');
+    const useLocalProgress = changedPass ? status === local.status : comparable && leftTime > rightTime;
     // После выбора текста в соседней вкладке не возвращаем старые варианты
     // при следующей отметке прогресса. Новые правки по-прежнему сравниваем.
     const resolved = base._noteVariants?.length && (!local._noteVariants?.length || !remote._noteVariants?.length);
@@ -5672,7 +5729,9 @@
     for (const key of changedItemFields(local, base)) {
       const left = local[key], right = remote[key], was = base[key];
       if (sameField(left, right)) continue;
-      if (!sameField(right, was)) {
+      if (bothProgress && (key === 'watchedEps' || key === 'progressUpdatedAt')) {
+        if (!useLocalProgress) continue;
+      } else if (!sameField(right, was)) {
         if (key === 'myNote') {
           variants.add(String(right ?? ''));
         } else if (key === 'confirmedLinks') {
@@ -5720,14 +5779,23 @@
       if (variants.size) result._noteVariants = [...variants];
       else delete result._noteVariants;
     }
+    if (edit) {
+      for (const key of edit.fields) {
+        if (Object.hasOwn(edit.bound, key)) result[key] = edit.bound[key];
+        else delete result[key];
+      }
+    }
     const changed = changedItemFields(result, remote).length > 0;
     if (changed) result.updatedAt = Math.max(Number(remote.updatedAt || 0) + 1, Number(local.updatedAt || 0));
-    return { item: result, changed };
+    const tiedProgress = bothProgress && !changedPass && !comparable &&
+      !sameField(local.watchedEps, remote.watchedEps);
+    const review = edit ? reviewCopy('manual', edit.draft) : tiedProgress ? reviewCopy('progress', local) : undefined;
+    return { item: result, changed, review };
   }
 
   // Согласование двух вкладок. Если исходная строка исчезла только с одной
   // стороны, неизменённая копия из другой вкладки не возвращает её назад.
-  function mergeTabCollection(baseById, localList, storedList) {
+  function mergeTabCollection(baseById, localList, storedList, reviews = []) {
     const byId = new Map(storedList.map(item => [String(item.id), item]));
     const out = [];
     for (const local of localList) {
@@ -5736,7 +5804,8 @@
       const stored = byId.get(key);
       byId.delete(key);
       if (!stored) {
-        if (!base || changedItemFields(local, base).length) out.push(local);
+        if (!base) out.push(local);
+        else if (changedItemFields(local, base).length) reviews.push(reviewCopy('deleted', local));
         continue;
       }
       if (!base) {
@@ -5744,6 +5813,7 @@
         continue;
       }
       const merged = mergeItemVersions(base, local, stored);
+      if (merged.review) reviews.push(merged.review);
       const item = merged.item;
       if (local.dirty && (merged.changed || item._noteVariants?.length)) {
         item.dirty = true;
@@ -5756,7 +5826,8 @@
     }
     for (const [id, stored] of byId) {
       const base = baseById.get(id);
-      if (!base || changedItemFields(stored, base).length) out.push(stored);
+      if (!base) out.push(stored);
+      else if (changedItemFields(stored, base).length) reviews.push(reviewCopy('deleted', stored));
     }
     return out;
   }
@@ -5773,17 +5844,22 @@
     }
 
     if (base || localItem._noteVariants?.length) {
-      const { item, changed } = mergeItemVersions(base || remoteItem, localItem, remoteItem);
+      const { item, changed, review } = mergeItemVersions(base || remoteItem, localItem, remoteItem);
       if (changed || item._noteVariants?.length) {
         item.dirty = true;
         item._syncBase = itemSyncBasePatch(item, remoteItem);
-        return { item, winner: 'merged', needsPush: true };
+        return { item, winner: 'merged', needsPush: true, review };
       }
       delete item.dirty;
       delete item._syncBase;
-      return { item, winner: 'remote', needsPush: false };
+      return { item, winner: 'remote', needsPush: false, review };
     }
 
+    // У старой очереди иногда нет исходного снимка. Не достраиваем поля
+    // одной явно выбранной привязки номерами другого произведения.
+    if (differentBindings(null, localItem, remoteItem)) {
+      return { item: { ...remoteItem }, winner: 'remote', needsPush: false, review: reviewCopy('binding', localItem) };
+    }
     const localTs = Number(localItem.updatedAt || 0);
     const remoteTs = Number(remoteItem.updatedAt || 0);
     const metaScalarKeys = [
@@ -5861,7 +5937,7 @@
     return { item: merged, winner: 'remote', needsPush: false };
   }
 
-  function mergeCloudListWithDirtyLocal(remoteList, localList, baseById = new Map()) {
+  function mergeCloudListWithDirtyLocal(remoteList, localList, baseById = new Map(), verified = true) {
     const out = (Array.isArray(remoteList) ? remoteList : []).map(it => (it && typeof it === 'object' ? { ...it } : it));
     const idxById = new Map();
     out.forEach((it, idx) => {
@@ -5873,6 +5949,8 @@
     let mergedCount = 0;
     let remoteWinsCount = 0;
     let addedLocalCount = 0;
+    const reviews = [];
+    const missing = [];
 
     for (const dIt of dirtyLocals) {
       if (dIt.id === undefined || dIt.id === null) continue;
@@ -5880,12 +5958,31 @@
       if (idxById.has(key)) {
         const idx = idxById.get(key);
         const res = mergeDirtyItemWithRemote(dIt, out[idx], baseById.get(key));
+        if (res.review) reviews.push(res.review);
         if (res.item) out[idx] = res.item;
         if (res.winner === 'local') localWinsCount++;
         else if (res.winner === 'merged') mergedCount++;
         else remoteWinsCount++;
         if (res.needsPush) dirtyStillPendingCount++;
-      } else {
+      } else missing.push(dIt);
+    }
+
+    // Учитываем и явную отмену связи в этой же пачке, независимо от порядка.
+    const linked = new Set();
+    if (missing.length) {
+      for (const owner of out) {
+        for (const link of owner?.confirmedLinks || []) {
+          if (link.saved?.id != null) linked.add(String(link.saved.id));
+        }
+      }
+    }
+    for (const dIt of missing) {
+      const key = String(dIt.id);
+      if (linked.has(key) || (verified && baseById.has(key))) {
+        // Исходная запись исчезла из подтверждённого списка. Офлайн-правка
+        // не является ни новым добавлением, ни командой отмены объединения.
+        reviews.push(reviewCopy('deleted', dIt));
+      } else if (!idxById.has(key)) {
         idxById.set(key, out.length);
         out.push({ ...dIt, dirty: true });
         addedLocalCount++;
@@ -5895,6 +5992,7 @@
 
     return {
       items: out,
+      reviews,
       dirtyStillPendingCount,
       localWinsCount,
       mergedCount,
@@ -6076,6 +6174,7 @@
       'explicitEmptyDelete_' + effUid,
       'pendingCloudDeletes_' + effUid,
       'pendingCloudDeletes_' + effUid + '_meta',
+      'syncReviews_' + effUid,
       'cloudSyncMeta_' + effUid,
       'cloudQuotaUntil_' + effUid,
       'lastCloudSync_' + effUid,

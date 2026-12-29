@@ -921,6 +921,88 @@ function personalValuesLabel(it) {
       ({ story: 'сюжет', art: 'рисовка', music: 'музыка', chars: 'персонажи' }[name] || name) + ' ' + value)].filter(Boolean).join(' · ');
 }
 
+async function reviewSyncVersions() {
+  if (!loaded || !user || isAccountDeletionInProgress()) return;
+  const { uid } = user;
+  const session = _cloudSessionToken;
+  const current = () => user?.uid === uid && session === _cloudSessionToken &&
+    isCurrentStorageSession() && !isAccountDeletionInProgress();
+  const review = readSyncReviews(uid)[0];
+  if (!review) return setSync();
+  const { item, reason } = review;
+  const find = () => items.find(it => String(it.id) === String(item.id));
+  const linked = () => items.find(it => it.confirmedLinks?.some(link => String(link.saved?.id) === String(item.id)));
+  const original = find();
+  const owner = linked();
+  const target = original || owner;
+  const prior = JSON.stringify(target);
+  const choice = el('select');
+  choice.setAttribute('aria-label', 'Что сделать с сохранённой версией');
+  choice.add(new Option('Выбери действие', ''));
+  choice.add(new Option('Оставить всё как есть и убрать эту версию', 'dismiss'));
+  if (reason === 'progress' && original && !isItemProgressLocked(original)) {
+    choice.add(new Option('Применить только прогресс', 'progress'));
+  } else if (owner && !original) {
+    if (item.rating && item.rating !== owner.rating) choice.add(new Option('Перенести оценку на основную карточку', 'rating'));
+  } else if (!item.confirmedLinks?.length && !owner) {
+    choice.add(new Option(original ? 'Добавить как отдельный тайтл' : 'Восстановить в коллекции', 'restore'));
+  }
+  const action = await dlgOpen(() => {
+    $('dlgTitle').textContent = 'Сравнить версии';
+    $('dlgText').textContent = owner ? 'Запись объединили с другой. Чтобы вернуть её, отмени связь на основной карточке.'
+      : !original ? 'Запись удалили, пока на другом устройстве меняли её данные.'
+      : reason === 'progress' ? 'На двух устройствах указали разный прогресс.'
+      : reason === 'manual' ? 'Во время редактирования карточку привязали к каталогу. Ручная версия осталась отдельно.'
+      : 'Привязки различаются. Сведения о произведениях сохранены раздельно.';
+    const box = el('div', 'import-preview-list');
+    const show = (title, it) => {
+      const row = el('div', 'import-decision');
+      row.append(el('b', null, title), el('span', null, importRecordLabel(it)),
+        el('span', null, personalValuesLabel(it) + (it.fav ? ' · В избранном' : '')));
+      if (reason === 'manual' && it.description) row.append(el('span', null, it.description));
+      if (it.myNote) row.append(el('span', null, it.myNote));
+      box.append(row);
+    };
+    if (target) show('В коллекции', target);
+    show('Сохранено в этом браузере', item);
+    const download = el('button', 'btn btn-s', 'Скачать сохранённую версию');
+    download.type = 'button';
+    download.onclick = () => {
+      if (current()) triggerJsonDownload(JSON.stringify(KirokuEngine.buildFullBackupPayload({ items: [item] }).items, null, 2), 'Tracker-version.json');
+    };
+    const controls = el('div', 'import-decision');
+    controls.style.marginTop = '10px';
+    controls.append(choice, download);
+    $('dlgBody').replaceChildren(box, controls);
+    $('dlgOk').disabled = true;
+    choice.onchange = () => { $('dlgOk').disabled = !choice.value; };
+  }, 'Подтвердить', false, () => choice.value);
+  if (!action || !current()) return;
+  if (find() !== original || linked() !== owner || prior !== JSON.stringify(target) ||
+      JSON.stringify(readSyncReviews(uid)[0]) !== JSON.stringify(review)) {
+    setSync();
+    return toast('Данные изменились. Сравни версии ещё раз.', true);
+  }
+  if (action !== 'dismiss') {
+    let updated = target;
+    if (action === 'restore') {
+      updated = fix({ ...item, id: original ? newId() : item.id });
+      clearRestoredItemDeletes([updated], uid);
+      items.push(updated);
+    } else if (action === 'rating') {
+      owner.rating = item.rating;
+    } else if (action === 'progress') {
+      KirokuEngine.setWatchedEps(original, item.watchedEps);
+    }
+    const saved = await batchSaveItems([updated]);
+    if (!current()) return;
+    refresh();
+    if (!saved.localSaved && !saved.synced) return toast('Версия осталась в списке для сравнения.', true);
+  }
+  saveSyncReviews(uid, [], review);
+  setSync();
+}
+
 function describeImportUpdate(before, after) {
   if (!before) return 'Дополнить данные';
   const changes = [];
@@ -3496,6 +3578,7 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
     plan = makePlan();
     if (plan.action !== 'upgrade') return noop;
   }
+  if (!automatic) plan.targetItem.bindingUpdatedAt = Date.now();
   items = plan.nextItems;
   const index = uncertainMatchesQueue.findIndex(entry => entry.item.id === item.id);
   if (index >= 0) {
@@ -6995,6 +7078,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const tpProgressBox = el('div', 'ep-tracker-bar tp-ep-tracker-wrap');
   tpProgressBox.style.display = 'none';
   const syncFullPageProgress = target => {
+    // После сверки с другой вкладкой или устройством объект карточки мог смениться.
+    if (target) target = items.find(it => it.id === target.id);
     if (typeof renderEpisodeProgressControl === 'function') {
       renderEpisodeProgressControl(tpProgressBox, target || null, updated => syncFullPageDuration(updated));
     }
@@ -7061,6 +7146,18 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     notes.append(tools);
   };
   let curMatch = inCol;
+  tpProgressBox.refreshProgress = () => {
+    if (!curMatch || preview || page.style.display !== 'block' || tpProgressBox.querySelector('.ep-inline-input')) return;
+    const live = items.find(it => it.id === curMatch.id);
+    if (live && live.bindingUpdatedAt !== curMatch.bindingUpdatedAt) {
+      if (getOpenModalsInStackOrder().length) return;
+      // Нельзя оставлять действия для нового тайтла под заголовком прежнего.
+      openFullTitlePage(live, true, { restoreUi: captureCurrentUiStateSnapshot() });
+      return;
+    }
+    if (live) curMatch = live;
+    syncFullPageProgress(live);
+  };
   if (preview) {
     actRow.append(el('span', 'meta', 'Просмотр варианта · карточка в коллекции не меняется'));
   } else {
@@ -7866,6 +7963,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         card.append(im, inf);
         card.title = curMatch ? `Перейти к сезону ${sNum} в трекере серий` : `Сезон ${sNum} (${sEps} эп.)`;
         card.onclick = () => {
+          if (curMatch) curMatch = items.find(it => it.id === curMatch.id);
           if (curMatch && activeSeasonsMeta.length && typeof KirokuEngine !== 'undefined' && KirokuEngine.seasonEpToWatchedEps) {
             if (isItemProgressLocked(curMatch)) {
               toast(`В статусе «${getStatusLabelForCategory(curMatch.status, curMatch.category)}» прогресс зафиксирован. Смените статус для выбора сезона.`);
@@ -10488,6 +10586,7 @@ let _profileViewDirty = false;
 
 function refresh(opts = {}) {
   collectionGroupingCache.delete(items);
+  $('titlePageView')?.querySelector('.tp-ep-tracker-wrap')?.refreshProgress?.();
   if (typeof _cgLookupIdx !== 'undefined') _cgLookupIdx = null;
   const pview = document.body.dataset.pview || '';
   if (opts && opts.itemId != null) {

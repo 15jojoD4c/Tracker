@@ -213,6 +213,26 @@ async function checkProgress(browser, touch) {
   assert.deepEqual(await saves(),[cancelled]);
   await number.click();
   const input = page.locator('.ep-inline-input');
+  // Соседняя вкладка или облачная сверка заменяет список целиком.
+  const receive = n => page.evaluate(n => {
+    items = [{...items[0],watchedEps:n}];
+    refresh();
+  },n);
+  await receive(15);
+  await input.press('Tab');
+  assert.equal(await value(),15);
+  assert.deepEqual(await saves(),[cancelled]);
+  await receive(16);
+  assert.match(await number.textContent(),/^16 /);
+  await number.click();
+  assert.equal(await input.inputValue(),'16');
+  await input.fill('9');
+  await receive(20);
+  await input.press('Enter');
+  await page.locator('#dlgCancel').click();
+  assert.equal(await value(),20);
+  assert.deepEqual(await saves(),[cancelled]);
+  await number.click();
   await input.fill('28');
   await input.press('Enter');
   await down(buttons.last());

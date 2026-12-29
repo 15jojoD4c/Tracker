@@ -4709,3 +4709,33 @@ test('Источник карточки не выводится из рейти�
   assert.ok(!first.fav && !first.confirmedLinks && !other._docId);
   assert.deepEqual([other.myNote,other.rating,other.fav],['Проверка','7',true]);
 });
+
+test('Привязка во время правки ручной карточки сохраняет оба текста и независимо объединяет личные поля', () => {
+  const base = {id:1, category:'Манга', title:'Рукопись', cardSource:'Вручную', isManual:true, watchedEps:7, eps:40};
+  const draft = {...base, title:'Мой текст', description:'Моё описание', watchedEps:9, updatedAt:300};
+  const bound = {...base, title:'Каталог', description:'Официальное', aniId:15, isManual:false, updatedAt:200};
+  for (const [local,remote] of [[draft,bound],[bound,draft]]) {
+    const {item,review} = KirokuEngine.mergeItemVersions(base,local,remote);
+    assert.deepEqual([item.title,item.description,item.aniId,item.watchedEps,item.isManual],['Каталог','Официальное',15,9,false]);
+    assert.deepEqual([review.reason,review.item.title,review.item.description],['manual','Мой текст','Моё описание']);
+  }
+  assert.equal(KirokuEngine.mergeItemVersions(base,{...base,watchedEps:9},bound).review,undefined);
+});
+
+test('Несовместимые перепривязки и одинаковое время прогресса сохраняют отдельный вариант', () => {
+  const book = {id:1,title:'Книга',category:'Манга',isManual:false,aniId:10,watchedEps:7};
+  const a = {...book,aniId:20,bindingUpdatedAt:100};
+  const b = {...book,aniId:30,bindingUpdatedAt:200};
+  const versions:any[] = [];
+  const [stored] = KirokuEngine.mergeTabCollection(new Map([['1',book]]),[a],[b],versions);
+  assert.equal(stored.aniId,30);
+  assert.equal(versions[0].item.aniId,20);
+  assert.equal(KirokuEngine.mergeItemVersions(book,a,{...a,mal:40}).review,undefined);
+  const tie = KirokuEngine.mergeItemVersions(book,{...book,watchedEps:4,progressUpdatedAt:3},
+    {...book,watchedEps:9,progressUpdatedAt:3});
+  assert.equal(tie.item.watchedEps,9);
+  assert.equal(tie.review.item.watchedEps,4);
+  const repeat = {...book,watchedEps:0,progressUpdatedAt:500,status:'Пересматриваю',completedAt:100};
+  const updated = KirokuEngine.mergeItemVersions(book,{...book,watchedEps:12,progressUpdatedAt:400,updatedAt:600,rating:'9'},repeat);
+  assert.deepEqual([updated.item.status,updated.item.watchedEps,updated.item.rating],['Пересматриваю',0,'9']);
+});

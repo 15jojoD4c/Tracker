@@ -1165,7 +1165,7 @@ async function editorHarness() {
     getMangaSubKind: () => '', syncExtSrcSelectFromValue: noop, setAddFormManualMode: noop,
     afHint: noop, starPaint: noop, catFields: noop, pvDraw: noop, criteriaActiveInForm: false,
     parseTags: (text: string) => text.split(',').filter(Boolean),
-    stripSystemManualFromLists: (values: string[]) => values, isManualItemEditable: () => false,
+    stripSystemManualFromLists: (values: string[]) => values, isManualItemEditable: s.KirokuEngine.isManualTitleItem,
     isCurrentStorageSession: () => true, isAccountDeletionInProgress: () => false,
     num: Number, closeAll: noop, cloudSave: () => { saves++; },
   });
@@ -1212,7 +1212,7 @@ test('Открытая форма меняет только отредактир
 
 test('Редактор проверяет числа до округления, показывает ошибку у поля и не сохраняет неверные данные', async () => {
   const {s, get, countSaves} = await editorHarness();
-  s.items = [{ ...series }];
+  s.items = [{ ...series, tmdb: '', isManual: true }];
   for (const [id, value] of [
     ['inputYear', '1899'], ['inputYear', '2000.5'], ['inputRating', '0'], ['inputRating', '17'],
     ['inputRating', '7.56'], ['inputExtRating', '9.999'], ['inputEps', '-3'], ['inputWatchedEps', '1.5'],
@@ -1248,7 +1248,7 @@ test('Редактор проверяет числа до округления, 
 
 test('Число томов можно очистить, обнулить или заменить. Чужая правка не теряется', async () => {
   const {s, get} = await editorHarness();
-  const manga = { id: 22, title: 'Манга', category: 'Манга', vols: 6, status: 'В планах' };
+  const manga = { id: 22, title: 'Манга', category: 'Манга', isManual: true, vols: 6, status: 'В планах' };
   for (const value of ['', '0', '3', '6']) {
     s.items = [{ ...manga }];
     s.openAdd(s.items[0]);
@@ -1296,7 +1296,7 @@ test('После очистки тома не возвращаются из ка
   const app = read('app.js');
   s.cleanYoutubeId = () => '';
   vm.runInContext(app.slice(app.indexOf('function applyCatalogMatchToItem('), app.indexOf('function dedupImportCandidatesList(')), s);
-  const manga = { id: 22, title: 'Манга', category: 'Манга', mal: 222, status: 'В планах' };
+  const manga = { id: 22, title: 'Манга', category: 'Манга', isManual: true, cardSource: 'Вручную', mal: 222, status: 'В планах' };
   const match = { ...manga, vols: 6 };
   const legacy = { ...manga, vols: 0 };
   s.applyCatalogMatchToItem(legacy, match);
@@ -1817,15 +1817,17 @@ test('Избранное из старой копии и браузера сох
   }
 });
 
-test('Правка названия в форме сохраняет привязку к каталогу и трейлер', async () => {
+test('Изменение личной оценки не даёт подменить название и метаданные каталога', async () => {
   const {s,get} = await editorHarness();
   const item = {...series, format:'TV', trailerId:'abc12345', isAdult:true};
   s.items = [item];
   s.openAdd(item);
   get('inputTitle').value = 'Новое название';
+  get('inputRating').value = '8';
+  get('inputEps').value = '1';
   await get('saveItemBtn').onclick();
   const edited = s.items[0];
-  assert.equal(edited.title,'Новое название');
+  assert.deepEqual([edited.title,edited.rating,edited.eps],[series.title,'8',series.eps]);
   assert.deepEqual([edited.tmdb,edited.format,edited.trailerId,edited.isAdult,edited.isManual],
     [series.tmdb,'TV','abc12345',true,false]);
 });
@@ -1971,4 +1973,60 @@ test('Изменение данных после открытия спорной
   });
   assert.equal(result.ok,false);
   assert.deepEqual([s.items.length,a.rating,b.fav,!!a.confirmedLinks,s._recentlyDeletedIds.size],[2,'9',true,false,0]);
+});
+
+test('Ручная манга сохраняет правки, историю и избранное при восстановлении из JSON. Устаревшей формой нельзя переписать привязку', async () => {
+  const {s, get, countSaves} = await editorHarness();
+  const book = { id: 41, title:'Моя манга', category:'Манга', status:'Смотрю/Читаю', fav:true,
+    addedAt:1600000000000, watchedEps:11, eps:20, rewatchCount:2, rating:'8', lists:['Читаю'], myNote:'Заметка', isManual:true };
+  s.items = [book];
+  s.openAdd(book);
+  get('inputTitle').value = 'Исправленное название';
+  get('inputAuthor').value = 'Автор';
+  get('inputDescription').value = 'Своё описание';
+  await get('saveItemBtn').onclick();
+  const saved = s.items[0];
+  for (const key of Object.keys(book).filter(k => k !== 'title')) assert.deepEqual(saved[key], (book as any)[key], key);
+  assert.deepEqual([saved.title,saved.author,saved.description,saved.cardSource], ['Исправленное название','Автор','Своё описание','Вручную']);
+  const backup = s.KirokuEngine.buildFullBackupPayload({ items: [saved] });
+  s.items = [];
+  await s.previewJsonBackup(backup, '');
+  const restored = s.items[0];
+  assert.ok(s.KirokuEngine.isManualTitleItem(restored));
+  assert.deepEqual([restored.watchedEps,restored.status,restored.fav,restored.rating],[11,book.status,true,'8']);
+  s.openAdd(restored);
+  get('inputTitle').value = 'Устаревшая правка';
+  s.items[0] = {...restored, isManual:false, mal:123};
+  await get('saveItemBtn').onclick();
+  assert.equal(countSaves(),1);
+  assert.equal(s.items[0].title,saved.title);
+  assert.equal(s.items[0].mal,123);
+});
+
+test('Поиск по ручной подборке предлагает точное совпадение, не привязывает автоматически и пропускает внешние записи', async () => {
+  const {s} = await linkHarness();
+  const item = s.fix({id:42, title:'Летняя история', category:'Манга', isManual:true, cardSource:'Вручную', mal:999, aniId:888,
+    watchedEps:3, eps:15, status:'Смотрю/Читаю', fav:true, year:2022});
+  const match = {title:item.title, mal:501, category:'Манга', src:'Jikan', year:2022, eps:15};
+  s.items = [item, {...item, id:43, title:'Другая книга', cardSource:'Google Books', isManual:false}];
+  const before = JSON.stringify(s.items);
+  const searched: number[] = [];
+  s.findCatalogMatchForItem = async (probe:any) => {
+    searched.push(probe.id);
+    assert.ok(!probe.mal && !probe.aniId);
+    return {confident:true, match, candidates:[]};
+  };
+  await s.startCatalogLinkingForList(s.items,true,{manualOnly:true});
+  assert.deepEqual(searched,[42]);
+  assert.equal(s.uncertainMatchesQueue[0]?.item.id,42);
+  assert.equal(JSON.stringify(s.items),before);
+  s.uiConfirm = async () => false;
+  assert.equal((await s.applyManualItemCatalogBind(item,match)).action,'noop');
+  assert.equal(JSON.stringify(s.items),before);
+  s.uiConfirm = async () => true;
+  const result = await s.applyManualItemCatalogBind(item,match);
+  assert.equal(result.action,'upgrade');
+  assert.equal(s.KirokuEngine.isManualTitleItem(result.targetItem),false);
+  assert.ok(!result.targetItem.aniId);
+  assert.deepEqual([result.targetItem.mal,result.targetItem.watchedEps,result.targetItem.fav,result.targetItem.status],[501,3,true,item.status]);
 });

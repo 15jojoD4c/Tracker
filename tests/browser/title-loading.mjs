@@ -1,6 +1,75 @@
 import assert from 'node:assert/strict';
 import { launch, openTracker } from './page.mjs';
 
+async function checkPosters(page, width) {
+  // У второго тайтла медленно приходит большая обложка, у третьего она недоступна.
+  // Все изображения и ответы создаются в тесте, без обращения к внешним источникам.
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await page.route('https://image.test/**', async route => {
+    const url = route.request().url();
+    if (url.endsWith('w780/2.png')) await wait;
+    if (url.endsWith('w780/3.png')) return route.abort();
+    const id = Number(url.at(-5));
+    await route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="' +
+      id*100 + '" height="300"><rect width="100%" height="100%" fill="red"/></svg>'});
+  });
+  const click = selector => width === 390 ? page.tap(selector) : page.click(selector);
+  const open = async id => {
+    await page.evaluate(id => openFullTitlePage({id,title:'Книга '+id,category:'Манга',isManual:true,
+      poster:'https://image.test/w342/'+id+'.png'}),id);
+    await page.waitForFunction(id => document.querySelector('.tp-poster').naturalWidth === id*100,id);
+    await click('.tp-poster');
+    await page.locator('#posterLightboxModal.open').waitFor();
+    assert.equal(await page.textContent('#posterLightboxTitle'), 'Книга ' + id);
+  };
+  const shown = id => page.waitForFunction(id => $('posterLightboxImg').naturalWidth === id*100 &&
+    $('posterLightboxImg').currentSrc.endsWith('/'+id+'.png'),id);
+  await open(1);
+  await shown(1);
+  await click('#posterLightboxCloseBtn');
+  const pending = page.waitForRequest('https://image.test/w780/2.png');
+  const received = page.waitForResponse('https://image.test/w780/2.png');
+  await open(2);
+  await pending;
+  try {
+    assert.ok(!await page.locator('#posterLightboxImg').evaluate(img=>img.currentSrc.endsWith('/1.png')),
+      'При ожидании большой обложки остался предыдущий постер');
+    await shown(2);
+    await click('#posterLightboxCloseBtn');
+    await open(3);
+    await shown(3);
+  } finally { release(); }
+  await (await received).finished();
+  await page.evaluate(() => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.match(await page.locator('#posterLightboxImg').evaluate(img=>img.currentSrc),/\/3\.png$/);
+  await click('#posterLightboxCloseBtn');
+  assert.equal(await page.locator('#posterLightboxImg').getAttribute('src'),null);
+  assert.equal(await page.locator('#posterLightboxOrigLink').getAttribute('href'),null);
+
+  // Первый постер стал доступен только после закрытия. Ошибка второго
+  // не должна заставлять окно повторно загружать первый.
+  let firstAvailable = false;
+  const attempts = [];
+  await page.route('https://test.invalid/**', route => {
+    const url = route.request().url();
+    attempts.push(url);
+    if (firstAvailable && url.endsWith('first.jpg')) {
+      return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="300"/>'});
+    }
+    return route.abort();
+  });
+  for (const name of ['first', 'second']) {
+    await page.evaluate(name => openPosterLightbox('https://test.invalid/'+name+'.jpg', name),name);
+    await page.waitForFunction(() => $('posterLightboxImg').complete && $('posterLightboxImg').naturalWidth > 0);
+    assert.ok(await page.evaluate(() => $('posterLightboxImg').getAttribute('src') === FALL), 'Вместо заглушки открылся чужой постер');
+    await click('#posterLightboxCloseBtn');
+    firstAvailable = true;
+  }
+  assert.deepEqual(attempts,['https://test.invalid/first.jpg','https://test.invalid/second.jpg']);
+  console.log('Смена тайтла при задержке и ошибке загрузки большого постера',width);
+}
+
 const browser = await launch();
 try {
   for (const width of [1366, 390]) {
@@ -106,6 +175,7 @@ try {
     assert.deepEqual(fallback.early,[1,1,0]);
     assert.deepEqual(fallback.merged,[1,0,'Алиса','Voice','Director']);
     assert.deepEqual(fallback.retry,[1,'Sam']);
+    await checkPosters(page,width);
     assert.deepEqual(errors,[]);
     console.log('Роли, сэйю, франшиза, медиа, кэш и резервные источники — ширина',width);
     await context.close();

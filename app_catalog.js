@@ -5303,11 +5303,14 @@ function buildCollectionLookupIndex(pool = items) {
 }
 
 function findInCollectionWithIndex(r, idx, onAmbiguous = null) {
-  if (!r || !idx) return null;
+  if (!r || !idx || r._candidatePreview) return null;
   const local = r.id != null && idx.byId.get(String(r.id));
   if (local && (local === r || (r._docId && r._docId === local._docId) ||
       (!r._docId && r.kind === 'title' && !KirokuEngine.catalogIdentityConflict(local, r)))) return local;
-  const matches = idx.duplicates.findAll(r);
+  // При возврате к сохранённой странице находим свою запись по локальному
+  // номеру. Совпадение названий с каталогом не подтверждает привязку.
+  if (local && KirokuEngine.isManualTitleItem(r) && KirokuEngine.isManualTitleItem(local)) return local;
+  const matches = idx.duplicates.findAll(r).filter(it => !KirokuEngine.isManualTitleItem(it));
   if (matches.length > 1 && onAmbiguous) onAmbiguous(matches);
   return matches.length === 1 ? matches[0] : null;
 }
@@ -5420,7 +5423,7 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
       fav: isFavPick,
       completedAt: 0,
       eps: num(r.eps), vols: num(r.vols), dur: num(r.dur), format: r.format || '',
-      cardSource: KirokuEngine.cardSourceLabel(r),
+      cardSource: KirokuEngine.cardSourceLabel(r), isManual: false,
       ...(r.videoKey ? {videoKey:r.videoKey} : {}),
       ...(r.seasons ? {seasons:r.seasons} : {}),
       ...(r.seasonNumber ? {seasonNumber:r.seasonNumber} : {}),

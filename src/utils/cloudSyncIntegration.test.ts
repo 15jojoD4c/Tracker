@@ -2414,6 +2414,39 @@ async function startPair(initial = [syncTitle(1)]) {
   return { a, b, uid, save, dispose() { a.dispose(); b.dispose(); } };
 }
 
+test('Ручная карточка остаётся в подборке после синхронизации и выходит только при привязке на втором устройстве', async () => {
+  const {a,b,uid,save,dispose} = await startPair([
+    syncTitle(1, {category:'Манга', isManual:true, cardSource:'Вручную', fav:true, rating:'8', addedAt:90}),
+    syncTitle(2, {cardSource:'TVMaze', videoKey:'tvmaze:62', fav:true})
+  ]);
+  try {
+    const engine = a.sandbox.KirokuEngine;
+    const manualIds = (rows: any[]) => [...rows].filter(engine.isManualTitleItem).map(row => row.id);
+    assert.deepEqual(manualIds(a.sandbox.items), [1]);
+    Object.assign(a.sandbox.items.find((i: any) => i.id === 1), {title:'Моё издание', updatedAt:Date.now(), dirty:true});
+    assert.equal(await save(a), true);
+    assert.equal(await b.api.forceCloudSyncNow(true), true);
+    assert.deepEqual(manualIds(b.sandbox.items), [1]);
+    const book = b.sandbox.items.find((i: any) => i.id === 1);
+    assert.equal(book.title, 'Моё издание');
+    // У привязанной карточки может не быть числового ID даже в каталоге.
+    const plan = engine.planManualItemBindToCatalog(b.sandbox.items, book, {title:'Издание', src:'Google Books'});
+    assert.equal(plan.action, 'upgrade');
+    b.sandbox.items = plan.nextItems;
+    plan.targetItem.dirty = true;
+    assert.equal(await save(b), true);
+    assert.equal(await a.api.forceCloudSyncNow(true), true);
+    for (const rows of [a.sandbox.items, activeCollection(a,uid)]) {
+      assert.equal(rows.length, 2);
+      assert.deepEqual(manualIds(rows), []);
+      const saved = rows.find((i: any) => i.id === 1);
+      assert.equal(saved.isManual, false);
+      assert.deepEqual([saved.status, saved.watchedEps, saved.fav, saved.rating, saved.myNote, saved.addedAt],
+        ['Смотрю/Читаю', 2, true, '8', 'Старая заметка', 90]);
+    }
+  } finally { dispose(); }
+});
+
 test('Два устройства сохраняют одновременно. Обе новые записи доступны после повторного входа', async () => {
   const {a, b, uid, save, dispose} = await startPair();
   try {

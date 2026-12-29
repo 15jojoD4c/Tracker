@@ -2247,6 +2247,9 @@ Object.entries(LBL).forEach(([id, t]) => {
   const e = $(id);
   if (!e) return;
   const w = el('div', 'fld'), label = el('label', null, t);
+  if (['inputCategory', 'inputYear', 'inputExtRating', 'inputEps', 'inputVols', 'inputDur', 'inputDescription'].includes(id)) {
+    w.classList.add('card-data-field');
+  }
   label.htmlFor = id;
   e.replaceWith(w);
   w.append(label, e);
@@ -2605,13 +2608,16 @@ function validateAddFormNumbers() {
   for (const [key, id] of Object.entries(editorNumberIds)) {
     const input = $(id);
     // У незаконченного числа браузер тоже возвращает пустую строку.
+    if (_addModalSessionState.personalOnly && !personalEditKeys.includes(key)) continue;
     raw[key] = input.validity?.badInput ? NaN : input.value;
   }
+  if (_addModalSessionState.personalOnly) raw.eps = _addModalSessionState.total;
   return showEditorNumberErrors(KirokuEngine.validateEditorNumbers(raw));
 }
 
 // В открытом редакторе значения дат и чисел могут отличаться от исходного
 // формата. Сравниваем значения самой формы до и после редактирования.
+const personalEditKeys = ['status', 'fav', 'rating', 'criteria', 'watchedEps', 'lists', 'completedAt', 'rewatchCount'];
 function readAddFormFields() {
   const category = $('inputCategory').value;
   const date = $('inputCompletedAt').value;
@@ -2647,16 +2653,21 @@ function readAddFormFields() {
     dur: +$('inputDur').value || 0,
     criteria: readFormCriteria()
   };
+  // Скрытые поля каталога не участвуют ни в сравнении, ни в сохранении.
+  if (_addModalSessionState.personalOnly) {
+    return { fields: Object.fromEntries(personalEditKeys.map(key => [key, fields[key]])) };
+  }
   return { fields };
 }
 
-function openAdd(item) {
-  $('formTitle').textContent = item ? 'Редактировать тайтл' : 'Добавить тайтл';
+function openAdd(item, personal = false) {
+  const personalOnly = Boolean(item && (personal || !isManualItemEditable(item)));
+  $('formTitle').textContent = personalOnly ? 'Мои данные · ' + item.title : item ? 'Редактировать карточку' : 'Добавить тайтл';
   $('saveNextBtn').style.display = item ? 'none' : '';
   $('draftPosterHint').hidden = !!item;
   const i = item || {id: '', title: '', category: 'Фильм', status: 'В планах', fav: false, year: '', rating: '', extRating: '', extSrc: '', description: '', titleEn: '', romaji: '', titleOrig: '', alt: '', tags: [], lists: [], author: '', studio: '', source: '', ongoing: false, eps: '', vols: '', dur: '', myNote: '', rewatchCount: 0, completedAt: 0};
   _addModalSessionState = {
-    initialFields: null,
+    initialFields: null, personalOnly, total: num(i.eps) || 0,
     volsCleared: i.volsCleared === true
   };
   showEditorNumberErrors({});
@@ -2695,7 +2706,7 @@ function openAdd(item) {
     $('otherTitlesBox').style.display = hasExtraNames ? 'flex' : 'none';
     $('toggleOtherTitlesBtn').textContent = (hasExtraNames ? '▾ ' : '▸ ') + 'Другие названия (Английское, Романдзи, Оригинальное, Синонимы)';
   }
-  setAddFormManualMode();
+  setAddFormManualMode(!personalOnly);
 
   fillFormCriteria(i.criteria, i.rating);
   setPoster(i.poster);
@@ -2804,9 +2815,8 @@ $('addModal').addEventListener('change', draftSave);
 $('closeAddBtn').addEventListener('click', () => { if (!$('editId').value) draftClear(); });
 $('openModalBtn').onclick = () => { openAdd(null); draftRestore(); };
 
-function setAddFormManualMode() {
-  const manEl = $('manualTitlesSec');
-  if (manEl) manEl.style.display = 'flex';
+function setAddFormManualMode(enabled) {
+  $('addModal').classList.toggle('personal-only', !enabled);
 }
 
 ['dragover', 'drop'].forEach(ev => $('posterPreview').addEventListener(ev, async e => {
@@ -2847,7 +2857,7 @@ $('saveItemBtn').onclick = async () => {
     const { fields } = readAddFormFields();
     const { title } = fields;
     const editId = $('editId').value;
-    if (!title) return toast('Название обязательно!');
+    if (!form.personalOnly && !title) return toast('Название обязательно!');
     if (!editId) {
       const dupHit = findDuplicateMatch(fields, items);
       if (dupHit && !(await uiConfirm(`Тайтл «${dupHit.title}» (${dupHit.year || '—'}, ${dupHit.status}) уже есть в твоей коллекции.\nВсё равно добавить дубликат?`, 'Всё равно добавить'))) return;
@@ -2858,6 +2868,9 @@ $('saveItemBtn').onclick = async () => {
     if (editId && !oldRec) {
       toast('Запись уже удалена на другом устройстве. Правки остались в открытой форме.', true);
       return;
+    }
+    if (oldRec && !form.personalOnly && !isManualItemEditable(oldRec)) {
+      return toast('Карточка уже привязана к каталогу. Открой её заново.', true);
     }
     const nowActionTs = Date.now();
     const edited = oldRec && form.initialFields
@@ -2877,7 +2890,7 @@ $('saveItemBtn').onclick = async () => {
       tmdb: oldRec?.tmdb || '',
       format: oldRec?.format || '',
       isAdult: Boolean(oldRec?.isAdult),
-      cardSource: oldRec ? KirokuEngine.cardSourceLabel(oldRec) : 'Вручную',
+      cardSource: !oldRec || isManualItemEditable(oldRec) ? 'Вручную' : KirokuEngine.cardSourceLabel(oldRec),
       isManual: !oldRec || isManualItemEditable(oldRec)
     };
     const initial = form.initialFields;
@@ -2903,9 +2916,6 @@ $('saveItemBtn').onclick = async () => {
       ['myNote', '_noteVariants', '_syncBase', 'confirmedLinks', 'videoKey', 'skipAutoMatch', 'posterFallbacks', 'banner', 'cast', 'endYear', 'endDate', 'releaseStatus', 'upcoming', 'isAnimatedSeries', 'pin', 'seasons', 'seasonsMeta', 'format', 'aniId', 'mal', 'shikiId', 'kitsuId', 'mdId', 'tmdb', 'imdbId', 'trailerId', 'badgeCharImg', 'badgeCharName', '_docId', 'importBatchId', 'importSource', 'isAdult', 'isTmdbAnime', 'origLang', 'originCountry', 'tmdbGenreIds'].forEach(k => {
         if (old[k] && !it[k]) it[k] = old[k];
       });
-      if (it.aniId || it.mal || it.shikiId || it.mdId || (it.tmdb && String(it.tmdb).includes('/')) || it.imdbId) {
-        it.isManual = false;
-      }
     } else if (user && user.uid) {
       it._docId = user.uid + '_' + it.id;
     }

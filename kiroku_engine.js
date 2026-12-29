@@ -38,7 +38,7 @@
       if (skipKeys.has(k) || v === undefined) continue;
       if (v === '' || v === null) continue;
       if (Array.isArray(v) && v.length === 0) continue;
-      if (v === false && (k === 'fav' || k === 'pin' || k === 'ongoing' || k === 'needsReview' || k === 'isAdult' || k === 'isManual' || k === 'skipAutoMatch')) continue;
+      if (v === false && (k === 'fav' || k === 'pin' || k === 'ongoing' || k === 'needsReview' || k === 'isAdult' || k === 'skipAutoMatch')) continue;
       if (v === 0 && (k === 'rewatchCount' || k === 'watchedEps' || k === 'completedAt' || k === 'lastCompletedAt' || k === 'aniId' || k === 'mal' || k === 'eps' || k === 'vols' || k === 'dur')) continue;
       out[k] = v;
     }
@@ -467,30 +467,25 @@
   const SYSTEM_MANUAL_LIST_KEY = '__sys_manual__';
   const DEFAULT_MANUAL_LIST_NAME = 'Добавлено вручную';
 
-  const EXTERNAL_CATALOG_SOURCES = new Set([
-    'anilist', 'shikimori', 'jikan', 'mangadex', 'kitsu', 'tmdb', 'google books', 'комиксы'
-  ]);
-  const CATALOG_ONLY_EXT_SOURCES = new Set([
-    'google books', 'комиксы'
-  ]);
-
+  // Отсутствие номера не говорит о способе добавления. У резервных баз
+  // бывают карточки без ID, а extSrc обозначает лишь источник оценки.
   function isManualTitleItem(item) {
-    if (!item || typeof item !== 'object') return false;
-    if (Number(item.aniId) > 0) return false;
-    if (Number(item.mal) > 0) return false;
-    if (Number(item.shikiId) > 0) return false;
-    if (Number(item.kitsuId) > 0) return false;
-    if (item.mdId && String(item.mdId).trim()) return false;
-    if (item.tmdb && String(item.tmdb).includes('/')) return false;
-    if (item.imdbId && String(item.imdbId).trim()) return false;
-    if (item.isManual === true) return true;
-    const rawSrcLower = String(item.src || '').trim().toLowerCase();
-    if (rawSrcLower && EXTERNAL_CATALOG_SOURCES.has(rawSrcLower)) return false;
-    const extSrcLower = String(item.extSrc || '').trim().toLowerCase();
-    if (extSrcLower && CATALOG_ONLY_EXT_SOURCES.has(extSrcLower)) return false;
-    const urlStr = String(item.url || '').trim().toLowerCase();
-    if (urlStr && /(anilist\.co|shikimori\.(io|one)|myanimelist\.net|themoviedb\.org|mangadex\.org|kitsu\.io)/.test(urlStr)) {
-      return false;
+    if (!item || item.isManual === false) return false;
+    const source = String(item.cardSource || '').trim().toLowerCase();
+    const src = String(item.src || '').trim().toLowerCase();
+    const manualSource = source === 'вручную' || (!source && src === 'вручную');
+    if (!manualSource && item.isManual !== true) return false;
+    if (source && !manualSource && source !== 'неизвестен') return false;
+    if (src && src !== 'вручную') return false;
+    if (item.importSource && !['JSON-бэкап', 'Страховочная копия браузера'].includes(item.importSource)) return false;
+    if (item.videoKey || item.confirmedLinks?.length || item.mdId || item.imdbId || item.tmdb ||
+        Number(item.shikiId || item.shiki_id) > 0 || Number(item.kitsuId) > 0) return false;
+    if (/(anilist\.co|shikimori\.(io|one)|myanimelist\.net|themoviedb\.org|mangadex\.org|kitsu\.io)/i.test(item.url || '')) return false;
+    // Старый просмотр мог записать номера AniList и MAL при поиске по названию.
+    // Явная привязка всегда снимала isManual. Восстанавливаем принадлежность
+    // при наличии обеих ручных меток, не переписывая сохранённую карточку.
+    if (Number(item.aniId || item.anilistId) > 0 || Number(item.mal || item.malId || item.mal_id || item.idMal) > 0) {
+      return manualSource && item.isManual === true && ['Аниме', 'Манга', 'Ранобэ'].includes(item.category);
     }
     return true;
   }
@@ -3024,6 +3019,8 @@
     if (url) snap.url = url;
     const src = pickStr(item.src, 40);
     snap.cardSource = cardSourceLabel(item);
+    if (item._candidatePreview) snap._candidatePreview = true;
+    if (typeof item.isManual === 'boolean') snap.isManual = item.isManual;
     if (item.extSrc) snap.extSrc = pickStr(item.extSrc, 40);
     if (item.videoKey) snap.videoKey = pickStr(item.videoKey, 60);
     if (item.imdbId) snap.imdbId = pickStr(item.imdbId, 20);
@@ -7395,7 +7392,7 @@
     if (!item || typeof item !== 'object') return false;
     if (item.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
     if (opts.manualOnly) {
-      return Boolean(isManualTitleItem(item) || !hasExternalCatalogIdPure(item));
+      return isManualTitleItem(item);
     }
     const isBrokenTv = Boolean(
       String(item.tmdb || '').startsWith('tv/')
@@ -8077,6 +8074,7 @@
 
   // Источник первой карточки не меняется при обогащении и выборе рейтинга.
   function cardSourceLabel(item) {
+    if (isManualTitleItem(item)) return 'Вручную';
     const name = item?.cardSource || item?.src || item?.importSource;
     if (typeof name === 'string' && name.trim()) return name.trim().slice(0, 80);
     return item?.isManual ? 'Вручную' : 'Неизвестен';
@@ -11567,7 +11565,7 @@
         for (const key of ['mal', 'shikiId', 'aniId', 'kitsuId']) delete item[key];
       }
       if (mangaConflict) delete item.mdId;
-      if (!hasExternalCatalogIdPure(item) && !item.kitsuId) item.isManual = true;
+      // Удаление несовместимого номера при импорте не меняет происхождение карточки.
       item.needsReview = true;
       conflicts++;
       return item;

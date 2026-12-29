@@ -27,6 +27,27 @@ try {
   const key = value => page.keyboard.press(value);
   const active = () => page.evaluate(() => document.activeElement.id);
   const click = selector => page.locator(selector).click();
+  for (const width of [320,360,460,461,768,769,1366]) {
+    await page.setViewportSize({width,height:844});
+    for (const [value,size] of [['150','sm'],['240','lg'],['190','md']]) {
+      await page.selectOption('#gridSizes',value);
+      const state = await page.evaluate(() => {
+        const select = $('gridSizes'), add = $('openModalBtn');
+        const box = select.getBoundingClientRect(), plus = add.getBoundingClientRect();
+        const label = add.querySelector('.add-btn-lbl').getBoundingClientRect();
+        return {
+          size:document.documentElement.dataset.gridSize,
+          aligned:box.height === plus.height && box.top === plus.top,
+          fits:box.right < plus.left && plus.right < $('accBtn').getBoundingClientRect().left &&
+            $('accBtn').getBoundingClientRect().right <= innerWidth,
+          text:label.width > 0 && label.top >= plus.top && label.bottom <= plus.bottom
+        };
+      });
+      assert.deepEqual(state,{size,aligned:true,fits:true,text:width>460},width+' '+value);
+    }
+  }
+  await page.setViewportSize({width:390,height:844});
+  console.log('Размер карточек и кнопка добавления на узких и широких экранах');
   await click('#openModalBtn');
   await page.locator('#saveItemBtn').focus();
   await key('Tab');

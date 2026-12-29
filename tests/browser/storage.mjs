@@ -46,6 +46,51 @@ try {
   }
   console.log('Две вкладки, заполненный localStorage и немедленная перезагрузка');
 
+  {
+    const profile = await browser.newContext();
+    const first = await openTracker(profile);
+    assert.ok(await first.page.evaluate(async () => {
+      items = [1,2,3,4,5,6].map(id => fix({id, title:'Манга ' + id, category:'Манга',
+        status:'Смотрю/Читаю', watchedEps:7, eps:40, rating:'6', fav:true, addedAt:1600000000000}));
+      return flushLocalItemsNow();
+    }));
+    const second = await openTracker(profile);
+    await first.page.evaluate(() => {
+      for (const it of items) startLocalProgressDraft(it).save(10);
+      // Позднее подтверждение старой записи не должно убрать новый черновик.
+      const old = startLocalProgressDraft(items[0]);
+      old.save(11);
+      startLocalProgressDraft(items[0]).save(12);
+      forgetLocalProgress(old);
+    });
+    assert.ok(await second.page.evaluate(async () => {
+      const row = id => items.find(it => it.id === id);
+      row(1).rating = '9';
+      row(1).myNote = 'Свежая заметка';
+      KirokuEngine.setWatchedEps(row(2), 15);
+      row(3).bindingUpdatedAt = Date.now();
+      row(4).status = 'Отложено';
+      row(5).progressUpdatedAt = Date.now();
+      items = items.filter(it => it.id !== 6);
+      return flushLocalItemsNow();
+    }));
+    await first.page.reload();
+    await first.page.waitForFunction(()=>window.startApp && loaded && user?.isLocal);
+    assert.deepEqual(await first.page.evaluate(() => {
+      const it = items.find(it => it.id === 1);
+      return [items.map(i=>[i.id,i.watchedEps]).sort(), it.rating, it.myNote, it.fav, localProgressKeys()];
+    }), [[[1,12],[2,15],[3,7],[4,7],[5,7]], '9', 'Свежая заметка', true, []]);
+    // После очистки локальной коллекции в другой вкладке совпадения ID недостаточно.
+    await first.page.evaluate(()=>startLocalProgressDraft(items.find(i=>i.id===1)).save(22));
+    await second.page.evaluate(()=>localStorage.setItem('cacheEpoch_local_user','new'));
+    await first.page.reload();
+    await first.page.waitForFunction(()=>window.startApp && loaded && user?.isLocal);
+    assert.deepEqual(await first.page.evaluate(()=>[items.find(i=>i.id===1).watchedEps,localProgressKeys()]),[12,[]]);
+    assert.deepEqual([...first.errors,...second.errors], []);
+    await profile.close();
+    console.log('После перезагрузки учтены правки, привязка и удаление из другой вкладки');
+  }
+
   const context = await browser.newContext();
   const a = await openTracker(context);
   const b = await openTracker(context);

@@ -118,6 +118,83 @@ function hasQueuedLocalWrite() {
   return Boolean(tabCollection?.pending);
 }
 
+// При перезагрузке обработчик выхода иногда не успевает начать транзакцию.
+// В памяти вкладки оставляем только показание счётчика и признаки исходной
+// записи. Общую коллекцию и облако по-прежнему сохраняем в конце жеста.
+const LOCAL_PROGRESS_PREFIX = 'localProgressDraft_';
+
+function localProgressState(it) {
+  return JSON.stringify([it.id, it.addedAt, it.bindingUpdatedAt, it.status, Number(it.rewatchCount || 0),
+    Number(it.completedAt || 0), Number(it.lastCompletedAt || 0),
+    Number(it.watchedEps || 0), Number(it.progressUpdatedAt || 0)]);
+}
+
+function startLocalProgressDraft(it) {
+  if (!user?.isLocal || !isCurrentStorageSession()) return null;
+  const key = LOCAL_PROGRESS_PREFIX + it.id;
+  const epoch = readCacheEpoch('local_user');
+  const from = localProgressState(it);
+  let base;
+  // Несколько нажатий подряд могут опередить первую запись. Признаём
+  // исходную версию только из той же цепочки незаконченных нажатий.
+  try {
+    const previous = JSON.parse(sessionStorage.getItem(key) || 'null');
+    if (previous?.epoch === epoch && previous.value === it.watchedEps && hasQueuedLocalWrite()) {
+      base = previous.base || previous.from;
+    }
+  } catch (e) {}
+  return {
+    key,
+    save(value) {
+      const raw = JSON.stringify({ epoch, from, base, value, at: Date.now() });
+      try {
+        sessionStorage.setItem(key, raw);
+        this.raw = raw;
+      } catch (e) {}
+    }
+  };
+}
+
+function forgetLocalProgress(draft) {
+  if (!draft) return;
+  // Пока завершалась запись, могло начаться следующее удержание.
+  try {
+    if (sessionStorage.getItem(draft.key) === draft.raw) sessionStorage.removeItem(draft.key);
+  } catch (e) {}
+}
+
+function localProgressKeys() {
+  try { return Object.keys(sessionStorage).filter(key => key.startsWith(LOCAL_PROGRESS_PREFIX)); }
+  catch (e) { return []; }
+}
+
+function clearLocalProgressDrafts() {
+  for (const key of localProgressKeys()) sessionStorage.removeItem(key);
+}
+
+function restoreLocalProgress(list) {
+  const applied = [];
+  for (const key of localProgressKeys()) {
+    let raw, draft;
+    try { raw = sessionStorage.getItem(key); draft = JSON.parse(raw); } catch (e) {}
+    const row = list.find(it => LOCAL_PROGRESS_PREFIX + it.id === key);
+    const state = row && localProgressState(row);
+    if (row && draft?.epoch === readCacheEpoch('local_user') &&
+        (state === draft.from || state === draft.base) && Number.isSafeInteger(draft.value) &&
+        Number.isSafeInteger(draft.at) && !KirokuEngine.isProgressLocked(row) &&
+        KirokuEngine.setWatchedEps(row, draft.value).changed) {
+      row.progressUpdatedAt = draft.at;
+      row.updatedAt = Math.max(Number(row.updatedAt || 0), draft.at);
+      row.lastActionAt = Math.max(Number(row.lastActionAt || 0), draft.at);
+      applied.push({ key, raw });
+    } else {
+      // Уже сохранено, удалено или изменено в другой вкладке.
+      forgetLocalProgress({ key, raw });
+    }
+  }
+  return applied;
+}
+
 // Навигация может прервать ожидание блокировки. Сразу ставим в IndexedDB
 // отдельную запись только с правками этой вкладки, не заменяя общий список.
 function stageLocalExit(tab) {
@@ -141,8 +218,8 @@ async function restoreLocalExits(session, details) {
   const current = () => session === _cloudSessionToken && user?.isLocal && isCurrentStorageSession();
   return withCollectionLock(uid, async () => {
     let list = await loadLocalItemsAsync(uid, details);
-    const keys = await idbVault.localExitKeys();
-    if (!keys?.length || !current()) return list;
+    const keys = await idbVault.localExitKeys() || [];
+    if (!current()) return list;
     const pending = await Promise.all(keys.map(key => idbVault.get(key)));
     if (!current()) return list;
     const consumed = [];
@@ -152,12 +229,14 @@ async function restoreLocalExits(session, details) {
       list = mergeTabRows(uid, new Map(change.prior), change.rows, list);
       consumed.push(keys[i]);
     }
-    if (consumed.length) {
+    const progress = restoreLocalProgress(list);
+    if (consumed.length || progress.length) {
       items = list;
       if (await writeLocalCollection(false, false, details.updatedAt)) {
         if (current()) {
           details.updatedAt = _lastLocalItemsWrite;
-          await idbVault.del(consumed);
+          progress.forEach(forgetLocalProgress);
+          if (consumed.length) await idbVault.del(consumed);
         }
       } else if (current()) {
         toast('Восстановлены правки вкладки. Не удалось сохранить список. Скачай копию.', true);

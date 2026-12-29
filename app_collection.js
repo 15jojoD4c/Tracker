@@ -648,6 +648,7 @@ function bindProgressStep(button, item, delta, total, preview, commit) {
     if (!target || isItemProgressLocked(target)) return;
     const start = num(target.watchedEps);
     const pointer = e.pointerId;
+    const draft = startLocalProgressDraft(target);
     let value = start, timer;
     const ctrl = new AbortController();
     const opts = { capture:true, signal:ctrl.signal };
@@ -671,14 +672,19 @@ function bindProgressStep(button, item, delta, total, preview, commit) {
       }
       const current = live();
       if (current && !isItemProgressLocked(current) && num(current.watchedEps) === start && value !== start) {
-        commit(value);
-      } else if (current && button.isConnected) preview(num(current.watchedEps));
+        const saved = commit(value);
+        if (draft) Promise.resolve(saved).then(ok => { if (ok !== false) forgetLocalProgress(draft); });
+      } else {
+        forgetLocalProgress(draft);
+        if (current && button.isConnected) preview(num(current.watchedEps));
+      }
     };
     const step = () => {
       if (!button.isConnected || !button.getClientRects().length || session !== _cloudSessionToken) return stop();
       const next = KirokuEngine.clampWatchedEps(value + delta, total);
       if (next === value) return;
       value = next;
+      draft?.save(value);
       preview(value);
       timer = setTimeout(step, Math.abs(value - start) === 1 ? 360 : 85);
     };
@@ -788,7 +794,7 @@ function buildCardProgressUI(pc, info, i) {
       target.updatedAt = nowMs;
       target.lastActionAt = nowMs;
       triggerCardProgressBump(target.id);
-      cloudSave(target, { flushLocal:true });
+      const saved = cloudSave(target, { flushLocal:true });
       refresh({ itemId: target.id });
 
       const prevVal = act.prev;
@@ -812,6 +818,7 @@ function buildCardProgressUI(pc, info, i) {
           }
         });
       }
+      return saved;
     };
 
     const minusBtn = el('button', 'card-ep-minus-btn', '−');
@@ -906,6 +913,7 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
   const session = _cloudSessionToken;
   const live = () => session === _cloudSessionToken && items.find(x => String(x.id) === String(item.id));
   const commitChange = nextVal => {
+    let saved;
     const target = live();
     if (!target) return;
     const res = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.setWatchedEps === 'function')
@@ -927,7 +935,7 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
       const nowTs = Date.now();
       target.updatedAt = nowTs;
       target.lastActionAt = nowTs;
-      cloudSave(target, { flushLocal:true });
+      saved = cloudSave(target, { flushLocal:true });
       refresh({ itemId: target.id });
       if (res.reachedTotal) {
         toast(`Все ${total} ${unit} отмечены!`);
@@ -935,6 +943,7 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
     }
     renderEpisodeProgressControl(containerEl, target, onAfterChange);
     if (typeof onAfterChange === 'function') onAfterChange(target);
+    return saved;
   };
 
   if (hasMultiSeasons && seasonPos) {

@@ -8786,6 +8786,7 @@ async function purgeUserLocalCaches(uid) {
   } catch (e) { cleared = false; }
   try {
     if (uid === 'local_user') {
+      clearLocalProgressDrafts();
       const exits = await idbVault.localExitKeys();
       if (exits) plan.idbKeys.push(...exits);
       else cleared = false;

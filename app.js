@@ -680,6 +680,7 @@ async function batchSaveItems(listToSave, opts = {}) {
     return { synced: false, localSaved };
   };
   if (!current() || (local && requireCloud)) return deferred();
+  if (localSaved) opts.onLocalSaved?.();
   if (local) {
     setSync();
     return { synced: true, localSaved };
@@ -921,6 +922,8 @@ function personalValuesLabel(it) {
       ({ story: 'сюжет', art: 'рисовка', music: 'музыка', chars: 'персонажи' }[name] || name) + ' ' + value)].filter(Boolean).join(' · ');
 }
 
+let savingReview = null;
+
 async function reviewSyncVersions() {
   if (!loaded || !user || isAccountDeletionInProgress()) return;
   const { uid } = user;
@@ -928,13 +931,17 @@ async function reviewSyncVersions() {
   const current = () => user?.uid === uid && session === _cloudSessionToken &&
     isCurrentStorageSession() && !isAccountDeletionInProgress();
   const review = readSyncReviews(uid)[0];
-  if (!review) return setSync();
+  if (!review || savingReview?.session === session) return setSync();
   const { item, reason } = review;
   const find = () => items.find(it => String(it.id) === String(item.id));
   const linked = () => items.find(it => it.confirmedLinks?.some(link => String(link.saved?.id) === String(item.id)));
   const original = find();
   const owner = linked();
   const target = original || owner;
+  const returned = reason === 'deleted' && Boolean(original);
+  const canRestore = !returned && !owner && !item.confirmedLinks?.length;
+  const sameTitle = returned && KirokuEngine.haveSharedExternalCatalogId(original, item)
+    && !KirokuEngine.catalogIdentityConflict(original, item);
   const prior = JSON.stringify(target);
   const choice = el('select');
   choice.setAttribute('aria-label', 'Что сделать с сохранённой версией');
@@ -942,15 +949,16 @@ async function reviewSyncVersions() {
   choice.add(new Option('Оставить всё как есть и убрать эту версию', 'dismiss'));
   if (reason === 'progress' && original && !isItemProgressLocked(original)) {
     choice.add(new Option('Применить только прогресс', 'progress'));
-  } else if (owner && !original) {
-    if (item.rating && item.rating !== owner.rating) choice.add(new Option('Перенести оценку на основную карточку', 'rating'));
-  } else if (!item.confirmedLinks?.length && !owner) {
+  } else if ((owner && !original) || sameTitle) {
+    if (item.rating && item.rating !== target.rating) choice.add(new Option('Перенести оценку на основную карточку', 'rating'));
+  } else if (canRestore) {
     choice.add(new Option(original ? 'Добавить как отдельный тайтл' : 'Восстановить в коллекции', 'restore'));
   }
   const action = await dlgOpen(() => {
     $('dlgTitle').textContent = 'Сравнить версии';
     $('dlgText').textContent = owner ? 'Запись объединили с другой. Чтобы вернуть её, отмени связь на основной карточке.'
       : !original ? 'Запись удалили, пока на другом устройстве меняли её данные.'
+      : returned ? 'Запись уже вернулась в коллекцию. Сравни её с сохранённой версией.'
       : reason === 'progress' ? 'На двух устройствах указали разный прогресс.'
       : reason === 'manual' ? 'Во время редактирования карточку привязали к каталогу. Ручная версия осталась отдельно.'
       : 'Привязки различаются. Сведения о произведениях сохранены раздельно.';
@@ -978,7 +986,8 @@ async function reviewSyncVersions() {
     choice.onchange = () => { $('dlgOk').disabled = !choice.value; };
   }, 'Подтвердить', false, () => choice.value);
   if (!action || !current()) return;
-  if (find() !== original || linked() !== owner || prior !== JSON.stringify(target) ||
+  if (savingReview?.session === session || !Array.from(choice.children).some(option => option.value === action) ||
+      find() !== original || linked() !== owner || prior !== JSON.stringify(target) ||
       JSON.stringify(readSyncReviews(uid)[0]) !== JSON.stringify(review)) {
     setSync();
     return toast('Данные изменились. Сравни версии ещё раз.', true);
@@ -990,14 +999,34 @@ async function reviewSyncVersions() {
       clearRestoredItemDeletes([updated], uid);
       items.push(updated);
     } else if (action === 'rating') {
-      owner.rating = item.rating;
+      target.rating = item.rating;
     } else if (action === 'progress') {
       KirokuEngine.setWatchedEps(original, item.watchedEps);
     }
-    const saved = await batchSaveItems([updated]);
-    if (!current()) return;
-    refresh();
-    if (!saved.localSaved && !saved.synced) return toast('Версия осталась в списке для сравнения.', true);
+    // Решение и ожидающая отправки запись уже переживут перезагрузку после
+    // локального сохранения. Не предлагаем применить решение ещё раз, пока ждём сеть.
+    const expected = KirokuEngine.snapshotItemFields(updated);
+    const pending = { session };
+    savingReview = pending;
+    const resolve = () => {
+      if (!current() || savingReview !== pending) return;
+      const live = items.find(it => String(it.id) === String(expected.id));
+      if (!live || KirokuEngine.changedItemFields(live, expected).length) return;
+      // Ошибка очистки списка не должна прерывать отправку уже сохранённой записи.
+      try { saveSyncReviews(uid, [], review); } catch (e) { return; }
+      savingReview = null;
+      setSync();
+    };
+    try {
+      const saved = await batchSaveItems([updated], { onLocalSaved: resolve });
+      if (!current()) return;
+      if (saved.synced && !user.isLocal) resolve();
+      refresh();
+      if (savingReview === pending) toast('Версия осталась в списке для сравнения.', true);
+    } finally {
+      if (savingReview === pending) savingReview = null;
+    }
+    return;
   }
   saveSyncReviews(uid, [], review);
   setSync();

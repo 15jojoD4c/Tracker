@@ -300,7 +300,7 @@ function mergeWithCloudRows(uid, cloud, local, version, hashes) {
     for (const it of cloud) {
       if (kept.has(it)) continue;
       const base = previous.get(String(it.id));
-      if (base && KirokuEngine.changedItemFields(it, base).length) {
+      if (base ? KirokuEngine.changedItemFields(it, base).length : changedSincePendingDelete(uid, it)) {
         merged.reviews.push({ reason: 'deleted', item: KirokuEngine.snapshotItemFields(it) });
       }
     }

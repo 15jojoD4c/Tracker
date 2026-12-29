@@ -1613,10 +1613,14 @@
   }
 
   function computeMediaFingerprintHex(rawStr) {
+    return fingerprintHex(rawStr, true);
+  }
+
+  function fingerprintHex(rawStr, sampleLarge = false) {
     const s = String(rawStr || '');
     let h1 = 0x811c9dc5;
     let h2 = 0x9e3779b1;
-    const step = s.length > 65536 ? Math.max(1, Math.floor(s.length / 8192)) : 1;
+    const step = sampleLarge && s.length > 65536 ? Math.max(1, Math.floor(s.length / 8192)) : 1;
     for (let i = 0; i < s.length; i += step) {
       const ch = s.charCodeAt(i);
       h1 ^= ch;
@@ -5626,6 +5630,13 @@
   function changedItemFields(item, base) {
     const keys = new Set([...Object.keys(item || {}), ...Object.keys(base || {})]);
     return [...keys].filter(k => !IGNORED_SYNC_FIELDS.has(k) && !sameField(item?.[k], base?.[k]));
+  }
+
+  // В очереди удаления нужен только признак изменения, без копии текста и постеров.
+  // Учитываем все символы, пропускаем те же пустые и служебные поля, что при сверке.
+  function itemSyncFingerprint(item) {
+    const keys = changedItemFields(item, {}).sort();
+    return fingerprintHex(JSON.stringify(keys.map(key => [key, item[key]])));
   }
 
   // Снимки вкладок отделены от живых записей. Сверяем также удалённые поля,
@@ -13366,6 +13377,7 @@
     snapshotItemFields,
     tabSnapshotMatches,
     changedItemFields,
+    itemSyncFingerprint,
     itemSyncBasePatch,
     mergeItemVersions,
     mergeTabCollection,

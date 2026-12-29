@@ -144,6 +144,21 @@ try {
     await reload();
     assert.deepEqual(await page.evaluate(()=>items.filter(i=>i.id===24).map(i=>[i.title,i.watchedEps,i.rating])),
       [['Осень',7,'9']]);
+    // В старой версии браузер мог сохранить карточку до перезагрузки,
+    // но оставить в списке сравнения уже применённую команду.
+    await page.evaluate(() => {
+      const item = items.find(it => it.id === 24);
+      saveSyncReviews(user.uid,[{reason:'deleted',item:{...item,rating:'6'}}]);
+      setSync();
+    });
+    await press('#reviewSyncVersions');
+    assert.ok((await page.innerText('#dlgText')).includes('уже вернулась'));
+    assert.deepEqual(await page.locator('#dlgBody option').evaluateAll(opts => opts.map(opt=>opt.value)),['','dismiss']);
+    await page.selectOption('#dlgBody select','dismiss');
+    await press('#dlgOk');
+    await page.locator('#reviewSyncVersions').waitFor({state:'detached'});
+    await reload();
+    assert.deepEqual(await page.evaluate(()=>items.filter(i=>i.title==='Осень').map(i=>[i.id,i.rating])),[[24,'9']]);
     assert.deepEqual(errors,[]);
     console.log('Редактирование, подтверждённая привязка и личная оценка без правки каталога',width);
     await context.close();

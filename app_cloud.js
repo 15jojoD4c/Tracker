@@ -68,6 +68,12 @@ function getPendingDeletesKey(forUid) {
 // Ревизия записывается вместе с очередью в IndexedDB, включая опустевшую.
 let deletionQueue = null;
 
+function readDeleteBases(meta) {
+  const entries = Array.isArray(meta?.bases) ? meta.bases : [];
+  return new Map(entries.filter(pair => Array.isArray(pair) &&
+    typeof pair[0] === 'string' && typeof pair[1] === 'string'));
+}
+
 function readPendingCopy(key) {
   try {
     const raw = localStorage.getItem(key) || '[]';
@@ -78,6 +84,7 @@ function readPendingCopy(key) {
     return {
       ids: ids.filter(Boolean).map(String),
       revision: paired ? Number(meta.updatedAt || 0) : 0,
+      bases: readDeleteBases(paired ? meta : null),
       cleanup: new Set(paired && Array.isArray(meta.cleanup) ? meta.cleanup : [])
     };
   } catch (e) { return null; }
@@ -88,7 +95,7 @@ function getPendingDeletes(forUid) {
   const local = readPendingCopy(key);
   if (!deletionQueue || deletionQueue.key !== key) {
     deletionQueue = { key, ids: local?.ids || [], revision: local?.revision || 0, lastLocal: local,
-      cleanup: new Set(local?.cleanup) };
+      cleanup: new Set(local?.cleanup), bases: new Map(local?.bases) };
   } else if (local && local.revision > Number(deletionQueue.lastLocal?.revision || 0)) {
     const previous = new Set(deletionQueue.lastLocal?.ids || []);
     const incoming = new Set(local.ids);
@@ -97,12 +104,15 @@ function getPendingDeletes(forUid) {
       if (!incoming.has(id)) {
         next.delete(id);
         deletionQueue.cleanup.delete(id);
+        deletionQueue.bases.delete(id);
       }
     }
     for (const id of incoming) {
       if (!previous.has(id)) next.add(id);
       if (local.cleanup.has(id)) deletionQueue.cleanup.add(id);
       else deletionQueue.cleanup.delete(id);
+      if (local.bases.has(id)) deletionQueue.bases.set(id, local.bases.get(id));
+      else deletionQueue.bases.delete(id);
     }
     deletionQueue.ids = [...next];
     deletionQueue.revision = Math.max(deletionQueue.revision, local.revision);
@@ -115,6 +125,12 @@ function getPendingDeletes(forUid) {
 // документов. Она не должна скрывать запись, заново добавленную с телефона.
 function pendingTitleDeletes(uid) {
   return getPendingDeletes(uid).filter(id => !deletionQueue.cleanup.has(id));
+}
+
+function changedSincePendingDelete(uid, item) {
+  if (deletionQueue?.key !== getPendingDeletesKey(uid)) return false;
+  const base = deletionQueue.bases.get(uid + '_' + item.id);
+  return base && base !== KirokuEngine.itemSyncFingerprint(item);
 }
 
 function forgetRecentDeletes(ids, uid) {
@@ -133,7 +149,10 @@ function setPendingDeletes(ids, forUid, changed = []) {
   const revision = Math.max(Date.now(), baseRevision + 1);
   const cleanup = clean.filter(id => queue.cleanup.has(id));
   queue.cleanup = new Set(cleanup);
-  const meta = { count: clean.length, updatedAt: revision, paired: true, cleanup };
+  const bases = clean.filter(id => !queue.cleanup.has(id) && queue.bases.has(id))
+    .map(id => [id, queue.bases.get(id)]);
+  queue.bases = new Map(bases);
+  const meta = { count: clean.length, updatedAt: revision, paired: true, cleanup, bases };
   queue.ids = clean;
   queue.revision = revision;
   let saved = false;
@@ -153,22 +172,27 @@ function setPendingDeletes(ids, forUid, changed = []) {
     if (!Array.isArray(stored) || stamp < baseRevision || (!touched.size && stamp === baseRevision)) return committed;
     const desired = new Set(clean);
     const marked = new Set(cleanup);
+    const desiredBases = new Map(bases);
     const ids = new Set(stored);
     const cleanupIds = new Set(storedMeta?.cleanup || []);
+    const mergedBases = readDeleteBases(storedMeta);
     for (const id of touched) {
       if (desired.has(id)) ids.add(id);
       else ids.delete(id);
       if (marked.has(id)) cleanupIds.add(id);
       else cleanupIds.delete(id);
+      if (desiredBases.has(id)) mergedBases.set(id, desiredBases.get(id));
+      else mergedBases.delete(id);
     }
     const items = [...ids];
     // Когда место в localStorage освободилось, там может оказаться старый
     // список с новой меткой. Итог сверки должен иметь более свежую версию.
     const differs = ids.size !== desired.size ||
-      items.some(id => !desired.has(id) || marked.has(id) !== cleanupIds.has(id));
+      items.some(id => !desired.has(id) || marked.has(id) !== cleanupIds.has(id) ||
+        desiredBases.get(id) !== mergedBases.get(id));
     committed = { items, meta: { paired: true, count: items.length,
       updatedAt: Math.max(revision + Number(differs), stamp + 1),
-      cleanup: items.filter(id => cleanupIds.has(id)) } };
+      cleanup: items.filter(id => cleanupIds.has(id)), bases: [...mergedBases] } };
     return committed;
   };
   idbVault.set(key, clean, meta, merge).then(ok => {
@@ -177,6 +201,7 @@ function setPendingDeletes(ids, forUid, changed = []) {
       queue.ids = committed.items;
       queue.revision = committed.meta.updatedAt;
       queue.cleanup = new Set(committed.meta.cleanup);
+      queue.bases = readDeleteBases(committed.meta);
     }
     if (ok === false && !saved) {
       toast('Не удалось сохранить очередь удалений. До закрытия вкладки сверь коллекцию с облаком или скачай копию.', true);
@@ -188,9 +213,18 @@ function setPendingDeletes(ids, forUid, changed = []) {
 function addPendingDeletes(docIds, forUid, forCleanup = false) {
   if (!docIds?.length) return;
   const previous = getPendingDeletes(forUid);
+  const prefix = forUid + '_';
   for (const id of docIds) {
     if (forCleanup) deletionQueue.cleanup.add(String(id));
-    else deletionQueue.cleanup.delete(String(id));
+    else {
+      const key = String(id);
+      deletionQueue.cleanup.delete(key);
+      // После перезапуска самой карточки в локальной коллекции уже не будет.
+      if (collectionBasis?.uid === forUid && key.startsWith(prefix) && !deletionQueue.bases.has(key)) {
+        const base = collectionBasis.rows.get(key.slice(prefix.length));
+        if (base) deletionQueue.bases.set(key, KirokuEngine.itemSyncFingerprint(base));
+      }
+    }
   }
   if (forCleanup) forgetRecentDeletes(docIds, forUid);
   setPendingDeletes([...previous, ...docIds], forUid, docIds);
@@ -223,9 +257,12 @@ async function hydratePendingDeletesFromIdb(forUid) {
   const newest = rev > memoryRev ? persisted : memoryRev > rev ? visible : [...new Set([...visible, ...persisted])];
   if (rev >= memoryRev && Array.isArray(copy?.meta?.cleanup)) {
     const confirmed = new Set(copy.meta.cleanup);
+    const bases = readDeleteBases(copy.meta);
     for (const id of persisted) {
       if (confirmed.has(id)) deletionQueue.cleanup.add(id);
       else deletionQueue.cleanup.delete(id);
+      if (bases.has(id)) deletionQueue.bases.set(id, bases.get(id));
+      else deletionQueue.bases.delete(id);
     }
   }
   deletionQueue.revision = Math.max(memoryRev, rev);

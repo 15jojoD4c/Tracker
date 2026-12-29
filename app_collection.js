@@ -784,6 +784,7 @@ function buildCardProgressUI(pc, info, i) {
       const act = KirokuEngine.computeCardProgressAction(target, value - num(target.watchedEps), nowMs);
       if (!act.allowed) return;
       target.watchedEps = act.next;
+      target.progressUpdatedAt = nowMs;
       target.updatedAt = nowMs;
       target.lastActionAt = nowMs;
       triggerCardProgressBump(target.id);
@@ -804,7 +805,7 @@ function buildCardProgressUI(pc, info, i) {
             const cur = findLiveItem();
             if (!cur || isItemProgressLocked(cur) || cur.watchedEps !== act.next) return;
             cur.watchedEps = prevVal;
-            cur.updatedAt = Date.now();
+            cur.progressUpdatedAt = cur.updatedAt = Date.now();
             triggerCardProgressBump(cur.id);
             cloudSave(cur);
             refresh({ itemId: cur.id });
@@ -903,8 +904,9 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
 
   const ctrl = el('div', 'ep-tracker-ctrl');
   const session = _cloudSessionToken;
+  const live = () => session === _cloudSessionToken && items.find(x => String(x.id) === String(item.id));
   const commitChange = nextVal => {
-    const target = session === _cloudSessionToken && items.find(x => String(x.id) === String(item.id));
+    const target = live();
     if (!target) return;
     const res = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.setWatchedEps === 'function')
       ? KirokuEngine.setWatchedEps(target, nextVal)
@@ -978,6 +980,13 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
   valBtn.onclick = e => {
     e.stopPropagation();
     if (locked) return;
+    const current = live();
+    if (!current) return;
+    if (current !== item || num(current.watchedEps) !== curVal || isItemProgressLocked(current)) {
+      renderEpisodeProgressControl(containerEl, current, onAfterChange);
+      containerEl.querySelector('.ep-val-btn:not(:disabled)')?.click();
+      return;
+    }
     const inp = el('input', 'ep-inline-input');
     inp.type = 'number';
     inp.min = '0';
@@ -990,20 +999,33 @@ function renderEpisodeProgressControl(containerEl, item, onAfterChange = null) {
       inp.value = String(curVal);
       inp.setAttribute('aria-label', isRead ? 'Прочитано глав' : 'Просмотрено серий');
     }
+    const initial = inp.value;
+    const initialStatus = current.status;
+    const initialBinding = current.bindingUpdatedAt;
+    const initialSeasons = JSON.stringify(current.seasonsMeta);
     let finished = false;
-    const done = save => {
+    const done = async save => {
       if (finished) return;
       finished = true;
-      if (save) {
-        if (hasMultiSeasons && seasonPos && typeof KirokuEngine !== 'undefined' && KirokuEngine.seasonEpToWatchedEps) {
-          const epVal = Math.max(0, Math.min(seasonPos.seasonTotal, Math.floor(Number(inp.value) || 0)));
-          commitChange(KirokuEngine.seasonEpToWatchedEps(seasonPos.season, epVal, seasonsList));
-        } else {
-          commitChange(inp.value);
-        }
-      } else {
-        renderEpisodeProgressControl(containerEl, item, onAfterChange);
+      const target = live();
+      const redraw = () => renderEpisodeProgressControl(containerEl, live(), onAfterChange);
+      if (!target || !save || !inp.value || Number(inp.value) === Number(initial)) return redraw();
+      if (target.status !== initialStatus || target.bindingUpdatedAt !== initialBinding || JSON.stringify(target.seasonsMeta) !== initialSeasons) {
+        toast('Карточка изменилась. Проверь прогресс и повтори ввод.', true);
+        redraw();
+        containerEl.refreshProgress?.();
+        return;
       }
+      const next = hasMultiSeasons && seasonPos
+        ? KirokuEngine.seasonEpToWatchedEps(seasonPos.season, KirokuEngine.clampWatchedEps(inp.value, seasonPos.seasonTotal), seasonsList)
+        : KirokuEngine.clampWatchedEps(inp.value, target.eps);
+      const latest = num(target.watchedEps);
+      if (next === latest) return redraw();
+      if (latest !== curVal) {
+        const ok = await uiConfirm(`Прогресс изменился. Сейчас в коллекции ${latest} ${unit} Сохранить ${next} ${unit}?`, 'Сохранить мой ввод');
+        if (!ok || !inp.isConnected || live() !== target || num(target.watchedEps) !== latest) return redraw();
+      }
+      commitChange(next);
     };
     inp.onkeydown = ev => {
       if (ev.key === 'Enter') { ev.preventDefault(); done(true); }

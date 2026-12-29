@@ -534,6 +534,18 @@ function renderCloudStatusBanner(precomputedPending = null) {
       })
     : { visible: false, mode: '', dismissKey: '', title: '', desc: '', showFlush: false, showRetry: false, showBackup: false, showDismiss: false, renderSig: 'hidden' };
 
+  let reviewCount = 0;
+  if (loaded && user && !isAuthOrInitialLoading) {
+    try { reviewCount = readSyncReviews(user.uid).length; } catch (e) {}
+  }
+  if (reviewCount) {
+    bannerState.renderSig += '|review:' + reviewCount;
+    if (!bannerState.visible) {
+      Object.assign(bannerState, { visible: true, mode: 'is-pending', title: 'Есть разные версии карточек',
+        desc: 'Спорные правки сохранены отдельно в этом браузере. Выбери, что с ними делать.',
+        showDismiss: false, showBackup: false, showFlush: false, showRetry: false });
+    }
+  }
   if (_lastCloudBannerEl === box && _lastCloudBannerSig === bannerState.renderSig) {
     return;
   }
@@ -553,6 +565,13 @@ function renderCloudStatusBanner(precomputedPending = null) {
   body.append(el('div', 'cloud-banner-title', bannerState.title), el('div', 'cloud-banner-desc', bannerState.desc));
 
   const actions = el('div', 'cloud-banner-actions');
+  if (reviewCount) {
+    const review = el('button', 'btn btn-s', 'Сравнить версии (' + reviewCount + ')');
+    review.type = 'button';
+    review.id = 'reviewSyncVersions';
+    review.onclick = reviewSyncVersions;
+    actions.append(review);
+  }
   if (bannerState.showNoteReview) {
     const review = el('button', 'btn', 'Сравнить заметки');
     review.type = 'button';

@@ -114,6 +114,36 @@ try {
     assert.equal(await page.locator('#titlePageView .tp-id-chip').count(),0);
     await press('#tpEditManual');
     assert.equal(await page.inputValue('#inputTitle'),'Бумажный город');
+    await page.selectOption('#inputCategory','Фильм');
+    await press('#saveItemBtn');
+    await page.locator('#addModal').waitFor({state:'hidden'});
+    await reload();
+    await page.locator('#tpEditManual').waitFor();
+    assert.equal(await page.locator('#titlePageView .tp-id-chip').count(),0);
+    assert.deepEqual(await manualList(),['Бумажный город']);
+    const film = await page.evaluate(() => items.find(i=>i.id===21));
+    assert.deepEqual([film.category,film.watchedEps,film.fav,film.unconfirmedCatalogIds],
+      ['Фильм',5,true,{aniId:45,mal:55}]);
+
+    // Удаление в соседней вкладке не восстанавливает запись молча. При
+    // повторном входе доступны отмена выбора и явное восстановление.
+    await page.evaluate(() => {
+      const base = {id:24,title:'Осень',category:'Манга',status:'Смотрю/Читаю',rating:'6',watchedEps:7};
+      const result = mergeTabRows(user.uid, new Map([['24',base]]),[{...base,rating:'9'}],[]);
+      if (result.length) throw Error('Запись вернулась без согласия');
+      setSync();
+    });
+    await press('#reviewSyncVersions');
+    assert.ok(await page.isDisabled('#dlgOk'));
+    await press('#dlgCancel');
+    await reload();
+    await press('#reviewSyncVersions');
+    await page.selectOption('#dlgBody select','restore');
+    await press('#dlgOk');
+    await page.locator('#reviewSyncVersions').waitFor({state:'detached'});
+    await reload();
+    assert.deepEqual(await page.evaluate(()=>items.filter(i=>i.id===24).map(i=>[i.title,i.watchedEps,i.rating])),
+      [['Осень',7,'9']]);
     assert.deepEqual(errors,[]);
     console.log('Редактирование, подтверждённая привязка и личная оценка без правки каталога',width);
     await context.close();

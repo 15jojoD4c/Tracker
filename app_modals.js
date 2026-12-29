@@ -2668,6 +2668,7 @@ function openAdd(item, personal = false) {
   const i = item || {id: '', title: '', category: 'Фильм', status: 'В планах', fav: false, year: '', rating: '', extRating: '', extSrc: '', description: '', titleEn: '', romaji: '', titleOrig: '', alt: '', tags: [], lists: [], author: '', studio: '', source: '', ongoing: false, eps: '', vols: '', dur: '', myNote: '', rewatchCount: 0, completedAt: 0};
   _addModalSessionState = {
     initialFields: null, personalOnly, total: num(i.eps) || 0,
+    manualSnapshot: item && !personalOnly ? KirokuEngine.snapshotItemFields(item) : null,
     volsCleared: i.volsCleared === true
   };
   showEditorNumberErrors({});
@@ -2870,6 +2871,16 @@ $('saveItemBtn').onclick = async () => {
       return;
     }
     if (oldRec && !form.personalOnly && !isManualItemEditable(oldRec)) {
+      if (form.manualSnapshot && KirokuEngine.changedItemFields(fields, form.initialFields).length) {
+        const draft = { ...form.manualSnapshot, ...fields, isManual: true, cardSource: 'Вручную' };
+        try {
+          saveSyncReviews(user.uid, [{ reason: 'manual', item: draft }]);
+        } catch (e) { return; } // Не закрываем форму, если нет места для копии.
+        closeAll();
+        setSync();
+        refresh();
+        return toast('Карточку уже привязали. Твои правки доступны в «Сравнить версии».');
+      }
       return toast('Карточка уже привязана к каталогу. Открой её заново.', true);
     }
     const nowActionTs = Date.now();
@@ -2920,6 +2931,15 @@ $('saveItemBtn').onclick = async () => {
       it._docId = user.uid + '_' + it.id;
     }
 
+    if (oldRec && it.category !== oldRec.category && isManualItemEditable(oldRec)) {
+      // Номера старого предпросмотра относятся к прежней категории.
+      // Сохраняем их для истории, отдельно от подтверждённых привязок.
+      for (const field of ['aniId', 'anilistId', 'mal', 'malId', 'mal_id', 'idMal']) {
+        if (!Number(oldRec[field])) continue;
+        it.unconfirmedCatalogIds = { ...it.unconfirmedCatalogIds, [field]: oldRec[field] };
+        delete it[field];
+      }
+    }
     const k = items.findIndex(x => String(x.id) === String(it.id));
     if (k > -1) items[k] = it; else items.push(it);
     if (editId) {

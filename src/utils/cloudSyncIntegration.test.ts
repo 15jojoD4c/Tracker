@@ -3525,3 +3525,106 @@ test('Сверка удаления после отказа batchGet испол�
     assert.deepEqual(a.state.writeLog, []);
   } finally { dispose(); }
 });
+
+for (const phoneFirst of [true, false]) {
+  test('Более поздняя оценка не меняет время прогресса. Первым отправляет ' + (phoneFirst ? 'телефон' : 'ПК'), async () => {
+    const {a,b,uid,save,dispose} = await startPair([syncTitle(1,{watchedEps:7})]);
+    try {
+      Object.assign(a.sandbox.items[0], {watchedEps:16, progressUpdatedAt:300, updatedAt:300, dirty:true});
+      Object.assign(b.sandbox.items[0], {watchedEps:8, progressUpdatedAt:200, rating:'9', updatedAt:400, dirty:true});
+      for (const device of phoneFirst ? [b,a] : [a,b]) assert.equal(await save(device),true);
+      for (const device of [a,b]) assert.equal(await device.api.forceCloudSyncNow(true),true);
+      for (const [row] of [activeCollection(a,uid), a.sandbox.items, b.sandbox.items]) {
+        assert.deepEqual([row.watchedEps,row.progressUpdatedAt,row.rating],[16,300,'9']);
+      }
+      Object.assign(b.sandbox.items[0], {watchedEps:4, progressUpdatedAt:600, updatedAt:600, dirty:true});
+      Object.assign(a.sandbox.items[0], {watchedEps:17, progressUpdatedAt:500, updatedAt:700, dirty:true, fav:true});
+      await save(b);
+      await save(a);
+      const [reduced] = activeCollection(a,uid);
+      assert.deepEqual([reduced.watchedEps,reduced.fav,reduced.rating],[4,true,'9']);
+    } finally {dispose();}
+  });
+}
+
+for (const link of [false, true]) {
+  test('Офлайн-правка и перезапуск не возвращают A Silent Voice после ' + (link ? 'объединения' : 'удаления'), async () => {
+    const film = {format:'MOVIE',year:2016,status:'Просмотрено/Прочитано',completedAt:95,watchedEps:1,eps:1};
+    const {a,b,uid,dispose} = await startPair([
+      syncTitle(1,{...film,title:'Форма голоса',category:'Аниме',aniId:20954,rating:'8',fav:true}),
+      syncTitle(2,{...film,title:'A Silent Voice',category:'Фильм',tmdb:'movie/378064',rating:'6'})
+    ]);
+    try {
+      b.setOnline(false);
+      Object.assign(b.sandbox.items[1], {rating:'9', dirty:true, updatedAt:200});
+      b.sandbox.items.push(syncTitle(3,{dirty:true}));
+      b.sandbox.saveLocalItems();
+      const [first,other] = a.sandbox.items;
+      if (link) {
+        const kept = a.sandbox.KirokuEngine.linkSavedPair(first,other);
+        a.sandbox.items = [kept];
+        await a.sandbox.batchSaveItems([kept]);
+      } else {
+        await a.sandbox.batchDeleteItemsWithUndo([other]);
+      }
+      const fresh = createCloudTestHarness({server:b.server,uid,storage:b.storage});
+      try {
+        await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+        for (let n=0;n<2;n++) assert.equal(await fresh.api.forceCloudSyncNow(true),true);
+        const rows = activeCollection(a,uid);
+        assert.deepEqual(rows.map(row=>row.id),[1,3]);
+        assert.deepEqual([rows[0].rating,rows[0].fav,rows[0].completedAt],['8',true,95]);
+        assert.equal(fresh.api.getUnsyncedPendingCounts().total,0);
+        const copies = JSON.parse(b.storage.localStorageMap.get('syncReviews_' + uid) || '[]');
+        assert.equal(copies.length,1);
+        assert.deepEqual([copies[0].reason,copies[0].item.id,copies[0].item.rating],['deleted',2,'9']);
+        assert.equal(a.storage.localStorageMap.has('syncReviews_' + uid),false);
+        if (link) {
+          const restored = fresh.sandbox.KirokuEngine.separateVideoLink(rows[0],rows[0].confirmedLinks[0]);
+          fresh.sandbox.items = [...restored,rows[1]];
+          await fresh.sandbox.batchSaveItems(restored);
+          assert.deepEqual(activeCollection(a,uid).map(it=>it.id).sort(),[1,2,3]);
+        }
+      } finally {fresh.dispose();}
+    } finally {dispose();}
+  });
+}
+
+test('Две привязки после перезапуска не смешивают ID и описание, альтернативу видит только её владелец', async () => {
+  const {a,b,uid,save,dispose} = await startPair([syncTitle(1,{category:'Манга',isManual:true,cardSource:'Вручную'})]);
+  try {
+    b.setOnline(false);
+    Object.assign(b.sandbox.items[0],{title:'Осень',mdId:'manga-b',description:'Б',isManual:false,dirty:true,updatedAt:300});
+    b.sandbox.saveLocalItems();
+    Object.assign(a.sandbox.items[0],{title:'Весна',aniId:5,mal:6,description:'А',isManual:false,dirty:true,updatedAt:200});
+    await save(a);
+    const fresh = createCloudTestHarness({server:b.server,uid,storage:b.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      await fresh.api.forceCloudSyncNow(true);
+      for (const [it] of [activeCollection(a,uid),fresh.sandbox.items]) {
+        assert.deepEqual([it.title,it.description,it.aniId,it.mal,it.mdId],['Весна','А',5,6,undefined]);
+      }
+      const [copy] = fresh.sandbox.readSyncReviews(uid);
+      assert.deepEqual([copy.reason,copy.item.mdId,copy.item.aniId,copy.item.description],['binding','manga-b',undefined,'Б']);
+      assert.equal(fresh.sandbox.readSyncReviews('other').length,0);
+      assert.ok(fresh.sandbox.KirokuEngine.collectUserLocalCacheKeysToPurge(uid).localStorageKeys.includes('syncReviews_'+uid));
+    } finally {fresh.dispose();}
+  } finally {dispose();}
+});
+
+test('Удаление без сети сохраняет отдельной копией более позднюю оценку из облака', async () => {
+  const {a,b,uid,save,dispose} = await startPair([syncTitle(1),syncTitle(2,{rating:'6'})]);
+  try {
+    a.setOnline(false);
+    await a.sandbox.batchDeleteItemsWithUndo([a.sandbox.items[1]]);
+    Object.assign(b.sandbox.items[1],{rating:'9',updatedAt:200,dirty:true});
+    await save(b);
+    a.setOnline(true);
+    assert.equal(await a.api.forceCloudSyncNow(true),true);
+    assert.deepEqual(activeCollection(a,uid).map(it=>it.id),[1]);
+    const [copy] = a.sandbox.readSyncReviews(uid);
+    assert.deepEqual([copy.reason,copy.item.id,copy.item.rating],['deleted',2,'9']);
+    assert.equal(a.api.getUnsyncedPendingCounts().total,0);
+  } finally {dispose();}
+});

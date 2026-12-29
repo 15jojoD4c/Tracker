@@ -32,8 +32,39 @@ function readLocalCollectionMeta(uid) {
   } catch (e) { return null; }
 }
 
+// Варианты не входят в items, поэтому их нельзя случайно отправить в облако
+// или найти через каталог. Пишем до замены списка, в том числе при выходе.
+function readSyncReviews(uid) {
+  const rows = JSON.parse(localStorage.getItem('syncReviews_' + uid) || '[]');
+  if (!Array.isArray(rows)) throw new Error('Не удалось прочитать варианты карточек.');
+  return rows;
+}
+
+function saveSyncReviews(uid, additions, resolved = null) {
+  if (!additions.length && !resolved) return;
+  if (user?.uid !== uid || !isCurrentStorageSession()) throw collectionConflict();
+  const key = 'syncReviews_' + uid;
+  try {
+    const saved = new Map(readSyncReviews(uid).map(row => [JSON.stringify(row), row]));
+    for (const row of additions) saved.set(JSON.stringify(row), row);
+    if (resolved) saved.delete(JSON.stringify(resolved));
+    if (saved.size) localStorage.setItem(key, JSON.stringify([...saved.values()]));
+    else localStorage.removeItem(key);
+  } catch (error) {
+    toast('Не удалось сохранить варианты карточек. Скачай копию и освободи место перед повтором.', true);
+    throw error;
+  }
+}
+
+function mergeTabRows(uid, previous, local, stored) {
+  const reviews = [];
+  const result = KirokuEngine.mergeTabCollection(previous, local, stored, reviews);
+  saveSyncReviews(uid, reviews);
+  return result;
+}
+
 function applyOtherTabCollection(tab, stored, stamp) {
-  const merged = KirokuEngine.mergeTabCollection(tab.rows, items, stored);
+  const merged = mergeTabRows(tab.uid, tab.rows, items, stored);
   items = user.isLocal ? merged : KirokuEngine.filterUnpackedItemsByDeletes(
     merged, pendingTitleDeletes(tab.uid), window._recentlyDeletedIds, tab.uid);
   tab.stamp = stamp;
@@ -118,7 +149,7 @@ async function restoreLocalExits(session, details) {
     for (const [i, change] of pending.entries()) {
       if (!change || change.epoch !== readCacheEpoch(uid) ||
           !Array.isArray(change.prior) || !Array.isArray(change.rows)) continue;
-      list = KirokuEngine.mergeTabCollection(new Map(change.prior), change.rows, list);
+      list = mergeTabRows(uid, new Map(change.prior), change.rows, list);
       consumed.push(keys[i]);
     }
     if (consumed.length) {
@@ -258,7 +289,23 @@ function saveEditedFields(uid, list) {
 function mergeWithCloudRows(uid, cloud, local, version, hashes) {
   const previous = collectionBasis?.uid === uid ? collectionBasis.rows : new Map();
   const remote = KirokuEngine.filterUnpackedItemsByDeletes(cloud, pendingTitleDeletes(uid), window._recentlyDeletedIds, uid);
-  const merged = KirokuEngine.mergeCloudListWithDirtyLocal(remote, local, previous);
+  // Отсутствие ID доказывает удаление только в полной версии коллекции.
+  const verified = version.colStorageV2 && version.colCount === cloud.length &&
+    (cloud.length > 0 || version.colClearedRev >= version.colRev && version.colClearedRev > 0);
+  const merged = KirokuEngine.mergeCloudListWithDirtyLocal(remote, local, previous, verified);
+  if (verified && remote.length < cloud.length) {
+    // Обратный порядок отправки. Пока это устройство было без сети,
+    // второе успело изменить запись, которую здесь уже удалили.
+    const kept = new Set(remote);
+    for (const it of cloud) {
+      if (kept.has(it)) continue;
+      const base = previous.get(String(it.id));
+      if (base && KirokuEngine.changedItemFields(it, base).length) {
+        merged.reviews.push({ reason: 'deleted', item: KirokuEngine.snapshotItemFields(it) });
+      }
+    }
+  }
+  saveSyncReviews(uid, merged.reviews);
   rememberCollectionBasis(uid, cloud, version, hashes);
   return merged;
 }

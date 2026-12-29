@@ -2017,6 +2017,7 @@ async function deleteLocalCollectionAfterConfirmation(before, current) {
     try {
       // Не позволяем уже открытой локальной вкладке записать старую коллекцию обратно.
       localStorage.setItem('cacheEpoch_local_user', Date.now() + '_' + Math.random());
+      clearLocalProgressDrafts();
       const exits = await idbVault.localExitKeys();
       if (!exits) throw new Error('Не удалось проверить отложенные изменения.');
       keys.push(...exits);

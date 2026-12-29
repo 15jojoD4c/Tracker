@@ -1525,7 +1525,7 @@ async function previewJsonBackup(raw, fp) {
       trailerId: x.trailerId || '',
       ongoing: !!x.ongoing, upcoming: !!x.upcoming, releaseStatus: x.releaseStatus || '',
       tags: Array.isArray(x.tags) ? x.tags.filter(t => typeof t === 'string') : [], lists: Array.isArray(x.lists) ? x.lists.filter(t => typeof t === 'string') : [], recBy: x.recBy || '',
-      pin: !!x.pin, archived: false, skipAutoMatch: !!x.skipAutoMatch, isManual: !!x.isManual,
+      pin: !!x.pin, archived: false, skipAutoMatch: !!x.skipAutoMatch, isManual: KirokuEngine.isManualTitleItem({ ...x, isManual: x.isManual == null ? undefined : !!x.isManual }),
       eps: x.eps ?? 0, watchedEps: x.watchedEps ?? 0, vols: x.vols ?? 0,
       ...(x.volsCleared && !Number(x.vols) ? { volsCleared: true } : {}),
       format: x.format || '', aniId: +x.aniId || 0, mal: +x.mal || 0, shikiId: +x.shikiId || 0,
@@ -2661,6 +2661,7 @@ window.findAndMergeDuplicatesModal = findAndMergeDuplicatesModal;
 
 // ---------- КНОПКА «🔗 Связать коллекцию с каталогом» (Исправлен Этап 1 п.11) ----------
 function hasExternalCatalogId(it) {
+  if (KirokuEngine.isManualTitleItem(it)) return false;
   return Boolean(Number(it.aniId) > 0 || Number(it.mal) > 0 || Number(it.shikiId) > 0 || (KirokuEngine.isAnimeRecord(it) && Number(it.kitsuId) > 0) || Boolean(it.mdId) || (it.tmdb && String(it.tmdb).includes('/')));
 }
 
@@ -2742,6 +2743,11 @@ function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceMan
       KirokuEngine.matchesConfirmedLink(it, match) || KirokuEngine.possibleVideoPair(it,match))) return;
   const oldProgress = it.watchedEps;
   const oldTotal = it.eps;
+  if (forceManual && KirokuEngine.isManualTitleItem(it)) {
+    // Только после выбора пользователя заменяем случайно загруженные при просмотре номера.
+    delete it.aniId;
+    delete it.mal;
+  }
   const itHasId = hasExternalCatalogId(it);
   const matchHasId = hasExternalCatalogId(match);
   const sameExternalId = Boolean(
@@ -3413,6 +3419,8 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
   const original = JSON.stringify(item);
   const unchanged = () => current() && items.includes(item) && JSON.stringify(item) === original;
   const automatic = Boolean(opts.automatic);
+  const manual = KirokuEngine.isManualTitleItem(item);
+  if (automatic && manual) return noop;
   const match = { ...cand };
   if (!automatic) {
     try {
@@ -3478,6 +3486,16 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
     return { ...plan, saved };
   }
   if (plan.action !== 'upgrade' || (automatic && !KirokuEngine.haveSharedExternalCatalogId(plan.targetItem, match))) return noop;
+  if (manual) {
+    const label = [match.title || match.en, match.year, match.src].filter(Boolean).join(' · ');
+    if (opts.dialog) opts.dialog(null, true);
+    const confirmed = await uiConfirm('Привязать «' + item.title + '» к «' + label +
+      '»? Карточка останется в коллекции и выйдет из «Добавлено вручную».', 'Подтвердить привязку');
+    if (!confirmed || !unchanged()) return noop;
+    // Пока открыт диалог, с другого устройства могли прийти новые записи.
+    plan = makePlan();
+    if (plan.action !== 'upgrade') return noop;
+  }
   items = plan.nextItems;
   const index = uncertainMatchesQueue.findIndex(entry => entry.item.id === item.id);
   if (index >= 0) {
@@ -3598,7 +3616,7 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
   };
 
   try {
-    const byMal = new Set(queue.filter(it => Number(it.mal) > 0 && (!it.aniId || !it.description || !it.tags?.length)));
+    const byMal = new Set(queue.filter(it => !KirokuEngine.isManualTitleItem(it) && Number(it.mal) > 0 && (!it.aniId || !it.description || !it.tags?.length)));
     const known = [...byMal];
     for (let i = 0; i < known.length && running(); i += 105) {
       updateCatalogLinkProgressUI('Загружаю сведения по номерам · ' + (i + 1) + ' из ' + known.length);
@@ -3616,9 +3634,11 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
         if (!items.includes(it) || (it.skipAutoMatch && !opts.ignoreSkipFlag)) return;
         const original = JSON.stringify(it);
         try {
-          const res = await findCatalogMatchForItem({ ...it });
+          const manual = KirokuEngine.isManualTitleItem(it);
+          const probe = manual ? { ...it, aniId: 0, mal: 0 } : { ...it };
+          const res = await findCatalogMatchForItem(probe);
           if (!running() || !items.includes(it) || original !== JSON.stringify(it)) return;
-          if (res.confident && res.match) {
+          if (!manual && res.confident && res.match) {
             const plan = await applyManualItemCatalogBind(it, res.match, { automatic: true, skipCloudNow: true });
             if (!current()) return;
             if (plan.action === 'upgrade') {
@@ -3629,7 +3649,8 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
               return;
             }
           }
-          const candidates = KirokuEngine.filterAmbiguousCatalogCandidates(it, res.candidates || [], {
+          const options = res.match && !res.candidates?.length ? [res.match] : res.candidates || [];
+          const candidates = KirokuEngine.filterAmbiguousCatalogCandidates(probe, options, {
             allowCrossFilmToTv: !['Аниме', 'Манга', 'Ранобэ'].includes(it.category), maxResults: 5
           });
           if (!candidates.length || hasExternalCatalogId(it)) { failed++; return; }
@@ -3852,7 +3873,9 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
   const openCandidatePage = cand => {
     // Закрываем диалог без асинхронного history.back(). Страница займёт его место.
     if (dlgDone) dlgDone(null, true);
-    openFullTitlePage(cand);
+    // Просмотр не использует живую запись коллекции, даже при полном
+    // совпадении названия и года. Флаг сохраняется при переходах по истории.
+    openFullTitlePage({ ...structuredClone(cand), _candidatePreview: true });
   };
 
   const renderCandidates = list => {
@@ -3974,11 +3997,11 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
   if (!cands) {
     toast(`Ищу варианты для «${it.title}»…`);
     try {
-      const searchProbe = hasExternalCatalogId(it)
+      const searchProbe = hasExternalCatalogId(it) || KirokuEngine.isManualTitleItem(it)
         ? { ...it, aniId: 0, mal: 0, shikiId: '', kitsuId: 0, tmdb: '', imdbId: '', mdId: '' }
-        : it;
+        : { ...it };
       const res = await findCatalogMatchForItem(searchProbe);
-      cands = res.candidates || [];
+      cands = res.match && !res.candidates?.length ? [res.match] : res.candidates || [];
     } catch (e) {
       cands = [];
     }
@@ -4058,12 +4081,12 @@ async function openUncertainMatchesConfirmDialog() {
       );
     };
     syncDialogHeader();
-    $('dlgText').textContent = 'Нажми на постер, название или 👁 чтобы посмотреть описание и ссылку на источник, не закрывая это окно. Кнопка «Пропустить (не искать)» запоминает пропуск навсегда.';
+    $('dlgText').textContent = 'Постер, название и 👁 открывают только просмотр. Для привязки выбери «Привязать» и подтверди выбор. Кнопка «Пропустить (не искать)» запоминает пропуск.';
     const body = $('dlgBody'); body.replaceChildren();
 
     const isSafeBulkCandidate = entry => {
       const top = entry?.candidates?.[0];
-      if (!top || entry.candidates.length !== 1) return false;
+      if (!top || entry.candidates.length !== 1 || KirokuEngine.isManualTitleItem(entry.item)) return false;
       const sc = Number(top._matchScore || 0);
       const rsn = String(top._matchReason || '');
       return sc >= 55 && !/другой год|другой оригинал|другой тип|другой формат/i.test(rsn);
@@ -4366,7 +4389,7 @@ function renderStatusAndCategoryBanner(knownFranchises) {
   }
   if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) {
     const eligibleCnt = lastList.filter(i => !i.skipAutoMatch).length;
-    const autoBindBtn = el('button', 'btn manual-banner-bind-btn', `🔎 Найти и привязать автоматически (${eligibleCnt})`);
+    const autoBindBtn = el('button', 'btn manual-banner-bind-btn', `🔎 Найти варианты (${eligibleCnt})`);
     autoBindBtn.type = 'button';
     autoBindBtn.id = 'manualBannerAutoBindBtn';
     autoBindBtn.onclick = () => runAutoBindForManualCollection();
@@ -6640,9 +6663,10 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     window.scrollTo({ top: 0, behavior: opts && opts.instantScroll ? 'auto' : 'smooth' });
   }
 
-  const inCol = items.includes(itemObj) ? itemObj : findInCollectionWithIndex(itemObj, getCatalogLookupIndex(true));
+  const preview = itemObj._candidatePreview === true;
+  const inCol = preview ? null : items.includes(itemObj) ? itemObj : findInCollectionWithIndex(itemObj, getCatalogLookupIndex(true));
   const activeItem = inCol || itemObj;
-  const stateKey = String(activeItem.id || activeItem.aniId || activeItem.mal || activeItem.tmdb || activeItem.title);
+  const stateKey = (preview ? 'preview:' : '') + String(activeItem.id || activeItem.aniId || activeItem.mal || activeItem.tmdb || activeItem.title);
   _fullPageHistoryItems.set(stateKey, activeItem);
   if (_fullPageHistoryItems.size > 80) _fullPageHistoryItems.delete(_fullPageHistoryItems.keys().next().value);
   saveOpenTitlePageSession(activeItem);
@@ -6820,13 +6844,13 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const studioSpecBox = addClickableSpec('Студия / Издатель', activeItem.studio, 'studio', 'studio');
   if (activeItem.cast) addSpec('В главных ролях', activeItem.cast, 'cast');
   let latestMediaMeta = null;
-  const isManualForSpecs = isManualItemEditable(activeItem);
-  let metaFetchFinished = isManualForSpecs;
+  const isManualFp = isManualItemEditable(activeItem);
+  let metaFetchFinished = isManualFp;
   const formatFullPageDuration = (target, meta = latestMediaMeta) => {
     const isMovTgt = target && (target.category === 'Фильм' || String(target.format || '').toUpperCase() === 'MOVIE' || String(target.tmdb || '').startsWith('movie/'));
     const metaDur = num(meta?.duration || meta?.dur);
     const curDur = num(target?.dur);
-    if (!metaFetchFinished && !isManualForSpecs && metaDur <= 0 && (curDur <= 0 || (isMovTgt && curDur === 24))) {
+    if (!metaFetchFinished && !isManualFp && metaDur <= 0 && (curDur <= 0 || (isMovTgt && curDur === 24))) {
       return 'Уточняется…';
     }
     if (typeof KirokuEngine !== 'undefined' && KirokuEngine.formatOngoingDurationSummary) {
@@ -6940,7 +6964,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const idsSpecBox = el('div', 'tp-spec-box');
   idsSpecBox.dataset.spec = 'ids';
   const fillFullPageIdsSpecBox = targetObj => {
-    const badges = (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectExternalIdBadges === 'function')
+    const badges = (!isManualFp && typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.collectExternalIdBadges === 'function')
       ? KirokuEngine.collectExternalIdBadges(targetObj)
       : [];
     if (!badges.length) {
@@ -7037,7 +7061,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     notes.append(tools);
   };
   let curMatch = inCol;
-  {
+  if (preview) {
+    actRow.append(el('span', 'meta', 'Просмотр варианта · карточка в коллекции не меняется'));
+  } else {
     const fmtFullPageStatusBtn = obj => {
       if (!obj) return '＋ Выбрать статус ▾';
       const lbl = getStatusLabelForCategory(obj.status, obj.category || activeItem.category);
@@ -7055,6 +7081,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         curMatch = updated || null;
         const edit = actRow.querySelector('#tpEditRating');
         if (edit) edit.style.display = curMatch ? '' : 'none';
+        const manualEdit = actRow.querySelector('#tpEditManual');
+        if (manualEdit) manualEdit.style.display = isManualItemEditable(curMatch) ? '' : 'none';
         stB.textContent = fmtFullPageStatusBtn(updated);
         const nextLbl = updated ? getStatusLabelForCategory(updated.status, updated.category || activeItem.category) : 'В каталоге';
         stPill.textContent = nextLbl;
@@ -7090,14 +7118,26 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
       actRow.append(bindB);
     }
     if (!window._readOnlyMode) {
-      const edit = el('button', 'btn btn-s', '★ Оценка и правка');
+      if (isManualItemEditable(curMatch)) {
+        const manualEdit = el('button', 'btn btn-s', '✎ Редактировать карточку');
+        manualEdit.id = 'tpEditManual';
+        manualEdit.type = 'button';
+        manualEdit.onclick = () => {
+          const live = items.find(it => it.id === curMatch?.id);
+          if (!isManualItemEditable(live)) return;
+          openAdd(live);
+          $('addModal').querySelector('.mc').scrollTop = 0;
+        };
+        actRow.append(manualEdit);
+      }
+      const edit = el('button', 'btn btn-s', '★ Моя оценка');
       edit.id = 'tpEditRating';
       edit.title = KirokuEngine.formatTitleRatingLine(curMatch) || 'Поставить оценку';
       edit.type = 'button';
       edit.style.display = curMatch ? '' : 'none';
       edit.onclick = () => {
         if (!curMatch) return;
-        openAdd(curMatch);
+        openAdd(curMatch, true);
         $('inputRating')?.scrollIntoView({ block: 'center' });
       };
       actRow.append(edit);
@@ -7143,14 +7183,12 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const dKeyFp = 'd_' + getRuCacheKey(activeItem);
   const dKeyOrig = itemObj !== activeItem ? ('d_' + getRuCacheKey(itemObj)) : dKeyFp;
   const cachedDescFp = RUC[dKeyFp] || RUC[dKeyOrig] || '';
-  const initialDesc = (typeof KirokuEngine !== 'undefined' && KirokuEngine.resolveBestTitleDescription)
-    ? KirokuEngine.resolveBestTitleDescription(activeItem, itemObj, cachedDescFp)
-    : (activeItem.description || activeItem.desc || itemObj.description || itemObj.desc || cachedDescFp || '');
-  if (inCol && initialDesc && !inCol.description) {
+  const initialDesc = isManualFp ? (activeItem.description || activeItem.desc || '')
+    : KirokuEngine.resolveBestTitleDescription(activeItem, itemObj, cachedDescFp);
+  if (!isManualFp && inCol && initialDesc && !inCol.description) {
     inCol.description = initialDesc;
     saveLocalItems();
   }
-  const isManualFp = isManualItemEditable(activeItem);
 
   const descSec = el('div', 'tp-desc-sec');
   const descHdr = el('h3', null, 'Описание и синопсис'); descHdr.style.margin = '22px 0 8px';
@@ -7189,7 +7227,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const story = el('div', 'tp-story');
   const facts = el('section', 'tp-facts');
   const sources = el('div', 'chips');
-  const sourceUrl = KirokuEngine.buildExternalSourceUrlForCandidate(activeItem);
+  const sourceUrl = isManualFp ? '' : KirokuEngine.buildExternalSourceUrlForCandidate(activeItem);
   const wikiUrl = 'https://ru.wikipedia.org/w/index.php?search=' + encodeURIComponent(activeItem.title);
   for (const [label, href] of [['Источник', sourceUrl], ['В Википедии', wikiUrl]]) {
     if (!href) continue;
@@ -7333,8 +7371,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   let bestDescResolved = initialDesc;
   const earlyDescPromise = (async () => {
-    if (window._fullPageRenderTok !== pageRenderTok) return;
-    if ((!bestDescResolved || !hasRu(bestDescResolved)) && !isManualFp) {
+    if (isManualFp || window._fullPageRenderTok !== pageRenderTok) return;
+    if (!bestDescResolved || !hasRu(bestDescResolved)) {
       try {
         const probe = { ...activeItem, desc: bestDescResolved || '' };
         if (activeItem.tmdb && typeof tmdbInfo === 'function' && !bestDescResolved) {
@@ -7363,8 +7401,10 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // При известном MAL ID список опенингов и эндингов не зависит от загрузки ролей.
   let themesRequested = false;
+  // У ручной записи поиск по названию мог вернуть чужие номера, описание
+  // и число глав. Данные из базы загружаем после подтверждения привязки.
   loadAnimeThemes(activeItem.mal);
-  const cachedData = await CharacterSeiyuuManager.render(charsSec, activeItem, {
+  const cachedData = isManualFp ? null : await CharacterSeiyuuManager.render(charsSec, activeItem, {
     onMalId: loadAnimeThemes,
     onCount(count) {
       charsPanel.dataset.hasContent = '1';
@@ -7380,7 +7420,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   // После завершения ранней подгрузки и получения mediaMeta применяем лучшее описание (или убираем заглушку)
   (async () => {
     await earlyDescPromise;
-    if (window._fullPageRenderTok !== pageRenderTok) return;
+    if (isManualFp || window._fullPageRenderTok !== pageRenderTok) return;
     const metaDesc = cleanRawDesc(mediaMeta?.description || '');
     if (!bestDescResolved && metaDesc) bestDescResolved = metaDesc;
     else if (bestDescResolved && !hasRu(bestDescResolved) && metaDesc && hasRu(metaDesc)) bestDescResolved = metaDesc;
@@ -7686,7 +7726,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   // Загрузка Опенингов и Эндингов через открытый API AnimeThemes (Б3) с прокси-фоллбэком
   loadAnimeThemes(activeItem.mal || mediaMeta?.idMal);
   function loadAnimeThemes(malId) {
-    if (themesRequested || activeItem.category !== 'Аниме' || !(Number(malId) > 0)) return;
+    if (isManualFp || themesRequested || activeItem.category !== 'Аниме' || !(Number(malId) > 0)) return;
     if (window._fullPageRenderTok !== pageRenderTok) return;
     themesRequested = true;
     const atUrl = `https://api.animethemes.moe/anime?filter[has]=resources&filter[site]=MyAnimeList&filter[external_id]=${encodeURIComponent(malId)}&include=animethemes.animethemeentries.videos.audio,animethemes.song.artists`;
@@ -9078,6 +9118,18 @@ function updatePosterLightboxZoom(actionOrDelta) {
   applyPosterLightboxTransform();
 }
 
+// У окна один <img> для всех тайтлов. Запасные адреса и ожидающие
+// загрузки относятся только к тому постеру, с которым окно открыли.
+function clearLightboxPoster(img) {
+  stopPosterWatch(img);
+  img.onload = img.onerror = null;
+  img.hidden = true;
+  img.removeAttribute('src');
+  for (const key of ['posterReqTok', 'posterStep', 'posterCandIdx', 'posterFailed', 'rawPoster', 'fallbackPosters']) {
+    delete img.dataset[key];
+  }
+}
+
 function openPosterLightbox(src, titleText = '') {
   if (!src || src === FALL) return toast('У этого тайтла пока нет постера');
   const modal = $('posterLightboxModal');
@@ -9086,20 +9138,37 @@ function openPosterLightbox(src, titleText = '') {
   const lnk = $('posterLightboxOrigLink');
   if (!modal || !img) return;
   const hiRes = getHighResPosterUrl(src);
-  delete img.dataset.posterStep;
-  delete img.dataset.posterFailed;
-  delete img.dataset.rawPoster;
+  clearLightboxPoster(img);
   resetPosterLightboxZoom();
-  img.onload = () => applyPosterLightboxTransform();
-  img.onerror = () => {
-    if (img.src !== src && src && src !== FALL) {
-      img.onerror = () => handlePosterImgError(img, src, null);
-      img.src = src;
-    } else {
-      handlePosterImgError(img, src, null);
-    }
+  const token = String(++_posterReqSeq);
+  img.dataset.posterReqTok = token;
+  img.onload = () => {
+    stopPosterWatch(img);
+    img.hidden = false;
+    applyPosterLightboxTransform();
   };
-  img.src = hiRes;
+  img.onerror = () => {
+    if (hiRes !== src && img.getAttribute('src') === hiRes) {
+      if (lnk) lnk.href = src;
+      img.src = src;
+      return;
+    }
+    handlePosterImgError(img, src, null);
+  };
+  // Сначала показываем текущую обложку со страницы. Улучшаем качество
+  // только при успешной загрузке и пока открыт тот же просмотр.
+  img.src = src;
+  if (hiRes !== src) {
+    const large = new Image();
+    large.referrerPolicy = 'no-referrer';
+    large.onload = () => {
+      if (img.dataset.posterReqTok === token) img.src = hiRes;
+    };
+    large.onerror = () => {
+      if (lnk && img.dataset.posterReqTok === token) lnk.href = src;
+    };
+    large.src = hiRes;
+  }
   if (ttl) ttl.textContent = String(titleText || 'Постер').replace(/[▾▴]\s*$/, '').trim() || 'Постер';
   if (lnk) {
     lnk.href = hiRes;
@@ -9111,6 +9180,10 @@ function openPosterLightbox(src, titleText = '') {
 
 function closePosterLightbox() {
   $('posterLightboxModal')?.classList.remove('open');
+  const img = $('posterLightboxImg');
+  if (img) clearLightboxPoster(img);
+  $('posterLightboxOrigLink')?.removeAttribute('href');
+  $('posterLightboxTitle')?.replaceChildren();
   resetPosterLightboxZoom();
   document.documentElement.style.overflow = '';
 }

@@ -505,6 +505,9 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
 
 function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
   if (!imgEl) return;
+  // У старых ручных записей MAL мог сохраниться после простого просмотра.
+  // Не запрашиваем и не записываем обложку по неподтверждённому номеру.
+  if (itemRef?.mal && isManualItemEditable(itemRef)) itemRef = null;
   const reqTok = String(++_posterReqSeq);
   imgEl.dataset.posterReqTok = reqTok;
   delete imgEl.dataset.posterStep;
@@ -729,8 +732,7 @@ function isManualItemEditable(it) {
   if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isManualTitleItem === 'function') {
     return KirokuEngine.isManualTitleItem(it);
   }
-  if (typeof hasExternalCatalogId === 'function' && hasExternalCatalogId(it)) return false;
-  return !it.aniId && !it.mal && !it.tmdb && !it.shikiId && !it.mdId && !it.imdbId;
+  return false;
 }
 
 function getManualFolderName(targetProf = prof) {

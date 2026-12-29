@@ -312,8 +312,8 @@ test('Поиск сериала сохраняет запрос, уточняе�
 });
 
 test('isManualTitleItem returns true only for manually added titles without external catalog links', () => {
-  assert.equal(KirokuEngine.isManualTitleItem({ id: 1, title: 'Мой фильм', category: 'Фильм' }), true);
-  assert.equal(KirokuEngine.isManualTitleItem({ id: 2, title: 'Из импорта без ID', extSrc: 'Anixart' }), true);
+  assert.equal(KirokuEngine.isManualTitleItem({ id: 1, title: 'Мой фильм', category: 'Фильм', isManual: true }), true);
+  assert.equal(KirokuEngine.isManualTitleItem({ id: 2, title: 'Из импорта без ID', extSrc: 'Anixart' }), false);
   assert.equal(KirokuEngine.isManualTitleItem({ id: 3, title: 'AniList anime', aniId: 12345 }), false);
   assert.equal(KirokuEngine.isManualTitleItem({ id: 4, title: 'MAL manga', mal: 54321 }), false);
   assert.equal(KirokuEngine.isManualTitleItem({ id: 5, title: 'TMDB movie', tmdb: 'movie/550' }), false);
@@ -321,6 +321,30 @@ test('isManualTitleItem returns true only for manually added titles without exte
   assert.equal(KirokuEngine.isManualTitleItem({ id: 7, title: 'MangaDex', mdId: 'abc-123' }), false);
   assert.equal(KirokuEngine.isManualTitleItem({ id: 8, title: 'Catalog preview', src: 'AniList' }), false);
   assert.equal(KirokuEngine.isManualTitleItem({ id: 9, title: 'External URL', url: 'https://anilist.co/anime/1' }), false);
+});
+
+test('Системная подборка и поиск привязки используют происхождение, включая старые записи и резервные источники', () => {
+  const e = KirokuEngine;
+  const rows = [
+    { isManual: true }, { cardSource: 'Вручную', extSrc: 'TMDB' },
+    { isManual: true, cardSource: 'Вручную', aniId: 55, mal: 77 },
+    { cardSource: 'Вручную', mal: 77 }, { cardSource: 'Вручную', isManual: false },
+    { cardSource: 'iTunes' }, { src: 'TVMaze' }, { videoKey: 'itunes:1234' }, { videoKey: 'tvmaze:4567' },
+    { importBatchId: 'old', importSource: 'Anixart JSON', isManual: true }, { cardSource: 'Kitsu', isManual: true },
+    { isManual: false }, {}, { mdId: 'uuid', isManual: true }, { confirmedLinks: [{card:{mal: 10}}], isManual: true }
+  ].map((fields, id) => ({ id: id+1, title: 'Одинаковое название', category: 'Манга', status: 'Смотрю/Читаю',
+    watchedEps: 11, fav: true, rating: '8', lists: [e.SYSTEM_MANUAL_LIST_KEY], ...fields }));
+  const previous = structuredClone(rows);
+  for (const list of [rows, e.unpackCollectionChunks(e.packCollectionChunks(rows))]) {
+    const ids = (test: (x: any) => boolean) => list.filter(test).map((i: any) => i.id);
+    assert.deepEqual(ids(e.isManualTitleItem), [1,2,3]);
+    assert.deepEqual(ids(it => e.itemMatchesListFilter(it, e.SYSTEM_MANUAL_LIST_KEY, {manualFolderName: 'Свои'})), [1,2,3]);
+    assert.deepEqual(ids(it => e.isItemEligibleForAutoCatalogLink(it, {manualOnly:true})), [1,2,3]);
+    assert.ok(list.every((it: any) => it.fav && it.watchedEps === 11 && it.rating === '8' && it.status === 'Смотрю/Читаю'));
+  }
+  assert.deepEqual(rows, previous);
+  const filtered = e.planImportCategory([{category:'Фильм',tmdb:'movie/55'}], 'Манга');
+  assert.equal(e.isManualTitleItem(filtered.rows[0]), false);
 });
 
 test('resolveBestTitleDescription merges collection, mini-card fallback, and Russian cache cleanly', () => {

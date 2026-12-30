@@ -17,6 +17,8 @@ declare const KirokuEngine: Record<string, any> & {
   buildTmdbPosterMirrorUrls?: (rawUrl: string, preferredHost?: string) => string[];
   buildProxyFallbackPosterUrl?: (rawUrl: string, opts?: any) => string;
   isManualTitleItem?: (item: any) => boolean;
+  hasManualOrigin: (item: any) => boolean;
+  makeManualTitle: (item: any) => any;
   resolveManualListName?: (profObj?: any) => string;
   isSystemManualListRef?: (val: any, profObj?: any) => boolean;
   stripSystemManualListFromUserLists?: (lists: any, profObj?: any) => string[];

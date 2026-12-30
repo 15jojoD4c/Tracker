@@ -200,6 +200,8 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 
 #addModal .mc{max-width:640px;overflow-x:hidden}
 #addModal.personal-only .card-data-field{display:none!important}
+/* В свёрнутых полях Chromium может приостановить переход цветов при смене темы. */
+#manualExtraFields:not([open]) > .other-titles-box{display:none}
 #addModal.personal-only .row3{grid-template-columns:1fr}
 
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0}
@@ -220,7 +222,6 @@ body.selmode .card.sel .pc::after{content:"✓";position:absolute;left:8px;top:8
 .cand-preview-title-btn:hover,.cand-preview-title-btn:focus-visible{color:var(--ach);text-decoration:underline;outline:none}
 .cand-row-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .cand-preview-eye-btn{padding:5px 8px;font-size:12px;line-height:1.1;white-space:nowrap}
-.manual-banner-bind-btn{padding:6px 11px;font-size:12px;white-space:nowrap}
 #posterPreview{height:70px;border-radius:var(--radius-md);background:#222633}
 .sr{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--radius-sm);background:var(--inp);border:1px solid var(--bd);font-size:13px;margin:4px 0}
 .sr-val{font-weight:700;color:#fff;white-space:nowrap;font-size:12.5px}
@@ -3744,7 +3745,6 @@ body[data-pview=collection] .collection-heading {
 }
 #sortDirection input:checked + span { background:var(--ac);color:var(--on) }
 #sortDirection input:focus-visible + span { outline:2px solid var(--link);outline-offset:1px }
-#manualBindAction .btn { white-space:normal;max-width:100% }
 #selectionStats { font-size:13px;color:var(--mu);margin:10px 0 }
 #selectionStats summary { cursor:pointer;padding:5px 0;width:fit-content }
 #selectionStats summary:hover { color:var(--link) }

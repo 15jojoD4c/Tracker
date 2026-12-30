@@ -117,7 +117,7 @@ const same = (a, b) => {
   if (a.imdbId && b.imdbId && String(a.imdbId) === String(b.imdbId)) return true;
   const malA = Number(a.mal) || Number(a.shikiId) || 0;
   const malB = Number(b.mal) || Number(b.shikiId) || 0;
-  if (sameCatForId(a.category, b.category)) {
+  if (!KirokuEngine.isManualTitleItem(a) && sameCatForId(a.category, b.category)) {
     if (Number(a.aniId) > 0 && Number(b.aniId) > 0 && Number(a.aniId) === Number(b.aniId)) return true;
     if (malA > 0 && malB > 0 && malA === malB) return true;
     if (a.mdId && b.mdId && String(a.mdId) === String(b.mdId)) return true;

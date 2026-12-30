@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261355" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261355" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261355">
-<link rel="stylesheet" href="./mobile.css?v=20261355" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261356" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261356" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261356">
+<link rel="stylesheet" href="./mobile.css?v=20261356" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -523,7 +523,6 @@ body:not(.auth-checking) #bootScreen{display:none}
           <div id="chips" class="chips"></div>
           <span id="countInfo" style="margin-left:auto;font-size:12px;color:var(--mu)"></span>
         </div>
-        <div id="manualBindAction"></div>
         <details id="selectionStats">
           <summary>Статистика выборки</summary>
           <div id="statusSummaryBanner" class="status-summary-banner" style="display:none"></div>
@@ -620,7 +619,8 @@ body:not(.auth-checking) #bootScreen{display:none}
   <div class="fs card-data-field">Создатели и объём</div>
   <div class="row2 card-data-field"><input id="inputAuthor" placeholder="Автор / режиссёр"><input id="inputStudio" placeholder="Студия / издатель"></div>
   <div class="row2 card-data-field">
-    <select id="inputSource"><option value="">Источник: не указан</option><option>Оригинал</option><option>Манга</option><option>Додзинси</option><option>Ранобэ</option><option>Визуальная новелла</option><option>Игра</option><option>Книга</option><option>Комикс</option><option>Другое</option></select>
+    <input id="inputSource" list="manualSources" placeholder="Выбери или впиши свой">
+    <datalist id="manualSources"><option>Оригинал</option><option>Манга</option><option>Додзинси</option><option>Ранобэ</option><option>Визуальная новелла</option><option>Игра</option><option>Книга</option><option>Комикс</option><option>Другое</option></datalist>
     <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;cursor:pointer;padding-top:16px"><input type="checkbox" id="inputOngoing" style="flex:none;width:18px;height:18px;padding:0"> Онгоинг (выходит сейчас)</label>
   </div>
   <div class="row3">
@@ -629,6 +629,19 @@ body:not(.auth-checking) #bootScreen{display:none}
     <input type="number" id="inputVols" step="1" placeholder="Томов (манга/ранобэ)" min="0">
     <input type="number" id="inputDur" step="1" placeholder="Минут на серию/фильм" min="0">
   </div>
+  <details class="card-data-field" id="manualExtraFields">
+    <summary class="btn btn-s other-titles-toggle" style="display:list-item;cursor:pointer">Дополнительные сведения</summary>
+    <div class="other-titles-box" style="margin-top:8px">
+      <div class="row2">
+        <select id="inputFormat"><option value="">По категории</option></select>
+        <input id="inputReleaseEnd" placeholder="Год или ДД.ММ.ГГГГ">
+      </div>
+      <div class="row2" id="manualVideoFields">
+        <input id="inputCountries" placeholder="Через запятую">
+        <input id="inputCast" placeholder="Через запятую">
+      </div>
+    </div>
+  </details>
 
   <div class="fs card-data-field">Жанры, подборки и описание</div>
   <div class="add-tags-row card-data-field">
@@ -802,7 +815,6 @@ body:not(.auth-checking) #bootScreen{display:none}
   </label>
   <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">Найти недостающие записи в локальном кэше</button>
   <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">Навести порядок (дубликаты и обложки)</button>
-  <button class="btn btn-s" id="autoBindManualItemsBtn" type="button" style="width:100%">Найти варианты для «Добавлено вручную»</button>
 
   <div class="fs">Облако</div>
   <button class="btn btn-s" id="manualCloudSyncBtn" type="button" style="width:100%">⇄ Сверить с облаком</button>
@@ -1003,7 +1015,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261355";
+const APP_VER = "20261356";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

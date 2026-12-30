@@ -490,6 +490,42 @@
     return true;
   }
 
+  // При прежней привязке снимался isManual, но сохранялся источник создания.
+  // Одна дата перепривязки или название не отличают такую запись от каталожной.
+  function hasManualOrigin(item) {
+    if (isManualTitleItem(item)) return true;
+    const source = String(item?.cardSource || item?.src || '').trim().toLowerCase();
+    return source === 'вручную' && (!item.importSource ||
+      ['JSON-бэкап', 'Страховочная копия браузера'].includes(item.importSource));
+  }
+
+  // Оставляем текущие значения полей редактора. Номера старого предпросмотра
+  // храним отдельно, чтобы они не участвовали в поиске и загрузке метаданных.
+  function makeManualTitle(item) {
+    if (item.description == null && item.desc) item.description = item.desc;
+    if (item.titleEn == null && item.en) item.titleEn = item.en;
+    if (item.titleOrig == null && item.orig) item.titleOrig = item.orig;
+    if (item.extRating == null && item.ext) item.extRating = item.ext;
+    if (isManualTitleItem(item) && !item.manualOnly) {
+      for (const key of ['aniId', 'anilistId', 'mal', 'malId', 'mal_id', 'idMal']) {
+        if (Number(item[key]) > 0) item.unconfirmedCatalogIds = { ...item.unconfirmedCatalogIds, [key]:item[key] };
+      }
+    }
+    for (const key of [
+      'aniId', 'anilistId', 'mal', 'malId', 'mal_id', 'idMal', 'shikiId', 'shiki_id', 'kitsuId', 'mdId', 'mangadexId',
+      'tmdb', 'tmdbId', 'tmdbMediaType', 'imdbId', 'imdb_id', 'videoKey', 'url', 'confirmedLinks', 'trailerId',
+      'franchiseKey', 'relatedIds', 'tmdbCollectionId', 'tmdbGenreIds', 'origLang', 'originCountry',
+      'isTmdbAnime', 'isAnimatedSeries', 'seasons', 'seasonsMeta', 'seasonNumber', 'airedEps',
+      'upcoming', 'releaseStatus', 'lastLinkAttempt', 'posterFallbacks', '_posterInIdb', 'banner',
+      'desc', 'en', 'orig', 'titleRu', 'ext', 'ratingSource', '_normCache'
+    ]) delete item[key];
+    item.isManual = true;
+    item.manualOnly = true;
+    item.cardSource = item.src = 'Вручную';
+    item.skipAutoMatch = true;
+    return item;
+  }
+
   function resolveManualListName(profObj) {
     const raw = profObj && typeof profObj === 'object' ? profObj.manualFolderName : '';
     const clean = String(raw || '').trim();
@@ -918,7 +954,7 @@
         && idbMatch
         && typeof idbMatch.poster === 'string'
         && idbMatch.poster.startsWith('data:')
-        && (Boolean(item._posterInIdb) || itemTs <= idbTs);
+        && (Boolean(item._posterInIdb) || (itemTs <= idbTs && !isManualTitleItem(item)));
 
       const canRestoreBadge = !item.badgeCharImg
         && idbMatch
@@ -954,7 +990,10 @@
       const cloudTs = Number(cItem.updatedAt || 0);
       if (localTs < cloudTs) return cItem;
 
-      const restorePoster = !cItem.poster && typeof lItem.poster === 'string' && lItem.poster.startsWith('data:image/');
+      // Несохранённое изображение уже учитывается при сверке dirty. Пустое
+      // поле ручной записи может быть явной очисткой обложки на другом устройстве.
+      const restorePoster = !cItem.poster && typeof lItem.poster === 'string' &&
+        lItem.poster.startsWith('data:image/') && !isManualTitleItem(cItem);
       const restoreBadge = !cItem.badgeCharImg && typeof lItem.badgeCharImg === 'string' && lItem.badgeCharImg.startsWith('data:image/');
       if (!restorePoster && !restoreBadge) return cItem;
       const merged = { ...cItem };
@@ -5670,7 +5709,10 @@
     const patch = {};
     for (const k of changedItemFields(item, base)) {
       const was = base[k];
-      patch[k] = typeof was === 'string' && was.startsWith('data:image/') ? null : (was ?? null);
+      // При очистке ручной обложки null неотличим от «фото и не было».
+      // До отправки держим прежнее фото вместо удалённого, не дублируя его.
+      const clearedCover = k === 'poster' && !item.poster && isManualTitleItem(item);
+      patch[k] = !clearedCover && typeof was === 'string' && was.startsWith('data:image/') ? null : (was ?? null);
     }
     return patch;
   }
@@ -5695,7 +5737,57 @@
   // уже выбранное произведение. Личные поля сверяются обычным способом.
   const manualCardFields = new Set(['title', 'titleEn', 'titleOrig', 'romaji', 'alt', 'year', 'description',
     'author', 'studio', 'source', 'poster', 'category', 'subKind', 'eps', 'vols', 'volsCleared', 'dur',
-    'ongoing', 'extRating', 'extSrc', 'aniId', 'anilistId', 'mal', 'malId', 'mal_id', 'idMal', 'unconfirmedCatalogIds']);
+    'ongoing', 'format', 'endDate', 'endYear', 'cast', 'countries',
+    'extRating', 'extSrc', 'aniId', 'anilistId', 'mal', 'malId', 'mal_id', 'idMal', 'unconfirmedCatalogIds']);
+
+  // Копия до возврата могла получить новые данные из каталога, которых не было
+  // в общем снимке. Из неё допускаем только личные правки, независимо от того,
+  // кто отправил первым. Две ручные версии сверяем обычным способом по полям.
+  const personalSyncFields = new Set(['status', 'watchedEps', 'progressUpdatedAt', 'rewatchCount',
+    'addedAt', 'completedAt', 'lastCompletedAt', 'lastActionAt', 'rating', 'criteria', 'fav', 'pin',
+    'note', 'myNote', 'lists']);
+
+  function manualVersionForSync(local, remote) {
+    // В редакторе mergeItemVersions получает только поля формы без id.
+    if (local.id == null || String(local.id) !== String(remote.id)) return null;
+    // Старый просмотр мог сохранить номера и метаданные даже без явной привязки.
+    const fromCatalog = it => !isManualTitleItem(it) || Number(it.aniId || it.anilistId) > 0 ||
+      Number(it.mal || it.malId || it.mal_id || it.idMal) > 0;
+    if (local.manualOnly === true && !fromCatalog(local) && fromCatalog(remote)) return local;
+    if (remote.manualOnly === true && !fromCatalog(remote) && fromCatalog(local)) return remote;
+    return null;
+  }
+
+  // На одном устройстве исправили общее число глав, а на другом уже прочли
+  // больше. Иначе при следующей загрузке normalizeItemProgress обрежет прогресс.
+  function protectManualProgress(item, local, remote) {
+    if (!(item.eps > 0 && Number(item.watchedEps) > Number(item.eps)) || !isManualTitleItem(item)) return;
+    const source = Number(local.eps) === Number(item.eps) ? local : remote;
+    const review = reviewCopy('total', source);
+    item.eps = 0;
+    return review;
+  }
+
+  function keepManualMetadata(result, manual) {
+    for (const key of changedItemFields(result, manual)) {
+      if (personalSyncFields.has(key)) continue;
+      if (Object.hasOwn(manual, key)) result[key] = manual[key];
+      else delete result[key];
+    }
+  }
+
+  // Пока возвращали карточку, старый клиент мог успеть объединить её со второй.
+  // Сохраняем вторую запись для сравнения, не восстанавливая связь или дубль.
+  function reviewNewManualLinks(base, local, remote, reviews) {
+    if (!local.confirmedLinks?.length && !remote.confirmedLinks?.length) return;
+    const manual = manualVersionForSync(local, remote);
+    if (!manual) return;
+    const other = manual === local ? remote : local;
+    for (const link of other.confirmedLinks || []) {
+      if (link.saved?.id == null || base?.confirmedLinks?.some(prev => String(prev.saved?.id) === String(link.saved.id))) continue;
+      reviews.push(reviewCopy('deleted', link.saved));
+    }
+  }
 
   function manualEditDuringBinding(base, local, remote) {
     if (!isManualTitleItem(base)) return null;
@@ -5713,7 +5805,8 @@
       return { item: { ...remote }, changed: false, review: reviewCopy('binding', local) };
     }
     const result = { ...remote };
-    const edit = manualEditDuringBinding(base, local, remote);
+    const manual = manualVersionForSync(local, remote);
+    const edit = manual ? null : manualEditDuringBinding(base, local, remote);
     const localWinsTie = Number(local.updatedAt || 0) >= Number(remote.updatedAt || 0);
     // Время оценки не датирует прогресс. Для старых клиентов без метки
     // оставляем оба значения до выбора пользователя.
@@ -5796,11 +5889,13 @@
         else delete result[key];
       }
     }
+    if (manual) keepManualMetadata(result, manual);
+    const totalReview = local.id != null && protectManualProgress(result, local, remote);
     const changed = changedItemFields(result, remote).length > 0;
     if (changed) result.updatedAt = Math.max(Number(remote.updatedAt || 0) + 1, Number(local.updatedAt || 0));
     const tiedProgress = bothProgress && !changedPass && !comparable &&
       !sameField(local.watchedEps, remote.watchedEps);
-    const review = edit ? reviewCopy('manual', edit.draft) : tiedProgress ? reviewCopy('progress', local) : undefined;
+    const review = edit ? reviewCopy('manual', edit.draft) : tiedProgress ? reviewCopy('progress', local) : totalReview || undefined;
     return { item: result, changed, review };
   }
 
@@ -5819,8 +5914,15 @@
         else if (changedItemFields(local, base).length) reviews.push(reviewCopy('deleted', local));
         continue;
       }
+      reviewNewManualLinks(base, local, stored, reviews);
       if (!base) {
-        out.push(local.dirty || Number(local.updatedAt) >= Number(stored.updatedAt) ? local : stored);
+        const newer = local.dirty || Number(local.updatedAt) >= Number(stored.updatedAt) ? local : stored;
+        const manual = manualVersionForSync(local, stored);
+        const item = manual ? { ...newer } : newer;
+        if (manual) keepManualMetadata(item, manual);
+        const review = manual && protectManualProgress(item, local, stored);
+        if (review) reviews.push(review);
+        out.push(item);
         continue;
       }
       const merged = mergeItemVersions(base, local, stored);
@@ -5881,7 +5983,11 @@
     const metaArrayKeys = ['posterFallbacks', 'genres', 'seasons'];
     const isEmptyVal = v => v === undefined || v === null || (typeof v === 'string' && !v.trim()) || v === 0;
 
+    const manual = manualVersionForSync(localItem, remoteItem);
+    const fillRemoteMetadata = !manual && !isManualTitleItem(remoteItem);
     const backfillCatalogMeta = (target, donor) => {
+      if (manual) return keepManualMetadata(target, manual);
+      if (isManualTitleItem(target)) return;
       for (const k of metaScalarKeys) {
         if (isEmptyVal(target[k]) && !isEmptyVal(donor[k])) {
           target[k] = donor[k];
@@ -5897,7 +6003,8 @@
     if (localTs >= remoteTs) {
       const merged = { ...localItem, dirty: true };
       backfillCatalogMeta(merged, remoteItem);
-      return { item: merged, winner: 'local', needsPush: true };
+      const review = protectManualProgress(merged, localItem, remoteItem);
+      return { item: merged, winner: 'local', needsPush: true, ...(review && { review }) };
     }
 
     // Удалённая версия новее по updatedAt: берём её базой, но не теряем дополняющие офлайн-поля (заметку, теги, подборки, оценку, критерии, обложку), если в облачной версии они пустые
@@ -5907,7 +6014,7 @@
 
     const localPoster = String(localItem.poster || '').trim();
     const remotePoster = String(merged.poster || '').trim();
-    if (!remotePoster && localPoster) {
+    if (fillRemoteMetadata && !remotePoster && localPoster) {
       merged.poster = localItem.poster;
       contributed = true;
     }
@@ -5925,7 +6032,7 @@
       merged.rating = localItem.rating;
       contributed = true;
     }
-    if ((!Array.isArray(merged.tags) || merged.tags.length === 0) && Array.isArray(localItem.tags) && localItem.tags.length > 0) {
+    if (fillRemoteMetadata && (!Array.isArray(merged.tags) || merged.tags.length === 0) && Array.isArray(localItem.tags) && localItem.tags.length > 0) {
       merged.tags = localItem.tags.slice();
       contributed = true;
     }
@@ -5940,10 +6047,11 @@
       contributed = true;
     }
 
-    if (contributed) {
+    const review = protectManualProgress(merged, localItem, remoteItem);
+    if (review || contributed || (manual && changedItemFields(merged, remoteItem).length)) {
       merged.dirty = true;
       merged.updatedAt = Math.max(remoteTs + 1, localTs);
-      return { item: merged, winner: 'merged', needsPush: true };
+      return { item: merged, winner: 'merged', needsPush: true, ...(review && { review }) };
     }
     return { item: merged, winner: 'remote', needsPush: false };
   }
@@ -5968,6 +6076,7 @@
       const key = String(dIt.id);
       if (idxById.has(key)) {
         const idx = idxById.get(key);
+        reviewNewManualLinks(baseById.get(key), dIt, out[idx], reviews);
         const res = mergeDirtyItemWithRemote(dIt, out[idx], baseById.get(key));
         if (res.review) reviews.push(res.review);
         if (res.item) out[idx] = res.item;
@@ -7204,7 +7313,8 @@
   // («Связанные» 2010 vs 2016, «Игра престолов» vs «Дом дракона» / «Дом» 2015, «Рохан Кисибэ» vs «Озорная Такаги»).
   function scoreAndClassifyImportCatalogMatch(item, candidates, opts = {}) {
     const it = item || {};
-    const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+    const list = !hasManualOrigin(it) && Array.isArray(candidates)
+      ? candidates.filter(c => c && !hasManualOrigin(c)) : [];
     if (!list.length) {
       return { confident: false, match: null, candidates: [], reason: 'no_candidates' };
     }
@@ -7486,7 +7596,7 @@
   }
 
   function hasExternalCatalogIdPure(item) {
-    if (!item || typeof item !== 'object') return false;
+    if (!item || typeof item !== 'object' || isManualTitleItem(item)) return false;
     return Boolean(
       Number(item.aniId) > 0
       || Number(item.mal) > 0
@@ -7499,11 +7609,8 @@
   }
 
   function isItemEligibleForAutoCatalogLink(item, opts = {}) {
-    if (!item || typeof item !== 'object') return false;
+    if (!item || typeof item !== 'object' || opts.manualOnly || hasManualOrigin(item)) return false;
     if (item.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
-    if (opts.manualOnly) {
-      return isManualTitleItem(item);
-    }
     const isBrokenTv = Boolean(
       String(item.tmdb || '').startsWith('tv/')
       && ((item.category !== 'Сериал' && item.category !== 'Аниме') || Number(item.eps || 0) <= 1 || Number(item.dur || 0) === 105 || !item.releaseStatus)
@@ -7528,7 +7635,7 @@
   }
 
   function buildExternalSourceUrlForCandidate(cand) {
-    if (!cand || typeof cand !== 'object') return '';
+    if (!cand || typeof cand !== 'object' || isManualTitleItem(cand)) return '';
     const existing = String(cand.url || '').trim();
     if (/^https?:\/\//i.test(existing)) return existing;
     const cat = String(cand.category || '');
@@ -7612,7 +7719,8 @@
   // и случайные совпадения всего по 1 слову из многословного названия (напр. «Закулисье: Реальность» vs «Реальность»).
   function filterAmbiguousCatalogCandidates(item, candidates, opts = {}) {
     const it = item || {};
-    const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+    const list = !hasManualOrigin(it) && Array.isArray(candidates)
+      ? candidates.filter(c => c && !hasManualOrigin(c)) : [];
     if (!list.length) return [];
 
     const allowCrossFilmToTv = Boolean(opts.allowCrossFilmToTv);
@@ -7836,12 +7944,11 @@
     return out;
   }
 
-  // Единый планировщик привязки ручной карточки к официальной базе:
-  // - Case A ('merge'): если официальный тайтл уже есть в коллекции -> переносит статус/дату/оценку/подборки из ручной записи в официальную и удаляет ручной дубль.
-  // - Case B ('upgrade'): если в коллекции ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
+  // Ручной выбор совпадения доступен для импорта и исправления каталожных
+  // карточек. Созданные пользователем записи не участвуют даже при явном выборе.
   function planManualItemBindToCatalog(itemsList, manualItem, catalogMatch, opts = {}) {
     const list = Array.isArray(itemsList) ? itemsList : [];
-    if (!manualItem || !catalogMatch) {
+    if (!manualItem || !catalogMatch || hasManualOrigin(manualItem) || hasManualOrigin(catalogMatch)) {
       return {
         action: 'noop',
         targetItem: manualItem || null,
@@ -7870,7 +7977,7 @@
 
     // Ищем, есть ли уже официальная запись в коллекции, совпадающая с выбранным тайтлом из базы
     const existingCandidates = selectDuplicateCandidates(previewUpgraded, list.filter(x =>
-      x && !isSameRecordRef(x) && (haveSharedExternalCatalogId(x, previewUpgraded) ||
+      x && !isSameRecordRef(x) && !hasManualOrigin(x) && (haveSharedExternalCatalogId(x, previewUpgraded) ||
         (sameFn && sameFn(x, previewUpgraded)))));
     const existingOfficial = existingCandidates.length === 1 ? existingCandidates[0]
       : existingCandidates.find(x => String(x.id) === opts.targetId);
@@ -7937,7 +8044,7 @@
       };
     }
 
-    // Case B: официального тайтла ещё нет в коллекции -> апгрейдим ручную карточку до полноценной и убираем метку «Добавлено вручную»
+    // В коллекции нет выбранного тайтла. Дополняем исходную запись.
     previewUpgraded.isManual = false;
     previewUpgraded.needsReview = Boolean(manualItem.needsReview);
     delete previewUpgraded.skipAutoMatch;
@@ -7996,6 +8103,10 @@
 
   function extractItemExternalIdSet(item) {
     const mals = new Set();
+    // В старых ручных карточках после предпросмотра оставались номера чужой базы.
+    if (isManualTitleItem(item)) {
+      return { ns:getItemMediaNamespace(item), tmdb:'', imdb:'', ani:0, mals, md:'', kitsu:0 };
+    }
     if (item && typeof item === 'object') {
       [item.mal, item.malId, item.mal_id, item.idMal, item.shikiId, item.shiki_id].forEach(v => {
         const n = Number(v);
@@ -8064,6 +8175,9 @@
 
   function _itemsHaveConflictingExternalIds(a, b) {
     if (!a || !b) return false;
+    // Разделяем обычные и ручные записи, сохраняя сопоставление двух ручных
+    // копий при повторном импорте собственной резервной копии.
+    if (isManualTitleItem(a) !== isManualTitleItem(b)) return true;
     const idA = extractItemExternalIdSet(a);
     const idB = extractItemExternalIdSet(b);
     if (idA.ns !== idB.ns && (isAnimeRecord(a) || isAnimeRecord(b))) return true;
@@ -8255,7 +8369,8 @@
   }
 
   function possibleVideoPair(a, b) {
-    if (!a || !b || a === b || !(isAnimeRecord(a) || isAnimeRecord(b) || isBackupVideo(a) || isBackupVideo(b))) return false;
+    if (!a || !b || a === b || hasManualOrigin(a) || hasManualOrigin(b) ||
+        !(isAnimeRecord(a) || isAnimeRecord(b) || isBackupVideo(a) || isBackupVideo(b))) return false;
     const type = normalizeContentTypeBucket(a);
     if (!['MOVIE','SERIES'].includes(type) || type !== normalizeContentTypeBucket(b) ||
         !(Number(a.year) >= 1900) || Number(a.year) !== Number(b.year) || catalogIdentityConflict(a,b) ||
@@ -8290,6 +8405,7 @@
     'completedAt','lastCompletedAt','addedAt','lastActionAt','myNote','_noteVariants','tags','lists'];
 
   function linkSavedPair(primary, other) {
+    if (hasManualOrigin(primary) || hasManualOrigin(other)) return primary;
     const merged = mergeDuplicatePersonalFields(primary, other);
     if (merged.eps && merged.watchedEps > merged.eps) merged.eps = other.eps || 0;
     normalizeItemProgress(merged);
@@ -8736,6 +8852,7 @@
 
     grpList.forEach(grp => {
       if (!Array.isArray(grp) || grp.length < 2) return;
+      if (grp.some(hasManualOrigin)) return;
       const sorted = [...grp].sort((x, y) => (Number(scoreFn(y)) || 0) - (Number(scoreFn(x)) || 0));
       const baseRef = sorted[0];
       let winner = { ...baseRef };
@@ -8814,7 +8931,7 @@
 
   function shouldReplaceItemDurationWithCatalog(item, catalogDur, opts = {}) {
     const dbDur = Math.max(0, Math.round(Number(catalogDur) || 0));
-    if (!item || typeof item !== 'object' || dbDur <= 0) return false;
+    if (!item || typeof item !== 'object' || dbDur <= 0 || hasManualOrigin(item)) return false;
     if (opts.forceManual) return true;
     const curDur = Math.max(0, Math.round(Number(item.dur) || 0));
     if (curDur === dbDur) return false;
@@ -9231,7 +9348,7 @@
 
   function resolveFavCharacterSourceTarget(favChar, collectionItems) {
     if (!favChar || typeof favChar !== 'object') return null;
-    const list = Array.isArray(collectionItems) ? collectionItems.filter(Boolean) : [];
+    const list = Array.isArray(collectionItems) ? collectionItems.filter(it => it && !isManualTitleItem(it)) : [];
     const srcId = favChar.sourceId != null ? String(favChar.sourceId).trim() : '';
     const srcAniId = Number(favChar.sourceAniId) > 0 ? Number(favChar.sourceAniId) : 0;
     const srcMal = Number(favChar.sourceMal) > 0 ? Number(favChar.sourceMal) : 0;
@@ -9770,7 +9887,10 @@
     const keyOwner = new Map();
     const bindKey = (fam, key, idx, allowForce = false) => {
       if (!key) return;
-      const fullKey = (separateByMediaFamily ? (fam + '|') : 'all|') + key;
+      // Ручные части можно группировать между собой, но одноимённая
+      // франшиза из каталога не должна менять их обложку или состав.
+      const fullKey = (isManualTitleItem(list[idx]) ? 'manual|' : '') +
+        (separateByMediaFamily ? (fam + '|') : 'all|') + key;
       if (keyOwner.has(fullKey)) union(keyOwner.get(fullKey), idx, allowForce);
       else keyOwner.set(fullKey, idx);
     };
@@ -9778,6 +9898,7 @@
     // Индекс внешних ID для явных связей relations / relatedIds
     const extIdToIdx = new Map();
     for (let i = 0; i < n; i++) {
+      if (isManualTitleItem(list[i])) continue;
       const fam = infos[i].mediaFamily;
       _collectItemExternalIdsForFranchise(list[i]).forEach(eid => {
         const k = (separateByMediaFamily ? (fam + '|') : 'all|') + eid;
@@ -9790,6 +9911,7 @@
       const fam = inf.mediaFamily;
       if (inf.explicitKey) bindKey(fam, inf.explicitKey, i, true);
       if (inf.canonicalKey) bindKey(fam, inf.canonicalKey, i, true);
+      if (isManualTitleItem(list[i])) continue;
       const relIds = Array.isArray(list[i].relatedIds) ? list[i].relatedIds : [];
       for (const rid of relIds) {
         const k = (separateByMediaFamily ? (fam + '|') : 'all|') + String(rid);
@@ -13213,6 +13335,8 @@
     SYSTEM_MANUAL_LIST_KEY,
     DEFAULT_MANUAL_LIST_NAME,
     isManualTitleItem,
+    hasManualOrigin,
+    makeManualTitle,
     resolveManualListName,
     isSystemManualListRef,
     stripSystemManualListFromUserLists,

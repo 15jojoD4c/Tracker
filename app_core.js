@@ -505,9 +505,12 @@ function handlePosterImgError(imgEl, rawPosterUrl, itemRef) {
 
 function applyPosterImg(imgEl, rawPosterUrl, itemRef) {
   if (!imgEl) return;
-  // У старых ручных записей MAL мог сохраниться после простого просмотра.
-  // Не запрашиваем и не записываем обложку по неподтверждённому номеру.
-  if (itemRef?.mal && isManualItemEditable(itemRef)) itemRef = null;
+  // Для ручной записи пробуем только выбранный постер. Старые резервные
+  // ссылки и номера из предпросмотра не должны подменить или вернуть обложку.
+  if (itemRef && KirokuEngine.hasManualOrigin(itemRef)) {
+    rawPosterUrl = itemRef.poster;
+    itemRef = null;
+  }
   const reqTok = String(++_posterReqSeq);
   imgEl.dataset.posterReqTok = reqTok;
   delete imgEl.dataset.posterStep;

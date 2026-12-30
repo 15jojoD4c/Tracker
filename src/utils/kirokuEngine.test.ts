@@ -323,7 +323,7 @@ test('isManualTitleItem returns true only for manually added titles without exte
   assert.equal(KirokuEngine.isManualTitleItem({ id: 9, title: 'External URL', url: 'https://anilist.co/anime/1' }), false);
 });
 
-test('Системная подборка и поиск привязки используют происхождение, включая старые записи и резервные источники', () => {
+test('Системная подборка учитывает источник, а поиск привязки исключает ручные записи, в том числе старые', () => {
   const e = KirokuEngine;
   const rows = [
     { isManual: true }, { cardSource: 'Вручную', extSrc: 'TMDB' },
@@ -339,7 +339,9 @@ test('Системная подборка и поиск привязки исп�
     const ids = (test: (x: any) => boolean) => list.filter(test).map((i: any) => i.id);
     assert.deepEqual(ids(e.isManualTitleItem), [1,2,3]);
     assert.deepEqual(ids(it => e.itemMatchesListFilter(it, e.SYSTEM_MANUAL_LIST_KEY, {manualFolderName: 'Свои'})), [1,2,3]);
-    assert.deepEqual(ids(it => e.isItemEligibleForAutoCatalogLink(it, {manualOnly:true})), [1,2,3]);
+    assert.deepEqual(ids(it => e.isItemEligibleForAutoCatalogLink(it, {manualOnly:true})), []);
+    assert.deepEqual(ids(it => e.hasManualOrigin(it) && e.isItemEligibleForAutoCatalogLink(it, {ignoreSkipFlag:true})), []);
+    assert.ok(e.isItemEligibleForAutoCatalogLink(list[5]));
     assert.ok(list.every((it: any) => it.fav && it.watchedEps === 11 && it.rating === '8' && it.status === 'Смотрю/Читаю'));
   }
   assert.deepEqual(rows, previous);
@@ -1291,13 +1293,13 @@ test('stripEditionSuffixesForSearch and extractNumberedMovieQueryInfo clean edit
   assert.equal(KirokuEngine.extractNumberedMovieQueryInfo({ title: 'Наруто 2 сезон', year: '2007', category: 'Аниме', format: 'TV' }), null);
 });
 
-test('planManualItemBindToCatalog handles both merging into an existing official item and upgrading a unique manual item', () => {
+test('Для импортированных записей без связи с каталогом сохраняются объединение и привязка', () => {
   const sysManual = KirokuEngine.SYSTEM_MANUAL_LIST_KEY;
   const official = { id: 1, title: 'Бойцовский клуб', category: 'Фильм', tmdb: 'movie/550', status: 'В планах', poster: 'https://img/fc.jpg', lists: ['Классика'] };
-  const manualDup = { id: 2, _docId: 'u1_2', title: 'Бойцовский клуб', category: 'Фильм', isManual: true, status: 'Просмотрено/Прочитано', rating: 10, completedAt: '2025-05-01', lists: [sysManual] };
+  const imported = { id: 2, _docId: 'u1_2', title: 'Бойцовский клуб', category: 'Фильм', importSource: 'Кинопоиск', status: 'Просмотрено/Прочитано', rating: 10, completedAt: '2025-05-01', lists: [sysManual] };
   const catalogMatch = { title: 'Бойцовский клуб', category: 'Фильм', tmdb: 'movie/550', poster: 'https://img/fc.jpg', year: '1999' };
 
-  const mergePlan = KirokuEngine.planManualItemBindToCatalog([official, manualDup], manualDup, catalogMatch, { nowTs: 9999 });
+  const mergePlan = KirokuEngine.planManualItemBindToCatalog([official, imported], imported, catalogMatch, { nowTs: 9999 });
   assert.equal(mergePlan.action, 'merge');
   assert.equal(mergePlan.nextItems.length, 1);
   assert.equal(mergePlan.targetItem.status, 'Просмотрено/Прочитано');
@@ -1305,14 +1307,75 @@ test('planManualItemBindToCatalog handles both merging into an existing official
   assert.equal(mergePlan.targetItem.isManual, false);
   assert.deepEqual(mergePlan.removedRawIds, ['2']);
 
-  const uniqueManual = { id: 5, title: 'Начало', category: 'Фильм', isManual: true, status: 'Смотрю/Читаю', lists: [sysManual, 'Фантастика'] };
-  const upgradePlan = KirokuEngine.planManualItemBindToCatalog([uniqueManual], uniqueManual, { title: 'Начало', category: 'Фильм', tmdb: 'movie/27205', poster: 'https://img/inc.jpg', year: '2010' }, { nowTs: 9999 });
+  const unique = { id: 5, title: 'Начало', category: 'Фильм', importSource: 'Кинопоиск', status: 'Смотрю/Читаю', lists: [sysManual, 'Фантастика'] };
+  const upgradePlan = KirokuEngine.planManualItemBindToCatalog([unique], unique, { title: 'Начало', category: 'Фильм', tmdb: 'movie/27205', poster: 'https://img/inc.jpg', year: '2010' }, { nowTs: 9999 });
   assert.equal(upgradePlan.action, 'upgrade');
   assert.equal(upgradePlan.nextItems.length, 1);
   assert.equal(upgradePlan.targetItem.tmdb, 'movie/27205');
   assert.equal(upgradePlan.targetItem.isManual, false);
   assert.equal(upgradePlan.targetItem.lists.includes(sysManual), false);
   assert.equal(upgradePlan.targetItem.lists.includes('Фантастика'), true);
+});
+
+test('Даже при полном совпадении привязка не меняет и не удаляет созданный вручную тайтл', () => {
+  const e = KirokuEngine;
+  const catalog = {id:2,title:'Бумажный город',category:'Манга',year:2022,mal:42,src:'Jikan',eps:100};
+  const original = {id:1,title:catalog.title,category:catalog.category,year:catalog.year,isManual:true,
+    cardSource:'Вручную',watchedEps:5,eps:15,rating:'8',fav:true,description:'Мои сведения'};
+  for (const item of [original, {...original,mal:42}, {...original,isManual:false,mal:42}]) {
+    const rows = [item,catalog];
+    const before = structuredClone(rows);
+    assert.equal(e.scoreAndClassifyImportCatalogMatch(item,[catalog]).match,null);
+    assert.deepEqual(e.filterAmbiguousCatalogCandidates(item,[catalog]),[]);
+    assert.equal(e.isItemEligibleForAutoCatalogLink(item,{ignoreSkipFlag:true}),false);
+    for (const list of [[item],rows]) {
+      const plan = e.planManualItemBindToCatalog(list,item,catalog,{targetId:'2'});
+      assert.equal(plan.action,'noop');
+      assert.deepEqual(plan.nextItems,list);
+      assert.deepEqual(plan.removedDocIds,[]);
+      assert.deepEqual(plan.removedRawIds,[]);
+    }
+    const merge = e.planDuplicateMerge(rows,[rows],()=>1,e.linkSavedPair);
+    assert.deepEqual(merge.nextItems,before);
+    assert.deepEqual(merge.removedItems,[]);
+    assert.deepEqual(rows,before);
+  }
+});
+
+test('Каталог, франшизы и избранные персонажи не подменяют ручную карточку с таким же названием', () => {
+  const e = KirokuEngine;
+  const s = browserSection('app_collection.js', 'const KINO =', 'function getVisibleItems()', { KirokuEngine });
+  const code = fs.readFileSync(new URL('../../app_catalog.js', import.meta.url), 'utf8');
+  vm.runInContext(code.slice(code.indexOf('function buildCollectionLookupIndex('), code.indexOf('async function quickAdd(')), s);
+  const title = 'Бумажный город';
+  for (const category of ['Манга','Фильм','Аниме']) {
+    const common = {category,title,year:2022,eps:12};
+    const manual = {...common,id:1,isManual:true,cardSource:'Вручную',...(category==='Фильм' ? {} : {aniId:7,mal:42})};
+    const catalog = {...common,id:2,...(category==='Фильм' ? {tmdb:'movie/1'} : {aniId:7,mal:42})};
+    const own = s.buildCollectionLookupIndex([manual]);
+    const both = s.buildCollectionLookupIndex([catalog,manual]);
+    assert.equal(s.findInCollectionWithIndex({...catalog,id:1,kind:'title'},own),null);
+    assert.equal(s.findInCollectionWithIndex({...catalog,id:undefined},both),catalog);
+    const snap = e.parseTitlePageSnapshot(e.serializeTitlePageSnapshot(manual));
+    assert.equal(s.findInCollectionWithIndex(snap,both),manual);
+    assert.equal(s.findInCollectionWithIndex(snap,s.buildCollectionLookupIndex([catalog])),null);
+    // В истории браузера ещё привязанный тайтл, но на другом устройстве его уже вернули.
+    const old = e.parseTitlePageSnapshot(e.serializeTitlePageSnapshot({
+      ...catalog, id:manual.id, cardSource:'Вручную', isManual:false
+    }));
+    assert.equal(s.findInCollectionWithIndex(old,both),manual);
+    assert.equal(s.findInCollectionWithIndex(old,s.buildCollectionLookupIndex([catalog])),null);
+    assert.equal(own.duplicates.find({...manual}),manual);
+    assert.equal(own.duplicates.possible(catalog).length,0);
+    assert.equal(e.haveSharedExternalCatalogId(manual,catalog),false);
+    assert.equal(e.shouldReplaceItemDurationWithCatalog(manual,45,{forceManual:true}),false);
+    assert.equal(e.buildExternalSourceUrlForCandidate(manual),'');
+    assert.equal(e.clusterDuplicateItemGroups([catalog,manual],()=>true).length,0);
+    assert.equal(e.deduplicateFranchiseParts([catalog,manual]).length,2);
+    assert.equal(e.groupItemsByFranchise([catalog,manual]).groups.length,2);
+    const source = {sourceCat:category,sourceTitle:title,sourceMal:42};
+    assert.equal(e.resolveFavCharacterSourceTarget(source,[manual]).matchedInCollection,false);
+  }
 });
 
 test('isExactCrossSourceDuplicate, clusterDuplicateItemGroups, and splitDuplicateGroupsByAutoEligibility separate exact duplicates from conflicting or fuzzy items', () => {
@@ -4300,12 +4363,12 @@ test('Учитываем разные сезоны и спецвыпуски д�
   assert.deepEqual(KirokuEngine.selectDuplicateCandidates(tv, [query, tv]), [tv]);
 });
 
-test('Привязка при нескольких совпадениях требует выбора конкретной карточки', () => {
-  const manual = {id:1, title:'Черновик', isManual:true, rating:'8', needsReview:true};
+test('Привязка импорта при нескольких совпадениях требует выбора конкретной карточки', () => {
+  const imported = {id:1, title:'Черновик', importSource:'Anixart JSON', rating:'8', needsReview:true};
   const match = {title:'Сериал', category:'Аниме', aniId:4};
   const a = {...match, id:2}, b = {...match, id:3, rating:'6'};
-  const list = [a,b,manual];
-  const bind = (targetId?: string) => KirokuEngine.planManualItemBindToCatalog(list, manual, match, {targetId, preferIncoming:true});
+  const list = [a,b,imported];
+  const bind = (targetId?: string) => KirokuEngine.planManualItemBindToCatalog(list, imported, match, {targetId, preferIncoming:true});
   assert.equal(bind().action, 'choose');
   assert.equal(bind('9').action, 'choose');
   const result = bind('3');

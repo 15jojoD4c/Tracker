@@ -49,52 +49,109 @@ try {
     const fakeCatalog = () => page.evaluate(() => {
       const match = {title:'Летняя история', category:'Манга', src:'AniList', year:2022, eps:15,
         aniId:666, mal:555, desc:'Описание варианта', poster:''};
-      findCatalogMatchForItem = async () => ({confident:true, match, candidates:[match]});
-      CharacterSeiyuuManager.render = async () => ({items:[], mediaMeta:{id:666,idMal:555,description:match.desc,volumes:4}});
+      window.lookups = [];
+      findCatalogMatchForItem = async it => {
+        window.lookups.push(it.title);
+        return {confident:true, match, candidates:[match]};
+      };
+      CharacterSeiyuuManager.render = async (node, it) => {
+        window.lookups.push(it.title);
+        return {items:[], mediaMeta:{id:666,idMal:555,description:match.desc,volumes:4}};
+      };
       ruFull = async () => {};
     });
     await fakeCatalog();
+    assert.equal(await page.locator('#autoBindManualItemsBtn,#manualBannerAutoBindBtn').count(),0);
     await press('#itemsGrid [data-id="' + original.id + '"] h3');
-    for (const selector of ['.cand-preview-poster-btn','.cand-preview-title-btn','.cand-preview-eye-btn']) {
-      await press('#tpBindToBaseBtn');
-      await press(selector);
-      await page.waitForFunction(() => history.state.titleKey === 'preview:666');
-      assert.equal(await page.locator('.tp-act-row .qa-trigger').count(),0);
-      assert.match(await page.locator('.tp-desc-body').innerText(),/Описание варианта/);
-      if (mobile) await page.locator('#titlePageView').getByRole('button',{name:'← Назад',exact:true}).tap();
-      else await page.goBack();
-      await page.locator('#tpEditManual').waitFor();
-      assert.deepEqual(await details(),original);
-    }
-    const choose = async () => {
-      await press('#tpBindToBaseBtn');
-      await press('.cand-row-actions button:last-child');
-      await page.getByRole('button',{name:'Подтвердить привязку'}).waitFor();
-    };
-    await choose();
-    await press('#dlgCancel');
+    await page.locator('#tpEditManual').waitFor();
+    assert.equal(await page.locator('#tpBindToBaseBtn,#tpRestoreManual').count(),0);
+    await page.evaluate(async () => {
+      const manual = items.filter(KirokuEngine.isManualTitleItem);
+      await startCatalogLinkingForList(manual,true,{ignoreSkipFlag:true});
+      await openSingleItemMatchPickerModal(manual[0]);
+    });
+    assert.deepEqual(await page.evaluate(()=>window.lookups),[]);
     assert.deepEqual(await details(),original);
-    await reload();
-    await fakeCatalog();
-    assert.deepEqual(await details(),original);
-    console.log('Просмотр всех вариантов, возврат, отмена привязки и перезагрузка',width);
 
     await press('#tpEditManual');
     await page.fill('#inputTitle','Летняя история · моё издание');
     await page.fill('#inputDescription','Собственное описание');
     await page.fill('#inputAuthor','Автор');
     await page.fill('#inputVols','4');
+    await page.fill('#inputEps','31');
+    await page.fill('#inputPoster','https://example.invalid/my-cover.jpg');
+    await press('#manualExtraFields summary');
+    await page.selectOption('#inputFormat','MANGA');
+    await page.fill('#inputReleaseEnd','2025');
     await press('#saveItemBtn');
     await page.locator('#addModal').waitFor({state:'hidden'});
     await reload();
-    await fakeCatalog();
+    await page.locator('#tpEditManual').waitFor();
     const saved = await details();
-    assert.deepEqual([saved.title,saved.description,saved.author,saved.vols],['Летняя история · моё издание','Собственное описание','Автор',4]);
+    assert.deepEqual([saved.title,saved.description,saved.author,saved.vols,saved.eps,saved.poster,saved.format,saved.endYear],
+      ['Летняя история · моё издание','Собственное описание','Автор',4,31,'https://example.invalid/my-cover.jpg','MANGA','2025']);
     for (const key of ['id','status','fav','watchedEps','rating','addedAt']) assert.equal(saved[key],original[key],key);
-    await choose();
+    await press('#tpEditManual');
+    await press('#clearPoster');
+    await page.fill('#inputDescription','');
+    await press('#saveItemBtn');
+    await page.locator('#addModal').waitFor({state:'hidden'});
+    await reload();
+    assert.ok(!(await details()).poster && !(await details()).description);
+    console.log('Ручные поля, очистка обложки и отсутствие автопоиска',width);
+
+    // У старой привязанной записи остался первоначальный источник. Возвращаем
+    // только её, сохраняя номер, даты, личные данные и соседнюю запись.
+    const linked = await page.evaluate(async () => {
+      const it = fix({id:28, _docId:'local_user_28', title:'Тихий берег', category:'Манга',
+        isManual:false, cardSource:'Вручную', aniId:701, mal:702, bindingUpdatedAt:1700000000000,
+        year:'2022', eps:35, watchedEps:13, status:'Пересматриваю', fav:true, rating:'8',
+        criteria:{art:9}, myNote:'Прочитать дальше', lists:['На лето'], rewatchCount:2,
+        addedAt:1600000000000, completedAt:1650000000000, lastCompletedAt:1660000000000});
+      items.push(it);
+      refresh();
+      await flushLocalItemsNow();
+      return it;
+    });
+    const readLinked = () => page.evaluate(()=>items.find(it=>it.id===28));
+    const count = await page.evaluate(()=>items.length);
+    await fakeCatalog();
+    await page.evaluate(()=>openFullTitlePage(items.find(it=>it.id===28)));
+    assert.equal(await page.locator('#tpBindToBaseBtn,#tpEditManual').count(),0);
+    await press('#tpRestoreManual');
+    await press('#dlgCancel');
+    assert.deepEqual(await readLinked(),linked);
+    await press('#tpRestoreManual');
     await press('#dlgOk');
-    await page.waitForFunction(id => items.some(i=>i.id === id && !i.isManual && i.aniId === 666), original.id);
-    await page.locator('#tpEditManual').waitFor({state:'detached'});
+    await page.locator('#tpEditManual').waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.lookups),[]);
+    await reload();
+    await page.locator('#tpEditManual').waitFor();
+    assert.equal(await page.locator('#tpBindToBaseBtn,#tpRestoreManual').count(),0);
+    const returned = await readLinked();
+    for (const field of ['id','_docId','title','eps','watchedEps','rating','criteria','fav','status','myNote',
+      'lists','rewatchCount','addedAt','completedAt','lastCompletedAt']) {
+      assert.deepEqual(returned[field],linked[field],field);
+    }
+    assert.ok(!returned.mal && !returned.aniId && returned.isManual && returned.manualOnly);
+    assert.equal(await page.evaluate(()=>items.length),count);
+    const expected = ['Бумажный город',saved.title,returned.title];
+    assert.deepEqual(await manualList(),expected);
+    console.log('Отмена и возврат старой ручной записи без удаления и потери истории',width);
+
+    // Привязка для импорта по-прежнему работает, в том числе просмотр кандидата.
+    await fakeCatalog();
+    await page.evaluate(()=>openFullTitlePage(items.find(i=>i.id===23)));
+    await press('#tpBindToBaseBtn');
+    await press('.cand-preview-poster-btn');
+    await page.waitForFunction(()=>history.state.titleKey==='preview:666');
+    assert.equal(await page.locator('.tp-act-row .qa-trigger').count(),0);
+    if (mobile) await page.locator('#titlePageView').getByRole('button',{name:'← Назад',exact:true}).tap();
+    else await page.goBack();
+    await press('#tpBindToBaseBtn');
+    await press('.cand-row-actions button:last-child');
+    await page.waitForFunction(()=>items.some(i=>i.id===23 && !i.isManual && i.aniId===666));
+    assert.equal(await page.locator('#tpEditManual,#tpRestoreManual').count(),0);
     await press('#tpEditRating');
     for (const id of ['inputTitle','inputCategory','inputPoster','inputAuthor','inputDescription','inputYear']) {
       assert.equal(await page.isVisible('#'+id),false,id);
@@ -103,11 +160,11 @@ try {
     await press('#saveItemBtn');
     await page.locator('#addModal').waitFor({state:'hidden'});
     await reload();
-    assert.deepEqual(await manualList(),['Бумажный город']);
-    const linked = await page.evaluate(id=>items.find(i=>i.id===id),original.id);
-    assert.deepEqual([linked.status,linked.watchedEps,linked.fav,linked.rating,linked.mal],[status,3,true,'8',555]);
+    assert.deepEqual(await manualList(),expected);
+    const imported = await page.evaluate(()=>items.find(i=>i.id===23));
+    assert.deepEqual([imported.status,imported.watchedEps,imported.fav,imported.rating,imported.mal],[status,5,true,'8',555]);
     await page.evaluate(() => openFullTitlePage(items.find(i=>i.title === 'Запасной каталог')));
-    assert.equal(await page.locator('#tpEditManual').count(),0);
+    assert.equal(await page.locator('#tpEditManual,#tpRestoreManual').count(),0);
     await page.locator('#tpEditRating').waitFor();
     await manualList();
     await press('#itemsGrid [data-id="21"] h3');
@@ -120,7 +177,7 @@ try {
     await reload();
     await page.locator('#tpEditManual').waitFor();
     assert.equal(await page.locator('#titlePageView .tp-id-chip').count(),0);
-    assert.deepEqual(await manualList(),['Бумажный город']);
+    assert.deepEqual(await manualList(),expected);
     const film = await page.evaluate(() => items.find(i=>i.id===21));
     assert.deepEqual([film.category,film.watchedEps,film.fav,film.unconfirmedCatalogIds],
       ['Фильм',5,true,{aniId:45,mal:55}]);

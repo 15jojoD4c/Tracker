@@ -30,7 +30,7 @@ function findCachedEnForRuQuery(qStr, type) {
   }
   if (typeof items !== 'undefined' && Array.isArray(items)) {
     for (const it of items) {
-      if (!it || !it.title) continue;
+      if (!it || !it.title || KirokuEngine.hasManualOrigin(it)) continue;
       if (type === 'ANIME' && it.category !== 'Аниме') continue;
       if (type === 'MANGA' && it.category !== 'Манга' && it.category !== 'Ранобэ') continue;
       if (normFn(it.title).includes(ql) && (it.titleEn || it.romaji)) return it.titleEn || it.romaji;
@@ -96,7 +96,7 @@ async function resolveRuSearchPlan(qStr, type, o = {}, extSignal = null) {
   if (cachedEn) pushEn(cachedEn);
   if (typeof items !== 'undefined' && Array.isArray(items)) {
     for (const it of items) {
-      if (!it || !it.title) continue;
+      if (!it || !it.title || KirokuEngine.hasManualOrigin(it)) continue;
       if (isAnime && it.category !== 'Аниме') continue;
       if (!isAnime && isNovel && it.category !== 'Ранобэ') continue;
       if (!isAnime && !isNovel && it.category !== 'Манга') continue;
@@ -2562,6 +2562,11 @@ function hiddenSelectionCount() {
 
 function selPaint() {
   [...grid.children].forEach(syncCollectionCardSelection);
+  const link = $('selLinkCatBtn');
+  if (link) {
+    link.disabled = !selSet.size || !items.some(i => selHas(i.id) && !KirokuEngine.hasManualOrigin(i));
+    link.hidden = selSet.size > 0 && link.disabled;
+  }
   const hidden = hiddenSelectionCount();
   if ($('selN')) $('selN').textContent = 'Выбрано: ' + selSet.size + (hidden ? ' · Скрыто фильтрами: ' + hidden : '');
   if ($('selAllBtn')) $('selAllBtn').textContent = `Выбрать все (${lastList.length})`;
@@ -2785,7 +2790,8 @@ if ($('selFavBtn')) {
 if ($('selLinkCatBtn')) {
   $('selLinkCatBtn').onclick = async () => {
     if (!selSet.size) return toast('Сначала выбери тайтлы');
-    const hit = items.filter(i => selHas(i.id));
+    const hit = items.filter(i => selHas(i.id) && !KirokuEngine.hasManualOrigin(i));
+    if (!hit.length) return;
     selToggle(false);
     await startCatalogLinkingForList(hit, true);
   };
@@ -3905,7 +3911,7 @@ function getCatalogItemDedupKeys(r) {
 
 const changedCatalogCards = new WeakSet();
 function enrichCatalogCardInPlace(target, src) {
-  if (!target || !src) return;
+  if (!target || !src || KirokuEngine.hasManualOrigin(target) || KirokuEngine.hasManualOrigin(src)) return;
   changedCatalogCards.add(target);
   if (!Number(target.aniId) && Number(src.aniId) > 0) target.aniId = src.aniId;
   if (!Number(target.mal) && Number(src.mal) > 0) target.mal = src.mal;
@@ -5305,11 +5311,11 @@ function buildCollectionLookupIndex(pool = items) {
 function findInCollectionWithIndex(r, idx, onAmbiguous = null) {
   if (!r || !idx || r._candidatePreview) return null;
   const local = r.id != null && idx.byId.get(String(r.id));
-  if (local && (local === r || (r._docId && r._docId === local._docId) ||
+  // Сохранённая страница ручного тайтла открывает только его собственную
+  // запись. Искать по заголовку или устаревшим номерам здесь нельзя.
+  if (KirokuEngine.hasManualOrigin(r)) return KirokuEngine.hasManualOrigin(local) ? local : null;
+  if (local && !KirokuEngine.isManualTitleItem(local) && (local === r || (r._docId && r._docId === local._docId) ||
       (!r._docId && r.kind === 'title' && !KirokuEngine.catalogIdentityConflict(local, r)))) return local;
-  // При возврате к сохранённой странице находим свою запись по локальному
-  // номеру. Совпадение названий с каталогом не подтверждает привязку.
-  if (local && KirokuEngine.isManualTitleItem(r) && KirokuEngine.isManualTitleItem(local)) return local;
   const matches = idx.duplicates.findAll(r).filter(it => !KirokuEngine.isManualTitleItem(it));
   if (matches.length > 1 && onAmbiguous) onAmbiguous(matches);
   return matches.length === 1 ? matches[0] : null;
@@ -5354,12 +5360,14 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
   };
   const existing = findInCollectionWithIndex(r, getCatalogLookupIndex(true), checkMatches);
   if (ambiguous) return;
+  if (!existing && KirokuEngine.hasManualOrigin(r)) return;
   if (existing) {
     const keys = isFavPick ? ['fav'] : ['status', 'watchedEps', 'completedAt', 'lastCompletedAt', 'rewatchCount', 'needsReview'];
     const previous = Object.fromEntries(keys.map(key => [key, existing[key]]));
     if (isFavPick) {
       // При добавлении через другую базу запоминаем только недостающие номера.
-      if (existing !== r && !KirokuEngine.matchesConfirmedLink(existing,r) && (KirokuEngine.isAnimeRecord(existing) || KirokuEngine.isAnimeRecord(r)) &&
+      if (existing !== r && !KirokuEngine.hasManualOrigin(existing) && !KirokuEngine.matchesConfirmedLink(existing,r) &&
+          (KirokuEngine.isAnimeRecord(existing) || KirokuEngine.isAnimeRecord(r)) &&
           KirokuEngine.isExactCrossSourceDuplicate(existing, r).isDuplicate) {
         for (const key of ['aniId','mal','shikiId','kitsuId','tmdb','imdbId']) {
           if (!existing[key] && r[key]) existing[key] = r[key];
@@ -5367,7 +5375,8 @@ async function quickAdd(r, targetStatus = 'В планах', onUndo = null) {
       }
       existing.fav = !existing.fav;
     } else {
-      if (existing !== r && r.kind !== 'title' && !KirokuEngine.matchesConfirmedLink(existing,r)) applyCatalogMatchToItem(existing, r, true);
+      if (existing !== r && r.kind !== 'title' && !KirokuEngine.hasManualOrigin(existing) &&
+          !KirokuEngine.matchesConfirmedLink(existing,r)) applyCatalogMatchToItem(existing, r, true);
       KirokuEngine.applyCollectionStatus(existing, resolvedSt);
       existing.needsReview = false;
     }
@@ -6940,7 +6949,7 @@ function readRandomHistory() {
 
 // Загрузка похожих тайтлов ТОЛЬКО по нажатию кнопки «🔗 Похожие» с сохранением кэша simPreviewCache (Этап 3 п.6)
 async function loadSimilarTitlesIntoBox(r, targetBox) {
-  if (!targetBox || !r) return;
+  if (!targetBox || !r || KirokuEngine.hasManualOrigin(r)) return;
   const skRow = el('div', 'tp-sk-chip-row');
   skRow.setAttribute('aria-hidden', 'true');
   [84, 114, 96, 76, 108].forEach(w => {
@@ -7270,7 +7279,8 @@ async function runSequelsCheckScan(opts = {}) {
   if (loadMoreBtn) loadMoreBtn.disabled = true;
 
   const targetParents = (items || []).filter(i =>
-    i && (i.status === 'Просмотрено/Прочитано' || i.status === 'Пересматриваю' || i.fav)
+    i && !KirokuEngine.hasManualOrigin(i) &&
+    (i.status === 'Просмотрено/Прочитано' || i.status === 'Пересматриваю' || i.fav)
   );
 
   if (!targetParents.length) {

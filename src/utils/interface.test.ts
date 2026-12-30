@@ -183,7 +183,8 @@ test('Поиск среди 53 подборок учитывает порог, �
   assert.ok(children.every(x=>!x.hidden));
 });
 
-test('Привязка ручных записей доступна при свёрнутой статистике выборки', () => {
+test('Ручная подборка не предлагает поиск привязки при свёрнутой и раскрытой статистике', () => {
+  assert.doesNotMatch(html, /manualBindAction|autoBindManualItemsBtn/);
   const code = read('app.js').match(/function renderStatusAndCategoryBanner\([\s\S]*?\n}/)![0];
   const details = {hidden:false, open:false};
   const state = {manual:false, items:[] as object[]};
@@ -205,7 +206,7 @@ test('Привязка ручных записей доступна при св�
   state.manual=true;
   render();
   assert.equal(details.open,false);
-  assert.equal(action.children.length,1);
+  assert.equal(action.children.length,0);
   details.open=true;
   state.manual=false;
   render();
@@ -1300,7 +1301,11 @@ test('После очистки тома не возвращаются из ка
   const match = { ...manga, vols: 6 };
   const legacy = { ...manga, vols: 0 };
   s.applyCatalogMatchToItem(legacy, match);
-  assert.equal(legacy.vols, 6);
+  assert.equal(legacy.vols, 0);
+  const external = {...legacy, isManual:false, cardSource:'Jikan'};
+  s.applyCatalogMatchToItem(external, {...match, isManual:false, cardSource:'Jikan'});
+  assert.equal(external.vols,6);
+  legacy.vols = 6;
   s.items = [legacy];
   s.openAdd(legacy);
   get('inputVols').value = '';
@@ -1663,7 +1668,7 @@ async function linkHarness() {
   load('app.js', 'function itemCompletenessScore(', 'function mergeTwoDuplicateItems(');
   load('app.js', 'function detectCollectionDuplicateGroups(', 'function hasExternalCatalogId(');
   load('app.js', 'function getLinkAttemptsMap(', 'function dedupImportCandidatesList(');
-  load('app.js', 'function updateCatalogLinkProgressUI(', 'async function runAutoBindForManualCollection(');
+  load('app.js', 'function updateCatalogLinkProgressUI(', "if ($('cleanupAndEnrichBtn'))");
   return harness;
 }
 
@@ -2003,30 +2008,73 @@ test('Ручная манга сохраняет правки, историю и
   assert.equal(s.items[0].mal,123);
 });
 
-test('Поиск по ручной подборке предлагает точное совпадение, не привязывает автоматически и пропускает внешние записи', async () => {
-  const {s} = await linkHarness();
+test('Ручные карточки исключены из общего поиска, очереди, прямой и фоновой привязки', async () => {
+  const {s,db} = await linkHarness();
   const item = s.fix({id:42, title:'Летняя история', category:'Манга', isManual:true, cardSource:'Вручную', mal:999, aniId:888,
     watchedEps:3, eps:15, status:'Смотрю/Читаю', fav:true, year:2022});
   const match = {title:item.title, mal:501, category:'Манга', src:'Jikan', year:2022, eps:15};
-  s.items = [item, {...item, id:43, title:'Другая книга', cardSource:'Google Books', isManual:false}];
+  const linked = {...item, id:43, isManual:false};
+  const imported = {id:44, title:'Другая книга', category:'Манга', importSource:'Anixart JSON'};
+  s.items = [item,linked,imported];
   const before = JSON.stringify(s.items);
   const searched: number[] = [];
   s.findCatalogMatchForItem = async (probe:any) => {
     searched.push(probe.id);
-    assert.ok(!probe.mal && !probe.aniId);
-    return {confident:true, match, candidates:[]};
+    return {confident:false, candidates:[]};
   };
-  await s.startCatalogLinkingForList(s.items,true,{manualOnly:true});
-  assert.deepEqual(searched,[42]);
-  assert.equal(s.uncertainMatchesQueue[0]?.item.id,42);
+  db.set(s.getUidStorageKey('uncertainMatchesCache'), [{itemId:item.id,candidates:[match]}]);
+  await s.restoreUncertainMatchesFromStorage();
+  await s.startCatalogLinkingForList(s.items,true,{ignoreSkipFlag:true});
+  assert.deepEqual(searched,[44]);
+  assert.equal(s.uncertainMatchesQueue.length,0);
+  for (const it of [item,linked]) {
+    s.applyCatalogMatchToItem(it,match,true,true);
+    for (const automatic of [true,false]) {
+      assert.equal((await s.applyManualItemCatalogBind(it,match,{automatic})).action,'noop');
+    }
+  }
   assert.equal(JSON.stringify(s.items),before);
-  s.uiConfirm = async () => false;
-  assert.equal((await s.applyManualItemCatalogBind(item,match)).action,'noop');
-  assert.equal(JSON.stringify(s.items),before);
-  s.uiConfirm = async () => true;
-  const result = await s.applyManualItemCatalogBind(item,match);
-  assert.equal(result.action,'upgrade');
-  assert.equal(s.KirokuEngine.isManualTitleItem(result.targetItem),false);
-  assert.ok(!result.targetItem.aniId);
-  assert.deepEqual([result.targetItem.mal,result.targetItem.watchedEps,result.targetItem.fav,result.targetItem.status],[501,3,true,item.status]);
+});
+
+test('Бэкап сохраняет ручную карточку и возможность возврата привязанной записи', async () => {
+  const {s} = await importHarness();
+  const e = s.KirokuEngine;
+  const book = {id:41, title:'Моя книга', category:'Манга', status:'Пересматриваю',
+    watchedEps:5,eps:31, fav:true, rating:'8', rewatchCount:2, bindingUpdatedAt:1700000000000,
+    progressUpdatedAt:1710000000000,completedAt:1600000000000,lastCompletedAt:1660000000000};
+  const manual = e.makeManualTitle({...book});
+  const linked = {...book,id:42,title:'Мой сериал',category:'Сериал',tmdb:'tv/22',isManual:false,
+    cardSource:'Вручную',countries:'Япония',cast:'Актёр'};
+  const catalog = {...linked,id:43,title:'Другой сериал',tmdb:'tv/23',cardSource:'TMDB'};
+  await s.previewJsonBackup(e.buildFullBackupPayload({items:[manual,linked,catalog]}),'');
+  const [a,b,c] = s.items;
+  assert.ok(e.isManualTitleItem(a) && a.manualOnly);
+  assert.ok(!e.isManualTitleItem(b) && e.hasManualOrigin(b));
+  assert.ok(!e.hasManualOrigin(c) && c.tmdb === 'tv/23');
+  for (const it of [a,b]) {
+    for (const key of ['watchedEps','eps','rating','fav','completedAt','lastCompletedAt','rewatchCount',
+      'bindingUpdatedAt','progressUpdatedAt']) assert.equal(it[key],(book as any)[key],key);
+  }
+  const returned = e.makeManualTitle({...b});
+  assert.deepEqual([returned.countries,returned.cast,returned.tmdb],['Япония','Актёр',undefined]);
+});
+
+test('Для возврата требуется ручное происхождение. Одинаковое название, дата перепривязки и отсутствие ID не подходят', async () => {
+  const {s} = await linkHarness();
+  const e = s.KirokuEngine;
+  const bound = {id:5, title:'Летняя история', category:'Манга', isManual:false, cardSource:'Вручную',
+    bindingUpdatedAt:50, mal:66, mdId:'id', aniId:123, poster:'моя обложка', posterFallbacks:['чужая'],
+    eps:40, watchedEps:21, status:'Пересматриваю', addedAt:10, completedAt:20, lastCompletedAt:25,
+    rewatchCount:2, rating:'8', fav:true, myNote:'Дочитать', lists:['Манга']};
+  assert.ok(e.hasManualOrigin(bound) && !e.isManualTitleItem(bound));
+  for (const cardSource of ['AniList','TMDB','Кинопоиск','Неизвестен','']) {
+    assert.equal(e.hasManualOrigin({...bound,cardSource}),false);
+  }
+  assert.equal(e.hasManualOrigin({title:bound.title, bindingUpdatedAt:50}),false);
+  const result = e.makeManualTitle({...bound});
+  for (const field of ['mal','aniId','mdId','posterFallbacks']) assert.ok(!(field in result));
+  for (const field of ['id','poster','eps','watchedEps','status','addedAt','completedAt','lastCompletedAt','rewatchCount','rating','fav','myNote','lists']) {
+    assert.deepEqual(result[field],(bound as any)[field],field);
+  }
+  assert.ok(e.isManualTitleItem(result) && result.manualOnly);
 });

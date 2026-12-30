@@ -2414,37 +2414,214 @@ async function startPair(initial = [syncTitle(1)]) {
   return { a, b, uid, save, dispose() { a.dispose(); b.dispose(); } };
 }
 
-test('Ручная карточка остаётся в подборке после синхронизации и выходит только при привязке на втором устройстве', async () => {
+test('Ручная карточка остаётся ручной после правок на двух устройствах и очистки полей', async () => {
   const {a,b,uid,save,dispose} = await startPair([
-    syncTitle(1, {category:'Манга', isManual:true, cardSource:'Вручную', fav:true, rating:'8', addedAt:90}),
     syncTitle(2, {cardSource:'TVMaze', videoKey:'tvmaze:62', fav:true})
   ]);
   try {
     const engine = a.sandbox.KirokuEngine;
     const manualIds = (rows: any[]) => [...rows].filter(engine.isManualTitleItem).map(row => row.id);
-    assert.deepEqual(manualIds(a.sandbox.items), [1]);
-    Object.assign(a.sandbox.items.find((i: any) => i.id === 1), {title:'Моё издание', updatedAt:Date.now(), dirty:true});
+    const picture = 'data:image/png;base64,' + 'AQID'.repeat(500);
+    a.sandbox.items.push(engine.makeManualTitle(syncTitle(1, {
+      title:'Моё издание', category:'Манга', fav:true, rating:'8', addedAt:90, dirty:true,
+      poster:picture, description:'Рукопись', eps:50
+    })));
     assert.equal(await save(a), true);
     assert.equal(await b.api.forceCloudSyncNow(true), true);
     assert.deepEqual(manualIds(b.sandbox.items), [1]);
     const book = b.sandbox.items.find((i: any) => i.id === 1);
-    assert.equal(book.title, 'Моё издание');
-    // У привязанной карточки может не быть числового ID даже в каталоге.
-    const plan = engine.planManualItemBindToCatalog(b.sandbox.items, book, {title:'Издание', src:'Google Books'});
-    assert.equal(plan.action, 'upgrade');
-    b.sandbox.items = plan.nextItems;
-    plan.targetItem.dirty = true;
+    assert.deepEqual([book.title,book.description,book.eps], ['Моё издание','Рукопись',50]);
+    assert.match(book.poster, /^https:\/\/firebasestorage\.googleapis\.com\//);
+    Object.assign(book, {title:'Мой том', description:'', poster:'', eps:75, dirty:true, updatedAt:200});
     assert.equal(await save(b), true);
     assert.equal(await a.api.forceCloudSyncNow(true), true);
     for (const rows of [a.sandbox.items, activeCollection(a,uid)]) {
       assert.equal(rows.length, 2);
-      assert.deepEqual(manualIds(rows), []);
+      assert.deepEqual(manualIds(rows), [1]);
       const saved = rows.find((i: any) => i.id === 1);
-      assert.equal(saved.isManual, false);
+      assert.deepEqual([saved.manualOnly,saved.title,saved.poster,saved.description,saved.eps],
+        [true,'Мой том',undefined,undefined,75]);
       assert.deepEqual([saved.status, saved.watchedEps, saved.fav, saved.rating, saved.myNote, saved.addedAt],
         ['Смотрю/Читаю', 2, true, '8', 'Старая заметка', 90]);
+      assert.equal(rows.find((i: any) => i.id === 2).videoKey,'tvmaze:62');
     }
   } finally { dispose(); }
+});
+
+test('Возврат без сети синхронизируется после перезапуска под прежним номером без удаления', async () => {
+  const {a,b,uid,dispose} = await startPair([
+    syncTitle(1,{category:'Манга',cardSource:'Вручную',isManual:false,mdId:'wrong',bindingUpdatedAt:50,
+      myNote:'Замечание',rating:'8',watchedEps:15,addedAt:20,completedAt:40}),
+    syncTitle(2,{category:'Манга',cardSource:'MangaDex',isManual:false,mdId:'official'})
+  ]);
+  try {
+    const s = a.sandbox;
+    Object.assign(s,{staleLocalSession:-1,uiConfirm:async()=>true,getManualFolderName:()=> 'Свои',
+      isManualItemEditable:s.KirokuEngine.isManualTitleItem,openFullTitlePage(){}});
+    vm.runInContext(appPart('function captureCatalogSession()', 'async function restoreUncertainMatchesFromStorage(') +
+      appPart('async function restoreManualTitle(', 'async function openUncertainMatchesConfirmDialog('),s);
+    a.setOnline(false);
+    s.uncertainMatchesQueue.push({item:s.items[0],candidates:[]});
+    for (const it of [...s.items]) await s.restoreManualTitle(it,{isConnected:true});
+    assert.equal(s.uncertainMatchesQueue.length,0);
+    assert.deepEqual([...a.api.getPendingDeletes(uid)],[]);
+    assert.equal(activeCollection(a,uid)[0].mdId,'wrong');
+    const fresh = createCloudTestHarness({server:a.server,uid,storage:a.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      assert.equal(await fresh.api.forceCloudSyncNow(true),true);
+      assert.equal(await b.api.forceCloudSyncNow(true),true);
+      for (const rows of [activeCollection(a,uid),fresh.sandbox.items,b.sandbox.items]) {
+        assert.deepEqual([...rows].map(it=>it.id),[1,2]);
+        const [manual,catalog] = rows;
+        assert.deepEqual([manual.isManual,manual.mdId,manual.myNote,manual.rating,manual.watchedEps,
+          manual.addedAt,manual.completedAt],[true,undefined,'Замечание','8',15,20,40]);
+        assert.deepEqual([catalog.isManual,catalog.mdId,catalog.cardSource],[false,'official','MangaDex']);
+      }
+      assert.equal(fresh.api.getUnsyncedPendingCounts().total,0);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+for (const manualFirst of [true,false]) {
+  test('Возврат в ручные и офлайн-прогресс после перезагрузки. Сначала ' + (manualFirst ? 'возврат' : 'прогресс'), async () => {
+    const {a,b,uid,save,dispose} = await startPair([syncTitle(1, {
+      category:'Манга', status:'Пересматриваю', cardSource:'Вручную', isManual:false,
+      mdId:'old', bindingUpdatedAt:50, addedAt:10, completedAt:40, lastCompletedAt:60,
+      rewatchCount:2, rating:'8', fav:true, eps:80, poster:'https://test.invalid/old'
+    })]);
+    try {
+      const {KirokuEngine:engine} = a.sandbox;
+      const manual = engine.makeManualTitle(a.sandbox.items[0]);
+      Object.assign(manual, {bindingUpdatedAt:200, updatedAt:200, title:'Мой том', eps:100, poster:'', dirty:true});
+      b.setOnline(false);
+      // На второй копии ещё видны сведения из каталога, которых не было при возврате.
+      Object.assign(b.sandbox.items[0], {aniId:500, description:'Из каталога', tags:['Чужой жанр'],
+        poster:'https://test.invalid/new', watchedEps:27, progressUpdatedAt:300, rating:'9', dirty:true, updatedAt:300});
+      b.sandbox.saveLocalItems();
+      if (manualFirst) assert.equal(await save(a),true);
+      const fresh = createCloudTestHarness({server:b.server,uid,storage:b.storage});
+      try {
+        await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+        assert.equal(await fresh.api.forceCloudSyncNow(true),true);
+        if (!manualFirst) assert.equal(await save(a),true);
+        for (const device of [fresh,a]) assert.equal(await device.api.forceCloudSyncNow(true),true);
+        for (const rows of [a.sandbox.items,fresh.sandbox.items,activeCollection(a,uid)]) {
+          assert.equal(rows.length,1);
+          const [it] = rows;
+          assert.ok(engine.isManualTitleItem(it));
+          assert.deepEqual([it.id,it.title,it.eps,it.mdId,it.aniId,it.poster,it.description,it.tags],
+            [1,'Мой том',100,undefined,undefined,undefined,undefined,undefined]);
+          assert.deepEqual([it.status,it.watchedEps,it.progressUpdatedAt,it.rating,it.fav,it.myNote],
+            ['Пересматриваю',27,300,'9',true,'Старая заметка']);
+          assert.deepEqual([it.addedAt,it.completedAt,it.lastCompletedAt,it.rewatchCount],[10,40,60,2]);
+        }
+      } finally { fresh.dispose(); }
+    } finally { dispose(); }
+  });
+}
+
+for (const manualFirst of [true,false]) {
+  test('Одновременная правка числа глав не обрезает прогресс, первой сохранена ' + (manualFirst ? 'карточка' : 'отметка'), async () => {
+    const {a,b,uid,save,dispose} = await startPair([syncTitle(1,{
+      category:'Манга',cardSource:'Вручную',isManual:false,mdId:'wrong',eps:42,watchedEps:7
+    })]);
+    try {
+      const manual = a.sandbox.KirokuEngine.makeManualTitle(a.sandbox.items[0]);
+      Object.assign(manual,{eps:10,updatedAt:250,dirty:true});
+      Object.assign(b.sandbox.items[0],{watchedEps:12,progressUpdatedAt:300,updatedAt:300,dirty:true});
+      const [first,second] = manualFirst ? [a,b] : [b,a];
+      assert.ok(await save(first));
+      assert.ok(await save(second));
+      const [copy] = second.sandbox.readSyncReviews(uid);
+      assert.deepEqual([copy.reason,copy.item.eps,copy.item.watchedEps],['total',10,7]);
+      const fresh = createCloudTestHarness({server:a.server,uid});
+      try {
+        await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+        for (const [it] of [activeCollection(a,uid),fresh.sandbox.items]) {
+          assert.deepEqual([it.isManual,Number(it.eps)||0,it.watchedEps,it.mdId],[true,0,12,undefined]);
+        }
+      } finally { fresh.dispose(); }
+    } finally { dispose(); }
+  });
+}
+
+test('Старое окно с номерами предпросмотра и старый облачный документ не подменяют ручные поля', () => {
+  const h = createCloudTestHarness();
+  try {
+    const s = h.sandbox, e = s.KirokuEngine;
+    s.user = s.auth.currentUser;
+    const base = syncTitle(1,{category:'Манга',cardSource:'Вручную',isManual:true,poster:'',description:'',eps:0});
+    const manual = e.makeManualTitle({...base,title:'Мой том',updatedAt:200});
+    const old = {...base,aniId:77,mal:22,poster:'https://test.invalid/p',description:'Чужое',eps:42,
+      watchedEps:7,tags:['Старые'],fav:true,updatedAt:300};
+    const check = (it:any) => {
+      assert.deepEqual([it.manualOnly,it.title,it.poster,it.description,it.eps,it.aniId,it.mal,it.tags],
+        [true,'Мой том','','',0,undefined,undefined,undefined]);
+      assert.deepEqual([it.fav,it.watchedEps],[true,7]);
+    };
+    vm.runInContext(appPart('function mergeTwoDuplicateItems(', 'function detectCollectionDuplicateGroups('),s);
+    for (const [a,b] of [[manual,old],[old,manual]]) {
+      check(e.mergeDirtyItemWithRemote(a,b,base).item);
+      const [merged] = s.deduplicateListByIdAndCleanupCloud([{...a,_docId:'1'},{...b,_docId:s.user.uid+'_1'}],false);
+      check(merged);
+      assert.equal(merged._docId,s.user.uid+'_1');
+    }
+    assert.ok(!e.isManualTitleItem({...manual,confirmedLinks:[{saved:base}]}));
+    assert.ok(!e.isManualTitleItem({...manual,cardSource:'MangaDex'}));
+  } finally { h.dispose(); }
+});
+
+test('Очищенная без сети обложка ручной карточки не возвращается после перезапуска и изменения избранного', async () => {
+  const picture = 'data:image/png;base64,MGI=';
+  const {a,b,uid,save,dispose} = await startPair([syncTitle(1,{
+    isManual:true, cardSource:'Вручную', poster:picture
+  })]);
+  try {
+    a.setOnline(false);
+    const engine = a.sandbox.KirokuEngine;
+    const it = engine.makeManualTitle(a.sandbox.items[0]);
+    Object.assign(it, {poster:'',dirty:true,updatedAt:400});
+    a.sandbox.saveLocalItems();
+    Object.assign(b.sandbox.items[0], {fav:true,dirty:true,updatedAt:600});
+    assert.ok(await save(b));
+    const fresh = createCloudTestHarness({server:a.server,uid,storage:a.storage});
+    try {
+      await fresh.api.activateCloudUserSession(fresh.sandbox.auth.currentUser);
+      assert.equal(await fresh.api.forceCloudSyncNow(true),true);
+      const [merged] = activeCollection(a,uid);
+      assert.deepEqual([merged.fav,merged.poster,merged._syncBase],[true,undefined,undefined]);
+      const cached = [{...merged,poster:picture}];
+      assert.equal(engine.preserveLocalUploadedPostersOnCloudMerge([merged],cached)[0].poster,undefined);
+      assert.equal(engine.hydrateStrippedBase64FromIdb([merged],cached)[0].poster,undefined);
+      assert.equal(engine.hydrateStrippedBase64FromIdb([{...merged,_posterInIdb:1}],cached)[0].poster,picture);
+    } finally { fresh.dispose(); }
+  } finally { dispose(); }
+});
+
+test('Прежняя очередь без исходного снимка не привязывает ручную запись и сохраняет вторую карточку для сравнения', () => {
+  const h = createCloudTestHarness();
+  try {
+    const engine = h.sandbox.KirokuEngine;
+    const manual = engine.makeManualTitle(syncTitle(1,{title:'Мой фильм',category:'Фильм',updatedAt:200}));
+    const old = syncTitle(1,{title:'Каталог',category:'Фильм',isManual:false,tmdb:'movie/1',
+      cardSource:'Вручную', updatedAt:300, poster:'https://test.invalid/1', rating:'9'});
+    const second = syncTitle(2,{category:'Аниме',aniId:21,myNote:'Другой вариант'});
+    // Такой снимок оставляли старые версии, где привязка ещё была доступна.
+    const linked = {...old,confirmedLinks:[{card:{title:second.title,aniId:21},saved:second}]};
+    for (const [left,right] of [[manual,linked],[linked,manual]]) {
+      const {items,reviews} = engine.mergeCloudListWithDirtyLocal([right],[{...left,dirty:true}]);
+      const tabReviews:any[] = [];
+      const tabs = engine.mergeTabCollection(new Map(),[left],[right],tabReviews);
+      for (const [it] of [items,tabs]) {
+        assert.ok(engine.isManualTitleItem(it));
+        assert.deepEqual([it.title,it.rating,it.poster,it.tmdb,it.confirmedLinks],['Мой фильм','9',undefined,undefined,undefined]);
+      }
+      for (const [review] of [reviews,tabReviews]) {
+        assert.deepEqual([review.reason,review.item.id,review.item.myNote],['deleted',2,'Другой вариант']);
+      }
+    }
+  } finally { h.dispose(); }
 });
 
 test('Два устройства сохраняют одновременно. Обе новые записи доступны после повторного входа', async () => {

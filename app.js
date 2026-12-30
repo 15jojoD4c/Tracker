@@ -939,7 +939,7 @@ async function reviewSyncVersions() {
   const owner = linked();
   const target = original || owner;
   const returned = reason === 'deleted' && Boolean(original);
-  const canRestore = !returned && !owner && !item.confirmedLinks?.length;
+  const canRestore = !returned && !owner && !item.confirmedLinks?.length && !(original && reason === 'total');
   const sameTitle = returned && KirokuEngine.haveSharedExternalCatalogId(original, item)
     && !KirokuEngine.catalogIdentityConflict(original, item);
   const prior = JSON.stringify(target);
@@ -960,6 +960,8 @@ async function reviewSyncVersions() {
       : !original ? 'Запись удалили, пока на другом устройстве меняли её данные.'
       : returned ? 'Запись уже вернулась в коллекцию. Сравни её с сохранённой версией.'
       : reason === 'progress' ? 'На двух устройствах указали разный прогресс.'
+      : reason === 'total' ? 'На другом устройстве отмечено больше, чем указано всего (' +
+        item.eps + ' ' + KirokuEngine.getProgressUnit(item) + '). Прогресс сохранён. Проверь общее количество в редакторе карточки.'
       : reason === 'manual' ? 'Во время редактирования карточку привязали к каталогу. Ручная версия осталась отдельно.'
       : 'Привязки различаются. Сведения о произведениях сохранены раздельно.';
     const box = el('div', 'import-preview-list');
@@ -1551,7 +1553,7 @@ async function previewAndExecuteImport(rawCandidates, sourceName, fileFingerprin
     toast(message.filter(Boolean).join(' '));
 
     if (!isBackup) {
-      const unlinkedNew = finalAdd.filter(i => !manualReview.has(i.id) && !hasExternalCatalogId(i));
+      const unlinkedNew = finalAdd.filter(i => !manualReview.has(i.id) && !KirokuEngine.hasManualOrigin(i) && !hasExternalCatalogId(i));
       if (unlinkedNew.length) setTimeout(() => {
         if (sameSession()) startCatalogLinkingForList(unlinkedNew, false);
       }, 900);
@@ -1607,7 +1609,9 @@ async function previewJsonBackup(raw, fp) {
     if (needsCheck) invalidFields++;
     const catVal = x.category === 'Кино' ? 'Фильм' : x.category === 'Мультфильм' ? 'Мультфильм' : (x.category === 'Манхва' || x.category === 'Маньхуа' || x.category === 'Додзинси') ? 'Манга' : CATS.includes(x.category) ? x.category : 'Фильм';
     const subK = x.category === 'Манхва' ? 'Манхва' : x.category === 'Маньхуа' ? 'Маньхуа' : x.category === 'Додзинси' ? 'Додзинси' : (x.subKind || (MANGA_SUBKINDS.includes(x.kind) ? x.kind : (catVal === 'Манга' ? 'Манга' : '')));
-    return prepareImportItem({
+    const manual = KirokuEngine.isManualTitleItem({ ...x, isManual: x.isManual == null ? undefined : !!x.isManual });
+    const manualOrigin = manual || KirokuEngine.hasManualOrigin(x);
+    const row = prepareImportItem({
       id: Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0 ? Number(x.id) : 0,
       title: String(x.title || '').trim(),
       category: catVal,
@@ -1636,7 +1640,10 @@ async function previewJsonBackup(raw, fp) {
       trailerId: x.trailerId || '',
       ongoing: !!x.ongoing, upcoming: !!x.upcoming, releaseStatus: x.releaseStatus || '',
       tags: Array.isArray(x.tags) ? x.tags.filter(t => typeof t === 'string') : [], lists: Array.isArray(x.lists) ? x.lists.filter(t => typeof t === 'string') : [], recBy: x.recBy || '',
-      pin: !!x.pin, archived: false, skipAutoMatch: !!x.skipAutoMatch, isManual: KirokuEngine.isManualTitleItem({ ...x, isManual: x.isManual == null ? undefined : !!x.isManual }),
+      pin: !!x.pin, archived: false, skipAutoMatch: !!x.skipAutoMatch, isManual: manual,
+      ...(manualOrigin && typeof x.countries === 'string' ? { countries: x.countries } : {}),
+      ...(manualOrigin && Number.isSafeInteger(x.bindingUpdatedAt) && x.bindingUpdatedAt > 0 ? { bindingUpdatedAt: x.bindingUpdatedAt } : {}),
+      ...(manualOrigin && Number.isSafeInteger(x.progressUpdatedAt) && x.progressUpdatedAt > 0 ? { progressUpdatedAt: x.progressUpdatedAt } : {}),
       eps: x.eps ?? 0, watchedEps: x.watchedEps ?? 0, vols: x.vols ?? 0,
       ...(x.volsCleared && !Number(x.vols) ? { volsCleared: true } : {}),
       format: x.format || '', aniId: +x.aniId || 0, mal: +x.mal || 0, shikiId: +x.shikiId || 0,
@@ -1654,6 +1661,7 @@ async function previewJsonBackup(raw, fp) {
       addedAt: Number(x.addedAt) || 0, updatedAt: Number(x.updatedAt) || 0, lastActionAt: Number(x.lastActionAt) || 0,
       myNote: x.myNote || '', criteria: badCriteria ? null : x.criteria || null
     });
+    return manual ? KirokuEngine.makeManualTitle(row) : row;
   }).filter(Boolean);
 
   await previewAndExecuteImport(candidates, 'JSON-бэкап', fp, false, profBackup, { total: rows.length, rejected, invalidFields, backup: true });
@@ -2356,6 +2364,21 @@ function itemCompletenessScore(it) {
 }
 
 function mergeTwoDuplicateItems(best, other, preferIncoming = false) {
+  // В старых коллекциях один и тот же номер мог храниться в двух документах.
+  // Префикс документа не определяет, какая из копий содержит ручные данные.
+  if (best.id != null && String(best.id) === String(other.id)) {
+    const manual = [best, other].filter(KirokuEngine.isManualTitleItem)
+      .sort((a,b) => Number(!!b.manualOnly) - Number(!!a.manualOnly) || (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    if (manual) {
+      const personal = KirokuEngine.mergeDuplicatePersonalFields(manual, manual === best ? other : best);
+      for (const key of ['vols', 'volsCleared', 'tags']) {
+        if (Object.hasOwn(manual, key)) personal[key] = manual[key];
+        else delete personal[key];
+      }
+      if (personal.eps > 0 && Number(personal.watchedEps) > Number(personal.eps)) personal.eps = 0;
+      return personal;
+    }
+  }
   const merged = KirokuEngine.mergeDuplicatePersonalFields(best, other, preferIncoming);
   if (Array.isArray(other.seasonsMeta) && other.seasonsMeta.length && (!Array.isArray(merged.seasonsMeta) || other.seasonsMeta.length > merged.seasonsMeta.length)) {
     merged.seasonsMeta = other.seasonsMeta;
@@ -2483,7 +2506,7 @@ function detectCollectionDuplicateGroups() {
   };
   const collectKeysForItem = it => {
     const keys = [];
-    if (!it) return keys;
+    if (!it || KirokuEngine.hasManualOrigin(it)) return keys;
     if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.extractItemExternalIdSet === 'function') {
       const ids = KirokuEngine.extractItemExternalIdSet(it);
       if (ids.tmdb) keys.push('tmdb:' + ids.tmdb);
@@ -2597,7 +2620,7 @@ async function commitDuplicateGroupsMerge(groups, opts = {}) {
     return stopped;
   }
   const live = new Set(items);
-  if (groups.some(group => group.some(it => !live.has(it)))) return stopped;
+  if (groups.some(group => group.some(it => !live.has(it) || KirokuEngine.hasManualOrigin(it)))) return stopped;
   if (opts.exportBackup && !snapshot.downloadStarted) downloadPreOpJsonSnapshot(snapshot);
   const score = it => opts.preferred?.has(it) ? Infinity : itemCompletenessScore(it);
   const merge = (a,b) => opts.linkedIds?.has(String(b.id))
@@ -2695,7 +2718,7 @@ async function findAndMergeDuplicatesModal() {
   const possible = new Set();
   const index = createFastDuplicateIndex();
   for (const item of items) {
-    if (taken.has(item) || item.confirmedLinks?.length || item._noteVariants?.length) continue;
+    if (KirokuEngine.hasManualOrigin(item) || taken.has(item) || item.confirmedLinks?.length || item._noteVariants?.length) continue;
     for (const other of index.possible(item)) {
       const pair = [other,item];
       possible.add(pair);
@@ -2823,7 +2846,7 @@ async function restoreUncertainMatchesFromStorage() {
       let pruned = false;
       raw.forEach(entry => {
         if (existingIds.has(String(entry.itemId))) return;
-        const it = items.find(x => String(x.id) === String(entry.itemId) && !hasExternalCatalogId(x) && !x.skipAutoMatch);
+        const it = items.find(x => String(x.id) === String(entry.itemId) && !KirokuEngine.hasManualOrigin(x) && !hasExternalCatalogId(x) && !x.skipAutoMatch);
         if (!it || !Array.isArray(entry.candidates) || !entry.candidates.length) {
           pruned = true;
           return;
@@ -2849,16 +2872,11 @@ async function restoreUncertainMatchesFromStorage() {
 
 // Этап 1 п.11 + Шаг 1: аккуратная привязка с защитой от перезаписи чужого контента и авто-починкой сериалов TMDB
 function applyCatalogMatchToItem(it, match, allowFillMissingIds = true, forceManual = false) {
-  if (!it || !match) return;
+  if (!it || !match || KirokuEngine.hasManualOrigin(it)) return;
   if (!forceManual && (KirokuEngine.catalogIdentityConflict(it, match) ||
       KirokuEngine.matchesConfirmedLink(it, match) || KirokuEngine.possibleVideoPair(it,match))) return;
   const oldProgress = it.watchedEps;
   const oldTotal = it.eps;
-  if (forceManual && KirokuEngine.isManualTitleItem(it)) {
-    // Только после выбора пользователя заменяем случайно загруженные при просмотре номера.
-    delete it.aniId;
-    delete it.mal;
-  }
   const itHasId = hasExternalCatalogId(it);
   const matchHasId = hasExternalCatalogId(match);
   const sameExternalId = Boolean(
@@ -3119,6 +3137,7 @@ function dedupImportCandidatesList(lists) {
 
 // Этап 1 п.11 + Шаг 1: строгий поиск с учётом оригинального названия, года, формата/типа и классификацией спорных позиций
 async function findCatalogMatchForItem(it) {
+  if (KirokuEngine.hasManualOrigin(it)) return { confident:false, match:null, candidates:[] };
   const isAni = ['Аниме', 'Манга', 'Ранобэ'].includes(it.category);
   const cleanSearchQuery = s => String(s || '')
     .replace(/\[(?:тв|tv|ova|ona|фильм|movie)[^\]]*\]/gi, ' ')
@@ -3439,7 +3458,7 @@ function updateCatalogLinkProgressUI(text, showStop = true) {
 // пачками по 35 штук за 1 запрос к AniList (ускорение в 20–30 раз без 429) и фоллбэком на детальный API Shikimori
 async function enrichItemsByMalIdsBatch(itemsWithMal, current) {
   const enriched = new Set();
-  const valid = (itemsWithMal || []).filter(i => i && Number(i.mal) > 0 && ['Аниме', 'Манга', 'Ранобэ'].includes(i.category));
+  const valid = (itemsWithMal || []).filter(i => i && !KirokuEngine.hasManualOrigin(i) && Number(i.mal) > 0 && ['Аниме', 'Манга', 'Ранобэ'].includes(i.category));
   if (!valid.length) return enriched;
 
   if (!isAniListBlockedNow()) {
@@ -3520,18 +3539,14 @@ async function enrichItemsByMalIdsBatch(itemsWithMal, current) {
   return enriched;
 }
 
-// Единая привязка ручной/несвязанной карточки к официальному тайтлу:
-// - Если официальный тайтл уже есть в коллекции -> объединяет (переносит статус, даты, оценку, заметки, подборки) и удаляет ручной дубль.
-// - Если его ещё нет -> обновляет карточку до полноценной и снимает метку «Добавлено вручную».
+// Подбор и смена источника для записей из каталога или импорта.
 async function applyManualItemCatalogBind(item, cand, opts = {}) {
   const noop = { action: 'noop', targetItem: null };
-  if (!item || !cand || !items.includes(item)) return noop;
+  if (!item || !cand || !items.includes(item) || KirokuEngine.hasManualOrigin(item)) return noop;
   const current = captureCatalogSession();
   const original = JSON.stringify(item);
   const unchanged = () => current() && items.includes(item) && JSON.stringify(item) === original;
   const automatic = Boolean(opts.automatic);
-  const manual = KirokuEngine.isManualTitleItem(item);
-  if (automatic && manual) return noop;
   const match = { ...cand };
   if (!automatic) {
     try {
@@ -3597,16 +3612,6 @@ async function applyManualItemCatalogBind(item, cand, opts = {}) {
     return { ...plan, saved };
   }
   if (plan.action !== 'upgrade' || (automatic && !KirokuEngine.haveSharedExternalCatalogId(plan.targetItem, match))) return noop;
-  if (manual) {
-    const label = [match.title || match.en, match.year, match.src].filter(Boolean).join(' · ');
-    if (opts.dialog) opts.dialog(null, true);
-    const confirmed = await uiConfirm('Привязать «' + item.title + '» к «' + label +
-      '»? Карточка останется в коллекции и выйдет из «Добавлено вручную».', 'Подтвердить привязку');
-    if (!confirmed || !unchanged()) return noop;
-    // Пока открыт диалог, с другого устройства могли прийти новые записи.
-    plan = makePlan();
-    if (plan.action !== 'upgrade') return noop;
-  }
   if (!automatic) plan.targetItem.bindingUpdatedAt = Date.now();
   items = plan.nextItems;
   const index = uncertainMatchesQueue.findIndex(entry => entry.item.id === item.id);
@@ -3644,13 +3649,12 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
     return;
   }
   const now = Date.now();
-  const manualOnly = Boolean(opts && opts.manualOnly);
   const queue = (targetList || []).filter(i => {
-    if (!i) return false;
+    if (!i || KirokuEngine.hasManualOrigin(i)) return false;
     if (i.skipAutoMatch === true && !opts.ignoreSkipFlag) return false;
     if (typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function') {
       if (!KirokuEngine.isItemEligibleForAutoCatalogLink(i, {
-        manualOnly, requireRichMeta: !manualOnly, ignoreSkipFlag: opts.ignoreSkipFlag
+        requireRichMeta: true, ignoreSkipFlag: opts.ignoreSkipFlag
       })) return false;
     } else {
       const isBrokenTv = Boolean(
@@ -3668,11 +3672,7 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
     await restoreUncertainMatchesFromStorage();
     if (!current()) return;
     if (manualTrigger) {
-      if (opts && opts.openReviewWhenDone && uncertainMatchesQueue.length) {
-        openUncertainMatchesConfirmDialog();
-        return;
-      }
-      const skippedCnt = (targetList || []).filter(i => i && i.skipAutoMatch).length;
+      const skippedCnt = (targetList || []).filter(i => i && !KirokuEngine.hasManualOrigin(i) && i.skipAutoMatch).length;
       const skipHint = skippedCnt > 0 ? ` (пропущено вручную: ${skippedCnt} шт.)` : '';
       toast(`Все подходящие тайтлы уже привязаны к базам ✓${skipHint}`, false, { label: '🧹 Найти повторы', fn: () => findAndMergeDuplicatesModal() });
     }
@@ -3728,7 +3728,7 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
   };
 
   try {
-    const byMal = new Set(queue.filter(it => !KirokuEngine.isManualTitleItem(it) && Number(it.mal) > 0 && (!it.aniId || !it.description || !it.tags?.length)));
+    const byMal = new Set(queue.filter(it => Number(it.mal) > 0 && (!it.aniId || !it.description || !it.tags?.length)));
     const known = [...byMal];
     for (let i = 0; i < known.length && running(); i += 105) {
       updateCatalogLinkProgressUI('Загружаю сведения по номерам · ' + (i + 1) + ' из ' + known.length);
@@ -3743,14 +3743,13 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
       updateCatalogLinkProgressUI('Ищу в каталоге · ' + (idx + 1) + ' из ' + remaining.length + ' · ' + slice[0].title);
       let rateLimit = false;
       await Promise.all(slice.map(async it => {
-        if (!items.includes(it) || (it.skipAutoMatch && !opts.ignoreSkipFlag)) return;
+        if (!items.includes(it) || KirokuEngine.hasManualOrigin(it) || (it.skipAutoMatch && !opts.ignoreSkipFlag)) return;
         const original = JSON.stringify(it);
         try {
-          const manual = KirokuEngine.isManualTitleItem(it);
-          const probe = manual ? { ...it, aniId: 0, mal: 0 } : { ...it };
+          const probe = { ...it };
           const res = await findCatalogMatchForItem(probe);
           if (!running() || !items.includes(it) || original !== JSON.stringify(it)) return;
-          if (!manual && res.confident && res.match) {
+          if (res.confident && res.match) {
             const plan = await applyManualItemCatalogBind(it, res.match, { automatic: true, skipCloudNow: true });
             if (!current()) return;
             if (plan.action === 'upgrade') {
@@ -3804,34 +3803,7 @@ async function startCatalogLinkingForList(targetList, manualTrigger = false, opt
       ? { label: 'Проверить спорные', fn: () => current() && openUncertainMatchesConfirmDialog() }
       : { label: 'Найти повторы', fn: () => current() && findAndMergeDuplicatesModal() });
   }
-  if (opts.openReviewWhenDone && review && !job.stopped) openUncertainMatchesConfirmDialog();
 }
-
-async function runAutoBindForManualCollection() {
-  const current = captureCatalogSession();
-  const manualCandidates = items.filter(i =>
-    typeof KirokuEngine !== 'undefined' && typeof KirokuEngine.isItemEligibleForAutoCatalogLink === 'function'
-      ? KirokuEngine.isItemEligibleForAutoCatalogLink(i, { manualOnly: true })
-      : (isManualItemEditable(i) && !i.skipAutoMatch)
-  );
-  if (!manualCandidates.length) {
-    await restoreUncertainMatchesFromStorage();
-    if (!current()) return;
-    if (uncertainMatchesQueue.length) {
-      openUncertainMatchesConfirmDialog();
-      return;
-    }
-    const skippedCnt = items.filter(i => isManualItemEditable(i) && i.skipAutoMatch).length;
-    toast(
-      skippedCnt > 0
-        ? `Нет новых карточек для автопоиска (пропущено вручную: ${skippedCnt} шт. — их можно привязать вручную внутри карточки).`
-        : 'В подборке «Добавлено вручную» нет непривязанных карточек ✓'
-    );
-    return;
-  }
-  await startCatalogLinkingForList(manualCandidates, true, { manualOnly: true, openReviewWhenDone: true });
-}
-window.runAutoBindForManualCollection = runAutoBindForManualCollection;
 
 if ($('cleanupAndEnrichBtn')) {
   $('cleanupAndEnrichBtn').onclick = async () => {
@@ -3847,9 +3819,6 @@ if ($('cleanupAndEnrichBtn')) {
     await startCatalogLinkingForList(needLink, true);
   };
 }
-if ($('autoBindManualItemsBtn')) {
-  $('autoBindManualItemsBtn').onclick = () => runAutoBindForManualCollection();
-}
 if ($('catalogLinkStopBtn')) {
   $('catalogLinkStopBtn').onclick = () => {
     if (catalogLinkJob) catalogLinkJob.stopped = true;
@@ -3862,6 +3831,7 @@ if ($('catalogLinkReviewBtn')) {
 }
 
 async function searchManualCandidatesForItem(queryStr, item, categoryOverride = '') {
+  if (KirokuEngine.hasManualOrigin(item)) return [];
   const q = String(queryStr || '').trim();
   if (!q) return [];
   const tasks = [];
@@ -4103,13 +4073,13 @@ function buildMatchCandidatePickerCard(item, initialCandidates, opts = {}) {
 }
 
 async function openSingleItemMatchPickerModal(it, initialCandidates = null, onResolved = null) {
-  if (!it) return;
+  if (!it || KirokuEngine.hasManualOrigin(it) || !items.includes(it)) return;
   const current = captureCatalogSession();
   let cands = Array.isArray(initialCandidates) ? initialCandidates : null;
   if (!cands) {
     toast(`Ищу варианты для «${it.title}»…`);
     try {
-      const searchProbe = hasExternalCatalogId(it) || KirokuEngine.isManualTitleItem(it)
+      const searchProbe = hasExternalCatalogId(it)
         ? { ...it, aniId: 0, mal: 0, shikiId: '', kitsuId: 0, tmdb: '', imdbId: '', mdId: '' }
         : { ...it };
       const res = await findCatalogMatchForItem(searchProbe);
@@ -4123,7 +4093,7 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
     $('dlgTitle').textContent = hasExternalCatalogId(it)
       ? `🔄 Перепривязать тайтл: ${it.title}`
       : `🔗 Привязать к базе: ${it.title}`;
-    $('dlgText').textContent = 'Нажми на постер или название, чтобы посмотреть страницу тайтла. При совпадении с записью в коллекции можно будет подтвердить объединение. После привязки карточка выйдет из «Добавлено вручную».';
+    $('dlgText').textContent = 'Нажми на постер или название, чтобы посмотреть страницу тайтла. При совпадении с записью в коллекции можно будет подтвердить объединение.';
     const body = $('dlgBody');
     body.replaceChildren();
     const card = buildMatchCandidatePickerCard(it, cands, {
@@ -4150,6 +4120,45 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
 }
 window.openSingleItemMatchPickerModal = openSingleItemMatchPickerModal;
 
+async function restoreManualTitle(item, button) {
+  const current = captureCatalogSession();
+  const eligible = () => current() && !window._readOnlyMode && items.includes(item) &&
+    KirokuEngine.hasManualOrigin(item) && !isManualItemEditable(item);
+  if (!eligible()) return;
+  if (item.confirmedLinks?.length) {
+    toast('Сначала отмени связи в разделе «Источник карточки», чтобы сохранить каждую запись.', true);
+    return;
+  }
+  const before = JSON.stringify(item);
+  const confirmed = await uiConfirm('Вернуть «' + item.title + '» в «' + getManualFolderName() +
+    '»? Связь с каталогом будет снята. Текущие данные можно будет редактировать. Прогресс, оценки и история сохранятся.', 'Вернуть');
+  if (!confirmed || !current() || !button.isConnected) return;
+  if (!eligible() || JSON.stringify(item) !== before) {
+    toast('Карточка изменилась. Открой её заново и проверь данные.', true);
+    return;
+  }
+  // Сохраняем тот же номер записи и документа. Удаление в очередь не ставим.
+  const restored = KirokuEngine.makeManualTitle({ ...item });
+  restored.bindingUpdatedAt = Math.max(Date.now(), Number(item.bindingUpdatedAt || 0) + 1);
+  items = items.map(it => it === item ? restored : it);
+  const index = uncertainMatchesQueue.findIndex(entry => String(entry.item.id) === String(item.id));
+  if (index >= 0) {
+    uncertainMatchesQueue.splice(index, 1);
+    saveUncertainMatchesCache();
+  }
+  const saving = batchSaveItems([restored]);
+  openFullTitlePage(restored, true);
+  refresh();
+  try {
+    const result = await saving;
+    if (!current()) return;
+    if (!result.localSaved) return toast('Не удалось сохранить изменения в браузере. Скачай копию до закрытия вкладки.', true);
+    toast('Карточка возвращена в «' + getManualFolderName() + '».' + (result.synced ? '' : ' Ожидается синхронизация.'));
+  } catch (e) {
+    if (current()) toast('Облако пока не подтвердило возврат. Проверь синхронизацию.', true);
+  }
+}
+
 async function openUncertainMatchesConfirmDialog() {
   const current = captureCatalogSession();
   await restoreUncertainMatchesFromStorage();
@@ -4159,7 +4168,7 @@ async function openUncertainMatchesConfirmDialog() {
   for (let i = uncertainMatchesQueue.length - 1; i >= 0; i--) {
     const entry = uncertainMatchesQueue[i];
     const liveIt = items.find(x => String(x.id) === String(entry?.item?.id));
-    if (!liveIt || liveIt.skipAutoMatch || hasExternalCatalogId(liveIt)) {
+    if (!liveIt || KirokuEngine.hasManualOrigin(liveIt) || liveIt.skipAutoMatch || hasExternalCatalogId(liveIt)) {
       uncertainMatchesQueue.splice(i, 1);
       queueDirty = true;
       continue;
@@ -4340,7 +4349,9 @@ function renderReviewItemsTab() {
   const updateControls = () => {
     count.textContent = `Выделено: ${reviewSelSet.size}`;
     btnAll.disabled = reviewSelSet.size === revList.length;
-    for (const control of [btnNone, stSel, btnLink, btnApprove, btnDel]) control.disabled = !reviewSelSet.size;
+    for (const control of [btnNone, stSel, btnApprove, btnDel]) control.disabled = !reviewSelSet.size;
+    btnLink.hidden = revList.every(KirokuEngine.hasManualOrigin);
+    btnLink.disabled = !revList.some(it => reviewSelSet.has(it.id) && !KirokuEngine.hasManualOrigin(it));
   };
   const selectAll = checked => {
     reviewSelSet.clear();
@@ -4434,7 +4445,8 @@ function renderReviewItemsTab() {
     };
     const im = el('img'); im.src = safePosterUrl(it.poster); im.style.borderRadius = 'var(--radius-md)';
     const inf = el('div'); inf.style.flex = '1';
-    const linkedTxt = hasExternalCatalogId(it) ? '✓ ID привязан' : '⚠ Без ID каталога';
+    const manual = KirokuEngine.hasManualOrigin(it);
+    const linkedTxt = manual ? 'Вручную' : hasExternalCatalogId(it) ? '✓ ID привязан' : '⚠ Без ID каталога';
     const origNote = it.titleOrig && it.titleOrig !== it.title ? ` · ${it.titleOrig}` : '';
     inf.append(
       el('b', null, `${it.title} (${it.year || '—'}, ${catLabel(it)})`),
@@ -4453,7 +4465,9 @@ function renderReviewItemsTab() {
     };
     im.alt = '';
     im.loading = 'lazy';
-    row.append(cb, im, inf, pickMatchB, okB);
+    row.append(cb, im, inf);
+    if (!manual) row.append(pickMatchB);
+    row.append(okB);
     listWrap.append(row);
   });
   box.append(listWrap);
@@ -4463,8 +4477,6 @@ function renderReviewItemsTab() {
 function renderStatusAndCategoryBanner(knownFranchises) {
   const banner = $('statusSummaryBanner'); if (!banner) return;
   const details = $('selectionStats');
-  const manualAction = $('manualBindAction');
-  manualAction.replaceChildren();
   const vis = getVisibleItems();
   const st = $('statusFilter').value, lf = $('listFilter').value;
   details.hidden = !vis.length;
@@ -4498,14 +4510,6 @@ function renderStatusAndCategoryBanner(knownFranchises) {
     const m = KirokuEngine.computeMediaStats(list);
     const total = [m.totalChapters && `${m.totalChapters} гл.`, m.totalVolumes && `${m.totalVolumes} т.`].filter(Boolean).join(' · ');
     addP(`📖 ${category}`, `${list.length} шт. · прочитано ${m.chapters} гл.${total ? ' · в списке ' + total : ''}`);
-  }
-  if (lf === SYSTEM_MANUAL_LIST_KEY && !window._readOnlyMode) {
-    const eligibleCnt = lastList.filter(i => !i.skipAutoMatch).length;
-    const autoBindBtn = el('button', 'btn manual-banner-bind-btn', `🔎 Найти варианты (${eligibleCnt})`);
-    autoBindBtn.type = 'button';
-    autoBindBtn.id = 'manualBannerAutoBindBtn';
-    autoBindBtn.onclick = () => runAutoBindForManualCollection();
-    manualAction.append(autoBindBtn);
   }
   banner.append(left, right);
 }
@@ -6778,6 +6782,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const preview = itemObj._candidatePreview === true;
   const inCol = preview ? null : items.includes(itemObj) ? itemObj : findInCollectionWithIndex(itemObj, getCatalogLookupIndex(true));
   const activeItem = inCol || itemObj;
+  const isManualFp = KirokuEngine.hasManualOrigin(activeItem);
   const stateKey = (preview ? 'preview:' : '') + String(activeItem.id || activeItem.aniId || activeItem.mal || activeItem.tmdb || activeItem.title);
   _fullPageHistoryItems.set(stateKey, activeItem);
   if (_fullPageHistoryItems.size > 80) _fullPageHistoryItems.delete(_fullPageHistoryItems.keys().next().value);
@@ -6806,9 +6811,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // Карточка тайтла в стиле Jut-su (Скриншот 5): слева постер, по центру информация, справа — мягкий фоновый арт главного героя / баннера
   const wrap = el('div', 'tp-wrap'), hero = el('div', 'tp-hero');
-  wrap.dataset.simOpen = restoreUi && restoreUi.simExpanded ? '1' : '0';
+  wrap.dataset.simOpen = !isManualFp && restoreUi?.simExpanded ? '1' : '0';
   const heroArtBg = el('div', 'tp-hero-art-bg');
-  const initialArt = safePosterUrl(activeItem.banner || activeItem.poster);
+  const initialArt = safePosterUrl(isManualFp ? activeItem.poster : activeItem.banner || activeItem.poster);
   if (initialArt && initialArt !== FALL) {
     heroArtBg.style.backgroundImage = `url("${initialArt.replace(/["\\()\r\n]/g, '')}")`;
   }
@@ -6956,7 +6961,9 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const studioSpecBox = addClickableSpec('Студия / Издатель', activeItem.studio, 'studio', 'studio');
   if (activeItem.cast) addSpec('В главных ролях', activeItem.cast, 'cast');
   let latestMediaMeta = null;
-  const isManualFp = isManualItemEditable(activeItem);
+  if (isManualFp && isKinoCategory && activeItem.source && activeItem.countries) {
+    addSpec('Страна', activeItem.countries, 'countries');
+  }
   let metaFetchFinished = isManualFp;
   const formatFullPageDuration = (target, meta = latestMediaMeta) => {
     const isMovTgt = target && (target.category === 'Фильм' || String(target.format || '').toUpperCase() === 'MOVIE' || String(target.tmdb || '').startsWith('movie/'));
@@ -7209,6 +7216,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
         if (edit) edit.style.display = curMatch ? '' : 'none';
         const manualEdit = actRow.querySelector('#tpEditManual');
         if (manualEdit) manualEdit.style.display = isManualItemEditable(curMatch) ? '' : 'none';
+        const restore = actRow.querySelector('#tpRestoreManual');
+        if (restore) restore.hidden = !curMatch || !KirokuEngine.hasManualOrigin(curMatch) || isManualItemEditable(curMatch);
         stB.textContent = fmtFullPageStatusBtn(updated);
         const nextLbl = updated ? getStatusLabelForCategory(updated.status, updated.category || activeItem.category) : 'В каталоге';
         stPill.textContent = nextLbl;
@@ -7226,9 +7235,8 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     };
     actRow.append(stB);
 
-    // Кнопка «🔗 Привязать к базе» (для ручных) или «🔄 Перепривязать» (для исправления ошибочной привязки)
-    if (curMatch) {
-      const isUnlinked = isManualItemEditable(curMatch) || !hasExternalCatalogId(curMatch);
+    if (curMatch && !isManualFp) {
+      const isUnlinked = !hasExternalCatalogId(curMatch);
       const bindB = el('button', isUnlinked ? 'btn' : 'btn btn-s', isUnlinked ? '🔗 Привязать к базе' : '🔄 Перепривязать');
       bindB.type = 'button';
       bindB.id = 'tpBindToBaseBtn';
@@ -7255,6 +7263,12 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
           $('addModal').querySelector('.mc').scrollTop = 0;
         };
         actRow.append(manualEdit);
+      } else if (curMatch && isManualFp) {
+        const restore = el('button', 'btn btn-s', 'Вернуть в «' + getManualFolderName() + '»');
+        restore.id = 'tpRestoreManual';
+        restore.type = 'button';
+        restore.onclick = () => restoreManualTitle(curMatch, restore);
+        actRow.append(restore);
       }
       const edit = el('button', 'btn btn-s', '★ Моя оценка');
       edit.id = 'tpEditRating';
@@ -7299,7 +7313,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
     simBtnFp.textContent = '🔗 Похожие ▴';
   };
   simBtnFp.onclick = () => { openOrToggleSimilarFp(false); };
-  actRow.append(simBtnFp);
+  if (!isManualFp) actRow.append(simBtnFp);
 
   heroInfo.append(badgesRow, titleH1, subNames, headlineMeta);
   fullPageSimBox.classList.add('tp-similar');
@@ -7309,7 +7323,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   const dKeyFp = 'd_' + getRuCacheKey(activeItem);
   const dKeyOrig = itemObj !== activeItem ? ('d_' + getRuCacheKey(itemObj)) : dKeyFp;
   const cachedDescFp = RUC[dKeyFp] || RUC[dKeyOrig] || '';
-  const initialDesc = isManualFp ? (activeItem.description || activeItem.desc || '')
+  const initialDesc = isManualFp ? (activeItem.description ?? activeItem.desc ?? '')
     : KirokuEngine.resolveBestTitleDescription(activeItem, itemObj, cachedDescFp);
   if (!isManualFp && inCol && initialDesc && !inCol.description) {
     inCol.description = initialDesc;
@@ -7464,7 +7478,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
   if (typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(syncDescCollapsible).observe(descBody);
   }
-  if (restoreUi && restoreUi.simExpanded) {
+  if (!isManualFp && restoreUi?.simExpanded) {
     openOrToggleSimilarFp(true);
   }
   if (restoreUi && Number(restoreUi.scrollY) > 0) {
@@ -7527,8 +7541,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // При известном MAL ID список опенингов и эндингов не зависит от загрузки ролей.
   let themesRequested = false;
-  // У ручной записи поиск по названию мог вернуть чужие номера, описание
-  // и число глав. Данные из базы загружаем после подтверждения привязки.
+  // Ручные карточки не обогащаем даже по сохранившимся старым номерам.
   loadAnimeThemes(activeItem.mal);
   const cachedData = isManualFp ? null : await CharacterSeiyuuManager.render(charsSec, activeItem, {
     onMalId: loadAnimeThemes,
@@ -7805,7 +7818,7 @@ async function openFullTitlePage(itemObj, fromHistory = false, opts = {}) {
 
   // Устанавливаем на правую часть шапки портрет главного героя или широкоформатный баннер (как на Jut-su, Скриншот 5)
   const mainCharImg = (cachedData?.items || []).find(c => c.role === 'MAIN' && c.img && c.img !== FALL)?.img || (cachedData?.items || [])[0]?.img || '';
-  const bestArtUrl = safePosterUrl(mediaMeta?.bannerImage || activeItem.banner || mainCharImg || activeItem.poster);
+  const bestArtUrl = safePosterUrl(isManualFp ? activeItem.poster : mediaMeta?.bannerImage || activeItem.banner || mainCharImg || activeItem.poster);
   if (bestArtUrl && bestArtUrl !== FALL) {
     heroArtBg.style.backgroundImage = `url("${bestArtUrl.replace(/["\\()\r\n]/g, '')}")`;
   }
@@ -10608,6 +10621,7 @@ function homeTab() {
   } catch (e) {}
   if (savedTitleSnap) {
     const liveMatch = findInCollectionWithIndex(savedTitleSnap, getCatalogLookupIndex());
+    if (!liveMatch && KirokuEngine.hasManualOrigin(savedTitleSnap)) return clearOpenTitlePageSession();
     openFullTitlePage(liveMatch || savedTitleSnap, false, { instantScroll: true });
   }
 }
@@ -11110,7 +11124,8 @@ window.addEventListener('popstate', e => {
     const savedUi = (e.state && (e.state.uiState || (e.state.histId && _historyUiStateMap.get(e.state.histId)))) || null;
     if (e.state && e.state.fullPage && e.state.titleKey) {
       const targetItem = _fullPageHistoryItems.get(e.state.titleKey) || items.find(i => String(i.id) === String(e.state.titleKey));
-      if (targetItem) {
+      if (targetItem && (!KirokuEngine.hasManualOrigin(targetItem) || items.some(it =>
+        String(it.id) === String(targetItem.id) && KirokuEngine.hasManualOrigin(it)))) {
         openFullTitlePage(targetItem, true, { instantScroll: true, restoreUi: savedUi });
         return;
       }

@@ -2452,7 +2452,8 @@ test('Возврат без сети синхронизируется после
   const {a,b,uid,dispose} = await startPair([
     syncTitle(1,{category:'Манга',cardSource:'Вручную',isManual:false,mdId:'wrong',bindingUpdatedAt:50,
       myNote:'Замечание',rating:'8',watchedEps:15,addedAt:20,completedAt:40}),
-    syncTitle(2,{category:'Манга',cardSource:'MangaDex',isManual:false,mdId:'official'})
+    syncTitle(2,{category:'Манга',cardSource:'MangaDex',isManual:false,mdId:'official'}),
+    syncTitle(3,{category:'Манга',isManual:true,aniId:707,mal:808,extSrc:'AniList',watchedEps:17,fav:true})
   ]);
   try {
     const s = a.sandbox;
@@ -2472,11 +2473,13 @@ test('Возврат без сети синхронизируется после
       assert.equal(await fresh.api.forceCloudSyncNow(true),true);
       assert.equal(await b.api.forceCloudSyncNow(true),true);
       for (const rows of [activeCollection(a,uid),fresh.sandbox.items,b.sandbox.items]) {
-        assert.deepEqual([...rows].map(it=>it.id),[1,2]);
-        const [manual,catalog] = rows;
+        assert.deepEqual([...rows].map(it=>it.id),[1,2,3]);
+        const [manual,catalog,legacy] = rows;
         assert.deepEqual([manual.isManual,manual.mdId,manual.myNote,manual.rating,manual.watchedEps,
           manual.addedAt,manual.completedAt],[true,undefined,'Замечание','8',15,20,40]);
         assert.deepEqual([catalog.isManual,catalog.mdId,catalog.cardSource],[false,'official','MangaDex']);
+        assert.deepEqual([legacy.manualOnly,legacy.cardSource,legacy.aniId,legacy.mal,legacy.watchedEps,legacy.fav],
+          [true,'Вручную',undefined,undefined,17,true]);
       }
       assert.equal(fresh.api.getUnsyncedPendingCounts().total,0);
     } finally { fresh.dispose(); }

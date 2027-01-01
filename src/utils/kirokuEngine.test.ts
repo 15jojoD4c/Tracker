@@ -1317,6 +1317,46 @@ test('Для импортированных записей без связи с 
   assert.equal(upgradePlan.targetItem.lists.includes('Фантастика'), true);
 });
 
+test('Старая ручная отметка с номерами от просмотра допускает возврат и исключает повторный автопоиск', () => {
+  const e = KirokuEngine;
+  const old = {id:51,title:'Тихий берег',category:'Манга',watchedEps:5,eps:55,status:'Смотрю/Читаю',
+    isManual:true,aniId:88,mal:77,extSrc:'AniList'};
+  const [cloud] = e.unpackCollectionChunks(e.packCollectionChunks([old]));
+  for (const item of [old,cloud,{...old,cardSource:'Неизвестен',importSource:'JSON-бэкап'}]) {
+    assert.equal(e.isManualTitleItem(item),false);
+    assert.equal(e.hasManualOrigin(item),true);
+    assert.equal(e.isItemEligibleForAutoCatalogLink(item,{ignoreSkipFlag:true}),false);
+    assert.equal(e.reviewCollectionOrigins([item])[0].group,'linked');
+  }
+  for (const item of [{...old,isManual:false},{...old,cardSource:'AniList'},
+    {...old,src:'MangaDex'},{...old,importSource:'Anixart JSON'}]) {
+    assert.equal(e.hasManualOrigin(item),false);
+  }
+});
+
+test('Проверка источников использует номер записи, дату и тип из прежней копии и не меняет коллекцию', () => {
+  const item = {id:81,title:'Новая манга',category:'Манга',addedAt:1600000000000,mdId:'wrong',cardSource:'MangaDex'};
+  const old = {id:81,title:'Старая манга',category:'Манга',addedAt:item.addedAt,isManual:true};
+  const rows = [item,{...item,id:82,title:old.title},{...old,id:83},{...old,id:84,deleted:true},
+    {id:85,title:'Без отметки',category:'Манга',extSrc:'AniList',mal_id:67},
+    {id:86,title:'Запасной каталог',category:'Сериал',src:'TVMaze'},
+    {id:87,title:'Из файла',category:'Фильм',importSource:'JSON-бэкап',cardSource:'MAL XML'},
+    {...item,id:88,isManual:true},{...old,id:89,importSource:'Shikimori JSON'},
+    {id:90,title:'Без номера',category:'Ранобэ',cardSource:'Неизвестен'}];
+  const before = structuredClone(rows);
+  const matches = KirokuEngine.reviewCollectionOrigins(rows,[[old]]);
+  assert.deepEqual(matches.map((r:any)=>r.group),
+    ['linked','catalog','manual','unknown','catalog','import','conflict','import','unknown']);
+  assert.equal(matches[0].previousTitle,old.title);
+  assert.deepEqual(matches[3].ids,['MAL / Shiki 67']);
+  assert.deepEqual(matches[4].ids,[]);
+  assert.deepEqual(rows,before);
+  for (const wrong of [{...old,addedAt:0},{...old,addedAt:old.addedAt+1},{...old,category:'Аниме'},
+    {...old,id:100},{...old,deleted:true},{...old,isManual:false}]) {
+    assert.equal(KirokuEngine.reviewCollectionOrigins([item],[[wrong]])[0].group,'catalog');
+  }
+});
+
 test('Даже при полном совпадении привязка не меняет и не удаляет созданный вручную тайтл', () => {
   const e = KirokuEngine;
   const catalog = {id:2,title:'Бумажный город',category:'Манга',year:2022,mal:42,src:'Jikan',eps:100};
@@ -1364,6 +1404,16 @@ test('Каталог, франшизы и избранные персонажи 
       ...catalog, id:manual.id, cardSource:'Вручную', isManual:false
     }));
     assert.equal(s.findInCollectionWithIndex(old,both),manual);
+    // При утраченной отметке перед возвратом нужны номер, дата и тип именно этой записи.
+    const restored = e.makeManualTitle({...manual,addedAt:1666000000000});
+    const index = s.buildCollectionLookupIndex([restored,catalog]);
+    const saved = e.parseTitlePageSnapshot(e.serializeTitlePageSnapshot({
+      ...catalog,kind:'title',id:manual.id,addedAt:restored.addedAt
+    }));
+    assert.equal(s.findInCollectionWithIndex(saved,index),restored);
+    assert.notEqual(s.findInCollectionWithIndex({...saved,collectionAddedAt:7},index),restored);
+    assert.notEqual(s.findInCollectionWithIndex({...saved,category:'Сериал'},index),restored);
+    assert.notEqual(s.findInCollectionWithIndex({...saved,_candidatePreview:true},index),restored);
     assert.equal(s.findInCollectionWithIndex(old,s.buildCollectionLookupIndex([catalog])),null);
     assert.equal(own.duplicates.find({...manual}),manual);
     assert.equal(own.duplicates.possible(catalog).length,0);

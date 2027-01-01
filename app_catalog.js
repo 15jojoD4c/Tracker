@@ -5311,6 +5311,11 @@ function buildCollectionLookupIndex(pool = items) {
 function findInCollectionWithIndex(r, idx, onAmbiguous = null) {
   if (!r || !idx || r._candidatePreview) return null;
   const local = r.id != null && idx.byId.get(String(r.id));
+  // Пока вкладка была без сети, владелец мог вернуть эту запись в ручные
+  // на другом устройстве. Идентификаторы прежней привязки уже не актуальны.
+  const addedAt = r.kind === 'title' ? r.addedAt : r.collectionAddedAt;
+  if (local?.manualOnly && KirokuEngine.isManualTitleItem(local) && Number(addedAt) > 0 &&
+      Number(local.addedAt) === Number(addedAt) && local.category === r.category) return local;
   // Сохранённая страница ручного тайтла открывает только его собственную
   // запись. Искать по заголовку или устаревшим номерам здесь нельзя.
   if (KirokuEngine.hasManualOrigin(r)) return KirokuEngine.hasManualOrigin(local) ? local : null;

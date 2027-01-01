@@ -216,6 +216,69 @@ try {
     await page.locator('#reviewSyncVersions').waitFor({state:'detached'});
     await reload();
     assert.deepEqual(await page.evaluate(()=>items.filter(i=>i.title==='Осень').map(i=>[i.id,i.rating])),[[24,'9']]);
+    // В ранних версиях у манги могли остаться только ID от просмотра, а у
+    // переименованной записи ручная отметка могла уцелеть лишь в копии.
+    const records = () => page.evaluate(()=>items.filter(i=>[71,72,73,74].includes(i.id)).sort((a,b)=>a.id-b.id));
+    await page.evaluate(async () => {
+      const base = {category:'Манга',status:'Смотрю/Читаю',eps:31,watchedEps:8,rating:'9',fav:true,
+        addedAt:1666000000000,completedAt:1677000000000,rewatchCount:2};
+      items.push(...[
+        {id:71,title:'Город на закате',aniId:901,mal:902,isManual:true},
+        {id:72,title:'Путешествие',aniId:903,extSrc:'AniList'},
+        {id:73,title:'Путешествие',aniId:904,cardSource:'AniList'},
+        {id:74,title:'После дождя',cardSource:'MangaDex',mdId:'wrong'}
+      ].map(it=>fix({...base,...it})));
+      const old = {...base,id:74,title:'Старая рукопись',isManual:true};
+      await idbVault.set('weeklyAutoBackups_'+user.uid,[{id:'prev',ts:Date.now(),count:1,
+        json:JSON.stringify({version:4,items:[old]})}]);
+      refresh();
+      await flushLocalItemsNow();
+    });
+    await fakeCatalog();
+    await page.evaluate(()=>openFullTitlePage(items.find(i=>i.id===71)));
+    await page.locator('#tpRestoreManual').waitFor();
+    await manualList();
+    const before = await records();
+    await press('#accBtn');
+    await press('#accDataBtn');
+    await press('#reviewOriginsBtn');
+    const list = page.locator('#originResults');
+    await list.waitFor();
+    assert.ok(await list.evaluate(e=>e.scrollWidth<=e.clientWidth));
+    const search = page.locator('#dlgBody input[type=search]');
+    await page.selectOption('#dlgBody select[aria-label="Тип тайтла"]','Манга');
+    await search.fill('Старая рукопись');
+    assert.match(await list.innerText(),/После дождя/);
+    await search.fill('Путешествие');
+    assert.equal(await list.locator('b').count(),2);
+    assert.equal(await list.locator('button').count(),1);
+    // Читаем загруженный файл только для сравнения. Старые названия и
+    // прогресс из него не должны перезаписать текущую коллекцию.
+    const old = {id:72,category:'Манга',title:'Прежнее название',isManual:true,watchedEps:1,addedAt:1666000000000};
+    await page.setInputFiles('#dlgBody input[type=file]',{name:'old.json',mimeType:'application/json',
+      buffer:Buffer.from(JSON.stringify({version:4,items:[old]}))});
+    await list.getByText(/Прежнее название/).waitFor();
+    await page.selectOption('#dlgBody select[aria-label="Источник карточки"]','linked');
+    assert.equal(await list.locator('b').count(),1);
+    await press('#originResults button');
+    await press('#dlgCancel');
+    await list.waitFor();
+    assert.deepEqual(await records(),before);
+    assert.deepEqual(await page.evaluate(()=>window.lookups),[]);
+    await press('#originResults button');
+    await press('#dlgOk');
+    await page.locator('#tpEditManual').waitFor();
+    await reload();
+    await page.locator('#tpEditManual').waitFor();
+    const after = await records();
+    assert.equal(after.length,before.length);
+    assert.ok(after[1].manualOnly && after[1].isManual && !after[1].aniId);
+    for (const key of ['id','title','eps','watchedEps','rating','fav','status','addedAt','completedAt','rewatchCount']) {
+      assert.equal(after[1][key],before[1][key],key);
+    }
+    for (const n of [0,2,3]) assert.deepEqual(after[n],before[n]);
+    assert.ok((await manualList()).includes('Путешествие'));
+    console.log('Поиск прежних ручных карточек, сверка с бэкапом и возврат только по подтверждению',width);
     assert.deepEqual(errors,[]);
     console.log('Редактирование, подтверждённая привязка и личная оценка без правки каталога',width);
     await context.close();

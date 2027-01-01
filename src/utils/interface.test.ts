@@ -2059,6 +2059,17 @@ test('Бэкап сохраняет ручную карточку и возмо�
   assert.deepEqual([returned.countries,returned.cast,returned.tmdb],['Япония','Актёр',undefined]);
 });
 
+test('JSON сохраняет возможность вернуть старую ручную мангу с ID и без первоначального источника', async () => {
+  const {s} = await importHarness();
+  const old = {id:51,title:'Тихий берег',category:'Манга',status:'Смотрю/Читаю',isManual:true,
+    cardSource:'Неизвестен',aniId:77,mal:88,watchedEps:7,eps:19,rating:'9',fav:true};
+  await s.previewJsonBackup({version:4,items:[old]},'');
+  const [item] = s.items;
+  assert.equal(s.KirokuEngine.hasManualOrigin(item),true);
+  assert.equal(s.KirokuEngine.isManualTitleItem(item),false);
+  assert.deepEqual([item.aniId,item.mal,item.watchedEps,item.rating,item.fav],[77,88,7,'9',true]);
+});
+
 test('Для возврата требуется ручное происхождение. Одинаковое название, дата перепривязки и отсутствие ID не подходят', async () => {
   const {s} = await linkHarness();
   const e = s.KirokuEngine;

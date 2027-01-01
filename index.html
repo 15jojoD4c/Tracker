@@ -39,16 +39,16 @@ body:not(.auth-checking) #bootScreen{display:none}
 #bootScreen [hidden]{display:none}
 </style>
 <!-- Адрес предзагрузки должен совпадать с адресом loadScript после сборки. -->
-<link rel="preload" href="./kiroku_engine.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app_core.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app_sync.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app_cloud.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app_collection.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app_modals.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app_catalog.js?v=20261357" as="script" vite-ignore>
-<link rel="preload" href="./app.js?v=20261357" as="script" vite-ignore>
-<link rel="stylesheet" href="./style.css?v=20261357">
-<link rel="stylesheet" href="./mobile.css?v=20261357" media="(max-width: 768px)">
+<link rel="preload" href="./kiroku_engine.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app_core.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app_sync.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app_cloud.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app_collection.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app_modals.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app_catalog.js?v=20261358" as="script" vite-ignore>
+<link rel="preload" href="./app.js?v=20261358" as="script" vite-ignore>
+<link rel="stylesheet" href="./style.css?v=20261358">
+<link rel="stylesheet" href="./mobile.css?v=20261358" media="(max-width: 768px)">
 </head>
 <body class="auth-checking">
 <div id="bootScreen">
@@ -814,6 +814,7 @@ body:not(.auth-checking) #bootScreen{display:none}
     <span>Автоматически скачивать файл .json раз в 7 дней</span>
   </label>
   <button class="btn btn-s" id="restoreSafetyBackupBtn" type="button" style="width:100%">Найти недостающие записи в локальном кэше</button>
+  <button class="btn btn-s" id="reviewOriginsBtn" type="button" style="width:100%">Проверить источники карточек</button>
   <button class="btn btn-s" id="cleanupAndEnrichBtn" type="button" style="width:100%">Навести порядок (дубликаты и обложки)</button>
 
   <div class="fs">Облако</div>
@@ -1015,7 +1016,7 @@ const importWithTimeout = (url, ms = 7000) => new Promise((resolve, reject) => {
 });
 
 // ВАЖНО: должна совпадать с параметром ?v=... в <head> выше
-const APP_VER = "20261357";
+const APP_VER = "20261358";
 const FIREBASE_SDK_URLS = [
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
   "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",

@@ -611,6 +611,7 @@ function openDataManagementModal() {
   idbVault.get('weeklyAutoBackups_' + uid).then(list => renderSnapshotHistory(uid, list));
 }
 if ($('accDataBtn')) $('accDataBtn').onclick = openDataManagementModal;
+if ($('reviewOriginsBtn')) $('reviewOriginsBtn').onclick = openOriginReview;
 if ($('profDataModalBtn')) $('profDataModalBtn').onclick = openDataManagementModal;
 if ($('migrateLocalBtn')) $('migrateLocalBtn').onclick = () => checkMigrateLocalItemsToCloud(true);
 if ($('closeDataModalBtn')) $('closeDataModalBtn').onclick = () => hideModalElement('dataModal');
@@ -1633,7 +1634,7 @@ async function previewJsonBackup(raw, fp) {
       year: x.year || '', endYear: x.endYear || '', endDate: x.endDate || '',
       rating: x.rating || '',
       extRating: x.extRating || '', extSrc: x.extSrc || '', description: x.description || '',
-      cardSource: KirokuEngine.cardSourceLabel(x),
+      cardSource: manualOrigin ? 'Вручную' : KirokuEngine.cardSourceLabel(x),
       ...KirokuEngine.readVideoLinks(x),
       titleEn: x.titleEn || '', romaji: x.romaji || '', titleOrig: x.titleOrig || '',
       alt: x.alt || '', author: x.author || '', studio: x.studio || '', cast: x.cast || '', source: x.source || '',
@@ -4120,19 +4121,172 @@ async function openSingleItemMatchPickerModal(it, initialCandidates = null, onRe
 }
 window.openSingleItemMatchPickerModal = openSingleItemMatchPickerModal;
 
-async function restoreManualTitle(item, button) {
+// Внешние номера и название могут смениться при синхронизации, пока открыт список.
+function originRevision(item) {
+  return JSON.stringify([item.id,item.addedAt,item.updatedAt,item.bindingUpdatedAt,item.category,item.title,
+    item.cardSource,item.src,item.importSource,item.isManual,item.aniId,item.mal,item.mdId,item.tmdb,item.videoKey]);
+}
+
+// Просмотр не открывает страницу тайтла и не запускает обогащение из каталога.
+async function openOriginReview() {
   const current = captureCatalogSession();
-  const eligible = () => current() && !window._readOnlyMode && items.includes(item) &&
-    KirokuEngine.hasManualOrigin(item) && !isManualItemEditable(item);
-  if (!eligible()) return;
+  const active = () => current() && user && !window._readOnlyMode && isCurrentStorageSession() &&
+    !isAccountDeletionInProgress() && $('dataModal').style.display === 'flex';
+  if (!active()) return;
+  const button = $('reviewOriginsBtn');
+  if (button.disabled) return;
+  const snapshots = [];
+  let unavailable = false;
+  button.disabled = true;
+  try {
+    const saved = await idbVault.get('weeklyAutoBackups_' + getBackupScopeUid());
+    for (const entry of Array.isArray(saved) ? saved : []) {
+      try {
+        const copy = JSON.parse(entry.json);
+        if (Array.isArray(copy?.items) && copy.items.length === entry.count) snapshots.push(copy.items);
+        else unavailable = true;
+      } catch { unavailable = true; }
+    }
+  } catch { unavailable = true; }
+  finally { button.disabled = false; }
+  if (!active() || dlgDone) return;
+
+  const labels = { linked:'Ранее вручную', conflict:'Спорный источник', unknown:'Источник неизвестен',
+    manual:'Сейчас вручную', import:'Импорт', catalog:'Указан каталог' };
+  const priority = Object.keys(labels);
+  const review = older => KirokuEngine.reviewCollectionOrigins(items, older)
+    .map(row => ({...row,revision:originRevision(row.item)}))
+    .sort((a,b) => priority.indexOf(a.group) - priority.indexOf(b.group));
+  let rows = review(snapshots);
+  const search = el('input');
+  search.type = 'search';
+  search.placeholder = 'Название или ID';
+  search.setAttribute('aria-label', search.placeholder);
+  const category = el('select', 'import-source');
+  category.setAttribute('aria-label', 'Тип тайтла');
+  category.add(new Option('Все типы', ''));
+  for (const name of CATS) {
+    if (rows.some(row => row.item.category === name)) category.add(new Option(name, name));
+  }
+  const filter = el('select', 'import-source');
+  filter.setAttribute('aria-label', 'Источник карточки');
+  const count = el('div', 'meta');
+  count.setAttribute('role','status');
+  const list = el('div', 'import-preview-list');
+  list.id = 'originResults';
+  const file = el('input');
+  file.type = 'file';
+  file.accept = '.json,application/json';
+  file.hidden = true;
+  const compare = el('button', 'btn btn-s', 'Сравнить со старым бэкапом');
+  compare.type = 'button';
+  compare.onclick = () => file.click();
+  file.onchange = async () => {
+    const backup = file.files?.[0];
+    file.value = '';
+    if (!backup || !active()) return;
+    compare.disabled = true;
+    try {
+      const copy = JSON.parse(await backup.text());
+      if (!active() || !list.isConnected) return;
+      if (!Array.isArray(copy?.items) || !copy.items.length ||
+          !copy.items.every(it => it?.id && typeof it.title === 'string' && typeof it.category === 'string')) {
+        return toast('Выбери JSON-бэкап Tracker с записями коллекции.', true);
+      }
+      rows = review([...snapshots,copy.items]);
+      compare.textContent = 'Бэкап учтён · выбрать другой';
+      filter.value = '';
+      paint();
+    } catch {
+      if (active() && list.isConnected) toast('Не удалось прочитать бэкап. Проверь файл JSON.', true);
+    } finally { compare.disabled = false; }
+  };
+  const paint = () => {
+    const match = KirokuEngine.createCollectionSearch(search.value);
+    const query = search.value.trim().toLowerCase();
+    const found = rows.filter(({item,previousTitle,ids}) => (!category.value || item.category === category.value) &&
+      (match(item) || (previousTitle && match({title:previousTitle})) || String(item.id) === query ||
+        ids.some(id => id.toLowerCase().includes(query))));
+    const groups = { '':'Все источники', ...labels, noId:'Без ID в базах' };
+    const matches = (row, key) => key === 'noId' ? !row.ids.length : !key || row.group === key;
+    const selected = filter.value;
+    filter.replaceChildren();
+    for (const [key,label] of Object.entries(groups)) {
+      filter.add(new Option(label + ' (' + found.filter(row => matches(row,key)).length + ')', key));
+    }
+    filter.value = selected;
+    const results = found.filter(row => matches(row,selected));
+    count.textContent = 'Найдено ' + results.length + ' из ' + rows.length;
+    list.replaceChildren();
+    list.scrollTop = 0;
+    let shown = 0;
+    const more = el('button', 'btn btn-s', 'Показать ещё');
+    more.type = 'button';
+    const loadMore = () => {
+      more.remove();
+      for (const row of results.slice(shown, shown + 30)) {
+        const { item, group, source, ids, previousTitle } = row;
+        const line = el('div', 'import-decision');
+        line.append(el('b', null, item.title), el('span', null,
+          [catLabel(item),item.year,'№' + item.id,labels[group],source].filter(Boolean).join(' · ')),
+          el('span','meta', ids.join(' · ') || 'Нет сохранённых ID баз'));
+        if (previousTitle && group !== 'manual') {
+          line.append(el('span', null, 'В старой копии была ручная отметка у «' + previousTitle + '»'));
+        }
+        if (group === 'conflict') line.append(el('span', null, 'Указан каталог, но есть и ручная отметка.'));
+        if (['linked','unknown','conflict'].includes(group)) {
+          if (item.confirmedLinks?.length) {
+            line.append(el('span', null, 'Сначала отмени связь на странице тайтла.'));
+          } else {
+            const recover = el('button','btn btn-s',group === 'linked' ? 'Вернуть в ручные' : 'Я добавлял вручную');
+            recover.type = 'button';
+            recover.onclick = () => { if (list.isConnected && dlgDone) dlgDone(row); };
+            line.append(recover);
+          }
+        }
+        list.append(line);
+        shown++;
+      }
+      if (shown < results.length) list.append(more);
+    };
+    more.onclick = loadMore;
+    loadMore();
+  };
+  search.oninput = category.onchange = filter.onchange = paint;
+  paint();
+  while (active()) {
+    const selected = await dlgOpen(() => {
+      $('dlgTitle').textContent = 'Источники карточек';
+      $('dlgText').textContent = 'Сверяем коллекцию со снимками этого браузера. ID базы мог появиться позже. Сравнение с бэкапом ничего не меняет.' +
+        (unavailable ? ' Не все снимки удалось прочитать.' : '');
+      $('dlgBody').replaceChildren(search,category,filter,count,list,compare,file);
+      $('dlgCancel').style.display = 'none';
+    }, 'Закрыть', false, () => null);
+    if (list.isConnected) $('dlgBody').replaceChildren();
+    if (!selected || !active()) return;
+    if (await restoreManualTitle(selected.item, button, selected) !== false) return;
+  }
+}
+
+async function restoreManualTitle(item, button, review = null) {
+  const current = captureCatalogSession();
+  const eligible = () => current() && !window._readOnlyMode && items.includes(item) && !isManualItemEditable(item) &&
+    (review ? review.item === item && ['linked','unknown','conflict'].includes(review.group) &&
+      originRevision(item) === review.revision &&
+      $('dataModal').style.display === 'flex' && isCurrentStorageSession() && !isAccountDeletionInProgress() :
+      KirokuEngine.hasManualOrigin(item));
+  if (!eligible()) return review ? toast('Коллекция изменилась. Открой проверку заново.', true) : undefined;
   if (item.confirmedLinks?.length) {
     toast('Сначала отмени связи в разделе «Источник карточки», чтобы сохранить каждую запись.', true);
     return;
   }
   const before = JSON.stringify(item);
-  const confirmed = await uiConfirm('Вернуть «' + item.title + '» в «' + getManualFolderName() +
+  const question = review ? 'Ты создавал эту карточку вручную? ' + catLabel(item) + ' · №' + item.id +
+    ' · ' + (item.watchedEps || 0) + ' из ' + (item.eps || '?') + '\n' : '';
+  const confirmed = await uiConfirm(question + 'Вернуть «' + item.title + '» в «' + getManualFolderName() +
     '»? Связь с каталогом будет снята. Текущие данные можно будет редактировать. Прогресс, оценки и история сохранятся.', 'Вернуть');
-  if (!confirmed || !current() || !button.isConnected) return;
+  if (!confirmed) return false;
+  if (!current() || !button.isConnected) return;
   if (!eligible() || JSON.stringify(item) !== before) {
     toast('Карточка изменилась. Открой её заново и проверь данные.', true);
     return;
@@ -4147,7 +4301,7 @@ async function restoreManualTitle(item, button) {
     saveUncertainMatchesCache();
   }
   const saving = batchSaveItems([restored]);
-  openFullTitlePage(restored, true);
+  openFullTitlePage(restored, !review);
   refresh();
   try {
     const result = await saving;

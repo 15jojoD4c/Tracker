@@ -18,6 +18,9 @@ declare const KirokuEngine: Record<string, any> & {
   buildProxyFallbackPosterUrl?: (rawUrl: string, opts?: any) => string;
   isManualTitleItem?: (item: any) => boolean;
   hasManualOrigin: (item: any) => boolean;
+  reviewCollectionOrigins: (list: any[], snapshots?: any[][]) => Array<{
+    item: any; group: string; source: string; ids: string[]; previousTitle: string;
+  }>;
   makeManualTitle: (item: any) => any;
   resolveManualListName?: (profObj?: any) => string;
   isSystemManualListRef?: (val: any, profObj?: any) => boolean;

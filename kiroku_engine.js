@@ -466,6 +466,7 @@
 
   const SYSTEM_MANUAL_LIST_KEY = '__sys_manual__';
   const DEFAULT_MANUAL_LIST_NAME = 'Добавлено вручную';
+  const backupSources = new Set(['JSON-бэкап', 'Страховочная копия браузера']);
 
   // Отсутствие номера не говорит о способе добавления. У резервных баз
   // бывают карточки без ID, а extSrc обозначает лишь источник оценки.
@@ -477,7 +478,7 @@
     if (!manualSource && item.isManual !== true) return false;
     if (source && !manualSource && source !== 'неизвестен') return false;
     if (src && src !== 'вручную') return false;
-    if (item.importSource && !['JSON-бэкап', 'Страховочная копия браузера'].includes(item.importSource)) return false;
+    if (item.importSource && !backupSources.has(item.importSource)) return false;
     if (item.videoKey || item.confirmedLinks?.length || item.mdId || item.imdbId || item.tmdb ||
         Number(item.shikiId || item.shiki_id) > 0 || Number(item.kitsuId) > 0) return false;
     if (/(anilist\.co|shikimori\.(io|one)|myanimelist\.net|themoviedb\.org|mangadex\.org|kitsu\.io)/i.test(item.url || '')) return false;
@@ -490,13 +491,54 @@
     return true;
   }
 
-  // При прежней привязке снимался isManual, но сохранялся источник создания.
-  // Одна дата перепривязки или название не отличают такую запись от каталожной.
+  // До появления cardSource при просмотре могли записаться чужие ID поверх
+  // isManual. Восстановление предлагаем, но без согласия не меняем подборку.
+  function recordedCardSource(item) {
+    return [item.cardSource, item.src].map(v => String(v || '').trim())
+      .find(v => v && v.toLowerCase() !== 'неизвестен' && !backupSources.has(v)) || '';
+  }
+
   function hasManualOrigin(item) {
+    if (!item || (item.importSource && !backupSources.has(item.importSource))) return false;
     if (isManualTitleItem(item)) return true;
-    const source = String(item?.cardSource || item?.src || '').trim().toLowerCase();
-    return source === 'вручную' && (!item.importSource ||
-      ['JSON-бэкап', 'Страховочная копия браузера'].includes(item.importSource));
+    const source = recordedCardSource(item);
+    return source.toLowerCase() === 'вручную' || (!source && item.isManual === true);
+  }
+
+  // Сопоставляем только одну и ту же запись, а не тёзок или совпадение ID базы.
+  // Снимки — подсказка для владельца. Сведения из них в коллекцию не копируем.
+  function reviewCollectionOrigins(list, snapshots = []) {
+    const earlier = new Map();
+    const key = it => it?.id && Number(it.addedAt) > 0 && it.category
+      ? JSON.stringify([String(it.id), Number(it.addedAt), it.category]) : '';
+    for (const snapshot of snapshots) {
+      if (!Array.isArray(snapshot)) continue;
+      for (const old of snapshot) {
+        const k = key(old);
+        if (k && !old.deleted && old.title && hasManualOrigin(old) && !earlier.has(k)) {
+          earlier.set(k, String(old.title));
+        }
+      }
+    }
+    return list.filter(it => it && !it.deleted).map(item => {
+      const manual = isManualTitleItem(item);
+      const source = recordedCardSource(item);
+      // При повторном импорте бэкапа importSource обозначает уже сам бэкап.
+      const imported = (item.importSource && !backupSources.has(item.importSource)) ||
+        ['Anixart JSON','Shikimori JSON','MAL XML','JSON файл'].includes(source) || source.startsWith('Таблица / Список (');
+      const previousTitle = earlier.get(key(item)) || '';
+      const group = manual ? 'manual' : imported ? 'import' :
+        hasManualOrigin(item) || previousTitle ? 'linked' :
+        item.isManual === true ? 'conflict' : source ? 'catalog' : 'unknown';
+      const ids = collectExternalIdBadges({
+        aniId:item.aniId || item.anilistId, mal:item.mal || item.malId || item.mal_id || item.idMal,
+        shikiId:item.shikiId || item.shiki_id, mdId:item.mdId || item.mangadexId,
+        tmdb:item.tmdb || item.tmdbId, imdbId:item.imdbId || item.imdb_id
+      }).map(b => b.label + ' ' + (b.fullValue || b.value));
+      if (Number(item.kitsuId) > 0) ids.push('Kitsu ' + item.kitsuId);
+      if (item.videoKey) ids.push(String(item.videoKey));
+      return { item, group, source: source || (imported ? item.importSource : ''), ids, previousTitle };
+    });
   }
 
   // Оставляем текущие значения полей редактора. Номера старого предпросмотра
@@ -3022,6 +3064,10 @@
       category: pickStr(item.category, 40)
     };
     if (item.id != null && String(item.id).trim()) snap.id = String(item.id).trim().slice(0, 80);
+    // Локальный номер сам по себе может совпасть с номером в каталоге.
+    if (snap.id && item.kind === 'title' && !item._candidatePreview && pickNum(item.addedAt)) {
+      snap.collectionAddedAt = pickNum(item.addedAt);
+    }
     const ani = pickNum(item.aniId || item.anilistId);
     const mal = pickNum(item.mal || item.malId || item.mal_id || item.idMal);
     const shiki = pickNum(item.shikiId || item.shiki_id);
@@ -13336,6 +13382,7 @@
     DEFAULT_MANUAL_LIST_NAME,
     isManualTitleItem,
     hasManualOrigin,
+    reviewCollectionOrigins,
     makeManualTitle,
     resolveManualListName,
     isSystemManualListRef,
